@@ -1,7 +1,7 @@
 //! A driver reads its arguments during Run. The outbound call keeps borrowed
 //! bytes alive until completion, so no transferable slab is needed.
 use crate::app::native_rpc::rpc_error;
-use crate::tool::host_runtime::HostError;
+use crate::tool::host_runtime::{DriverRequest, HostError};
 use crate::tool_loader::Attachment;
 use hya_native_v3_wire::{
     ffi::MEDIA_JSON,
@@ -26,12 +26,15 @@ pub(super) fn attach(
     .map_err(rpc_error)
 }
 
-// Long, already UTF-8 arguments can be copied as a single string fragment.
-// A non-short-circuiting reduction lets LLVM check a vector of bytes at once.
-fn plain(text: &str) -> bool {
-    text.as_bytes().iter().fold(0u8, |flags, &b| {
-        flags | u8::from((b < 0x20) | (b == b'"') | (b == b'\\'))
-    }) == 0
+// The CLI supplies agent and model even for context-independent drivers.
+// Larger metadata takes the ordinary path to preserve the control limit,
+// including worst-case escaping in ProtoJSON.
+pub(super) fn can_project(req: &DriverRequest) -> bool {
+    req.args.is_object()
+        && req.workdir.as_os_str().len()
+            + req.agent.as_ref().map_or(0, |a| a.as_str().len())
+            + req.model.as_ref().map_or(0, |m| m.as_str().len())
+            <= 4096
 }
 
 fn encode(args: &Value) -> serde_json::Result<Vec<u8>> {
@@ -48,7 +51,7 @@ fn encode(args: &Value) -> serde_json::Result<Vec<u8>> {
         buf.push(b':');
         if let Value::String(s) = value
             && s.len() >= 256
-            && plain(s)
+            && hya_native_v3_wire::codec::plain_json_string(s)
         {
             // Include space for quotes and the following small fields.
             buf.reserve(s.len() + 128);

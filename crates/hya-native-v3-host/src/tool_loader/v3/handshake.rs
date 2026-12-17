@@ -398,7 +398,7 @@ unsafe fn enter(
     macro_rules! opt {
         ($($f:ident : $t:ty),+) => { $(if (table.struct_size as usize) < offset_of!(ffi::BundleTable, $f) + size_of::<Option<$t>>() { table.$f = None; })+ };
     }
-    opt!(grant: ffi::GrantFn, release_handles: ffi::ReleaseHandlesFn, finish: ffi::FinishFn, invoke: ffi::InvokeFn, cancel_call: ffi::CancelCallFn, binary_driver: ffi::BinaryDriverFn);
+    opt!(grant: ffi::GrantFn, release_handles: ffi::ReleaseHandlesFn, finish: ffi::FinishFn, invoke: ffi::InvokeFn, cancel_call: ffi::CancelCallFn, binary_driver: ffi::BinaryDriverFn, json_driver: ffi::JsonDriverFn);
     Ok(table)
 }
 

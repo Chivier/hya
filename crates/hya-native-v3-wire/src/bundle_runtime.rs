@@ -1,7 +1,9 @@
 //! Isolated Rust executor with terminal-once C ABI v3 wrappers.
 
 mod binary;
+mod json;
 pub use binary::{BinaryDriver, BinaryStep};
+pub use json::{JsonArgs, JsonDriver};
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -556,6 +558,7 @@ struct Bundle {
     dispatch: Option<Arc<Dispatch>>,
     callbacks: Option<Callbacks>,
     binary: Option<Arc<dyn BinaryDriver>>,
+    json: Option<Arc<dyn JsonDriver>>,
 }
 
 /// Build a Rust bundle generation and publish its C table atomically.
@@ -598,6 +601,34 @@ pub unsafe fn enter_managed_with_binary(
     output: *mut BundleTable,
     configure: impl FnOnce() -> (Config, Option<Callbacks>, Option<Arc<dyn BinaryDriver>>),
 ) -> StatusCode {
+    // SAFETY: The caller supplies the same table contract without JSON transforms.
+    unsafe {
+        enter_managed_with_drivers(bundle_id, host, output, || {
+            let (cfg, cb, binary) = configure();
+            (cfg, cb, binary, None)
+        })
+    }
+}
+
+/// Generation configuration including independently optional Driver extensions.
+pub type DriverConfig = (
+    Config,
+    Option<Callbacks>,
+    Option<Arc<dyn BinaryDriver>>,
+    Option<Arc<dyn JsonDriver>>,
+);
+
+/// Configure a managed generation with optional synchronous Driver transforms.
+/// # Safety
+/// Both tables must satisfy [`enter`]. The host must keep the generation live
+/// for each step, respect both table sizes and lend stable argument text
+/// until the corresponding BEGIN step returns.
+pub unsafe fn enter_managed_with_drivers(
+    bundle_id: &'static str,
+    host: *const HostTable,
+    output: *mut BundleTable,
+    configure: impl FnOnce() -> DriverConfig,
+) -> StatusCode {
     if host.is_null()
         || output.is_null()
         || unsafe { (*host).abi_major } != ABI_MAJOR
@@ -627,7 +658,8 @@ pub unsafe fn enter_managed_with_binary(
         bundle_id,
     };
     let res = contain(bundle_id, || {
-        let (cfg, callbacks, binary) = configure();
+        let (cfg, callbacks, binary, json) = configure();
+        let has_json = json.is_some();
         let has_binary = binary.is_some();
         let managed = callbacks.is_some();
         let cpus = std::thread::available_parallelism()
@@ -654,6 +686,7 @@ pub unsafe fn enter_managed_with_binary(
             dispatch: Some(cfg.dispatch.into()),
             callbacks,
             binary,
+            json,
         });
         let size = osz.min(size_of::<BundleTable>());
         let slot = size_of::<Option<FinishFn>>();
@@ -672,6 +705,7 @@ pub unsafe fn enter_managed_with_binary(
             invoke: Some(invoke),
             cancel_call: Some(cancel),
             binary_driver: has_binary.then_some(binary::step),
+            json_driver: has_json.then_some(json::step),
         };
         unsafe {
             ptr::copy_nonoverlapping((&raw const tbl).cast::<u8>(), output.cast(), written);

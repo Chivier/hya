@@ -34,6 +34,19 @@ impl BundleAuthor for Client {
     }
     fn route(router: &mut Router<Self>) {
         hya_bus::register_interface!(router, driver);
+        router.json_driver(
+            1,
+            spec(1),
+            None,
+            |args| {
+                if args.boolean("exact_v1") != Some(true) || args.contains_key("provider") {
+                    return None;
+                }
+                let text = args.text("text")?;
+                (text.len() <= bus::MAX_PAYLOAD).then(|| text.as_bytes().into())
+            },
+            finish_v1,
+        );
         router.binary_driver(
             1,
             spec(1),
@@ -50,7 +63,29 @@ impl BundleAuthor for Client {
     }
 }
 
-async fn normalize(ctx: &CallContext<'_>, args: &Value) -> Result<Value, CallError> {
+fn error_stdout(code: u32) -> String {
+    json!({"error": code}).to_string()
+}
+
+// Both entry points have the same v1 output, including provider failures.
+fn finish_v1(reply: Result<(&str, &[u8]), u32>) -> Result<String, CallError> {
+    let (provider, bytes) = match reply {
+        Ok(pair) => pair,
+        Err(code) => return Ok(error_stdout(code)),
+    };
+    let Ok(value) = hya_bus::conversion::utf8(bytes) else {
+        return Ok(error_stdout(STATUS_DATA_LOSS));
+    };
+    let mut out = String::with_capacity(provider.len() + value.len() + 48);
+    out.push_str(r#"{"provider":"#);
+    bus::push_json_string(&mut out, provider).map_err(|_| STATUS_INTERNAL)?;
+    out.push_str(r#","revision":1,"value":"#);
+    bus::push_json_string(&mut out, value).map_err(|_| STATUS_INTERNAL)?;
+    out.push('}');
+    Ok(out)
+}
+
+async fn normalize(ctx: &CallContext<'_>, args: &Value) -> Result<String, CallError> {
     let preferred = args["provider"].as_str();
     let exact = if args["exact_v1"] == true {
         spec(1)
@@ -71,13 +106,15 @@ async fn normalize(ctx: &CallContext<'_>, args: &Value) -> Result<Value, CallErr
         _ => return Err(STATUS_DATA_LOSS.into()),
     };
     let reply = bus::invoke(ctx, &exact, preferred, bytes).await?;
-    let result = match exact.revision {
-        1 => String::from_utf8(reply.payload).map_err(|_| STATUS_DATA_LOSS)?,
-        _ => serde_json::from_slice::<Value>(&reply.payload)
-            .map_err(|_| STATUS_DATA_LOSS)?["normalized"]
-            .as_str().ok_or(STATUS_DATA_LOSS)?.to_owned(),
-    };
-    Ok(json!({"provider":reply.served_by.provider,"revision":exact.revision,"value":result}))
+    if exact.revision == 1 {
+        return finish_v1(Ok((&reply.served_by.provider, &reply.payload)));
+    }
+    let result = serde_json::from_slice::<Value>(&reply.payload).map_err(|_| STATUS_DATA_LOSS)?;
+    let value = result["normalized"].as_str().ok_or(STATUS_DATA_LOSS)?;
+    Ok(
+        json!({"provider":reply.served_by.provider,"revision":exact.revision,"value":value})
+            .to_string(),
+    )
 }
 
 impl driver::Handler<CallContext<'_>, AttachmentData> for Client {
@@ -89,10 +126,10 @@ impl driver::Handler<CallContext<'_>, AttachmentData> for Client {
         let args = decode_body(&req, &req.message.args)?.ok_or(STATUS_INVALID_ARGUMENT)?;
         let output = match normalize(ctx, &args).await {
             Ok(value) => value,
-            Err(e) => json!({"error": e.code}),
+            Err(e) => error_stdout(e.code),
         };
         Ok(Packet::new(b::RunResponse {
-            stdout: output.to_string(),
+            stdout: output,
             ..Default::default()
         }))
     }

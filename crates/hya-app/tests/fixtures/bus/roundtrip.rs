@@ -85,8 +85,8 @@ async fn hya_bus_driver_discovers_then_invokes_across_refresh() {
         let call = client.run(
             DriverRequest {
                 session: f.root,
-                agent: None,
-                model: None,
+                agent: Some(AgentName::new("build")),
+                model: Some(hya_native_v3_wire::domain::ModelRef::new("fake/priced")),
                 workdir: f._dir.path().into(),
                 args,
             },
@@ -134,6 +134,78 @@ async fn hya_bus_driver_discovers_then_invokes_across_refresh() {
     assert_eq!(run(json!({"text":"café","provider":"test/bus-a"})).await, a);
     let exact = json!({"text":"café","exact_v1":true});
     assert_eq!(run(exact.clone()).await, a);
+    // CLI metadata is validated before selection, even on an exact call.
+    let with_model = |model: &str| {
+        client.run(
+            DriverRequest {
+                session: f.root,
+                agent: Some(AgentName::new("build")),
+                model: Some(hya_native_v3_wire::domain::ModelRef::new(model)),
+                workdir: f._dir.path().into(),
+                args: exact.clone(),
+            },
+            CancellationToken::new(),
+        )
+    };
+    assert!(matches!(
+        with_model("invalid").await,
+        Err(HostError::InvalidInput(_))
+    ));
+    let large = format!("fake/{}", "m".repeat(70 * 1024));
+    assert!(with_model(&large).await.is_err());
+    // The same JSON request can use the registered projection, or require
+    // ordinary Run by asking for a specific provider. Both return full stdout.
+    for text in [
+        "  引号 \" 反斜杠 \\ emoji 🍎\n换行 \u{0} 完  ".to_string(),
+        String::new(),
+        "é".repeat(12 * 1024),
+        "z".repeat(24 * 1024 + 1),
+    ] {
+        let selected = run(json!({"text":text,"exact_v1":true})).await;
+        let ordinary = run(json!({"text":text,"exact_v1":true,"provider":"test/bus-a"})).await;
+        assert_eq!(selected, ordinary);
+        if text.len() <= 24 * 1024 {
+            assert_eq!(
+                selected,
+                json!({"provider":"test/bus-a","revision":1,"value":text.trim()})
+            );
+        } else {
+            assert_eq!(selected, json!({"error":STATUS_RESOURCE_EXHAUSTED}));
+        }
+    }
+    // A legal business payload may exceed the control envelope after
+    // escaping. Projected Run must report exactly the ordinary RPC limit.
+    let oversized = async |projected: bool| {
+        let mut args = json!({"text":"\u{1}".repeat(24 * 1024),"exact_v1":true});
+        if !projected {
+            args["provider"] = json!("test/bus-a");
+        }
+        client
+            .run(
+                DriverRequest {
+                    session: f.root,
+                    agent: None,
+                    model: None,
+                    workdir: f._dir.path().into(),
+                    args,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+    };
+    let detail = oversized(true).await;
+    assert!(detail.contains("exceeded limit"), "{detail}");
+    assert_eq!(detail, oversized(false).await);
+    let simultaneous = (0..32).map(|n| run(json!({"text":format!(" {n} "),"exact_v1":true})));
+    for (n, response) in futures::future::join_all(simultaneous)
+        .await
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(response["value"], n.to_string());
+    }
     // A policy change must take effect even for an existing binding, without
     // renegotiation, replacing the driver or reinstalling either provider.
     let policy_path = f._dir.path().join("bus-policy.json");

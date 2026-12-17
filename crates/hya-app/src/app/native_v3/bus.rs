@@ -1,5 +1,5 @@
 //! hya-bus transport boundary. No directory or business codec lives here.
-mod binary;
+mod drivers;
 mod provider;
 pub(crate) use provider::{Generation, offers};
 

@@ -177,7 +177,7 @@ pub(crate) fn package(root: &Path, out: &Path) -> Result<PathBuf> {
     let info = serde_json::json!({
         "abi_major": 3,
         "sdk_layout": 4,
-        "sdk_features": ["binary_driver"],
+        "sdk_features": ["binary_driver", "json_driver"],
         "sdk_version": sdk_ver,
         "target": TARGET,
     });
@@ -209,7 +209,10 @@ mod tests {
             serde_json::from_slice(&fs::read(sdk.path().join("abi-manifest.json"))?)?;
         assert_eq!(info["abi_major"], 3);
         assert_eq!(info["sdk_layout"], 4);
-        assert_eq!(info["sdk_features"], serde_json::json!(["binary_driver"]));
+        assert_eq!(
+            info["sdk_features"],
+            serde_json::json!(["binary_driver", "json_driver"])
+        );
         assert_eq!(info["target"], TARGET);
         assert_eq!(
             sorted_entries(&sdk.path().join("crates"))?.len(),

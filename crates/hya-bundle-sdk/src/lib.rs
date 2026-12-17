@@ -21,9 +21,9 @@ pub use hya_native_v3_wire::{conversion, dispatch, wire};
 /// JSON values for tool arguments, API bodies, and bundle state.
 pub use serde_json;
 
-mod binary_route;
 pub mod bus;
 pub mod conduit;
+mod driver_route;
 pub mod reducer;
 mod support;
 pub mod test_host;
@@ -448,10 +448,7 @@ type Route<B> = dyn for<'a, 'c> Fn(&'a B, &'a C<'a>, &'a mut Req<'c>, Disp) -> F
     + Sync;
 
 /// Map generated interfaces to their bundle handlers.
-pub struct Router<B>(
-    HashMap<u32, Box<Route<B>>>,
-    HashMap<u64, binary_route::Route>,
-);
+pub struct Router<B>(HashMap<u32, Box<Route<B>>>, driver_route::Drivers);
 
 impl<B> Router<B> {
     /// Register a generated service or a bundle-private interface.
@@ -638,15 +635,19 @@ pub mod __private {
             if desc.concurrency == Concurrency::Unspecified as i32 {
                 desc.concurrency = Concurrency::Serial as i32;
             }
-            let (concurrency, mut router) =
-                (desc.concurrency(), Router(HashMap::new(), HashMap::new()));
+            let (concurrency, mut router) = (
+                desc.concurrency(),
+                Router(HashMap::new(), driver_route::Drivers::default()),
+            );
             B::route(&mut router);
             let locks = (OnceLock::new(), Mutex::default(), Mutex::default());
             let exp = exported_handles(&desc);
             let cs = Arc::new(unsafe { Conduits::from_host(host) });
             let s = Arc::new(Generation(bundle, desc, locks, exp, router, cs));
             let (d, n) = (Arc::clone(&s), Arc::clone(&s));
-            let binary = (!s.4.1.is_empty()).then(|| Arc::clone(&s) as Arc<dyn rt::BinaryDriver>);
+            let binary =
+                (!s.4.1.binary.is_empty()).then(|| Arc::clone(&s) as Arc<dyn rt::BinaryDriver>);
+            let json = (!s.4.1.json.is_empty()).then(|| Arc::clone(&s) as Arc<dyn rt::JsonDriver>);
             let cfg = Config {
                 concurrency,
                 bootstrap_encoding: ffi::ENCODING_PROTOJSON,
@@ -663,8 +664,8 @@ pub mod __private {
                 }),
                 transfer_response_slabs: true,
             };
-            (cfg, Some(cb), binary)
+            (cfg, Some(cb), binary, json)
         };
-        unsafe { rt::enter_managed_with_binary(id, host, output, init) }
+        unsafe { rt::enter_managed_with_drivers(id, host, output, init) }
     }
 }

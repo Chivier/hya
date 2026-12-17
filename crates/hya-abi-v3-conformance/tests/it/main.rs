@@ -38,6 +38,7 @@ fn c_fixture() -> &'static Path {
             let output = Command::new("cc")
                 .args([
                     "-DHYA_TEST_BINARY_DRIVER",
+                    "-DHYA_TEST_JSON_DRIVER",
                     "-std=c11",
                     "-Wall",
                     "-Wextra",
@@ -88,6 +89,7 @@ fn detects_protocol_faults() {
             "PARTIAL_BINARY",
             "entry wrote an incomplete binary_driver slot",
         ),
+        ("PARTIAL_JSON", "entry wrote an incomplete json_driver slot"),
         ("DOUBLE_COMPLETE", "double completion"),
         ("LATE_FRAME", "frame after terminal completion"),
         ("OVER_CREDIT", "frame exceeds granted credits"),

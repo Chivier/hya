@@ -64,7 +64,7 @@ fn format_rpc_target(interface_id: u32, method_id: u32, method_name: Option<&str
     }
 }
 
-fn envelope_overflow_error(
+pub(super) fn envelope_overflow_error(
     phase: &str,
     interface_id: u32,
     method_id: u32,

@@ -1,6 +1,9 @@
 //! A real generation with a deliberately untrusted, synchronous ABI extension.
 use std::sync::atomic::AtomicUsize;
 
+#[path = "drivers/json.rs"]
+mod json;
+
 use super::*;
 use crate::tool_loader::{BUS_INTERFACE, BusContext, BusHost, with_bus};
 use ffi::*;
@@ -66,7 +69,12 @@ unsafe extern "C" fn entry<const SHORT: bool>(
         // Leave a non-null sentinel past an advertised short table to test the loader's gate.
         unsafe {
             (*out).binary_driver = Some(step);
-            (*out).struct_size = size_of::<BundleTable>() as u32 - u32::from(SHORT);
+            (*out).json_driver = Some(json::step);
+            (*out).struct_size = if SHORT {
+                std::mem::offset_of!(BundleTable, json_driver) as u32 - 1
+            } else {
+                size_of::<BundleTable>() as u32
+            };
         }
     }
     status
@@ -183,6 +191,9 @@ impl BusHost for Directory {
     ) -> BoxFuture<'a, Result<InvokeCapabilityResponse, CallError>> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move {
+            if req.payload == b"refuse" {
+                return Err(STATUS_UNIMPLEMENTED.into());
+            }
             if req.payload == b"hold" {
                 *lock(&self.child) = Some(ctx.cancel.clone());
                 let before = crate::tool::deadline::current();

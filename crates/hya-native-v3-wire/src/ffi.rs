@@ -442,6 +442,8 @@ pub struct BundleTable {
     pub cancel_call: Option<CancelCallFn>,
     /// Optional synchronous, bounded driver transforms. Check struct_size first.
     pub binary_driver: Option<BinaryDriverFn>,
+    /// Optional synchronous JSON Driver transforms. Check struct_size first.
+    pub json_driver: Option<JsonDriverFn>,
 }
 
 /// Request the driver's exact route and transform input bytes.
@@ -465,6 +467,40 @@ pub type BinaryDriverFn = unsafe extern "C" fn(
     schema: Bytes,
     provider: Bytes,
     payload: Bytes,
+    emit: BinaryEmitFn,
+    user: *mut c_void,
+) -> StatusCode;
+
+/// Select one exact route from the Driver's JSON arguments.
+pub const JSON_BEGIN: u32 = 1;
+/// Format a directory result as Driver stdout.
+pub const JSON_FINISH: u32 = 2;
+/// The object has no such key.
+pub const JSON_MISSING: u32 = 0;
+/// The member is a borrowed UTF-8 string.
+pub const JSON_TEXT: u32 = 1;
+/// The member is the boolean true.
+pub const JSON_TRUE: u32 = 2;
+/// The member is the boolean false.
+pub const JSON_FALSE: u32 = 3;
+/// Any other member, including explicit null.
+pub const JSON_OTHER: u32 = 4;
+/// Maximum UTF-8 output size for a JSON Driver.
+pub const JSON_MAX_STDOUT: usize = 256 * 1024;
+
+/// Read a top-level member synchronously. Text borrows expire on BEGIN return.
+pub type JsonGetFn = unsafe extern "C" fn(user: *mut c_void, key: Bytes, out: *mut Bytes) -> u32;
+
+/// Optional JSON Driver using synchronous, side-effect-free transforms.
+/// Only a declined BEGIN permits fallback to ordinary Run.
+pub type JsonDriverFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    handle: Handle,
+    phase: u32,
+    status: StatusCode,
+    provider: Bytes,
+    payload: Bytes,
+    get: Option<JsonGetFn>,
     emit: BinaryEmitFn,
     user: *mut c_void,
 ) -> StatusCode;

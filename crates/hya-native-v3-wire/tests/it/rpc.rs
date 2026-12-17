@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used)]
 
 use hya_native_v3_wire::{
+    codec::utf8,
     ffi::{ENCODING_PROTOBUF, ENCODING_PROTOJSON, STATUS_INVALID_ARGUMENT},
     rpc::{Packet, decode_message},
     wire::host::InvokeCapabilityRequest,
@@ -96,5 +97,23 @@ fn protojson_bytes_stream_canonically_and_accept_both_alphabets() {
                 .code,
             STATUS_INVALID_ARGUMENT
         );
+    }
+}
+
+#[test]
+fn text_validation_matches_std_including_invalid_long_inputs() {
+    for length in [0, 1, 255, 256, 257, 4096, 24576] {
+        let mut bytes = vec![b'x'; length];
+        for suffix in [
+            "".as_bytes(),
+            "中文".as_bytes(),
+            &[0xff],
+            &[0xf0, 0x80],
+            &[0xc0, 0x80],
+        ] {
+            bytes.truncate(length);
+            bytes.extend_from_slice(suffix);
+            assert_eq!(utf8(&bytes), std::str::from_utf8(&bytes));
+        }
     }
 }

@@ -1,4 +1,6 @@
 mod binary;
+mod drivers;
+mod json;
 use hya_bundle_sdk::bus::{self, Spec};
 use hya_bundle_sdk::dispatch::host::capability_directory as dir;
 use hya_bundle_sdk::status::*;

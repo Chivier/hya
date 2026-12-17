@@ -1,6 +1,6 @@
-mod binary;
 pub(super) mod directory;
 mod driver_wait;
+mod unary;
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -780,9 +780,9 @@ impl ReversePeer {
 
 #[derive(Default)]
 struct Pending {
-    /// A binary step has no asynchronous native cancellation token. Its
+    /// A synchronous driver step has no asynchronous native cancellation token. Its
     /// directory request is cancelled directly on generation shutdown.
-    binary_cancel: Option<CancellationToken>,
+    unary_cancel: Option<CancellationToken>,
     returned: bool,
     cancel_token: ffi::Cancel,
     completed: bool,
@@ -1144,7 +1144,7 @@ impl Outbound {
             return None;
         }
         p.cancelled = true;
-        if let Some(cancel) = &p.binary_cancel {
+        if let Some(cancel) = &p.unary_cancel {
             cancel.cancel();
             return None;
         }

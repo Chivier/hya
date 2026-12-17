@@ -547,6 +547,13 @@ impl NativeDriver for Driver {
                     .ok_or_else(|| HostError::InvalidInput(format!("driver model `{m}` must have the form provider/model")))?;
                 Ok::<_, HostError>(w::ModelRef { provider: p.into(), model: n.into(), reasoning: None })
             }).transpose()?;
+            let mut req = req;
+            if let Some(directory) = &self.directory
+                && driver_args::can_project(&req)
+                && let Some(report) = directory.try_json(&self.peer, self.handle, &mut req, &cancel).await?
+            {
+                return Ok(report);
+            }
             let mut pkt = Packet::new(b::RunRequest {
                 handle: self.handle, session: req.session.to_string(), agent: req.agent.map(|a| a.to_string()),
                 model, workdir: req.workdir.into_os_string().into_vec(), args: None, read_only: false,

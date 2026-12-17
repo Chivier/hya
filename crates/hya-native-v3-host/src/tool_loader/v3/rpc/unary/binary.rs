@@ -11,27 +11,9 @@ use hya_native_v3_wire::{
     rpc::CallError,
     wire::host::{InvokeCapabilityRequest, InvokeCapabilityResponse},
 };
-use prost::Message;
 
-use super::{Outbound, Pending, bytes, lock, next_call_id, slice};
+use super::{Lease, Outbound, bytes, decode_route, slice};
 use crate::tool_loader::v3::{BusContext, BusHost};
-
-/// Keep the generation callable through both steps, including across the
-/// provider await. Closing the generation cancels the child, never the caller.
-struct Lease {
-    owner: Arc<Outbound>,
-    id: u64,
-    step: BinaryDriverFn,
-    handle: u64,
-    schema: [u8; 32],
-}
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        lock(&self.owner.state).active.remove(&self.id);
-        self.owner.changed.notify_waiters();
-    }
-}
 
 impl Outbound {
     pub(in crate::tool_loader::v3) async fn run_binary_driver(
@@ -45,60 +27,24 @@ impl Outbound {
         if payload.len() > BINARY_MAX_PAYLOAD {
             return Err(STATUS_RESOURCE_EXHAUSTED.into());
         }
-        ctx.inherit_deadline();
-        ctx.check()?;
-        ctx.cancel = ctx.cancel.child_token();
-        let id = next_call_id().ok_or(STATUS_RESOURCE_EXHAUSTED)?;
-        let lease = {
-            let mut state = lock(&self.state);
-            if !state.accepting || !state.callable {
-                return Err(STATUS_UNAVAILABLE.into());
-            }
-            let step = self.table.binary_driver.ok_or(STATUS_UNIMPLEMENTED)?;
-            state.active.insert(
-                id,
-                Pending {
-                    binary_cancel: Some(ctx.cancel.clone()),
-                    ..Default::default()
-                },
-            );
-            Lease {
-                owner: Arc::clone(self),
-                id,
-                step,
-                handle,
-                schema,
-            }
-        };
+        let step = self.table.binary_driver.ok_or(STATUS_UNIMPLEMENTED)?;
+        let lease = Lease::acquire(self, handle, &mut ctx)?;
         let _lifetime = ctx.cancel.clone().drop_guard();
-        let (route, payload) = lease.transform(&ctx, None, payload)?;
+        let (route, payload) = lease.transform(step, &schema, &ctx, None, payload)?;
         let mut req = route.ok_or(STATUS_DATA_LOSS)?;
-        let spec = req.exact.as_ref().ok_or(STATUS_INVALID_ARGUMENT)?;
-        if spec.schema_sha256 != schema {
+        if req
+            .exact
+            .as_ref()
+            .is_none_or(|spec| spec.schema_sha256 != schema)
+        {
             return Err(STATUS_INVALID_ARGUMENT.into());
         }
-        let expected = spec.clone();
-        let preferred = req.preferred_provider.clone();
         req.payload = payload;
-        ctx.check()?;
-        let child = ctx.clone();
-        let dispatch = async move {
-            let reply = directory.invoke(child, req).await?;
-            Ok((lease, reply))
-        };
-        let (lease, mut reply) = ctx
-            .dispatch_until_deadline(dispatch, &self.runtime, &self.bus_drains)
-            .await?;
+        let (lease, reply) = lease.invoke(&ctx, req, directory).await?;
+        let mut reply = reply?;
         let served = reply.served_by.as_ref().ok_or(STATUS_DATA_LOSS)?;
-        if served.provider.is_empty()
-            || served.provider.len() > BINARY_MAX_ROUTE
-            || preferred.as_ref().is_some_and(|p| *p != served.provider)
-            || served.spec.as_ref() != Some(&expected)
-        {
-            return Err(STATUS_DATA_LOSS.into());
-        }
         reply.payload = lease
-            .transform(&ctx, Some(&served.provider), reply.payload)?
+            .transform(step, &schema, &ctx, Some(&served.provider), reply.payload)?
             .1;
         Ok(reply)
     }
@@ -107,6 +53,8 @@ impl Outbound {
 impl Lease {
     fn transform(
         &self,
+        step: BinaryDriverFn,
+        schema: &[u8; 32],
         ctx: &BusContext,
         provider: Option<&str>,
         payload: Vec<u8>,
@@ -128,11 +76,11 @@ impl Lease {
         // SAFETY: the live lease prevents finish. This synchronous ABI lends
         // inputs and a stack slot exclusively until this function returns.
         let status = unsafe {
-            (self.step)(
+            step(
                 self.owner.table.ctx,
                 self.handle,
                 phase,
-                bytes(&self.schema),
+                bytes(schema),
                 bytes(provider.unwrap_or_default().as_bytes()),
                 bytes(&payload),
                 emit,
@@ -173,13 +121,7 @@ unsafe extern "C" fn emit(user: *mut c_void, route: Bytes, payload: Bytes) {
         let route = unsafe { slice(route.ptr, route.len) }.ok_or(STATUS_DATA_LOSS)?;
         let payload = unsafe { slice(payload.ptr, payload.len) }.ok_or(STATUS_DATA_LOSS)?;
         let route = match (output.phase, route.is_empty()) {
-            (BINARY_BEGIN, false) => {
-                let req = InvokeCapabilityRequest::decode(route).map_err(|_| STATUS_DATA_LOSS)?;
-                if !req.payload.is_empty() {
-                    return Err(STATUS_DATA_LOSS);
-                }
-                Some(req)
-            }
+            (BINARY_BEGIN, false) => Some(decode_route(route)?),
             (BINARY_FINISH, true) => None,
             _ => return Err(STATUS_DATA_LOSS),
         };

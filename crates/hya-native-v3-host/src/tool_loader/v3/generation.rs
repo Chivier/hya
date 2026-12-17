@@ -295,12 +295,12 @@ struct ClientBindings {
     encodings: Box<[u32]>,
     services: Box<[u64]>,
     // Only explicit Driver exports in a generation granted the directory.
-    binary_drivers: Option<Box<[u64]>>,
+    unary_drivers: Option<Box<[u64]>>,
     managed_services: Mutex<Option<HashSet<u64>>>,
     tools: Arc<CompletionHub>,
 }
 
-fn binary_drivers(
+fn unary_drivers(
     declared: &[wire::handshake::Export],
     neg: &wire::handshake::NegotiateRequest,
 ) -> Option<Box<[u64]>> {
@@ -440,7 +440,7 @@ impl V3Client {
     ) -> Result<wire::host::InvokeCapabilityResponse, CallError> {
         let drivers = self
             .bindings
-            .binary_drivers
+            .unary_drivers
             .as_deref()
             .ok_or(ffi::STATUS_PERMISSION_DENIED)?;
         if drivers.binary_search(&handle).is_err() {
@@ -448,6 +448,28 @@ impl V3Client {
         }
         self.outbound
             .run_binary_driver(handle, ctx, schema, payload, directory)
+            .await
+    }
+
+    /// Try a generation's optional projection of a JSON Driver.Run request.
+    /// Only a decline before dispatch returns None. A completed attempt,
+    /// including any error from the directory, must never be retried.
+    /// Accepted calls may consume a string in args. A decline leaves it intact.
+    pub async fn try_json_driver(
+        &self,
+        handle: u64,
+        ctx: super::BusContext,
+        args: &mut serde_json::Value,
+        directory: Arc<dyn super::BusHost>,
+    ) -> Result<Option<String>, CallError> {
+        let Some(drivers) = self.bindings.unary_drivers.as_deref() else {
+            return Ok(None);
+        };
+        if drivers.binary_search(&handle).is_err() {
+            return Err(ffi::STATUS_NOT_FOUND.into());
+        }
+        self.outbound
+            .try_json_driver(handle, ctx, args, directory)
             .await
     }
 
@@ -570,7 +592,7 @@ impl Lifecycle {
                 bindings: Arc::new(ClientBindings {
                     generation,
                     services: services.into_boxed_slice(),
-                    binary_drivers: binary_drivers(declared, neg),
+                    unary_drivers: unary_drivers(declared, neg),
                     managed_services: Mutex::default(),
                     tools: Arc::default(),
                     encodings: neg.encodings.iter().map(|&e| e as u32).collect(),

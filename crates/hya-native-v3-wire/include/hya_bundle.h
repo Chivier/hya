@@ -529,6 +529,43 @@ typedef hya_v3_status_code_t (*hya_v3_binary_driver_fn)(void *ctx,
     hya_v3_bytes_t provider, hya_v3_bytes_t payload, hya_v3_binary_emit_fn emit,
     void *user);
 
+/* Optional JSON Driver for one exact directory invocation. Independently
+ * check struct_size and the pointer. Both steps obey the binary Driver's
+ * lifetime, concurrency and purity rules. The only callbacks permitted here
+ * are get during BEGIN and emit once on success. Never retain their pointers.
+ *
+ * BEGIN takes OK status, empty provider and payload, and non-null get.
+ * get(user, key, out) reads a top-level member by UTF-8 key (at most
+ * HYA_V3_BINARY_MAX_ROUTE bytes). It returns MISSING, TEXT, TRUE, FALSE or
+ * OTHER (including null). Only TEXT writes a borrowed UTF-8 value to out.
+ * Text stays live until BEGIN returns, even across subsequent lookups.
+ * Call get and emit serially on the thread running this step.
+ * Emit the same payload-free protobuf route and separate business payload
+ * as binary BEGIN, with the same size limits. Only an unmatched BEGIN may
+ * return UNIMPLEMENTED without emitting to request ordinary Driver.Run.
+ *
+ * FINISH takes null get. OK status carries a nonempty UTF-8 provider and
+ * the reply bytes, bounded by BINARY_MAX_ROUTE and BINARY_MAX_PAYLOAD.
+ * A directory error carries its non-OK status and two empty slices. Emit
+ * an empty route and UTF-8 stdout (at most HYA_V3_JSON_MAX_STDOUT bytes).
+ * Never retry or fall back after selecting a route. */
+enum {
+    HYA_V3_JSON_BEGIN = 1,
+    HYA_V3_JSON_FINISH = 2,
+    HYA_V3_JSON_MISSING = 0,
+    HYA_V3_JSON_TEXT = 1,
+    HYA_V3_JSON_TRUE = 2,
+    HYA_V3_JSON_FALSE = 3,
+    HYA_V3_JSON_OTHER = 4,
+    HYA_V3_JSON_MAX_STDOUT = 262144
+};
+
+typedef uint32_t (*hya_v3_json_get_fn)(void *user, hya_v3_bytes_t key, hya_v3_bytes_t *out);
+typedef hya_v3_status_code_t (*hya_v3_json_driver_fn)(void *ctx,
+    hya_v3_handle_t handle, uint32_t phase, hya_v3_status_code_t status,
+    hya_v3_bytes_t provider, hya_v3_bytes_t payload, hya_v3_json_get_fn get,
+    hya_v3_binary_emit_fn emit, void *user);
+
 typedef struct hya_v3_bundle_table {
     uint32_t abi_major;
     uint32_t struct_size;
@@ -543,6 +580,7 @@ typedef struct hya_v3_bundle_table {
     hya_v3_invoke_fn invoke;
     hya_v3_cancel_call_fn cancel_call;
     hya_v3_binary_driver_fn binary_driver;
+    hya_v3_json_driver_fn json_driver;
 } hya_v3_bundle_table_t;
 
 /* Fixed v3.0 prefixes. Future fields append after these prefixes. */

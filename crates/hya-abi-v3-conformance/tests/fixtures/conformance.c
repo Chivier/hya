@@ -15,7 +15,8 @@ static const uint8_t conduit_bytes[] = {0xff, 0, 0xc0};
 enum fault {
     CLEAN, DOUBLE_COMPLETE, LATE_FRAME, OVER_CREDIT, DOUBLE_RELEASE,
     INVALID_RELEASE, UNDECLARED, UNGRANTED, FOREIGN_FREE, MISSING_TERMINAL,
-    BLOCKING_INVOKE, BORROWED_OUTPUT, NO_HANDLE_RELEASE, NONEMPTY_TERMINAL, MISSING_CALL, PARTIAL_BINARY
+    BLOCKING_INVOKE, BORROWED_OUTPUT, NO_HANDLE_RELEASE, NONEMPTY_TERMINAL, MISSING_CALL, PARTIAL_BINARY,
+    PARTIAL_JSON
 };
 #ifndef CONFORMANCE_FAULT
 static enum fault active_fault(void) {
@@ -36,6 +37,7 @@ static enum fault active_fault(void) {
     if (!strcmp(env, "NONEMPTY_TERMINAL")) return NONEMPTY_TERMINAL;
     if (!strcmp(env, "MISSING_CALL")) return MISSING_CALL;
     if (!strcmp(env, "PARTIAL_BINARY")) return PARTIAL_BINARY;
+    if (!strcmp(env, "PARTIAL_JSON")) return PARTIAL_JSON;
     return CLEAN;
 }
 #define CONFORMANCE_FAULT (active_fault())
@@ -658,6 +660,34 @@ static uint32_t binary_driver(void *ctx, uint64_t handle, uint32_t phase,
 }
 #endif
 
+#ifdef HYA_TEST_JSON_DRIVER
+static uint32_t json_driver(void *ctx, uint64_t handle, uint32_t phase, uint32_t status,
+                            hya_v3_bytes_t provider, hya_v3_bytes_t data,
+                            hya_v3_json_get_fn get, hya_v3_binary_emit_fn emit, void *user) {
+    if (!ctx || handle != UINT64_MAX) return HYA_V3_STATUS_INVALID_ARGUMENT;
+    if (phase == HYA_V3_JSON_BEGIN && get && status == HYA_V3_STATUS_OK &&
+        provider.len == 0 && data.len == 0) {
+        hya_v3_bytes_t text = {0}, other = {0};
+        if (get(user, TEXT("text"), &text) != HYA_V3_JSON_TEXT ||
+            get(user, TEXT("enabled"), &other) != HYA_V3_JSON_TRUE)
+            return HYA_V3_STATUS_UNIMPLEMENTED;
+        /* Same exact route as the binary fixture, with a distinct digest. */
+        uint8_t route[46] = {10,44,10,1,'a',18,1,'b',24,1,32,2,42,32};
+        memset(route + 14, 0x5a, 32);
+        emit(user, (hya_v3_bytes_t){route, sizeof(route)}, text);
+    } else if (phase == HYA_V3_JSON_FINISH && !get && status == HYA_V3_STATUS_OK &&
+               equal(provider, "test/provider") && equal(data, "ok")) {
+        emit(user, (hya_v3_bytes_t){0}, TEXT("\"ok\""));
+    } else if (phase == HYA_V3_JSON_FINISH && !get &&
+               status == HYA_V3_STATUS_PERMISSION_DENIED && !provider.len && !data.len) {
+        emit(user, (hya_v3_bytes_t){0}, TEXT("false"));
+    } else {
+        return HYA_V3_STATUS_INVALID_ARGUMENT;
+    }
+    return HYA_V3_STATUS_OK;
+}
+#endif
+
 uint32_t hya_v3_entry(const hya_v3_host_table_t *host, hya_v3_bundle_table_t *bundle) {
     if (host->abi_major != HYA_V3_ABI_MAJOR || host->struct_size < HYA_V3_HOST_TABLE_V3_0_SIZE ||
         bundle->struct_size < HYA_V3_BUNDLE_TABLE_V3_0_SIZE)
@@ -690,6 +720,12 @@ uint32_t hya_v3_entry(const hya_v3_host_table_t *host, hya_v3_bundle_table_t *bu
     SET(cancel_call, cancel_call);
 #ifdef HYA_TEST_BINARY_DRIVER
     SET(binary_driver, binary_driver);
+#endif
+#ifdef HYA_TEST_JSON_DRIVER
+    SET(json_driver, json_driver);
+    if (CONFORMANCE_FAULT == PARTIAL_JSON &&
+        bundle->struct_size == offsetof(hya_v3_bundle_table_t, json_driver) + 1)
+        bundle->json_driver = NULL;
 #endif
     /* Fault injection runs only with the worker's full backing allocation. */
     if (CONFORMANCE_FAULT == PARTIAL_BINARY &&

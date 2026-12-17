@@ -312,6 +312,23 @@ typedef hya_v3_status_code_t (*hya_v3_binary_driver_fn)(void *ctx,
     hya_v3_bytes_t provider, hya_v3_bytes_t payload, hya_v3_binary_emit_fn emit,
     void *user);
 
+enum {
+    HYA_V3_JSON_BEGIN = 1,
+    HYA_V3_JSON_FINISH = 2,
+    HYA_V3_JSON_MISSING = 0,
+    HYA_V3_JSON_TEXT = 1,
+    HYA_V3_JSON_TRUE = 2,
+    HYA_V3_JSON_FALSE = 3,
+    HYA_V3_JSON_OTHER = 4,
+    HYA_V3_JSON_MAX_STDOUT = 262144
+};
+
+typedef uint32_t (*hya_v3_json_get_fn)(void *user, hya_v3_bytes_t key, hya_v3_bytes_t *out);
+typedef hya_v3_status_code_t (*hya_v3_json_driver_fn)(void *ctx,
+    hya_v3_handle_t handle, uint32_t phase, hya_v3_status_code_t status,
+    hya_v3_bytes_t provider, hya_v3_bytes_t payload, hya_v3_json_get_fn get,
+    hya_v3_binary_emit_fn emit, void *user);
+
 typedef struct hya_v3_bundle_table {
     uint32_t abi_major;
     uint32_t struct_size;
@@ -326,6 +343,7 @@ typedef struct hya_v3_bundle_table {
     hya_v3_invoke_fn invoke;
     hya_v3_cancel_call_fn cancel_call;
     hya_v3_binary_driver_fn binary_driver;
+    hya_v3_json_driver_fn json_driver;
 } hya_v3_bundle_table_t;
 
 #define HYA_V3_HOST_TABLE_V3_0_SIZE \

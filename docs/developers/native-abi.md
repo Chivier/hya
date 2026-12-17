@@ -41,6 +41,13 @@ Because Rust structs, traits, and Tokio executors never cross the FFI boundary:
 
 The optional `binary_driver` tail slot supports [one exact hya-bus operation](hya-bus.md#call-one-exact-capability-with-binary-input-and-output). Check the full field size and a non-null function pointer. Each step receives a driver handle, phase, 32-byte schema digest, provider name and payload. Return one synchronous emission on success. During BEGIN the provider input is empty and the emitted route is a Protobuf InvokeCapabilityRequest without inline payload, at most 4 KiB. During FINISH the provider input identifies the selected instance's bundle and the emitted route is empty. Both payloads are separate byte slices of at most 24 KiB. Inputs expire when the step returns and emitted data expires when the emission callback returns. Never retain the user pointer, re-enter the host or perform asynchronous work in a step. Ordinary Run and the asynchronous RPC callback contract remain unchanged.
 
+The optional `json_driver` field follows `binary_driver`. Check each field independently with `HYA_V3_HAS_FIELD` and a non-null pointer. Hosts with shorter tables and drivers without this extension continue to use `Driver.Run`. Use JSON transforms only when the same single operation can produce the handler's full stdout with empty stderr and exit code zero. Keep the ordinary handler for every other input.
+
+- `HYA_V3_JSON_BEGIN` receives status OK, empty provider and payload, and a `get` callback. Call `get(user, key, &out)` for top-level UTF-8 keys up to 4 KiB. The result distinguishes `HYA_V3_JSON_MISSING`, `HYA_V3_JSON_TEXT`, `HYA_V3_JSON_TRUE`, `HYA_V3_JSON_FALSE` and `HYA_V3_JSON_OTHER` (including null). Text remains borrowed until BEGIN returns. Decline unmatched arguments by returning `HYA_V3_STATUS_UNIMPLEMENTED` without emitting. Otherwise emit an exact Protobuf route up to 4 KiB and separate business bytes up to 24 KiB, as in binary BEGIN. The host authorizes the invocation using live session and grant information.
+- `HYA_V3_JSON_FINISH` receives a null `get`. Success carries the UTF-8 provider and reply bytes. A directory error carries its status and two empty slices. Emit an empty route and up to 256 KiB of UTF-8 stdout. This callback limit does not change the 64 KiB encoded Run response limit. Once the driver selects a route, failure never triggers another Run.
+
+Steps from separate calls may overlap. Within each step, use the callbacks serially on the calling thread. Keep both steps bounded and free of side effects. Call `emit` once on success and never on error. Its slices expire on callback return. Only `get` and `emit` callbacks are permitted during these steps. Never retain the user pointer or the borrowed arguments. Cancellation can prevent FINISH from running.
+
 ---
 
 ## Quickstart with the Rust Bundle SDK
@@ -62,8 +69,9 @@ and `hya-proto-build` for code generation. Layout `4` adds the
 [hya-bus](hya-bus.md) entry point. The ABI major stays at 3. Use a host that
 supports the archive's layout. It checks the target, ABI major, workspace
 members, lock entries and resolved runtime and build dependencies.
-Check for the exact `"binary_driver"` entry in `sdk_features` before using
-`Router::binary_driver`. A missing feature is unavailable. The host must still
+Check `sdk_features` for `"binary_driver"` before using `Router::binary_driver`
+and independently for `"json_driver"` before using `Router::json_driver`.
+A missing feature is unavailable. The host must still
 accept the optional slot and authorize the operation.
 
 Bundle source can continue to import `hya_bundle_sdk` and its existing domain paths.
