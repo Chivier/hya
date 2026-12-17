@@ -158,8 +158,8 @@ assets:
         agent,
         Arc::new(CategoryRegistry::default()),
     )
-    .with_account_files(auth_path, models_path.clone())
-    .with_provider_kinds(kinds);
+    .with_account_files(auth_path, models_path.clone());
+    host.attach_provider_kinds(Arc::new(arc_swap::ArcSwap::from(kinds)));
 
     // Transport failure alongside auth_required MUST NOT report HTTP 401.
     let transport = host

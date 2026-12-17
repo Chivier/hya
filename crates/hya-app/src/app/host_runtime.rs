@@ -49,6 +49,21 @@ fn map_core(e: CoreError) -> HostError {
         other => HostError::Internal(other.to_string()),
     }
 }
+struct ProbeRequest {
+    auth_file: Option<PathBuf>,
+    models_file: Option<PathBuf>,
+    provider: String,
+    account_ref: String,
+}
+
+type ProbeAccount = dyn Fn(
+        ProbeRequest,
+    ) -> BoxFuture<
+        'static,
+        Result<crate::tool::host_runtime::ProviderAccountProbeResult, HostError>,
+    > + Send
+    + Sync;
+
 pub(crate) struct AppHostRuntime {
     storage: StoreHostAdapter,
     config_file: PathBuf,
@@ -61,7 +76,7 @@ pub(crate) struct AppHostRuntime {
     engine: OnceLock<Weak<SessionEngine>>,
     interactions: OnceLock<Weak<HostControls>>,
     sidecar_environment: OnceLock<Arc<dyn SidecarEnvironment>>,
-    provider_kinds: OnceLock<Arc<arc_swap::ArcSwap<crate::app::provider_registry::ProviderKinds>>>,
+    probe_account: OnceLock<Box<ProbeAccount>>,
     #[cfg(all(unix, feature = "native-v3"))]
     governor: super::governor::Control,
     #[cfg(test)]
@@ -115,7 +130,7 @@ impl AppHostRuntime {
             engine: OnceLock::new(),
             interactions: OnceLock::new(),
             sidecar_environment: OnceLock::new(),
-            provider_kinds: OnceLock::new(),
+            probe_account: OnceLock::new(),
             #[cfg(all(unix, feature = "native-v3"))]
             governor,
             #[cfg(test)]
@@ -126,24 +141,6 @@ impl AppHostRuntime {
 
     pub(crate) fn with_runtime_context(mut self, context: HostRuntimeContext) -> Self {
         self.runtime_context = Some(context);
-        self
-    }
-
-    pub(crate) fn attach_provider_kinds(
-        &self,
-        kinds: Arc<arc_swap::ArcSwap<crate::app::provider_registry::ProviderKinds>>,
-    ) {
-        let _ = self.provider_kinds.set(kinds);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_provider_kinds(
-        self,
-        kinds: Arc<crate::app::provider_registry::ProviderKinds>,
-    ) -> Self {
-        let _ = self
-            .provider_kinds
-            .set(Arc::new(arc_swap::ArcSwap::from(kinds)));
         self
     }
 

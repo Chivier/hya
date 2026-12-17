@@ -577,8 +577,19 @@ async fn probe_account_uses_real_provider_protocol_auth_headers_not_generic_bear
         agent,
         Arc::new(CategoryRegistry::default()),
     )
-    .with_account_files(auth_path, models_path)
-    .with_provider_kinds(Arc::new(kinds));
+    .with_account_files(auth_path, models_path);
+    let live = Arc::new(arc_swap::ArcSwap::from_pointee(
+        crate::app::provider_registry::ProviderKinds::core(),
+    ));
+    host.attach_provider_kinds(Arc::clone(&live));
+    // A kind installed after the host was assembled must become available
+    // without rebuilding the host or retrying a request on a different generation.
+    let missing = host
+        .probe_provider_account("anthropic-custom", "main")
+        .await;
+    assert!(matches!(missing, Err(HostError::Unavailable(_))));
+    assert!(seen.lock().unwrap().is_empty());
+    live.store(Arc::new(kinds));
 
     let res = host
         .probe_provider_account("anthropic-custom", "main")
