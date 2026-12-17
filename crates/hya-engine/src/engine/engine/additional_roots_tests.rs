@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used)]
 
+use super::fixture::TestTurn as _;
 use crate::core_kernel::CoreError;
 use crate::engine::{CreateSession, SessionEngine};
 use crate::engine::{EventBus, RuntimeCatalogRefresh, RuntimeRegistry};
-use crate::fixtures::TestTurn as _;
 use crate::provider::ProviderRouter;
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::tool::{Action, Decision, PermissionPlane, PermissionPolicy};
@@ -200,7 +200,7 @@ async fn additional_roots_allow_file_tools_without_external_approval() {
         .create(spec(&cwd, Some(project), vec![]))
         .await
         .unwrap();
-    let agent = crate::fixtures::agent("hya-main", "fake", cwd);
+    let agent = super::fixture::agent("hya-main", "fake", cwd);
     engine
         .set_permission_mode(root, "acceptEdits")
         .await
@@ -432,7 +432,7 @@ async fn session_roots_replaced_by_symlinks_leave_the_scope() {
         std::fs::remove_dir(root).unwrap();
         std::os::unix::fs::symlink(&private, root).unwrap();
     }
-    let agent = crate::fixtures::agent("hya-main", "fake", cwd.clone());
+    let agent = super::fixture::agent("hya-main", "fake", cwd.clone());
     for session in [nested, single] {
         engine.admit_ok(session, "read the file".into()).await;
         let result = engine.run_turn(session, &agent, CancellationToken::new());

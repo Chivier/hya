@@ -1,6 +1,10 @@
 //! Shared engine-and-store fixture for engine tests.
 use std::sync::Arc;
 
+#[path = "../../../../../tests/fixtures/engine_session.rs"]
+mod session;
+pub(crate) use session::{TestTurn, agent, project};
+
 use super::handle::SessionEngine;
 use crate::engine::{
     bus::EventBus,

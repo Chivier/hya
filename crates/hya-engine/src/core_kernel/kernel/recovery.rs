@@ -573,7 +573,7 @@ mod tests {
             *state = native("input");
         }
         let (p, m) = project(vec![vec![part]]);
-        let schema = crate::fixtures::tool(
+        let schema = crate::tool_schema::tool(
             "catalog",
             "UNTRUSTED",
             json!({"properties":{"id":{},"size":{}},"required":["id"]}),

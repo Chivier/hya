@@ -6,6 +6,8 @@ use crate::tool::ToolRegistry;
 use crate::engine::RuntimeRegistry;
 use crate::engine::agent_catalog::AgentCatalog;
 
+#[path = "../../../../tests/fixtures/engine_agents.rs"]
+mod agents;
 #[path = "../../../../tests/fixtures/stand_ins.rs"]
 mod stand_ins;
 pub(crate) use stand_ins::stand_in_registry;
@@ -17,11 +19,11 @@ pub(crate) fn runtime(tools: ToolRegistry) -> Arc<RuntimeRegistry> {
     let bundles = ["resident", "reviewer"]
         .into_iter()
         .map(|stable_id| {
-            crate::fixtures::agent_bundle(
+            agents::agent_bundle(
                 format!("hya/core-unit-tests-{stable_id}"),
                 "0.0.0",
                 format!("test-only-{stable_id}"),
-                crate::fixtures::prepared_agent(stable_id, AgentRole::Main),
+                agents::prepared_agent(stable_id, AgentRole::Main),
             )
         })
         .collect::<Vec<_>>();

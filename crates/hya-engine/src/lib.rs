@@ -20,11 +20,11 @@ pub(crate) use hya_tool_runtime::tool;
 pub(crate) use hya_version as version;
 
 #[cfg(test)]
-#[path = "../../../tests/fixtures/engine.rs"]
-mod fixtures;
-#[cfg(test)]
 #[path = "../../../tests/fixtures/fake_provider.rs"]
 pub(crate) mod provider_test_support;
+#[cfg(test)]
+#[path = "../../../tests/fixtures/tool_schema.rs"]
+mod tool_schema;
 
 #[cfg(test)]
 #[path = "../../../tests/fixtures/events.rs"]

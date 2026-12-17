@@ -733,6 +733,8 @@ class WorkflowTests(unittest.TestCase):
             "tests/fixtures/memory_journal.rs": {"hya-app", "hya-engine", "hya-server"},
             "tests/fixtures/memory_application.rs": {"hya-app", "hya-server"},
             "tests/fixtures/engine.rs": {"hya-app", "hya-backend", "hya-engine", "hya-native-v3-host"},
+            "tests/fixtures/engine_session.rs": {"hya-app", "hya-backend", "hya-engine", "hya-native-v3-host"},
+            "tests/fixtures/engine_agents.rs": {"hya-app", "hya-backend", "hya-engine", "hya-native-v3-host"},
             "tests/fixtures/events.rs": {"hya-backend", "hya-engine", "hya-native-v3-wire", "hya-store"},
             "tests/fixtures/store.rs": {"hya-backend", "hya-store"},
             "tests/fixtures/provider_test_support.rs": {"hya-app", "hya-backend"},

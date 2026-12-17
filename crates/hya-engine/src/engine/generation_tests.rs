@@ -126,7 +126,7 @@ async fn make_engine(
 }
 
 fn create_spec(parent: Option<SessionId>, workdir: &std::path::Path) -> CreateSession {
-    crate::fixtures::project(
+    super::engine::fixture::project(
         parent,
         "main",
         "hya/offline",
@@ -136,7 +136,7 @@ fn create_spec(parent: Option<SessionId>, workdir: &std::path::Path) -> CreateSe
 
 #[tokio::test]
 async fn on_demand_routing_drives_real_turns_until_session_rebind() {
-    use crate::fixtures::TestTurn as _;
+    use super::engine::fixture::TestTurn as _;
     use crate::provider::{Provider, ResolvedRoute};
     use crate::provider_test_support::{FakeProvider, FakeStep};
     use hya_domain::domain::{FinishReason, ModelRef};
@@ -170,7 +170,7 @@ async fn on_demand_routing_drives_real_turns_until_session_rebind() {
     );
     let dir = tempfile::tempdir().unwrap();
     let session = engine.create(create_spec(None, dir.path())).await.unwrap();
-    let agent = crate::fixtures::agent("main", "hya/offline", dir.path().into());
+    let agent = super::engine::fixture::agent("main", "hya/offline", dir.path().into());
     engine.publish_provider_catalog(
         Arc::new(OnDemand(v2.clone())),
         Arc::new(ProviderCatalogSnapshot::build([], [], None)),

@@ -1342,7 +1342,7 @@ mod tests {
     fn request_sha256_sorts_object_keys_recursively_and_ignores_non_digest_fields() {
         let mut req = request_with_messages(
             "sys",
-            vec![crate::fixtures::tool(
+            vec![crate::tool_schema::tool(
                 "t",
                 "d",
                 json!({"z": 1, "a": {"y": 2, "b": [3, 1]}}),

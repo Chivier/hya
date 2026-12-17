@@ -12,8 +12,6 @@ use hya_domain::domain::{
     ActorClaim, Envelope, Event, EventSeq, Projection, SessionId, now_millis,
 };
 use tokio::sync::OwnedMutexGuard;
-#[cfg(test)]
-use tokio::sync::oneshot;
 
 macro_rules! store_reads {
     ($($fn:ident -> $ret:ty;)*) => {
@@ -235,101 +233,5 @@ impl SessionEngine {
             live,
             pin,
         )
-    }
-}
-
-#[cfg(test)]
-#[tokio::test]
-#[allow(clippy::unwrap_used)]
-async fn staged_results_publish_between_artifact_and_receipt_then_unlock() {
-    use hya_domain::domain::{MessageId, PartId, ToolCallId};
-    use tokio::sync::Mutex;
-
-    for valid in [false, true] {
-        let engine = crate::engine::engine::fixture::engine().await;
-        let session = SessionId::new();
-        let other = SessionId::new();
-        let completion = Arc::new(Mutex::new(()));
-        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut live = engine.bus().subscribe();
-        let mut early = engine.bus().subscribe();
-        let result = ToolResultBatch {
-            events: vec![Event::ToolResult {
-                session,
-                message: MessageId::new(),
-                part: PartId::new(),
-                call: ToolCallId::new(),
-                output: serde_json::json!("done"),
-                time_ms: 1,
-                authorization: None,
-            }],
-            blobs: vec![("snapshot".into(), vec![1])],
-            staged: Vec::new(),
-        };
-        let artifact = {
-            let log = Arc::clone(&log);
-            let completion = Arc::clone(&completion);
-            Box::new(move || {
-                assert!(early.try_recv().is_err());
-                assert!(completion.try_lock().is_err());
-                log.lock().unwrap().push("artifact");
-            })
-        };
-        let receipt = {
-            let log = Arc::clone(&log);
-            let completion = Arc::clone(&completion);
-            Box::new(move || {
-                assert!(completion.try_lock().is_err());
-                let mut log = log.lock().unwrap();
-                assert!(matches!(
-                    live.try_recv().unwrap().event,
-                    Event::ToolResult { .. }
-                ));
-                assert!(
-                    matches!(live.try_recv().unwrap().event, Event::Extension {session, ..} if session==other)
-                );
-                assert!(live.try_recv().is_err());
-                log.push("published");
-                log.push("receipt");
-                // A lost receipt consumer cannot undo the committed tool result.
-                let (tx, rx) = oneshot::channel();
-                drop(rx);
-                assert!(tx.send(()).is_err());
-            })
-        };
-        let staged = StagedEvent {
-            event: crate::events::extension(
-                other,
-                if valid { "test/owner" } else { "" }.into(),
-                "stage".into(),
-                serde_json::Value::Null,
-            ),
-            on_commit: Some(receipt),
-        };
-        let outcome = engine
-            .emit_tool_result_with_staged(
-                None,
-                session,
-                result,
-                vec![staged],
-                Some(artifact),
-                Arc::clone(&completion).lock_owned().await,
-            )
-            .await;
-        assert_eq!(outcome.is_ok(), valid, "{outcome:?}");
-        assert!(completion.try_lock().is_ok());
-        let expected: &[&str] = if valid {
-            &["artifact", "published", "receipt"]
-        } else {
-            &[]
-        };
-        assert_eq!(log.lock().unwrap().as_slice(), expected);
-        for s in [session, other] {
-            assert_eq!(engine.replay(s).await.unwrap().len(), usize::from(valid));
-        }
-        assert_eq!(
-            engine.store().file_blob(session, "snapshot").await.unwrap(),
-            valid.then_some(vec![1])
-        );
     }
 }

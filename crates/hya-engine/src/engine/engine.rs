@@ -2,9 +2,13 @@
 mod additional_roots_tests;
 mod admission;
 pub(crate) mod bundle_sessions;
+#[cfg(test)]
+mod event_publication_tests;
 mod events;
 #[cfg(test)]
 pub(crate) mod fixture;
+#[cfg(test)]
+mod grant_dispatch_tests;
 mod handle;
 mod hook_captures;
 mod host_runtime;
@@ -26,6 +30,8 @@ mod round_rebind_tests;
 mod scope_binding;
 mod scope_work;
 mod scoped_grants;
+#[cfg(test)]
+mod service_scope_tests;
 mod session_hooks;
 #[cfg(test)]
 mod session_instructions_tests;

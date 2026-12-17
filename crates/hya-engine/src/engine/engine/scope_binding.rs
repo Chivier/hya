@@ -715,36 +715,14 @@ impl SessionEngine {
         apis.invoke(call).await
     }
 }
+
 #[cfg(test)]
-#[tokio::test]
-#[allow(clippy::unwrap_used)]
-async fn service_scope_waiter_releases_storage_before_service_completion() {
-    let engine = crate::engine::engine::fixture::engine().await;
-    let store = Arc::downgrade(&engine.store);
-    let work = engine.service_work();
-    let session = Sid::new();
-    let lease = engine.service_leases.acquire(engine.bus.clone(), session);
-    let cache = engine.runtime.scope_cache();
-    let key = ScopeKey::Directory(PathBuf::from("/service-scope"));
-    let waiters = work.scope_invalidations.service_waiters.clone();
-    for _ in 0..2 {
-        let pin = cache.pin(key.clone(), &cache.admit()).unwrap();
-        drop(ServiceScopeHandoff(Some((
-            engine.service_work(),
-            session,
-            pin,
-        ))));
+impl SessionEngine {
+    pub(super) fn pinned_service_handoff(
+        &self,
+        session: Sid,
+        pin: ScopePin,
+    ) -> ServiceScopeHandoff {
+        ServiceScopeHandoff(Some((self.service_work(), session, pin)))
     }
-    drop(work);
-    assert_eq!(mlock(&waiters).len(), 1);
-    drop(engine);
-    assert!(store.upgrade().is_none());
-    drop(lease);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !mlock(&waiters).is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
 }

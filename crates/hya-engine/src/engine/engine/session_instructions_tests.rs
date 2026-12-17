@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use crate::fixtures::TestTurn as _;
+use super::fixture::TestTurn as _;
 use std::sync::Arc;
 
 use hya_domain::domain::{AgentName, Event, ModelRef, Projection, SessionId};
@@ -38,7 +38,7 @@ async fn fixture() -> (SessionEngine, Arc<FakeProvider>, AgentSpec) {
 }
 
 fn spec(agent: &AgentSpec, parent: Option<SessionId>) -> CreateSession {
-    crate::fixtures::project(
+    super::fixture::project(
         parent,
         agent.name.clone(),
         agent.model.clone(),
