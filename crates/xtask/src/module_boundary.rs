@@ -1,8 +1,9 @@
-//! Fast source check for explicit paths crossing a sibling boundary.
+//! Fast source check for explicit paths crossing a module boundary.
 //!
 //! Combine all production configurations. Check descendants together with
 //! their parent, so moving a back edge into a helper cannot bypass the rule.
-//! Only the compiler can resolve method calls, generated code and reexports.
+//! Follow named reexports as well as their visible paths. Compiler resolution
+//! is still needed for method calls, globs, generated code and type aliases.
 #![allow(clippy::unwrap_used)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,30 +39,67 @@ type Names = Vec<String>;
 #[derive(Default)]
 struct Modules {
     names: BTreeSet<Names>,
+    // A function or constant can be the final value, never a path qualifier.
+    items: BTreeMap<Names, bool>,
+    reexports: BTreeMap<Names, BTreeSet<Names>>,
     references: BTreeSet<(Names, Names)>,
 }
 
 impl Modules {
+    fn edges(&self) -> BTreeSet<(&[String], &str, &str)> {
+        let mut edges = BTreeSet::new();
+        for (source, reference) in &self.references {
+            let mut pending = vec![reference];
+            let mut seen = BTreeSet::new();
+            while let Some(destination) = pending.pop() {
+                if !seen.insert(destination) {
+                    continue;
+                }
+                // A parent can forward a named item from one of its children.
+                // Record the path written by the caller and follow the binding.
+                for i in 2..=destination.len() {
+                    if let Some(exports) = self.reexports.get(&destination[..i]) {
+                        pending.extend(exports);
+                    }
+                }
+                let common = source
+                    .iter()
+                    .zip(destination)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let Some(next) = destination.get(common) else {
+                    continue;
+                };
+                let key = &destination[..=common];
+                let from = source.get(common).map_or("@root", String::as_str);
+                let to = if self.names.contains(key) {
+                    next.as_str()
+                } else if self
+                    .items
+                    .get(key)
+                    .is_some_and(|&ty| ty || destination.len() == key.len())
+                {
+                    "@root"
+                } else {
+                    continue;
+                };
+                if from != to {
+                    edges.insert((&source[..common], from, to));
+                }
+            }
+        }
+        edges
+    }
+
     fn cycles(&self) -> Vec<String> {
         let mut scopes = BTreeMap::<&[String], Graph<'_>>::new();
-        for (source, destination) in &self.references {
-            let common = source
-                .iter()
-                .zip(destination)
-                .take_while(|(a, b)| a == b)
-                .count();
-            let (Some(from), Some(to)) = (source.get(common), destination.get(common)) else {
-                continue;
-            };
-            // The next segment must be a declared module, not an item or alias in the parent.
-            if self.names.contains(&destination[..=common]) {
-                scopes
-                    .entry(&source[..common])
-                    .or_default()
-                    .entry(from)
-                    .or_default()
-                    .insert(to);
-            }
+        for (scope, from, to) in self.edges() {
+            scopes
+                .entry(scope)
+                .or_default()
+                .entry(from)
+                .or_default()
+                .insert(to);
         }
         scopes
             .into_iter()
@@ -98,10 +136,7 @@ struct Scope<'a> {
 }
 
 impl Scope<'_> {
-    fn reference(&mut self, path: &[String]) {
-        if !matches!(path.first().map(String::as_str), Some("crate" | "super")) {
-            return;
-        }
+    fn reference(&mut self, path: &[String], alias: Option<&syn::Ident>) {
         let mut target = self.here.clone();
         for segment in path {
             match segment.as_str() {
@@ -113,32 +148,41 @@ impl Scope<'_> {
                 _ => target.push(segment.clone()),
             }
         }
+        if let Some(alias) = alias {
+            let mut exposed = self.here.clone();
+            exposed.push(alias.to_string());
+            self.all
+                .reexports
+                .entry(exposed)
+                .or_default()
+                .insert(target.clone());
+        }
         self.all.references.insert((self.here.clone(), target));
     }
 
-    fn imports(&mut self, path: &mut Names, tree: &UseTree) {
-        let leaf = match tree {
+    fn imports(&mut self, path: &mut Names, tree: &UseTree, public: bool) {
+        let (leaf, name) = match tree {
             UseTree::Path(p) => {
                 path.push(p.ident.to_string());
-                self.imports(path, &p.tree);
+                self.imports(path, &p.tree, public);
                 path.pop();
                 return;
             }
             UseTree::Group(group) => {
                 for t in &group.items {
-                    self.imports(path, t);
+                    self.imports(path, t, public);
                 }
                 return;
             }
             UseTree::Glob(_) => {
-                self.reference(path);
+                self.reference(path, None);
                 return;
             }
-            UseTree::Name(n) => &n.ident,
-            UseTree::Rename(r) => &r.ident,
+            UseTree::Name(n) => (&n.ident, &n.ident),
+            UseTree::Rename(r) => (&r.ident, &r.rename),
         };
         path.push(leaf.to_string());
-        self.reference(path);
+        self.reference(path, public.then_some(name));
         path.pop();
     }
 }
@@ -166,14 +210,27 @@ fn test_only(attrs: &[Attribute]) -> bool {
 
 impl<'ast> Visit<'ast> for Scope<'_> {
     fn visit_item(&mut self, item: &'ast Item) {
-        let attrs = match item {
-            Item::Mod(m) => &m.attrs,
-            Item::Use(u) => &u.attrs,
-            Item::Fn(f) => &f.attrs,
-            Item::Impl(i) => &i.attrs,
+        let (attrs, name) = match item {
+            Item::Mod(m) => (&m.attrs, None),
+            Item::Use(u) => (&u.attrs, None),
+            Item::Fn(f) => (&f.attrs, Some(&f.sig.ident)),
+            Item::Impl(i) => (&i.attrs, None),
+            Item::Struct(it) => (&it.attrs, Some(&it.ident)),
+            Item::Const(it) => (&it.attrs, Some(&it.ident)),
+            Item::Enum(it) => (&it.attrs, Some(&it.ident)),
+            Item::Static(it) => (&it.attrs, Some(&it.ident)),
+            Item::Trait(it) => (&it.attrs, Some(&it.ident)),
+            Item::Type(it) => (&it.attrs, Some(&it.ident)),
+            Item::Union(it) => (&it.attrs, Some(&it.ident)),
             _ => return visit::visit_item(self, item),
         };
         if !test_only(attrs) {
+            if let Some(name) = name {
+                let mut declared = self.here.clone();
+                declared.push(name.to_string());
+                let ty = !matches!(item, Item::Fn(_) | Item::Const(_) | Item::Static(_));
+                self.all.items.insert(declared, ty);
+            }
             visit::visit_item(self, item);
         }
     }
@@ -211,22 +268,24 @@ impl<'ast> Visit<'ast> for Scope<'_> {
     }
 
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
-        self.imports(&mut Vec::new(), &item.tree);
+        if item.leading_colon.is_none() {
+            self.imports(
+                &mut Vec::new(),
+                &item.tree,
+                !matches!(item.vis, syn::Visibility::Inherited),
+            );
+        }
     }
 
     fn visit_path(&mut self, path: &'ast syn::Path) {
-        if path.segments.len() > 1
-            && path
-                .segments
-                .first()
-                .is_some_and(|s| s.ident == "crate" || s.ident == "super")
-        {
+        if path.segments.len() > 1 && path.leading_colon.is_none() {
             self.reference(
                 &path
                     .segments
                     .iter()
                     .map(|s| s.ident.to_string())
                     .collect::<Vec<_>>(),
+                None,
             );
         }
         visit::visit_path(self, path);
@@ -279,5 +338,64 @@ fn follows_grouped_imports_and_sibling_subtrees_but_ignores_test_code() {
     assert_eq!(
         scan("mod child { fn f() { crate::left::call(); } }"),
         ["fixture: left -> right -> left"]
+    );
+}
+
+#[test]
+fn tracks_the_original_binding_and_its_reexport_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("lib.rs");
+    std::fs::write(
+        &lib,
+        r#"
+        mod left {
+            pub struct Options { pub field: super::right::Field }
+        }
+        pub use left::{Options as Flags};
+        mod right {
+            pub use third_party::Field;
+            pub fn show(_: super::Flags) {}
+        }
+    "#,
+    )
+    .unwrap();
+    let mut modules = Modules::default();
+    modules.file(&lib, vec!["fixture".into()]);
+    assert_eq!(modules.cycles(), ["fixture: left -> right -> left"]);
+}
+
+#[test]
+fn includes_parent_items_but_distinguishes_qualified_paths_from_functions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("lib.rs");
+    let scan = |src: &str| {
+        std::fs::write(&lib, src).unwrap();
+        let mut modules = Modules::default();
+        modules.file(&lib, vec!["fixture".into()]);
+        modules.cycles()
+    };
+    assert_eq!(
+        scan(
+            r#"
+        trait Source {}
+        mod adapter {
+            pub struct Local;
+            impl super::Source for Local {}
+        }
+        fn build() -> impl Source { adapter::Local }
+    "#
+        ),
+        ["fixture: @root -> adapter -> @root"]
+    );
+    assert!(
+        scan(
+            r#"
+        fn settings() {}
+        pub use dependency::settings;
+        mod view { pub fn show(_: super::settings::Entry) {} }
+        pub use view::show;
+    "#
+        )
+        .is_empty()
     );
 }

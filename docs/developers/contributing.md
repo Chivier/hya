@@ -86,11 +86,12 @@ facade for external callers.
 
 Run `cargo test -p xtask --bin xtask -- repo_rules boundary` when changing
 these seams. The workspace cycle check combines renamed, optional, target,
-build and development dependencies. The sibling check follows explicit
-`crate::` and `super::` paths in library sources across configurations,
-including nested modules and grouped imports. Import from the defining
-module when an internal reexport creates a back edge. This source check
-does not resolve macro expansions, method calls or type aliases.
+build and development dependencies. The module check combines library sources across configurations. It follows
+explicit child, `crate::` and `super::` paths, including grouped imports and
+named reexports. In a reported path, `@root` means an item declared in the
+enclosing module. Import shared records and errors from the module that owns
+them to avoid back edges through a facade. This syntax check cannot resolve
+glob imports, expanded macros, method calls or type aliases.
 
 - For a standalone engine, pass storage capabilities, a `ModelRouting` implementation and a runtime input to `SessionEngine::new`. The input can be a shared `RuntimeRegistry` or a `CatalogPublisher`. The caller chooses the tool registry. The engine keeps ownership of admission, catalog authorization and generation lifetimes.
 - For a complete application, `PreparedServer::build` accepts an `ApplicationStorage` adapter and a `RuntimeConfig`. Clones of one adapter must share the log and owner claim. A failed startup releases that claim. On success call `built.shutdown().await` to drain work and release it. Use `build_with_handoff` to exclude sessions still pinned by a predecessor.
