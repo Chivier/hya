@@ -1,5 +1,5 @@
 # hya — Rust multi-agent coding agent. Workspace root.
-# See docs/architecture/overview.md for the architecture.
+# See docs/developers/contributing.md for the architecture and dependency rules.
 [workspace]
 resolver = "3"
 default-members = ["crates/hya-backend"]
@@ -11,7 +11,7 @@ members = [
 exclude = ["crates/hya-plugin-bun", "crates/hya-plugin-claude", "vendor/sevenz-rust2-0.20.2"]
 
 [workspace.package]
-version = "0.66.5"
+version = "0.67.0"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT"
@@ -19,16 +19,36 @@ license = "MIT"
 [workspace.dependencies]
 # --- internal crates (path deps) ---
 hya-abi-v3-conformance = { path = "crates/hya-abi-v3-conformance" }
+hya-app = { path = "crates/hya-app", default-features = false }
 hya-api = { path = "crates/hya-api" }
 hya-backend = { path = "crates/hya-backend" }
+hya-builtins = { path = "crates/hya-builtins" }
+hya-bundle-catalog = { path = "crates/hya-bundle-catalog" }
+hya-bundle-package = { path = "crates/hya-bundle-package" }
+hya-bundle-registry = { path = "crates/hya-bundle-registry" }
+hya-bundle-trust = { path = "crates/hya-bundle-trust" }
 hya-daemon = { path = "crates/hya-daemon" }
 hya-domain = { path = "crates/hya-domain" }
 hya-engine = { path = "crates/hya-engine" }
-hya-native-v3-loader = { path = "crates/hya-native-v3-loader" }
+hya-native-v3-host = { path = "crates/hya-native-v3-host" }
+hya-native-v3-transport = { path = "crates/hya-native-v3-transport" }
 hya-native-v3-wire = { path = "crates/hya-native-v3-wire" }
+hya-proto-build = { path = "crates/hya-proto-build" }
+hya-protojson = { path = "crates/hya-protojson" }
+hya-relay-host = { path = "crates/hya-relay-host" }
 hya-relay-net = { path = "crates/hya-relay-net" }
+hya-runtime-catalog = { path = "crates/hya-runtime-catalog" }
+hya-session = { path = "crates/hya-session" }
+hya-sqlite-migrations = { path = "crates/hya-sqlite-migrations" }
+hya-server = { path = "crates/hya-server" }
 hya-store = { path = "crates/hya-store" }
-hya-tools = { path = "crates/hya-tools" }
+hya-install-layout = { path = "crates/hya-install-layout" }
+hya-model = { path = "crates/hya-model" }
+hya-tool-runtime = { path = "crates/hya-tool-runtime" }
+hya-code-mode = { path = "crates/hya-code-mode" }
+hya-plugin-wire = { path = "crates/hya-plugin-wire" }
+hya-plugin-host = { path = "crates/hya-plugin-host" }
+hya-providers = { path = "crates/hya-providers" }
 hya-version = { path = "crates/hya-version" }
 # --- external (pinned intent; each crate opts in per phase via `{ workspace = true }`) ---
 # `full` minus `parking_lot`, plus `test-util` so `cargo build-core` and

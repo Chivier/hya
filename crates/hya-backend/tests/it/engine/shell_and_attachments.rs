@@ -887,6 +887,27 @@ async fn refused_turn_stays_in_the_transcript_and_leaves_later_requests() {
 }
 
 #[tokio::test]
+async fn errored_round_skips_writes_and_preserves_the_error() {
+    let dir = support::TestDir::new("error-tool");
+    let provider = Arc::new(FakeProvider::scripted_turns(vec![
+        vec![
+            FakeStep::ToolCall {
+                name: "write".into(),
+                input: json!({"path": "sample.txt", "content": "unfinished"}),
+            },
+            FakeStep::Finish(FinishReason::Error),
+        ],
+        vec![FakeStep::Finish(FinishReason::Stop)],
+    ]));
+    let engine = support::engine_with_provider(provider.clone(), crate::common::bypass()).await;
+    let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    let finishes = run_scripted_turns(&engine, session, dir.path(), &["test"]).await;
+    assert!(!dir.path().join("sample.txt").exists());
+    assert_eq!(provider.requests().len(), 1);
+    assert_eq!(finishes, [FinishReason::Error]);
+}
+
+#[tokio::test]
 async fn refused_round_closes_its_tool_calls_as_refused() {
     let dir = support::TestDir::new("refusal-tool");
     let provider = Arc::new(FakeProvider::scripted_turns(vec![

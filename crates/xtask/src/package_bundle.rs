@@ -44,9 +44,9 @@ fn pack(source: &Path, output: &Path) -> Result<()> {
     let mut cmd = if sibling.is_file() {
         Command::new(sibling)
     } else {
-        crate::cargo_run(&["-p", "hya-backend", "--bin", "hya"])
+        crate::workspace::cargo_run(&["-p", "hya-backend", "--bin", "hya"])
     };
-    crate::run_status(
+    crate::workspace::run_status(
         cmd.args(["bundle", "pack"]).arg(source).arg(output),
         "hya bundle pack",
     )
@@ -102,7 +102,7 @@ fn stage_native_library(source: &Path, library: &Path) -> Result<tempfile::TempD
     }
 
     let staged = tempfile::tempdir()?;
-    crate::copy_tree(source, staged.path(), true)?;
+    crate::workspace::copy_tree(source, staged.path(), true)?;
     let existing = root
         .get("resources")
         .and_then(|r| r.get("tools"))
@@ -165,7 +165,7 @@ fn stage_native_library(source: &Path, library: &Path) -> Result<tempfile::TempD
 }
 
 fn write_staged(root: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
-    crate::write_file(&root.join(rel), bytes)
+    crate::workspace::write_file(&root.join(rel), bytes)
 }
 
 fn find_descriptor(root: &Path, name: &str) -> Option<String> {
@@ -192,7 +192,7 @@ fn discover_tools(root: &Path) -> Result<Vec<(String, String)>> {
         return Ok(Vec::new());
     }
     let mut found = Vec::new();
-    for path in crate::sorted_entries(&dir)? {
+    for path in crate::workspace::sorted_entries(&dir)? {
         let Some(name) = path.is_file().then(|| path.file_name()?.to_str()).flatten() else {
             continue;
         };

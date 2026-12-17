@@ -1,0 +1,32 @@
+[package]
+name = "hya-tool-runtime"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[package.metadata.hya]
+version-reference = "hya"
+
+[lints]
+workspace = true
+
+[dependencies]
+brush-parser = "0.5"
+futures = { workspace = true }
+hya-domain.workspace = true
+hya-model.workspace = true
+libc = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+smallvec = "1"
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["process"] }
+tokio-util = { workspace = true }
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"

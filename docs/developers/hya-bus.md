@@ -6,7 +6,7 @@ Use **hya-bus** when one native extension needs a capability another extension c
 
 Install and sign the bundle as described in [Building bundles](bundles.md). Keep the [Native v3](native-abi.md) entry point. For new inter-plugin calls, publish a contract and use the directory in place of probing bundle names and manually invoking matching hooks. Existing hooks keep their ordering, return and authorization semantics. Session mutations, event reducers, provider streams and permission decisions continue to use the corresponding host interfaces.
 
-Use the source SDK shipped with this host build (layout 3). Depend on `hya-bus` for the public interface. It shares native types and registration macros with `hya-bundle-sdk`, which remains available for existing plugins. Import one entry point per crate. Older hosts that only understand SDK layouts 1 and 2 must keep their corresponding source SDK.
+Use the source SDK shipped with this host build (layout 4). Depend on `hya-bus` for the public interface. It shares native types and registration macros with `hya-bundle-sdk`, which remains available for existing plugins. Import one entry point per crate. Hosts using layouts 1 through 3 must keep the corresponding source SDK. Layout 4 adds the public hya-bus crate to the shared domain and protocol crates introduced in layout 3.
 
 ```toml
 [dependencies]
@@ -139,7 +139,7 @@ let output = report.payload;
 
 The session, deadline and cancellation come from the host. A zero deadline inherits the current run budget. The consumer's first step supplies an exact invocation and its payload. The host checks the schema digest and uses the same authenticated directory, session binding, provider selection and Execute operation as ordinary Invoke. Only a successful response reaches the consumer's second step. The host returns the actual provider and revision alongside the output bytes. The consumer cannot substitute its own identity for either participant.
 
-Existing CLI commands continue to use Run. A peer without the optional binary slot or registered handle rejects an explicit binary request. Never retry through Run on an arbitrary error. Use Run for workflows that need discovery, chained calls, I/O or access to a CallContext. A provider can keep its existing Execute implementation. See the [consumer fixture](../../crates/hya-backend/tests/fixtures/bus/client.rs) and [host integration test](../../crates/hya-backend/tests/fixtures/bus/roundtrip.rs).
+Existing CLI commands continue to use Run. A peer without the optional binary slot or registered handle rejects an explicit binary request. Never retry through Run on an arbitrary error. Use Run for workflows that need discovery, chained calls, I/O or access to a CallContext. A provider can keep its existing Execute implementation. See the [consumer fixture](../../crates/hya-app/tests/fixtures/bus/client.rs) and [host integration test](../../crates/hya-app/tests/fixtures/bus/roundtrip.rs).
 
 ### Costs of a JSON driver call
 
@@ -155,16 +155,16 @@ Use `bus::watch(ctx, &accepted, preferred, interval).await?` and `watch.next_cha
 
 ## How the host routes a call
 
-1. **Catalog**. The engine indexes active source slots in each effective snapshot, including composite session views. It preserves source order and only inspects the requested operation bucket for discovery.
-2. **Selection**. The backend applies the current policy. The engine filters by provider and exact accepted contract, using the same session binding throughout each operation.
+1. **Catalog**. The runtime catalog indexes active source slots in each effective snapshot, including composite session views. It preserves source order and only inspects the requested operation bucket for discovery.
+2. **Selection**. The application host in `hya-app` applies the current policy. The engine filters by provider and exact accepted contract, using the same session binding throughout each operation.
 3. **Execution**. The native adapter shares an activation attempt, checks service readiness, retirement, policy and cancellation, and targets one physical instance. A per-host wait graph rejects cyclic dependencies. The loader checks the negotiated revision and live parent scope. A retiring generation accepts no new executions and drains its current calls before stopping its services. If a plugin fails to acknowledge cancellation within the teardown budget, cleanup waits in the background while the generation stays alive.
 4. **Compatibility**. Handshake 100 revision 2 adds field 12 to DescribeResponse. Host CapabilityDirectory 16 revision 1 provides Discover and Invoke. Bundle CapabilityProvider 112 revision 1 provides Execute. ExtensionRegistry 7 remains at revision 1. The optional binary driver slot extends the bundle table after the existing v3 fields. The host table and existing method IDs are unchanged.
 
 A cached service linked by a Hook registration's `health_service_handle` to an Observe interest loads during preparation. Its normal START runs before publication so that its conduit can receive the first event. Unbound observers and unrelated services keep their existing lazy loading behavior.
 
-The repository contains working examples in `crates/hya-backend/tests/fixtures/bus`. Run the integration test from a checkout with the same host toolchain.
+The repository contains working examples in `crates/hya-app/tests/fixtures/bus`. Run the integration test from a checkout with the same host toolchain.
 
 ```sh
-cargo build --locked -p hya-backend --example test_v3_host_peer --example test_bus_client --example test_bus_a --example test_bus_b
-cargo test --locked -p hya-backend --lib hya_bus_driver_discovers_then_invokes_across_refresh
+cargo build --locked -p hya-app --example test_v3_host_peer --example test_bus_client --example test_bus_a --example test_bus_b
+cargo test --locked -p hya-app --lib hya_bus_driver_discovers_then_invokes_across_refresh
 ```

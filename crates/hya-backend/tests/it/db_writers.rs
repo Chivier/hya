@@ -158,6 +158,43 @@ async fn routed_exec_unroutable_exit_75_and_readonly_commands_against_live_serve
     Ok(())
 }
 
+#[tokio::test]
+async fn routed_exec_continues_latest_matching_root_across_pages() -> TestResult {
+    let s = WriterScratch::new("hya-writers-continue")?;
+    let server = s.start_server()?;
+    let client = reqwest::Client::new();
+    let work = s.0.0.join("work");
+    let other = work.join("other");
+    std::fs::create_dir(&other)?;
+
+    // Put matching roots on the first and third pages, with no match on the second.
+    let mut latest = Value::Null;
+    for i in 0..=100 {
+        let dir = if i == 0 || i == 100 { &work } else { &other };
+        let body: Value = client
+            .post(format!("{}/v2/sessions", server.url))
+            .json(&serde_json::json!({"workdir": dir, "title": i.to_string()}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        latest = body["session"]["id"].clone();
+    }
+
+    let out = s.run(&["exec", "-c", "--json", "continue-latest"])?;
+    assert_success("routed continue", &out);
+    for line in String::from_utf8(out.stdout)?.lines() {
+        let row: Value = serde_json::from_str(line)?;
+        let event = &row["event"];
+        if event["type"] == "text_delta" && event["delta"] == "continue-latest" {
+            assert_eq!(event["session"], latest);
+            return Ok(());
+        }
+    }
+    Err("missing continued prompt".into())
+}
+
 /// A server that never reports a terminal state for the turn (Admitted, not busy)
 /// must not make routed exec exit 0.
 #[tokio::test]

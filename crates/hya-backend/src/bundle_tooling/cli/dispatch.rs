@@ -22,8 +22,7 @@ pub(crate) async fn run_with_selection(
     sel: &crate::bundle::BuiltinBundleSelection,
     pure: bool,
 ) -> anyhow::Result<()> {
-    crate::app::bundle_registry::show_notices_here();
-    run_inner(cmd, db, fb, Some(sel), pure).await
+    crate::app::bundle_registry::with_cli_notices(run_inner(cmd, db, fb, Some(sel), pure)).await
 }
 async fn run_inner(
     cmd: BundleCommand,

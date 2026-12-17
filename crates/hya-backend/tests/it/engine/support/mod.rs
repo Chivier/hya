@@ -22,7 +22,7 @@ use hya_native_v3_wire::domain::{
 };
 use serde_json::{Value, json};
 
-#[path = "../../../../../hya-engine/src/engine/test_support/stand_ins.rs"]
+#[path = "../../../../../../tests/fixtures/stand_ins.rs"]
 mod stand_ins;
 pub use stand_ins::stand_in_registry;
 
@@ -223,11 +223,38 @@ pub async fn engine_with_router_and_runtime(
     runtime: Arc<RuntimeRegistry>,
     policy: PermissionPolicy,
 ) -> SessionEngine {
+    engine_and_store(router, runtime, policy).await.0
+}
+
+/// Retain the storage adapter for setup that needs administrative or SQL access.
+pub async fn engine_and_store(
+    router: Arc<ProviderRouter>,
+    runtime: Arc<RuntimeRegistry>,
+    policy: PermissionPolicy,
+) -> (SessionEngine, SessionStore) {
     let store = SessionStore::connect_memory().await.expect("memory store");
     let (permission, _rx) = PermissionPlane::new(policy);
-    fixture_engine(store, router, runtime, permission, EventBus::default())
-        .await
-        .with_round_retry_waits(&ZERO_RETRY_WAITS)
+    let engine = fixture_engine(
+        store.clone(),
+        router,
+        runtime,
+        permission,
+        EventBus::default(),
+    )
+    .await
+    .with_round_retry_waits(&ZERO_RETRY_WAITS);
+    (engine, store)
+}
+pub async fn engine_and_store_with_provider(
+    provider: Arc<dyn Provider>,
+    policy: PermissionPolicy,
+) -> (SessionEngine, SessionStore) {
+    engine_and_store(
+        Arc::new(ProviderRouter::new().with(provider)),
+        builtin_test_runtime(),
+        policy,
+    )
+    .await
 }
 
 /// Create a root project session on `engine`.
@@ -283,6 +310,7 @@ pub async fn user_bash(
 /// Run one fenced turn of `agent` on a new child of `parent` resolved under
 /// `binding`, the way a bundle drives a member through `run_turn`.
 pub async fn run_fenced_child(
+    store: &SessionStore,
     engine: &SessionEngine,
     parent: SessionId,
     agent: &AgentSpec,
@@ -299,8 +327,7 @@ pub async fn run_fenced_child(
         .await
         .expect("create child session");
     let owner = hya_native_v3_wire::domain::OwnerRunId::new();
-    let fence = engine
-        .store()
+    let fence = store
         .acquire_bundle_claim(
             hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
             &child.to_string(),

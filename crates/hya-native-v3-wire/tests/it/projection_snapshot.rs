@@ -4,7 +4,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-#[path = "support/event_script.rs"]
+#[path = "../../../../tests/fixtures/event_script.rs"]
 mod event_script;
 
 use std::sync::Arc;

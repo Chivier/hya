@@ -1,12 +1,8 @@
 use super::turn::rewrite_host::{HostErrors, TurnLog, TurnModels, WindowTranscript, model_window};
 use super::{SessionEngine, projection_workdir};
 use crate::core_kernel::CoreError;
-use crate::provider::COMPACT_CONTEXT_MARKER;
 use crate::tool::rewrite::RewriteCtx;
-use hya_domain::domain::{
-    AgentName, Message, MessageId, MessageProjection, ModelRef, PartProjection, Projection, Role,
-    SessionId, context::TOOL_RECOVERY_NOTICE_PREFIX,
-};
+use hya_domain::domain::{AgentName, MessageId, ModelRef, Role, SessionId};
 
 impl SessionEngine {
     pub async fn summarize_session(&self, session: SessionId) -> Result<MessageId, CoreError> {
@@ -17,6 +13,13 @@ impl SessionEngine {
         let proj = self.store.read_projection_shared(session).await?;
         if proj.session.id.is_none() {
             return Err(CoreError::Invalid("session not found".into()));
+        }
+        // The compaction marker would commit the revert like a new turn.
+        if proj.session.revert.is_some() {
+            return Err(CoreError::Invalid(
+                "cannot compact while a revert is pending. Use /redo or start a new turn first"
+                    .into(),
+            ));
         }
         let workdir = projection_workdir(&proj).ok_or_else(|| {
             CoreError::Invalid("session workdir required for summarize_session".into())
@@ -43,7 +46,7 @@ impl SessionEngine {
             TurnModels {
                 engine: self,
                 depth,
-                router,
+                router: router.as_ref(),
                 resolved: None,
                 cancel: None,
                 errors: &errors,
@@ -62,7 +65,7 @@ impl SessionEngine {
             message,
             model: &model,
             projection: &proj,
-            window: model_window(router, &model, generation.compact_max_context()),
+            window: model_window(router.as_ref(), &model, generation.compact_max_context()),
             overhead_tokens: 0,
             pressure: None,
             workdir: &workdir,
@@ -104,68 +107,4 @@ impl SessionEngine {
             .map(|m| m.id)
             .ok_or_else(|| CoreError::Invalid("summary marker missing".into()))
     }
-}
-
-pub(crate) fn window_messages(proj: &Projection) -> &[MessageProjection] {
-    let prefix = format!("{COMPACT_CONTEXT_MARKER}\nPRIOR HANDOFF (generation ");
-    let start = proj
-        .session
-        .messages
-        .iter()
-        .rposition(|m| m.role == Role::System && collect_text(&m.parts).starts_with(&prefix))
-        .map_or(0, |i| i + 1);
-    &proj.session.messages[start..]
-}
-
-pub(crate) fn summary_messages(proj: &Projection) -> Result<Vec<Message>, CoreError> {
-    if proj.session.id.is_none() {
-        return Err(CoreError::Invalid("session not found".into()));
-    }
-    let agent = proj
-        .session
-        .agent
-        .clone()
-        .unwrap_or_else(|| AgentName::new(crate::engine::MAIN_AGENT_ID));
-    let model = proj
-        .session
-        .model
-        .clone()
-        .unwrap_or_else(|| ModelRef::new("unknown"));
-    Ok(window_messages(proj)
-        .iter()
-        .filter(|m| {
-            m.role != Role::System
-                || !collect_text(&m.parts).starts_with(TOOL_RECOVERY_NOTICE_PREFIX)
-        })
-        .map(|m| match m.role {
-            Role::User => Message::User {
-                id: m.id,
-                parts: super::turn::messages::map_parts(&m.parts),
-            },
-            Role::Assistant => Message::Assistant {
-                id: m.id,
-                agent: agent.clone(),
-                model: model.clone(),
-                parts: super::turn::messages::map_parts(&m.parts),
-                finish: m.finish,
-                tokens: None,
-                last_round: None,
-                last_step_start: None,
-            },
-            Role::System => Message::System {
-                id: m.id,
-                content: collect_text(&m.parts),
-            },
-        })
-        .collect())
-}
-
-fn collect_text(parts: &[PartProjection]) -> String {
-    parts
-        .iter()
-        .filter_map(|p| match p {
-            PartProjection::Text { text, .. } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect()
 }

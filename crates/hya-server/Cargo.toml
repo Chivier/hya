@@ -1,0 +1,59 @@
+[package]
+name = "hya-server"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[package.metadata.hya]
+version-reference = "hya"
+
+[lints]
+workspace = true
+
+[features]
+default = ["builtins", "native-v3", "code-mode", "relay"]
+relay = ["dep:hya-relay-host", "dep:rustix", "dep:tempfile"]
+builtins = ["hya-app/builtins"]
+code-mode = ["hya-app/code-mode"]
+native-v3 = ["hya-app/native-v3"]
+
+[dependencies]
+async-trait.workspace = true
+anyhow = { workspace = true }
+arc-swap = { workspace = true }
+axum = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+futures = { workspace = true }
+hashlink = "0.10"
+hex = "0.4"
+hya-api = { workspace = true, features = ["client", "server"] }
+hya-app.workspace = true
+hya-domain.workspace = true
+hya-engine = { workspace = true }
+hya-install-layout.workspace = true
+hya-relay-host = { workspace = true, optional = true }
+hya-session.workspace = true
+hya-tool-runtime.workspace = true
+hya-version = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+libc = { workspace = true }
+prost = { workspace = true }
+reqwest = { workspace = true }
+rustix = { version = "1", features = ["fs"], optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { version = "3", optional = true }
+tokio = { workspace = true, features = ["process"] }
+tokio-stream = { workspace = true }
+tokio-util = { workspace = true }
+tonic = { workspace = true }
+tower = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

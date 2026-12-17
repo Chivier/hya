@@ -4,8 +4,8 @@ use std::ops::Deref;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -15,133 +15,38 @@ use hya_domain::domain::permission::{
     PermissionAttribution, PermissionBatch, PermissionGrantRef, PermissionGroup,
     PermissionOrdinalRun, PermissionOutcome as AuditOutcome, PermissionSource, ToolAuthorization,
 };
-use hya_domain::domain::{
-    ActorClaim, Event, MessageId, SessionId, ToolCallId, ToolName, ToolPartState, ToolSchema,
-};
+use hya_domain::domain::{Event, SessionId, ToolCallId, ToolName, ToolPartState, ToolSchema};
 use serde_json::Value;
-use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use super::super::permissions::{LiveParentRoots, ToolPermission};
-use super::super::roots::SessionWorkspace;
-use super::super::tool_completion::{StagedEventsGuard, ToolHookContext, lock};
+use super::super::locks::lock;
+use super::super::tool_completion::StagedEventsGuard;
 use super::super::tool_error::{plugin_blocked, unknown_tool};
-use super::super::{AgentSpec, SessionEngine};
+use super::super::{permissions::ToolPermission, scoped_grants::LiveParentRoots};
+use super::invocation::{ExecutionContext, TurnContext, execute_body, prepare_capture};
 use super::messages::hidden_behind;
 use crate::core_kernel::CoreError;
 use crate::core_kernel::kernel::file_snapshot::{BatchBlobBudget, FileCapture, observation};
-use crate::core_kernel::kernel::tools::blocking_mutation::track;
-use crate::core_kernel::kernel::tools::process_group::with_shell_job_context;
 use crate::core_kernel::kernel::{ToolCall, ToolFileCheckpoint, WorkspaceWatches};
 use crate::core_kernel::output_cap::{cap_tool_output_spilling, cap_tool_output_with_policy};
-use crate::engine::TurnBinding;
 use crate::engine::hooks::{
     HookChain, HookPoint, ToolVisibilityOutcome, TurnHookGrants, activation_hook_for,
 };
-use crate::engine::runtime_registry::CompiledResourceView;
 use crate::engine::store_bridge::{SessionStoreExt as _, ToolResultBatch};
 use crate::tool::effects::{
-    Candidate, EffectClass, EffectQuery, Exclusivity, ReportedEffects, ResourceKey,
-    ToolCallEffects, WriteTracking,
+    Candidate, EffectClass, EffectQuery, Exclusivity, ReportedEffects, ToolCallEffects,
 };
 use crate::tool::permission_batch::{
     ApprovalGroupKey, BatchInvocation, CallApproval, CallConsent, GrantId, GroupedAsk,
     ParkedApproval,
 };
 use crate::tool::{
-    Action, AgentDef, Invocation, NestedToolPlane, Notices, PermissionError, PermissionPlane,
-    PermissionToolCall, ProjectScope, ResolvedTool, Resource, ToolCtx, ToolError, ToolOperation,
-    ToolResultPolicy, deadline, path as tpath, project_scope, tool_host as th,
+    Invocation, NestedToolPlane, Notices, PermissionError, PermissionPlane, PermissionToolCall,
+    ResolvedTool, ToolCtx, ToolError, ToolOperation, ToolResultPolicy, deadline, tool_host as th,
 };
 use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
-
-#[derive(Clone)]
-pub(crate) struct TurnContext {
-    pub(crate) engine: SessionEngine,
-    pub(crate) session: SessionId,
-    pub(crate) message: MessageId,
-    pub(crate) binding: TurnBinding,
-    pub(crate) resources: Arc<CompiledResourceView>,
-    pub(crate) agents: Arc<[AgentDef]>,
-    pub(crate) agent: AgentSpec,
-    pub(crate) external_dirs: Arc<[PathBuf]>,
-    pub(crate) workspace: SessionWorkspace,
-    pub(crate) actor_claim: Option<ActorClaim>,
-    pub(crate) guidance: Option<Arc<str>>,
-    pub(crate) cancel: CancellationToken,
-    pub(crate) depth: u32,
-}
-
-impl TurnContext {
-    pub(crate) fn wd(&self) -> &Path {
-        self.binding.workdir()
-    }
-
-    pub(crate) fn claim(&self) -> Option<&ActorClaim> {
-        self.actor_claim.as_ref()
-    }
-
-    pub(crate) async fn validate(&self) -> Result<(), CoreError> {
-        self.engine.validate_actor_claim(self.claim()).await
-    }
-
-    pub(crate) async fn emit_batch(&self, evs: Vec<Event>) -> Result<(), CoreError> {
-        self.engine
-            .emit_batch_for_actor(self.claim(), self.session, evs)
-            .await
-    }
-
-    pub(crate) async fn commit_durable(&self, evs: Vec<Event>) -> Result<(), CoreError> {
-        let envs = self
-            .engine
-            .store
-            .commit_durable(self.claim(), self.session, evs)
-            .await?;
-        self.engine.emit_committed(envs).await;
-        Ok(())
-    }
-
-    pub(crate) async fn perm(
-        &self,
-        act: Option<&Arc<HookChain>>,
-    ) -> Result<ToolPermission, CoreError> {
-        self.engine
-            .tool_call_permission(
-                &self.binding,
-                self.session,
-                &self.agent.name,
-                &self.external_dirs,
-                &self.workspace,
-                act,
-            )
-            .await
-    }
-
-    pub(crate) fn hook_ctx<'b>(
-        &self,
-        call: ToolCallId,
-        tool: &'b str,
-        effect: Option<EffectClass>,
-    ) -> ToolHookContext<'b> {
-        ToolHookContext {
-            session: self.session,
-            message: self.message,
-            call,
-            tool,
-            effect,
-        }
-    }
-
-    pub(crate) fn effects(
-        &self,
-        r: &ResolvedTool,
-        input: &Value,
-        rep: Option<&ReportedEffects>,
-    ) -> ToolCallEffects {
-        call_effects(&self.binding, r, input, rep)
-    }
-}
 
 struct OwnedArtifact {
     path: PathBuf,
@@ -1472,10 +1377,7 @@ impl TurnToolGate<'_> {
         let mut input_for_after = after_hooks.map(|_| call.input.clone());
         let staged = ctx.tc.engine.open_staged_events(ctx.session, call.call);
         let started = std::time::Instant::now();
-        let execution = ExecutionContext {
-            raw_input: call.raw_input.clone(),
-            ..ExecutionContext::default()
-        };
+        let execution = ExecutionContext::new(call.raw_input.clone());
         let nested_stamps = Arc::new(Mutex::new(BTreeMap::new()));
         let nested_overload = Arc::new(AtomicBool::new(false));
         let mut fcap = FileCapture::default();
@@ -1525,6 +1427,7 @@ impl TurnToolGate<'_> {
                         post_write: (!ctx.binding.post_write().is_empty())
                             .then(|| ctx.binding.post_write().clone()),
                         guidance: ctx.guidance.clone(),
+                        job_hub: ctx.engine.job_hub().clone(),
                         jobs: ctx.engine.job_sink(),
                     };
                     let vis = if ctx.own_call {
@@ -1540,8 +1443,8 @@ impl TurnToolGate<'_> {
                             .await
                     };
                     let leaf = Arc::new(std::sync::Mutex::new(None));
-                    tctx.nested = NestedToolPlane::new(Arc::new(
-                        super::super::nested_tools::TurnNestedTools {
+                    tctx.nested =
+                        NestedToolPlane::new(Arc::new(super::nested_tools::TurnNestedTools {
                             tc: Arc::clone(ctx.tc),
                             calls: Default::default(),
                             overloaded: nested_overload.clone(),
@@ -1555,8 +1458,7 @@ impl TurnToolGate<'_> {
                             stamps: Arc::clone(&nested_stamps),
                             base: tctx.clone(),
                             visibility: vis,
-                        },
-                    ));
+                        }));
                     let perm = env.perm();
                     let mut stale = false;
                     let r = loop {
@@ -1855,7 +1757,7 @@ impl TurnToolGate<'_> {
             acc.cp_file = None;
         }
         let (blobs, changed, stamps) = Box::pin(r.capture.finish_in_wave(
-            &ctx.engine.store,
+            ctx.engine.store(),
             ctx.session,
             ctx.message,
             Some(r.call.call),
@@ -1964,7 +1866,7 @@ impl TurnToolGate<'_> {
             ),
             (None, Ok(mut o)) => {
                 if !state.done
-                    && let Some(n) = crate::tool::jobs::hub().take_notices(ctx.session).await
+                    && let Some(n) = ctx.engine.job_hub().take_notices(ctx.session).await
                 {
                     append_steer_notice(&mut o, &format!("\n\n{n}"));
                 }
@@ -1972,7 +1874,7 @@ impl TurnToolGate<'_> {
                     && let Some(dl) = deadline::current()
                 {
                     if let Some(st) = dl.take_notice(ctx.session) {
-                        let dtool = super::delivery_tool(&ctx.resources, ctx.offered);
+                        let dtool = super::messages::delivery_tool(&ctx.resources, ctx.offered);
                         append_steer_notice(&mut o, &format!("\n\n{}", dl.notice(st, dtool)));
                     } else if let Some(clk) = dl.take_clock(ctx.session) {
                         append_steer_notice(&mut o, &format!("\n\n{clk}"));
@@ -2059,192 +1961,6 @@ async fn drive_while<T, O>(
             Some(r) = poll_running(sub, running) => completed.push(r),
         }
     }
-}
-
-pub(crate) async fn prepare_capture(
-    binding: &TurnBinding,
-    resolved: &ResolvedTool,
-    input: &Value,
-    ctx: &ToolCtx,
-    reported: Option<&ReportedEffects>,
-) -> Result<
-    (
-        Option<OwnedSemaphorePermit>,
-        FileCapture,
-        Option<ToolCallEffects>,
-    ),
-    ToolError,
-> {
-    let slot = th::acquire_bundle_slot(resolved.bundle_slots.as_ref(), &ctx.cancel).await?;
-    // A link may have moved while the call waited for approval or a bundle slot.
-    // Use the same current targets for the snapshot and the tool's reservations.
-    let queried = reported.map(|rep| call_effects(binding, resolved, input, Some(rep)));
-    let mut cap = FileCapture::before_with_effects(
-        resolved.tool.name(),
-        input,
-        &ctx.workdir,
-        queried.as_ref(),
-    )
-    .await;
-    if let Some(effects) = &queried {
-        capture_reported_writes(&mut cap, ctx, effects).await;
-    }
-    Ok((slot, cap, queried))
-}
-
-fn call_effects(
-    b: &TurnBinding,
-    r: &ResolvedTool,
-    input: &Value,
-    reported: Option<&ReportedEffects>,
-) -> ToolCallEffects {
-    let dec = r.call_effects(input, b.workdir());
-    let mut ef = match reported {
-        None => dec,
-        Some(rep) => {
-            let mut eff = rep.resolve(b.workdir());
-            if r.has_declared_effects() {
-                eff.read_set.extend(dec.read_set);
-                eff.write_set.extend(dec.write_set);
-                eff.barrier |= dec.barrier;
-                if dec.exclusivity == Exclusivity::Exclusive {
-                    eff.exclusivity = Exclusivity::Exclusive;
-                }
-            }
-            if r.permission == crate::tool::ToolPermission::Task {
-                (eff.barrier, eff.exclusivity) = (true, Exclusivity::Exclusive);
-            }
-            eff.write_tracking = r.tool.write_tracking(&eff);
-            eff
-        }
-    };
-    if r.tool.ends_turn() {
-        (ef.barrier, ef.exclusivity) = (true, Exclusivity::Exclusive);
-    }
-    // A normalizer can restore the original bytes before a concurrent process
-    // writes. Reading the file afterward cannot identify which call changed it.
-    if ef.write_tracking == WriteTracking::Changed
-        && r.tool.name() == "edit"
-        && !b.post_write().is_empty()
-    {
-        ef.write_tracking = WriteTracking::Opened;
-    }
-    ef
-}
-
-#[derive(Default)]
-pub(crate) struct ExecutionContext {
-    raw_input: Option<Arc<str>>,
-    pub(crate) notices: Arc<OnceLock<Notices>>,
-    secondary: Arc<Mutex<FileCapture>>,
-    written: Arc<std::sync::Mutex<th::WrittenFiles>>,
-}
-
-impl ExecutionContext {
-    pub(crate) async fn finish_capture(
-        &self,
-        cap: &mut FileCapture,
-        effects: Option<&ToolCallEffects>,
-    ) {
-        cap.merge_writes(std::mem::take(&mut *self.secondary.lock().await));
-        if effects.is_some_and(|ef| ef.write_tracking != WriteTracking::Untracked) {
-            cap.retain_writes(std::mem::take(&mut *lock(&self.written)));
-        }
-    }
-}
-
-fn resolved_writes<'a>(wd: &'a Path, targets: &'a [String]) -> impl Iterator<Item = PathBuf> + 'a {
-    targets
-        .iter()
-        .filter(|t| !t.contains("://"))
-        .filter_map(|t| project_scope::resolve_path(&tpath::resolve_file(wd, t)).ok())
-}
-
-async fn capture_reported_writes(cap: &mut FileCapture, ctx: &ToolCtx, effects: &ToolCallEffects) {
-    if effects.write_set.is_empty() {
-        return;
-    }
-    let ws = ProjectScope::for_ctx(ctx);
-    for target in &effects.write_set {
-        let ResourceKey::Path(resource) = target else {
-            continue;
-        };
-        let path = resource.path();
-        let res = Resource::Path(path.to_string_lossy().into_owned());
-        if ws.contains(path)
-            && ctx
-                .permission
-                .check_non_interactive(Action::Edit, &res, None)
-                .await
-                .is_ok()
-        {
-            cap.add_paths([path.to_path_buf()]).await;
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn execute_body(
-    tc: &TurnContext,
-    perm: &ToolPermission,
-    resolved: &ResolvedTool,
-    ctx: &ToolCtx,
-    input: Value,
-    effects: Option<&ToolCallEffects>,
-    jobs: &TaskTracker,
-    exec: &ExecutionContext,
-    slot: Option<OwnedSemaphorePermit>,
-) -> Result<Value, ToolError> {
-    let body = perm.execute_tool(resolved.tool.as_ref(), ctx, input);
-    if resolved.tool.name() == "bash" {
-        return with_shell_job_context(jobs.clone(), body).await;
-    }
-    let mutations = TaskTracker::new();
-    let stager = ctx
-        .session
-        .and_then(|s| tc.engine.capture_event_stager(s))
-        .map(|st| Arc::new(move |ev, c| st(ev, c).map_err(|e| e.to_string())) as Arc<th::Stage>);
-    let (wd, writes) = (ctx.workdir.clone(), effects.map(|e| e.write_set.clone()));
-    let extend: Arc<th::Extend> = {
-        let (wd, secondary) = (wd.clone(), exec.secondary.clone());
-        Arc::new(move |targets, write| {
-            let (wd, secondary) = (wd.clone(), secondary.clone());
-            Box::pin(async move {
-                if write {
-                    secondary
-                        .lock()
-                        .await
-                        .add_paths(resolved_writes(&wd, &targets))
-                        .await;
-                }
-                Ok(())
-            })
-        })
-    };
-    let meta = th::Metadata {
-        raw_input: exec.raw_input.clone(),
-        notices: exec.notices.clone(),
-        written: exec.written.clone(),
-        bundle_slot: std::sync::Mutex::new(slot),
-        extend,
-        message: tc.message,
-        depth: tc.depth,
-        stager,
-        tasks: mutations.clone(),
-        reserve: Arc::new(move |p| {
-            let target = ResourceKey::for_path(&wd, p.to_str()?)?;
-            writes
-                .as_ref()?
-                .iter()
-                .any(|key| key.covers_file(&target))
-                .then(|| Arc::new(()) as Arc<dyn Send + Sync>)
-        }),
-    };
-    let run = th::CONTEXT.scope(meta, track(mutations.clone(), body));
-    let r = tokio::select! { biased; () = ctx.cancel.cancelled() => Err(ToolError::Cancelled), r = run => r };
-    mutations.close();
-    mutations.wait().await;
-    r
 }
 
 fn append_steer_notice(output: &mut Value, notice: &str) {

@@ -20,65 +20,16 @@ use crate::app::project_bundles::ProjectBundleError;
 use crate::bundle::{BuiltinBundleSelection, Bundle, PreparedCatalog};
 use crate::bundle_tooling::package::inspect_public_package_bytes_with_digest;
 use crate::bundle_tooling::project_install::{
-    ProjectBundle, find_project_bundle, project_bundles, remove_project_bundle,
+    ProjectBundle, ProjectInstallError, find_project_bundle, project_bundles, remove_project_bundle,
 };
 use crate::bundle_tooling::{PublicPackageInspection, cleanup_orphaned_staging, stage_package};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
-pub(crate) const BUNDLE_INVALID_REQUEST: &str = "BUNDLE_INVALID_REQUEST";
-pub(crate) const BUNDLE_NOT_FOUND: &str = "BUNDLE_NOT_FOUND";
-pub(crate) const BUNDLE_CONFLICT: &str = "BUNDLE_CONFLICT";
-pub(crate) const BUNDLE_CONTROL_FAILURE: &str = "BUNDLE_CONTROL_FAILURE";
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct BundleListingComponents {
-    pub agents: Vec<String>,
-    pub skills: Vec<String>,
-    pub tools: Vec<String>,
-    pub mcp_servers: Vec<String>,
-    pub permission_modes: Vec<String>,
-    pub apis: Vec<String>,
-    pub hooks: u32,
-    pub tui: bool,
-    pub tui_permissions: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct BundleListing {
-    pub id: String,
-    pub version: String,
-    pub publisher: String,
-    pub scope: String,
-    pub kind: String,
-    pub state: String,
-    pub enabled: bool,
-    pub removable: bool,
-    pub description: String,
-    pub prepared_digest: String,
-    pub error: String,
-    pub(crate) components: BundleListingComponents,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BundleControlError {
-    pub code: String,
-    pub message: String,
-}
-impl BundleControlError {
-    #[must_use]
-    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-        }
-    }
-}
-impl std::fmt::Display for BundleControlError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-impl std::error::Error for BundleControlError {}
+pub(crate) use crate::app::bundle_control::{
+    BUNDLE_CONFLICT, BUNDLE_CONTROL_FAILURE, BUNDLE_INVALID_REQUEST, BUNDLE_NOT_FOUND,
+    BundleListingComponents,
+};
+pub use crate::app::bundle_control::{BundleControlError, BundleListing};
 
 pub(crate) const SCOPE_USER: &str = "user";
 pub(crate) const SCOPE_PROJECT: &str = "project";
@@ -152,9 +103,9 @@ pub(crate) fn store_error(e: BundleRegistryError) -> BundleControlError {
         e => failure(e),
     }
 }
-pub(crate) fn project_error(e: ProjectBundleError) -> BundleControlError {
-    match e {
-        ProjectBundleError::Registry(BundleRegistryError::BundleContentConflict {
+pub(crate) fn project_error(e: impl Into<ProjectInstallError>) -> BundleControlError {
+    match e.into() {
+        ProjectInstallError::Registry(BundleRegistryError::BundleContentConflict {
             bundle_id,
             version,
         }) => err(
@@ -163,9 +114,9 @@ pub(crate) fn project_error(e: ProjectBundleError) -> BundleControlError {
                 "BUNDLE_CONTENT_CONFLICT: {bundle_id} {version} differs; bump the version or use --overwrite"
             ),
         ),
-        ProjectBundleError::Registry(e) => store_error(e),
-        ProjectBundleError::Bundle(e) => invalid(e),
-        e @ ProjectBundleError::DirectoryOccupied { .. } => err(BUNDLE_CONFLICT, e),
+        ProjectInstallError::Registry(e) => store_error(e),
+        ProjectInstallError::Source(ProjectBundleError::Bundle(e)) => invalid(e),
+        e @ ProjectInstallError::DirectoryOccupied { .. } => err(BUNDLE_CONFLICT, e),
         e => failure(e),
     }
 }
@@ -255,7 +206,7 @@ pub(crate) fn install_candidate(p: &PublicPackageInspection) -> BundleInstallCan
         source_digest: p.source_digest,
         prepared_digest: p.prepared.digest().into(),
         prepared_bytes: p.prepared.bytes().to_vec(),
-        installed_at: hya_native_v3_wire::domain::now_millis(),
+        installed_at: hya_domain::domain::now_millis(),
     }
 }
 pub(crate) fn verified_install_candidate(
@@ -264,7 +215,7 @@ pub(crate) fn verified_install_candidate(
     VerifiedInstallCandidate::from_prepared(
         p.source_digest,
         &p.prepared,
-        hya_native_v3_wire::domain::now_millis(),
+        hya_domain::domain::now_millis(),
     )
     .map_err(store_error)
 }
@@ -730,7 +681,7 @@ mod tests {
         let user = store_error(conflict()).to_string();
         assert!(user.contains("hya bundle remove acme/same"), "{user}");
         assert!(!user.contains("--overwrite"), "{user}");
-        let project = project_error(ProjectBundleError::Registry(conflict())).to_string();
+        let project = project_error(ProjectInstallError::Registry(conflict())).to_string();
         assert!(project.contains("use --overwrite"), "{project}");
     }
 

@@ -72,7 +72,7 @@ async fn a_deny_of_a_known_bundles_tool_resolves_and_an_unknown_name_fails() {
         0x52,
     )
     .await;
-    let refresh = hya_backend::app::InstalledBundleRefresh::new(registry_path.clone());
+    let refresh = hya_backend::app::installed_bundle_refresh(registry_path.clone());
     RuntimeCatalogRefresh::refresh_if_changed(&refresh, &runtime)
         .await
         .unwrap();

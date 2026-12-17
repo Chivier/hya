@@ -1,5 +1,5 @@
-import type { KeyLike } from "../keys"
-import type { AppState } from "./store"
+import type { KeyLike } from "../keyBindings"
+import type { ActiveView } from "./view"
 
 export type SidebarMode = "auto" | "open" | "closed"
 export const layoutBreakpoints = { sidebar: 150, projectsSidebar: 150 } as const, sidebarMinColumns = 29
@@ -197,8 +197,16 @@ export function pinExtensionPane(l: PaneLayout, o: { readonly panel: string; rea
 }
 export const closeExtensionPane = (l: PaneLayout, o: { readonly panel: string; readonly instance?: string }) => paneLeaves(l.root).filter((p) => p.kind === "extension" && p.panel === o.panel && (o.instance === undefined || p.instance === o.instance)).reduce((acc, leaf) => closePane(acc, leaf.id), l)
 export const focusExtensionPane = (l: PaneLayout, o: { readonly panel: string; readonly instance?: string }) => { const t = findExtPane(l, o.panel, o.instance); return t ? { ...l, active: t.id } : l }
-export const focusedPane = (s: AppState) => paneLeaves(s.paneLayout.root).find((p) => p.id === s.paneLayout.active && isSelectablePane(p))
-export const keyboardOwner = (s: AppState, commandsOpen: boolean) => s.secretEntry ? "secret" : s.picker ? "picker" : s.activeView ? (s.activeView.kind === "providers" && s.activeView.form ? "providerForm" : s.activeView.kind) : s.extensionOverlay ?? (commandsOpen ? "commands" : focusedPane(s)?.id)
+interface PaneFocus {
+  readonly paneLayout: PaneLayout
+  readonly secretEntry?: object
+  readonly picker?: object
+  readonly activeView?: Pick<ActiveView, "kind" | "form">
+  readonly extensionOverlay?: string
+}
+
+export const focusedPane = (s: Pick<PaneFocus, "paneLayout">) => paneLeaves(s.paneLayout.root).find((p) => p.id === s.paneLayout.active && isSelectablePane(p))
+export const keyboardOwner = (s: PaneFocus, commandsOpen: boolean) => s.secretEntry ? "secret" : s.picker ? "picker" : s.activeView ? (s.activeView.kind === "providers" && s.activeView.form ? "providerForm" : s.activeView.kind) : s.extensionOverlay ?? (commandsOpen ? "commands" : focusedPane(s)?.id)
 
 export interface LayoutTreeRow { id: string; node: PaneNode; depth: number; parent?: PaneSplit; index: number; size?: PaneSize }
 export function layoutTreeRows(root: PaneNode): LayoutTreeRow[] { const rows: LayoutTreeRow[] = [], visit = (n: PaneNode, depth: number, index: number, parent?: PaneSplit, size?: PaneSize) => { rows.push({ id: n.id, node: n, depth, index, parent, size }); if (n.type === "split") n.children.forEach((c, at) => visit(c.node, depth + 1, at, n, c.size)) }; visit(root, 0, 0); return rows }

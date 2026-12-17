@@ -1,4 +1,4 @@
-use super::Emit;
+use super::emit::Emit;
 use crate::{
     core_kernel::error::CoreError,
     provider::{EventStream, ProviderError, router::BatchEventStream},
@@ -374,7 +374,7 @@ async fn drain(
     b: &mut State,
     cancel: &CancellationToken,
 ) -> Result<(), CoreError> {
-    let mut cp: Option<(&RunDeadline, Stage, Pin<Box<Sleep>>)> = None;
+    let mut cp: Option<(Arc<RunDeadline>, Stage, Pin<Box<Sleep>>)> = None;
     let (mut expired, mut live, mut batch) = (None, Live::default(), Vec::new());
     'reads: loop {
         if b.saw_text_part || b.saw_tool || b.finish.is_some() {

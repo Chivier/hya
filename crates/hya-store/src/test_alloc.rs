@@ -8,6 +8,16 @@ thread_local! {
     pub(crate) static ALLOCATED: Cell<Option<(i64, u64)>> = const { Cell::new(None) };
 }
 
+/// Count gross allocation requests on the current test thread.
+pub(crate) fn count_allocations(run: impl FnOnce()) -> u64 {
+    ALLOCATED.set(Some((0, 0)));
+    run();
+    let Some((_, bytes)) = ALLOCATED.take() else {
+        panic!("the measured code disabled allocation tracking");
+    };
+    bytes
+}
+
 fn on_alloc(bytes: usize) {
     let _ = ALLOCATED.try_with(|c| {
         if let Some((net, gross)) = c.get() {

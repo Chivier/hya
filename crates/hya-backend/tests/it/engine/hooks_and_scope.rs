@@ -281,14 +281,9 @@ fn tool_then_stop(name: &str, input: Value, final_text: Option<&str>) -> Vec<Vec
     ]
 }
 
-async fn make_project(engine: &SessionEngine, name: &str, roots: &[&Path]) -> ProjectId {
+async fn make_project(store: &SessionStore, name: &str, roots: &[&Path]) -> ProjectId {
     let paths: Vec<String> = roots.iter().map(|p| path_text(p)).collect();
-    engine
-        .store()
-        .create_project(name, &paths)
-        .await
-        .unwrap()
-        .id
+    store.create_project(name, &paths).await.unwrap().id
 }
 
 async fn create_sess(
@@ -861,6 +856,7 @@ impl RuntimeCatalogRefresh for PluginRefresh {
 }
 
 struct ScopeHookHarness {
+    store: SessionStore,
     engine: SessionEngine,
     refresh: Arc<PluginRefresh>,
     config: Arc<ScopeProbe>,
@@ -869,18 +865,20 @@ struct ScopeHookHarness {
 async fn scope_hook_harness(cache: Option<CatalogScopeCacheConfig>) -> ScopeHookHarness {
     let refresh = Arc::new(PluginRefresh::default());
     let config = Arc::new(ScopeProbe::default());
-    let mut engine = support::engine_with_router_and_runtime(
+    let (engine, store) = support::engine_and_store(
         Arc::new(ProviderRouter::new()),
         support::builtin_test_runtime(),
         PermissionPolicy::default(),
     )
-    .await
-    .with_hooks(Arc::new(ScriptedHook::for_scope(Arc::clone(&config))))
-    .with_catalog_refresh(refresh.clone());
+    .await;
+    let mut engine = engine
+        .with_hooks(Arc::new(ScriptedHook::for_scope(Arc::clone(&config))))
+        .with_catalog_refresh(refresh.clone());
     if let Some(cache) = cache {
         engine = engine.with_catalog_scope_cache(cache);
     }
     ScopeHookHarness {
+        store,
         engine,
         refresh,
         config,
@@ -898,7 +896,7 @@ async fn scoped_plugin_respawn_swaps_hooks_on_each_sessions_own_bind() {
     // Part A: Single session swaps cleanly on respawn and emits session.end only on delete.
     let root = subdir(&dir, "a");
     let h = scope_hook_harness(None).await;
-    let project_id = make_project(&h.engine, "demo", &[&root]).await;
+    let project_id = make_project(&h.store, "demo", &[&root]).await;
     let session = proj_sess(&h.engine, "hya-main", &root, project_id).await;
     let old = h.refresh.process(0);
     assert_eq!(old.starts(session), 1);
@@ -935,7 +933,7 @@ async fn scoped_plugin_respawn_swaps_hooks_on_each_sessions_own_bind() {
     // Part B: Each session follows its own newly bound chain.
     let root_b = subdir(&dir, "b");
     let h2 = scope_hook_harness(None).await;
-    let project_b = make_project(&h2.engine, "demo-b", &[&root_b]).await;
+    let project_b = make_project(&h2.store, "demo-b", &[&root_b]).await;
     let idle = proj_sess(&h2.engine, "hya-main", &root_b, project_b).await;
     let busy = proj_sess(&h2.engine, "hya-main", &root_b, project_b).await;
     let old_b = h2.refresh.process(0);
@@ -969,7 +967,7 @@ async fn scope_invalidation_and_idle_eviction_release_captured_session_hooks() {
     // Part A: Explicit invalidation releases idle hooks immediately without waiting for a bind.
     let root_inv = subdir(&dir, "invalidate");
     let h_inv = scope_hook_harness(None).await;
-    let id_inv = make_project(&h_inv.engine, "inv", &[&root_inv]).await;
+    let id_inv = make_project(&h_inv.store, "inv", &[&root_inv]).await;
     let sess_inv = proj_sess(&h_inv.engine, "hya-main", &root_inv, id_inv).await;
     let old_inv = h_inv.refresh.process(0);
     assert!(old_inv.alive());
@@ -992,7 +990,7 @@ async fn scope_invalidation_and_idle_eviction_release_captured_session_hooks() {
         idle_ttl: Duration::from_millis(35),
     }))
     .await;
-    let id_evict = make_project(&h_evict.engine, "evict", &[&root_evict]).await;
+    let id_evict = make_project(&h_evict.store, "evict", &[&root_evict]).await;
     let sess_evict = proj_sess(&h_evict.engine, "hya-main", &root_evict, id_evict).await;
     let old_evict = h_evict.refresh.process(0);
     tokio::time::sleep(Duration::from_millis(70)).await;
@@ -1047,6 +1045,7 @@ impl Tool for ContextProbe {
 }
 
 struct ProbeHarness {
+    store: SessionStore,
     engine: SessionEngine,
     seen: Arc<Mutex<Vec<ContextSample>>>,
 }
@@ -1060,13 +1059,17 @@ async fn probe_harness(turns: usize) -> ProbeHarness {
     tools
         .register(Arc::new(ContextProbe(Arc::clone(&seen))))
         .unwrap();
-    let engine = support::engine_with_router_and_runtime(
+    let (engine, store) = support::engine_and_store(
         FakeProvider::scripted_turns(scripts).router(),
         support::test_runtime(Arc::new(tools)),
         crate::common::policy(&["Tool(context_probe)"], &[]),
     )
     .await;
-    ProbeHarness { engine, seen }
+    ProbeHarness {
+        store,
+        engine,
+        seen,
+    }
 }
 
 async fn run_probe(harness: &ProbeHarness, session: SessionId, workdir: &Path) -> ContextSample {
@@ -1095,7 +1098,7 @@ async fn grant_scope_uses_project_for_project_roots_and_subagents() {
     let dir = TestDir::new("grant-scope-project");
     let a = subdir(&dir, "a");
     let h = probe_harness(2).await;
-    let project_id = make_project(&h.engine, "demo", &[&a]).await;
+    let project_id = make_project(&h.store, "demo", &[&a]).await;
     let root = proj_sess(&h.engine, "build", &a, project_id).await;
     let child = child_sess(&h.engine, root, "build", &a).await;
 
@@ -1113,8 +1116,8 @@ async fn grant_scope_falls_back_to_session_for_temporary_unassigned_and_deleted_
         subdir(&dir, "unassigned"),
         subdir(&dir, "deleted"),
     );
-    let deleted_id = make_project(&h.engine, "gone", &[&deleted_dir]).await;
-    assert!(h.engine.store().delete_project(deleted_id).await.unwrap());
+    let deleted_id = make_project(&h.store, "gone", &[&deleted_dir]).await;
+    assert!(h.store.delete_project(deleted_id).await.unwrap());
 
     for (label, workdir, project, kind) in [
         ("temporary", &scratch, None, SessionKind::Temporary),
@@ -1262,7 +1265,7 @@ async fn project_session_roots_respect_order_nested_and_external_workdirs() {
     let (a, b) = (subdir(&dir, "a"), subdir(&dir, "b"));
     let (nested, outside) = (subdir(&dir, "b/src"), subdir(&dir, "elsewhere"));
     let h = probe_harness(3).await;
-    let project_id = make_project(&h.engine, "demo", &[&a, &b]).await;
+    let project_id = make_project(&h.store, "demo", &[&a, &b]).await;
 
     for (label, workdir, expected) in [
         ("in-order", &a, vec![a.clone(), b.clone()]),
@@ -1291,8 +1294,8 @@ async fn session_roots_fallback_to_workdir_without_active_project() {
         subdir(&dir, "scratch"),
     );
     let h = probe_harness(3).await;
-    let deleted_id = make_project(&h.engine, "deleted", &[&a, &b]).await;
-    assert!(h.engine.store().delete_project(deleted_id).await.unwrap());
+    let deleted_id = make_project(&h.store, "deleted", &[&a, &b]).await;
+    assert!(h.store.delete_project(deleted_id).await.unwrap());
 
     for (label, workdir, project, kind) in [
         (
@@ -1317,7 +1320,7 @@ async fn session_roots_inherit_in_subagents_and_refresh_across_turns() {
     let dir = TestDir::new("roots-subagent-refresh");
     let (a, b, c) = (subdir(&dir, "a"), subdir(&dir, "b"), subdir(&dir, "c"));
     let h = probe_harness(3).await;
-    let project_id = make_project(&h.engine, "demo", &[&a, &b]).await;
+    let project_id = make_project(&h.store, "demo", &[&a, &b]).await;
     let root = proj_sess(&h.engine, "build", &a, project_id).await;
     let child = child_sess(&h.engine, root, "build", &a).await;
 
@@ -1327,8 +1330,7 @@ async fn session_roots_inherit_in_subagents_and_refresh_across_turns() {
     );
     assert_eq!(run_probe(&h, child, &a).await.roots, vec![a.clone(), b]);
 
-    h.engine
-        .store()
+    h.store
         .update_project(project_id, None, Some(&[path_text(&a), path_text(&c)]))
         .await
         .unwrap();

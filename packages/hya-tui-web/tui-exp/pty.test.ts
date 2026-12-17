@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { encodeKey, encodeMouse, PtyTerminal } from "./terminal"
+import { PtyTui } from "./driver"
 
 const modes = { applicationCursor: false, shiftEnterLf: false }
 
@@ -120,4 +121,21 @@ test.concurrent("exit codes come from the real process and a hung child is kille
       expect(() => process.kill(hung.pid, 0)).toThrow()
     })(),
   ])
+})
+
+test("PTY scenarios wait for a running turn and reject browser-only operations", async () => {
+  const client = new PtyTui(["bun", "-e", `process.stdin.setRawMode(true)
+    process.stdout.write("Esc to interrupt")
+    process.stdin.on("data", () => process.stdout.write("\\r\\x1b[2Kready"))`])
+  try {
+    expect(client.url).toBe("pty:")
+    expect(() => client.page).toThrow("browser page in PTY mode")
+    await client.waitForText("Esc to interrupt")
+    await expect(client.waitForIdle(0)).rejects.toThrow("conversation to become idle")
+    await client.type("x")
+    await client.waitForIdle()
+    expect(await client.text()).toContain("ready")
+  } finally {
+    await client.close()
+  }
 })

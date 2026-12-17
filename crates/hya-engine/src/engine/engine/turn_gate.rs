@@ -4,15 +4,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use hya_domain::domain::{FinishCause, FinishReason, MessageId, SessionId, TurnId};
+use std::time::Duration;
 use tokio::sync::{Notify, OwnedMutexGuard, watch};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::locks::lock;
 use super::scoped_grants::{GrantLifetime, ScopedGrants};
-use super::{SessionEngine, tool_completion::lock};
 use crate::core_kernel::CoreError;
 use crate::engine::{EventBus, SessionActivity, SessionActivityObserver, TurnBinding};
-use crate::store::{ProjectionPinGuard, SessionStore};
-use crate::tool::host_runtime::TurnStart;
+use crate::store::ports::{ProjectionPin, ProjectionRetention};
 
 tokio::task_local! { static HELD_TURNS: Vec<SessionId>; }
 
@@ -34,7 +35,16 @@ pub(super) struct GateState {
     pub(super) active: HashMap<SessionId, ActiveTurn>,
     outcomes: HashMap<SessionId, (u64, watch::Sender<Option<TurnOutcome>>)>,
     pub(super) draining: Option<FinishCause>,
+    /// When each session's latest turn or bundle activity ended, for recent
+    /// ones (`SessionEngine::turn_released_at`).
+    pub(super) released_at: HashMap<SessionId, Instant>,
+    /// Bundle calls on each session in flight (`SessionEngine::note_bundle_activity`).
+    pub(super) bundle_calls: HashMap<SessionId, usize>,
 }
+
+/// How long [`GateState::released_at`] keeps an entry once it holds many.
+const RELEASED_KEEP: Duration = Duration::from_secs(600);
+const RELEASED_PRUNE_AT: usize = 1024;
 
 #[derive(Clone)]
 pub struct TurnOutcome {
@@ -50,8 +60,8 @@ impl TurnOutcome {
             Err(CoreError::Cancelled) => (FinishReason::Cancelled, String::new(), String::new()),
             Err(e) => (
                 FinishReason::Error,
-                super::turn_end::error_code(e).to_owned(),
-                super::turn_end::error_text(e),
+                super::turn_failure::error_code(e).to_owned(),
+                super::turn_failure::error_text(e),
             ),
         };
         Self {
@@ -117,18 +127,24 @@ impl Drop for TurnOutcomeWatch {
 }
 
 pub(crate) struct TurnGate {
+    pub(super) jobs: Arc<crate::tool::jobs::JobHub>,
     pub(super) bundle_sessions: Arc<super::bundle_sessions::BundleSessions>,
     pub(super) state: Mutex<GateState>,
-    store: Arc<SessionStore>,
+    store: Arc<dyn ProjectionRetention>,
     grants: Arc<ScopedGrants>,
     bus: EventBus,
     next_id: AtomicU64,
-    released: Notify,
+    pub(super) released: Notify,
 }
 
 impl TurnGate {
-    pub(crate) fn new(store: Arc<SessionStore>, grants: Arc<ScopedGrants>, bus: EventBus) -> Self {
+    pub(crate) fn new(
+        store: Arc<dyn ProjectionRetention>,
+        grants: Arc<ScopedGrants>,
+        bus: EventBus,
+    ) -> Self {
         Self {
+            jobs: Arc::default(),
             bundle_sessions: Arc::default(),
             state: Mutex::default(),
             store,
@@ -297,9 +313,38 @@ impl TurnGate {
                 return;
             }
             st.active.remove(&s);
+            if st.released_at.len() >= RELEASED_PRUNE_AT {
+                st.released_at.retain(|_, t| t.elapsed() < RELEASED_KEEP);
+            }
+            st.released_at.insert(s, Instant::now());
             self.bus.publish_activity(SessionActivity::Turn(s, false));
         }
         self.released.notify_waiters();
+    }
+}
+
+/// A bundle call on a session that has not returned yet
+/// ([`super::SessionEngine::note_bundle_activity`]).
+#[must_use = "the call counts only while the guard is held"]
+pub struct BundleActivityGuard {
+    pub(super) gate: Arc<TurnGate>,
+    pub(super) session: SessionId,
+}
+impl Drop for BundleActivityGuard {
+    fn drop(&mut self) {
+        {
+            let mut st = lock(&self.gate.state);
+            if let Some(n) = st.bundle_calls.get_mut(&self.session) {
+                *n -= 1;
+                if *n == 0 {
+                    st.bundle_calls.remove(&self.session);
+                }
+            }
+            // A bundle acts on its calls' outcome: mail it sent wakes the
+            // recipient, a turn request that found the session busy is retried.
+            st.released_at.insert(self.session, Instant::now());
+        }
+        self.gate.released.notify_waiters();
     }
 }
 
@@ -312,14 +357,14 @@ pub(super) struct TurnHold {
 impl Drop for TurnHold {
     fn drop(&mut self) {
         self.gate.release(self.session, self.id);
-        crate::tool::jobs::turn_released(self.session);
+        self.gate.jobs.turn_released(self.session);
     }
 }
 
 #[must_use = "dropping the lease immediately ends the turn claim"]
 pub struct TurnLease {
     hold: TurnHold,
-    _projection_pin: ProjectionPinGuard,
+    _projection_pin: ProjectionPin,
 }
 
 impl TurnLease {
@@ -383,24 +428,6 @@ impl fmt::Debug for TurnLease {
     }
 }
 
-#[must_use = "dropping an admitted turn ends its claim and leaves its prompt unanswered"]
-#[derive(Debug)]
-pub struct AdmittedTurn {
-    pub(crate) lease: TurnLease,
-    pub(crate) prompt: MessageId,
-    pub(crate) step: Option<super::stream_governor::StepReservation>,
-}
-
-impl AdmittedTurn {
-    pub fn with_step(mut self, step: super::stream_governor::StepReservation) -> Self {
-        self.step = Some(step);
-        self
-    }
-    pub fn prompt(&self) -> MessageId {
-        self.prompt
-    }
-}
-
 pub(crate) async fn scope_held_turn<F: std::future::Future>(s: SessionId, fut: F) -> F::Output {
     let mut held = HELD_TURNS.try_with(Clone::clone).unwrap_or_default();
     held.push(s);
@@ -410,77 +437,18 @@ pub(super) fn held_session() -> Option<SessionId> {
     HELD_TURNS.try_with(|h| h.last().copied()).ok().flatten()
 }
 
-impl SessionEngine {
-    pub fn watch_turn_outcomes(&self, s: SessionId) -> TurnOutcomeWatch {
-        let rx = lock(&self.turn_gate.state)
+impl TurnGate {
+    pub(super) fn watch(self: &Arc<Self>, s: SessionId) -> TurnOutcomeWatch {
+        let rx = lock(&self.state)
             .outcomes
             .entry(s)
             .or_insert_with(|| (0, watch::channel(None).0))
             .1
             .subscribe();
         TurnOutcomeWatch {
-            gate: self.turn_gate.clone(),
+            gate: self.clone(),
             session: s,
             outcomes: Some(rx),
         }
-    }
-    pub fn try_begin_turn(&self, s: SessionId) -> Result<TurnLease, CoreError> {
-        self.turn_gate.try_acquire(s)
-    }
-    pub async fn try_begin_session_turn(&self, s: SessionId) -> Result<TurnLease, CoreError> {
-        self.bundle_root(s).await?;
-        self.try_begin_turn(s)
-    }
-    pub fn turn_active(&self, s: SessionId) -> bool {
-        lock(&self.turn_gate.state).active.contains_key(&s)
-    }
-    pub fn active_turn_identity(&self, s: SessionId) -> Option<u64> {
-        lock(&self.turn_gate.state).active.get(&s).map(|t| t.id)
-    }
-    pub fn active_turn_id(&self, s: SessionId) -> Option<TurnId> {
-        lock(&self.turn_gate.state)
-            .active
-            .get(&s)
-            .map(|t| t.turn_id)
-    }
-    pub fn active_turn_binding(&self, s: SessionId) -> Option<TurnBinding> {
-        lock(&self.turn_gate.state)
-            .active
-            .get(&s)
-            .and_then(|t| t.binding.clone())
-    }
-    pub async fn begin_turn(
-        &self,
-        s: SessionId,
-        c: &CancellationToken,
-    ) -> Result<Option<TurnLease>, CoreError> {
-        self.bundle_root(s).await?;
-        self.turn_gate.acquire(s, c).await
-    }
-    pub async fn admit_turn<E: From<CoreError>>(
-        &self,
-        s: SessionId,
-        start: TurnStart,
-        c: &CancellationToken,
-        admit: impl std::future::Future<Output = Result<Option<MessageId>, E>>,
-    ) -> Result<Option<AdmittedTurn>, E> {
-        self.bundle_root(s).await?;
-        let lease = match start {
-            TurnStart::Always => match self.begin_turn(s, c).await? {
-                Some(l) => l,
-                None => return Ok(None),
-            },
-            TurnStart::IfIdle => self.try_begin_turn(s)?,
-        };
-        if c.is_cancelled() {
-            self.turn_gate
-                .cancel_where(s, FinishCause::UserCancel, |_| true);
-        }
-        self.prepare_turn_runtime(&lease).await?;
-        Ok(admit.await?.map(|prompt| AdmittedTurn {
-            lease,
-            prompt,
-            step: None,
-        }))
     }
 }

@@ -26,13 +26,11 @@ crate-type = ["cdylib"]
 workspace = true
 
 [dependencies]
-hashlink = "0.10"
+hya-native-v3-transport.workspace = true
 hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"] }
 libc = { workspace = true }
 prost = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3"
-thiserror = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { workspace = true }

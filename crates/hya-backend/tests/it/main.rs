@@ -23,12 +23,15 @@ mod db_writers;
 mod deadline_stream;
 mod doubles;
 mod engine;
+mod environment;
 #[path = "../../../../tests/fixtures/events.rs"]
 mod events;
 #[cfg(unix)]
 mod fault_injection;
 #[path = "../../../../tests/fixtures/engine.rs"]
 mod fixtures;
+#[cfg(unix)]
+mod hot_reload_reclaim;
 #[cfg(unix)]
 mod hot_reload_server;
 mod http_retry_body;

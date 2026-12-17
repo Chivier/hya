@@ -340,7 +340,7 @@ mod tests {
     use super::*;
 
     fn repository() -> (PathBuf, Config) {
-        let root = crate::root();
+        let root = crate::workspace::root();
         let text = std::fs::read_to_string(root.join("crates/xtask/boundary.toml")).unwrap();
         (root, toml::from_str(&text).unwrap())
     }

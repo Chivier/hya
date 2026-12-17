@@ -2,14 +2,15 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-use crate::store::{OwnerRunId, SessionStore, StoreError};
+use crate::store::{OwnerRunId, StoreError};
+use hya_install_layout::database::DatabasePaths;
 
 pub(super) struct RuntimeOwnerState {
     paths: Option<DatabasePaths>,
@@ -31,6 +32,10 @@ impl Drop for RuntimeOwnerLock {
 }
 
 impl RuntimeOwnerState {
+    pub(super) fn paths(&self) -> Option<&DatabasePaths> {
+        self.paths.as_ref()
+    }
+
     pub(super) fn memory() -> Self {
         Self {
             paths: None,
@@ -47,7 +52,7 @@ impl RuntimeOwnerState {
         }
     }
 
-    fn claim(&self, owner: OwnerRunId) -> Result<(), StoreError> {
+    pub(super) fn claim(&self, owner: OwnerRunId) -> Result<(), StoreError> {
         let mut claim = self
             .claim
             .lock()
@@ -91,7 +96,7 @@ impl RuntimeOwnerState {
         }
     }
 
-    fn release(&self, owner: OwnerRunId) -> Result<(), StoreError> {
+    pub(super) fn release(&self, owner: OwnerRunId) -> Result<(), StoreError> {
         let mut claim = self
             .claim
             .lock()
@@ -135,148 +140,6 @@ impl RuntimeOwnerState {
         }
         Ok(())
     }
-}
-
-/// Canonical database identity and its adjacent ownership/discovery files.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DatabasePaths {
-    /// SQLite file, resolving symlinks even when their target does not exist yet.
-    pub database: PathBuf,
-    /// Sole exclusive runtime-owner lock; its content is the owner's PID.
-    pub lock: PathBuf,
-    /// Published daemon URL and PID.
-    pub discovery: PathBuf,
-    /// Detached daemon output.
-    pub log: PathBuf,
-    /// Stop/restart notice addressed to the current owner.
-    pub stop: PathBuf,
-    /// Persistent relay identity.
-    pub relay_identity: PathBuf,
-    /// Private Unix control socket for live Tier 2 upgrade handoff.
-    pub control_socket: PathBuf,
-}
-
-/// Resolve a plain database filename and all sidecars using one identity.
-/// Only `""` and `":memory:"` select memory. All database URIs are rejected:
-/// runtime writers must use a plain path with a canonical lock identity.
-/// Validate only the lexical database argument form (`""`, `":memory:"`, or a
-/// plain filesystem path) without performing any filesystem syscalls.
-///
-/// # Errors
-/// Returns [`std::io::ErrorKind::InvalidInput`] for `file:` or `sqlite:` URIs.
-pub fn validate_database_arg(db: &str) -> std::io::Result<()> {
-    if db.starts_with("file:") || db.starts_with("sqlite:") {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "database URIs are not supported; use a plain filesystem path or :memory:",
-        ));
-    }
-    Ok(())
-}
-
-/// Canonical filesystem paths for `db`, or `None` for in-memory spellings
-/// (`""` and `":memory:"`).
-pub fn database_paths(db: &str) -> std::io::Result<Option<DatabasePaths>> {
-    validate_database_arg(db)?;
-    if db.is_empty() || db == ":memory:" {
-        return Ok(None);
-    }
-    let database = resolve_database_path(Path::new(db), &mut 40)?;
-    let with = |suffix: &str| {
-        let mut path = database.as_os_str().to_owned();
-        path.push(suffix);
-        PathBuf::from(path)
-    };
-    Ok(Some(DatabasePaths {
-        lock: with(".runtime-owner.lock"),
-        discovery: with(".server.json"),
-        log: with(".server.log"),
-        stop: with(".server.stop"),
-        relay_identity: with(".relay-identity.json"),
-        control_socket: control_socket_path(&database, with(".server.ctl.sock")),
-        database,
-    }))
-}
-
-/// Keep the original cutoff for database-adjacent sockets so newer clients
-/// resolve the same address as an already running daemon.
-fn control_socket_path(database: &Path, beside_db: PathBuf) -> PathBuf {
-    use sha2::{Digest as _, Sha256};
-
-    const MAX_BASE_BYTES: usize = 84;
-    if beside_db.as_os_str().len() <= MAX_BASE_BYTES {
-        return beside_db;
-    }
-    #[cfg(unix)]
-    let uid = {
-        // SAFETY: geteuid has no side effects and never fails.
-        unsafe { libc::geteuid() }
-    };
-    #[cfg(not(unix))]
-    let uid = 0u32;
-
-    let runtime_root = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute() && p.as_os_str().len() <= 40)
-        .unwrap_or_else(std::env::temp_dir);
-    let mut hasher = Sha256::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt as _;
-        hasher.update(database.as_os_str().as_bytes());
-    }
-    #[cfg(not(unix))]
-    {
-        hasher.update(database.to_string_lossy().as_bytes());
-    }
-    let digest = hex::encode(hasher.finalize());
-    let relative = PathBuf::from(format!("hya-ctl-{uid}")).join(format!("{}.sock", &digest[..16]));
-    let socket = runtime_root.join(&relative);
-    // TMPDIR itself may be too long. Existing hashed addresses can exceed
-    // the conservative cutoff above, so check the platform's actual limit.
-    #[cfg(unix)]
-    if std::os::unix::net::SocketAddr::from_pathname(&socket).is_err() {
-        return Path::new("/tmp").join(relative);
-    }
-    socket
-}
-
-fn resolve_database_path(path: &Path, links_left: &mut usize) -> std::io::Result<PathBuf> {
-    let mut resolved = if path.is_absolute() {
-        PathBuf::new()
-    } else {
-        std::env::current_dir()?
-    };
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::RootDir | Component::Prefix(_) => resolved.push(component.as_os_str()),
-            Component::Normal(name) => {
-                resolved.push(name);
-                match fs::symlink_metadata(&resolved) {
-                    Ok(metadata) if metadata.file_type().is_symlink() => {
-                        if *links_left == 0 {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                "too many database symlinks",
-                            ));
-                        }
-                        *links_left -= 1;
-                        let target = fs::read_link(&resolved)?;
-                        resolved.pop();
-                        resolved = resolve_database_path(&resolved.join(target), links_left)?;
-                    }
-                    Ok(_) => resolved = fs::canonicalize(&resolved)?,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-    }
-    Ok(resolved)
 }
 
 pub(super) fn runtime_owner_lock_error(path: Option<&Path>, source: std::io::Error) -> StoreError {
@@ -372,33 +235,5 @@ pub(super) fn acquire_runtime_owner_lock_with(
                 return Err(runtime_owner_lock_error(Some(path), source));
             }
         }
-    }
-}
-
-impl SessionStore {
-    /// On-disk database and runtime files, when this store is file-backed.
-    pub fn paths(&self) -> Option<&DatabasePaths> {
-        self.runtime_owner.paths.as_ref()
-    }
-
-    /// Claim this store as the runtime owner for startup recovery and Workflow control.
-    ///
-    /// File-backed stores hold an exclusive lock next to the canonical SQLite file
-    /// until explicitly released after drain or every clone of this store is dropped.
-    /// In-memory stores retain the
-    /// owner identity in the store instance. Repeating the claim with the same owner
-    /// is idempotent; a different owner is rejected while the claim is held.
-    pub fn claim_runtime_owner(&self, owner: OwnerRunId) -> Result<(), StoreError> {
-        self.runtime_owner.claim(owner)
-    }
-    /// Release this store's runtime-owner claim before a successor opens it.
-    /// The caller must have quiesced all writes first.
-    pub fn release_runtime_owner(&self, owner: OwnerRunId) -> Result<(), StoreError> {
-        self.runtime_owner.release(owner)
-    }
-
-    /// Require a matching runtime-owner claim before a startup-only mutation.
-    pub(crate) fn require_runtime_owner(&self, owner: OwnerRunId) -> Result<(), StoreError> {
-        self.runtime_owner.require(owner)
     }
 }

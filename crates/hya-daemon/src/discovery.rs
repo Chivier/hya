@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use hya_store::store::{self, DatabasePaths};
+use hya_install_layout::database::{DatabasePaths, database_paths};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,7 +62,7 @@ fn auto_t() -> String {
 }
 
 pub fn paths(db: &str) -> Option<DatabasePaths> {
-    store::database_paths(db).ok().flatten()
+    database_paths(db).ok().flatten()
 }
 pub fn log_path(db: &str) -> Option<PathBuf> {
     paths(db).map(|p| p.log)

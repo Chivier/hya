@@ -18,7 +18,7 @@ use tokio::time::{Instant, sleep, timeout};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::relay_net::keys::{open_token_hash, random_bytes};
-use crate::relay_net::link::RoomId;
+use crate::relay_net::link_types::RoomId;
 use crate::relay_net::proto::{
     Challenge, Chunk, Close, Heartbeat, Incoming, OpenTokenUpdated, Opened, ProxyToHost, Register,
     Registered, RelayError, RelayErrorCode as E, UpdateOpenToken, chunk::Frame as CF,

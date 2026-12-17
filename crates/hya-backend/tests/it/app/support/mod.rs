@@ -2,14 +2,11 @@
 
 pub(crate) use crate::server::support::fixture_catalogs;
 
-use std::ffi::{OsStr, OsString};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crate::provider_test_support::FakeProvider;
-use hya_backend::app::{
-    InstalledBundleRefresh, ProjectScopeRefresh, builtin_agent_catalog, config,
-};
+use hya_backend::app::{ProjectScopeRefresh, builtin_agent_catalog, config};
 use hya_backend::bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
 use hya_backend::engine::{CatalogScope, EventBus, RuntimeRegistry, SessionEngine, TurnBinding};
 use hya_backend::provider::{
@@ -18,68 +15,6 @@ use hya_backend::provider::{
 use hya_backend::store::SessionStore;
 use hya_backend::tool::{PermissionPlane, PermissionPolicy, ToolRegistry};
 use hya_native_v3_wire::domain::{MessageId, ModelRef, ProjectId, SessionId};
-use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
-
-static ENV_LOCK: OnceLock<RwLock<()>> = OnceLock::new();
-
-fn shared_env_lock() -> &'static RwLock<()> {
-    ENV_LOCK.get_or_init(|| RwLock::new(()))
-}
-
-/// Exclusive process-wide gate for integration tests that mutate `HOME`/`XDG_*`.
-pub async fn env_lock() -> RwLockWriteGuard<'static, ()> {
-    shared_env_lock().write().await
-}
-
-/// Blocking exclusive gate for synchronous `#[test]` cases that mutate `HOME`/`XDG_*`.
-pub fn env_lock_blocking() -> RwLockWriteGuard<'static, ()> {
-    shared_env_lock().blocking_write()
-}
-
-/// Shared read gate so concurrent tests reading env or spawning subprocesses never
-/// race with [`env_lock`] mutations.
-pub async fn env_read_lock() -> RwLockReadGuard<'static, ()> {
-    shared_env_lock().read().await
-}
-
-/// Restores environment variables on drop; hold [`env_lock`] / [`env_lock_blocking`] while active.
-pub struct EnvVarGuard {
-    saved: Vec<(&'static str, Option<OsString>)>,
-}
-
-impl EnvVarGuard {
-    pub fn new() -> Self {
-        Self { saved: Vec::new() }
-    }
-
-    pub fn set(&mut self, key: &'static str, value: impl AsRef<OsStr>) {
-        if !self.saved.iter().any(|(existing, _)| *existing == key) {
-            self.saved.push((key, std::env::var_os(key)));
-        }
-        // SAFETY: callers hold the process-wide `env_lock` gate.
-        unsafe { std::env::set_var(key, value) };
-    }
-
-    pub fn remove(&mut self, key: &'static str) {
-        if !self.saved.iter().any(|(existing, _)| *existing == key) {
-            self.saved.push((key, std::env::var_os(key)));
-        }
-        // SAFETY: callers hold the process-wide `env_lock` gate.
-        unsafe { std::env::remove_var(key) };
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        for (key, previous) in self.saved.iter().rev() {
-            match previous {
-                Some(value) => unsafe { std::env::set_var(key, value) },
-                None => unsafe { std::env::remove_var(key) },
-            }
-        }
-    }
-}
-
 /// Wraps [`FakeProvider`] with a stable configured provider identity.
 pub struct IdentityFakeProvider {
     inner: FakeProvider,
@@ -197,6 +132,7 @@ pub fn test_runtime(
 }
 
 pub(super) struct ProjectHarness {
+    pub(super) store: SessionStore,
     pub(super) engine: Arc<SessionEngine>,
     pub(super) runtime: Arc<RuntimeRegistry>,
 }
@@ -215,15 +151,18 @@ pub(super) async fn project_harness(
         config::set_project_trust(&config, root, config::ProjectTrust::All)
             .expect("trust project root");
     }
-    let installed =
-        Arc::new(InstalledBundleRefresh::new(state.join("registry.db")).with_config_file(config));
+    let installed = Arc::new(
+        hya_backend::app::installed_bundle_refresh(state.join("registry.db"))
+            .with_config_file(config),
+    );
     let refresh = Arc::new(ProjectScopeRefresh::new(installed));
     let (permission, _rx) = PermissionPlane::new(PermissionPolicy::default());
+    let store = SessionStore::connect_memory()
+        .await
+        .expect("open in-memory session store");
     let engine = Arc::new(
         SessionEngine::new(
-            SessionStore::connect_memory()
-                .await
-                .expect("open in-memory session store"),
+            store.clone(),
             Arc::new(ProviderRouter::new()),
             Arc::clone(&runtime),
             permission,
@@ -231,7 +170,14 @@ pub(super) async fn project_harness(
         )
         .with_catalog_refresh(refresh.clone()),
     );
-    (ProjectHarness { engine, runtime }, refresh)
+    (
+        ProjectHarness {
+            engine,
+            runtime,
+            store,
+        },
+        refresh,
+    )
 }
 
 impl ProjectHarness {

@@ -696,8 +696,8 @@ async fn capture_request(
 async fn tool_filtering_base_tools_gpt_patch_websearch_human_and_variants() {
     // 1. The standard registry holds the registry-backed kernel tools as
     //    `hya/bare`; `rewrite` / `todo` remain kernel-exclusive.
-    let registry = hya_backend::core_kernel::kernel::tools::standard_registry();
-    for tool in hya_backend::core_kernel::kernel::tools::builtin() {
+    let registry = hya_builtins::tools::standard_registry();
+    for tool in hya_builtins::tools::builtin() {
         let name = tool.name();
         if [
             hya_backend::core_kernel::kernel::tools::REWRITE,
@@ -1759,17 +1759,16 @@ impl NativeHook for CompactionTestHook {
     }
 }
 
-async fn compacting_engine(hooks: Arc<dyn NativeHook>) -> Arc<SessionEngine> {
+async fn compacting_engine(hooks: Arc<dyn NativeHook>) -> (Arc<SessionEngine>, SessionStore) {
     let provider = FakeProvider::scripted_turns(vec![
         FakeStep::text_round("detail across the earlier turn ".repeat(7_000)),
         FakeStep::text_round("second"),
     ])
     .with_max_context(40_000);
-    Arc::new(
-        support::engine_with_provider(Arc::new(provider), PermissionPolicy::default())
-            .await
-            .with_hooks(hooks),
-    )
+    let (engine, store) =
+        support::engine_and_store_with_provider(Arc::new(provider), PermissionPolicy::default())
+            .await;
+    (Arc::new(engine.with_hooks(hooks)), store)
 }
 
 async fn setup_overflow_session(engine: &SessionEngine, dir: &Path) -> SessionId {
@@ -1798,7 +1797,7 @@ async fn compaction_hooks_surround_rewrite_and_ignore_overflow_skip() {
     ] {
         let dir = support::TestDir::new("compact-hook");
         let hooks = CompactionTestHook::with_decisions(vec![decision]);
-        let engine = compacting_engine(hooks.clone()).await;
+        let (engine, _) = compacting_engine(hooks.clone()).await;
         let session = setup_overflow_session(&engine, dir.path()).await;
         engine
             .run_turn_ok(session, &support::agent_spec("build", "fake", dir.path()))
@@ -1856,9 +1855,9 @@ async fn compaction_commit_is_atomic_single_transaction() {
     // 1. Failing commit trigger rolls back the marker atomically and fails the turn.
     let dir = support::TestDir::new("compact-atomic");
     let hooks = CompactionTestHook::with_decisions(Vec::new());
-    let engine = compacting_engine(hooks).await;
+    let (engine, store) = compacting_engine(hooks).await;
     let session = setup_overflow_session(&engine, dir.path()).await;
-    let mut tx = engine.store().begin_transaction().await.unwrap();
+    let mut tx = store.begin_transaction().await.unwrap();
     sqlx::query("CREATE TRIGGER reject_compaction BEFORE INSERT ON event_log WHEN NEW.payload LIKE '%context_compacted%' BEGIN SELECT RAISE(ABORT, 'compaction commit rejected'); END")
         .execute(&mut *tx)
         .await

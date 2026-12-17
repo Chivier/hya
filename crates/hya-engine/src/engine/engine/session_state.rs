@@ -1,13 +1,39 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::{AgentSpec, SessionEngine};
+use super::{SessionEngine, lineage::projection_workdir};
 use crate::core_kernel::CoreError;
 use hya_domain::domain::{
-    AgentName, Event, MessageId, ModelRef, PartId, ProjectId, Projection, SessionId, SessionKind,
+    AgentName, Event, EventSeq, MessageId, ModelRef, PartId, ProjectId, SessionId, SessionKind,
 };
 
 pub const MAX_SESSION_INSTRUCTIONS_BYTES: usize = 64 * 1024;
+
+/// A specific ephemeral leaf observed by the engine. The caller must still
+/// exclude concurrent viewers before committing. No database lock is held.
+#[must_use]
+pub struct EphemeralReap<'a> {
+    engine: &'a SessionEngine,
+    session: SessionId,
+    observed: EventSeq,
+}
+
+impl EphemeralReap<'_> {
+    /// A stale candidate leaves the log and all live engine state intact.
+    pub async fn commit(self) -> Result<bool, CoreError> {
+        let deleted = self
+            .engine
+            .store
+            .delete_session_leaf_at(self.session, self.observed)
+            .await?;
+        if deleted {
+            self.engine
+                .finish_session_deletion(self.session, &[self.session], true)
+                .await;
+        }
+        Ok(deleted)
+    }
+}
 
 pub struct CreateSession {
     pub parent: Option<SessionId>,
@@ -144,27 +170,9 @@ impl SessionEngine {
         };
         self.emit_interactive(session, ev).await?;
         if archived {
-            crate::tool::jobs::stop_archived(session);
+            self.job_hub().stop_archived(session);
         }
         Ok(true)
-    }
-    pub(crate) async fn session_lineage(
-        &self,
-        session: SessionId,
-    ) -> Result<(SessionId, u32), CoreError> {
-        let (mut cur, mut depth) = (session, 0u32);
-        for _ in 0..1024 {
-            let parent = match self.store.cached_parent_fast(cur) {
-                Some(p) => p,
-                None => self.store.read_projection_core(cur).await?.session.parent,
-            };
-            let Some(p) = parent else {
-                break;
-            };
-            cur = p;
-            depth = depth.saturating_add(1);
-        }
-        Ok((cur, depth))
     }
     async fn session_project(
         &self,
@@ -273,6 +281,10 @@ impl SessionEngine {
                 ephemeral: true,
             });
         }
+        if let Some(parent) = spec.parent {
+            // Invalidate any pending reap of the parent before publishing the child.
+            self.set_session_ephemeral(parent, false).await?;
+        }
         self.emit_batch_for_actor(None, id, events).await?;
         let root = match spec.parent {
             Some(p) => self.bundle_root(p).await?,
@@ -332,7 +344,7 @@ impl SessionEngine {
     }
     async fn project_roots(&self, project: Option<ProjectId>) -> Result<Vec<PathBuf>, CoreError> {
         let roots = match project {
-            Some(project) => self.store.get_project(project).await?,
+            Some(project) => self.projects.get_project(project).await?,
             None => None,
         };
         Ok(roots
@@ -353,17 +365,48 @@ impl SessionEngine {
             .await
             .map_err(|e| CoreError::Invalid(e.to_string()))
     }
+    /// Recheck under the caller's idle reservation, including legacy databases
+    /// that still mark a root with persistent children as ephemeral.
+    pub async fn prepare_ephemeral_reap(
+        &self,
+        session: SessionId,
+    ) -> Result<Option<EphemeralReap<'_>>, CoreError> {
+        let p = self.store.read_projection_core(session).await?;
+        if !p.session.ephemeral {
+            return Ok(None);
+        }
+        if !self.store.list_child_sessions(session).await?.is_empty() {
+            self.set_session_ephemeral(session, false).await?;
+            return Ok(None);
+        }
+        Ok(Some(EphemeralReap {
+            engine: self,
+            session,
+            observed: EventSeq(p.last_seq),
+        }))
+    }
     pub async fn delete_session(&self, session: SessionId) -> Result<bool, CoreError> {
         self.before_session_close(session).await?;
         let (deleted, removed) = self.store.delete_session_tree(session).await?;
-        for &r in &removed {
+        self.finish_session_deletion(session, &removed, deleted)
+            .await;
+        Ok(deleted)
+    }
+    async fn finish_session_deletion(
+        &self,
+        session: SessionId,
+        removed: &[SessionId],
+        deleted: bool,
+    ) {
+        for &r in removed {
+            self.runtime.set_session_sources(r, Vec::new());
             self.fenced_sidecars.close_session(r).await;
         }
-        self.forget_deleted_session_scopes(&removed);
-        self.workspace_watches.remove_sessions(&removed).await;
-        self.session_permissions.remove(&removed);
-        super::host_runtime::sweep_transient(&self.transient_state, &removed);
-        super::host_runtime::sweep_staged(&self.staged_events, &removed);
+        self.forget_deleted_session_scopes(removed);
+        self.workspace_watches.remove_sessions(removed).await;
+        self.session_permissions.remove(removed);
+        super::host_runtime::sweep_transient(&self.transient_state, removed);
+        super::host_runtime::sweep_staged(&self.staged_events, removed);
         self.tool_completion
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -371,13 +414,5 @@ impl SessionEngine {
         if deleted {
             self.notify_session_lifecycle(session, false).await;
         }
-        Ok(deleted)
     }
-}
-
-pub(crate) fn projection_workdir(p: &Projection) -> Option<PathBuf> {
-    p.session.workdir.as_ref().map(PathBuf::from)
-}
-pub(crate) fn session_workdir(agent: &AgentSpec, p: &Projection) -> PathBuf {
-    projection_workdir(p).unwrap_or_else(|| agent.workdir.clone())
 }

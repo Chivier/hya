@@ -219,6 +219,9 @@ jobs:
           test -x "${CARGO_TARGET_DIR}/debug/xtask"
           test -x "${CARGO_TARGET_DIR}/debug/hya-abi-v3-conformance"
           test -f "${CARGO_TARGET_DIR}/debug/examples/libnative_v3.so"
+          for peer in test_v3_host_peer test_v3_provider_peer test_bus_client test_bus_a test_bus_b; do
+            test -f "${CARGO_TARGET_DIR}/debug/examples/lib${peer}.so"
+          done
       # Frontend-only cold cache miss: build only the core binaries and fixtures
       # needed for the standalone `tui` PTY gate.
       - name: build hya and xtask binaries

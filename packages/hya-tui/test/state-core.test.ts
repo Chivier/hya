@@ -34,6 +34,20 @@ describe("TranscriptOverlay and streaming projection merge", () => {
     expect(ov.messages([])[0]?.parts?.[0]?.toolCall).toMatchObject({ tool: "read", errorMessage: "Missing file", errorJson })
   })
 
+  test("turn completion spans projection and stream but stops at the next user", () => {
+    const ov = new TranscriptOverlay("0")
+    const rows: MessageInfo[] = [
+      { id: "u", role: "ROLE_USER", finish: "FINISH_REASON_STOP" },
+      { id: "tools", role: "ROLE_ASSISTANT", finish: "FINISH_REASON_TOOL_CALLS" },
+    ]
+    expect(ov.turnEnd("u", rows)).toBeUndefined()
+    ov.apply({ seq: "1", messageStarted: { message: "a", role: "ROLE_ASSISTANT" } })
+    ov.apply({ seq: "2", messageFinished: { message: "a", finish: "FINISH_REASON_ERROR" } })
+    expect(ov.turnEnd("u", rows)?.finish).toBe("FINISH_REASON_ERROR")
+    rows.push({ id: "next", role: "ROLE_USER" })
+    expect(ov.turnEnd("u", rows)).toBeUndefined()
+  })
+
   test("handles tool state changes, reasoning deltas, part replacement, and liveLost", () => {
     const ov = new TranscriptOverlay("0")
     ov.apply({ seq: "1", messageStarted: { message: "m1", role: "ROLE_USER" } })

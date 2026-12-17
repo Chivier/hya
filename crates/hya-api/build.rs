@@ -1,12 +1,5 @@
 //! Generate the client and wire types directly from the versioned v2 schemas.
-#[path = "../hya-native-v3-wire/src/protojson_gen.rs"]
-mod protojson_gen;
-
-#[path = "../../proto/hya/codegen.rs"]
-mod codegen;
-
-#[path = "../../proto/hya/v2_contract.rs"]
-pub mod contract;
+use hya_proto_build::{codegen, protojson, v2_contract as contract};
 
 fn main() -> anyhow::Result<()> {
     let (files, schema) = codegen::build("proto/hya/v2")?;
@@ -15,9 +8,9 @@ fn main() -> anyhow::Result<()> {
         let routes = contract::grpc_routes(&contract::parse_contract(&files)?)?;
         std::fs::write(out.join("grpc_generated.rs"), routes)?;
     }
-    let config = protojson_gen::configure(
+    let config = protojson::configure(
         &schema,
-        protojson_gen::Contract {
+        protojson::Contract {
             pkg: "hya.v2",
             root: "crate::v2",
             deny: true,

@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
 
+use crate::app::config::SavedProviderKey;
 use crate::app::config::{self, active_config_path};
-use crate::app::provider_control::{SavedProviderKey, persist_provider_upsert};
+use crate::app::provider_control::persist_provider_upsert;
 use crate::app::{auth, provider_kinds};
 use crate::cli_args::ProviderCommand;
 use crate::cli_io::{ask, print_json, read_stdin_key};
@@ -49,7 +50,9 @@ pub(super) async fn load_catalog(
         let rt = crate::app::resolve_runtime(None, flags.clone()).await?;
         (rt.router, rt.catalog, rt.kinds, rt.pending_discovery)
     } else {
-        let kinds = flags.load_provider_kinds().await?;
+        let kinds = flags
+            .load_provider_kinds(&crate::app::bundle_registry::installed())
+            .await?;
         let res =
             config::resolve(config::parse()?.context("models.toml is missing")?, &kinds).await?;
         (res.router, res.catalog, kinds, Vec::new())
@@ -160,7 +163,9 @@ pub(crate) async fn cmd_provider(
                 check_provider_id(n).map_err(anyhow::Error::msg)?;
                 confirm_rep(n, args.yes)?;
             }
-            let kinds = flags.load_provider_kinds().await?;
+            let kinds = flags
+                .load_provider_kinds(&crate::app::bundle_registry::installed())
+                .await?;
             let given = args
                 .protocol
                 .as_deref()

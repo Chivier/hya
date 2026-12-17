@@ -1581,16 +1581,14 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 name = "hya-abi-v3-conformance"
 version = "0.0.0"
 dependencies = [
- "hashlink",
+ "hya-native-v3-transport",
  "hya-native-v3-wire",
  "libc",
  "prost",
  "serde",
  "serde_json",
  "tempfile",
- "thiserror",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]
@@ -1603,11 +1601,9 @@ dependencies = [
  "chrono",
  "eventsource-stream",
  "futures",
- "heck",
+ "hya-proto-build",
+ "hya-protojson",
  "prost",
- "prost-build",
- "prost-types",
- "protoc-bin-vendored",
  "reqwest",
  "serde",
  "serde_core",
@@ -1619,54 +1615,110 @@ dependencies = [
 ]
 
 [[package]]
-name = "hya-backend"
-version = "0.66.5"
+name = "hya-app"
+version = "0.0.0"
 dependencies = [
- "agent-client-protocol",
  "anyhow",
  "arc-swap",
  "async-trait",
  "axum",
  "base64 0.22.1",
  "bytes",
- "chacha20poly1305",
  "chrono",
- "clap",
- "ed25519-dalek",
- "flate2",
  "futures",
  "hashlink",
  "hex",
  "http-body-util",
  "hya-api",
+ "hya-builtins",
+ "hya-bundle-package",
+ "hya-bundle-registry",
  "hya-bus",
+ "hya-code-mode",
+ "hya-domain",
+ "hya-engine",
+ "hya-model",
+ "hya-native-v3-host",
+ "hya-native-v3-wire",
+ "hya-plugin-host",
+ "hya-providers",
+ "hya-session",
+ "hya-store",
+ "hya-tool-runtime",
+ "hya-version",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "notify",
+ "prost",
+ "reqwest",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "toml_edit",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "hya-backend"
+version = "0.67.0"
+dependencies = [
+ "agent-client-protocol",
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "ed25519-dalek",
+ "flate2",
+ "futures",
+ "hex",
+ "http-body-util",
+ "hya-abi-v3-conformance",
+ "hya-api",
+ "hya-app",
+ "hya-builtins",
+ "hya-bundle-package",
+ "hya-bundle-registry",
+ "hya-bundle-trust",
  "hya-cli-driver-example",
+ "hya-code-mode",
  "hya-daemon",
  "hya-domain",
  "hya-engine",
- "hya-native-v3-loader",
+ "hya-model",
+ "hya-native-v3-host",
  "hya-native-v3-wire",
+ "hya-plugin-host",
+ "hya-providers",
+ "hya-relay-host",
  "hya-relay-net",
+ "hya-server",
+ "hya-session",
  "hya-store",
- "hya-tools",
+ "hya-tool-runtime",
  "hya-version",
  "hyper",
  "hyper-util",
  "libc",
  "libsqlite3-sys",
  "log",
- "notify",
- "png",
  "prost",
  "qrcode",
- "rand_core 0.9.5",
  "rcgen",
  "reqwest",
  "ring",
- "rustix",
  "rustls",
  "rustls-pki-types",
- "secrecy",
  "semver",
  "serde",
  "serde_json",
@@ -1697,6 +1749,94 @@ dependencies = [
 ]
 
 [[package]]
+name = "hya-builtins"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "futures",
+ "gif",
+ "hya-domain",
+ "hya-tool-runtime",
+ "image-webp",
+ "libc",
+ "memchr",
+ "png",
+ "regex",
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "hya-bundle-catalog"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "hya-domain",
+ "hya-version",
+ "ring",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "hya-bundle-package"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "hya-bundle-catalog",
+ "hya-domain",
+ "hya-version",
+ "ring",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sevenz-rust2",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "hya-bundle-registry"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "hex",
+ "hya-bundle-package",
+ "hya-bundle-trust",
+ "hya-install-layout",
+ "hya-sqlite-migrations",
+ "hya-version",
+ "libc",
+ "libsqlite3-sys",
+ "rcgen",
+ "ring",
+ "semver",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+ "x509-cert",
+]
+
+[[package]]
 name = "hya-bundle-sdk"
 version = "0.1.0"
 dependencies = [
@@ -1705,6 +1845,26 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+]
+
+[[package]]
+name = "hya-bundle-trust"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "ed25519-dalek",
+ "p256",
+ "p384",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sigstore-trust-root",
+ "sigstore-types",
+ "sigstore-verify",
+ "tempfile",
+ "thiserror",
+ "x509-cert",
 ]
 
 [[package]]
@@ -1722,13 +1882,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "hya-code-mode"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "hya-domain",
+ "hya-tool-runtime",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_semantic",
+ "oxc_span",
+ "oxc_syntax",
+ "reqwest",
+ "rquickjs",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "hya-daemon"
 version = "0.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
+ "async-trait",
  "futures",
  "hya-domain",
+ "hya-install-layout",
+ "hya-session",
  "hya-store",
  "libc",
  "serde",
@@ -1786,18 +1974,18 @@ dependencies = [
  "bytes",
  "chrono",
  "futures",
- "gif",
  "hashlink",
+ "hya-builtins",
+ "hya-bundle-catalog",
+ "hya-bundle-package",
  "hya-domain",
+ "hya-model",
+ "hya-runtime-catalog",
+ "hya-session",
  "hya-store",
- "hya-tools",
+ "hya-tool-runtime",
  "hya-version",
- "image-webp",
  "libc",
- "memchr",
- "png",
- "regex",
- "regex-syntax",
  "rustix",
  "serde",
  "serde_json",
@@ -1809,7 +1997,19 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
- "zune-jpeg",
+]
+
+[[package]]
+name = "hya-install-layout"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]
@@ -1820,24 +2020,39 @@ dependencies = [
 ]
 
 [[package]]
-name = "hya-native-v3-loader"
+name = "hya-model"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "hya-domain",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "hya-native-v3-host"
 version = "0.0.0"
 dependencies = [
  "futures",
  "hex",
- "hya-abi-v3-conformance",
+ "hya-bundle-catalog",
  "hya-domain",
  "hya-engine",
+ "hya-model",
+ "hya-native-v3-transport",
  "hya-native-v3-wire",
+ "hya-session",
  "hya-store",
- "hya-tools",
+ "hya-tool-runtime",
  "hya-version",
  "libc",
  "prost",
  "ring",
  "serde",
  "serde_json",
- "serde_norway",
  "sha2",
  "tempfile",
  "thiserror",
@@ -1848,28 +2063,150 @@ dependencies = [
 ]
 
 [[package]]
+name = "hya-native-v3-transport"
+version = "0.0.0"
+dependencies = [
+ "hashlink",
+ "hya-native-v3-wire",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "hya-native-v3-wire"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
- "futures",
- "heck",
  "hya-domain",
+ "hya-proto-build",
+ "hya-protojson",
  "indexmap 2.14.2",
- "libc",
  "memchr",
  "prost",
- "prost-build",
  "prost-types",
  "serde",
  "serde_core",
  "serde_json",
- "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",
  "uuid",
+]
+
+[[package]]
+name = "hya-plugin-host"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "eventsource-stream",
+ "futures",
+ "hya-domain",
+ "hya-plugin-wire",
+ "hya-tool-runtime",
+ "hya-version",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+]
+
+[[package]]
+name = "hya-plugin-wire"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "hya-domain",
+ "hya-model",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "url",
+]
+
+[[package]]
+name = "hya-proto-build"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "heck",
+ "prost",
+ "prost-build",
+ "prost-types",
+ "protoc-bin-vendored",
+]
+
+[[package]]
+name = "hya-protojson"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+]
+
+[[package]]
+name = "hya-providers"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "futures",
+ "http-body-util",
+ "httpdate",
+ "hya-domain",
+ "hya-model",
+ "hya-plugin-wire",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "rustls-native-certs",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tower",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "hya-relay-host"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chacha20poly1305",
+ "ed25519-dalek",
+ "futures",
+ "hya-api",
+ "hya-relay-net",
+ "hya-session",
+ "libc",
+ "rand_core 0.9.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -1889,13 +2226,12 @@ dependencies = [
  "hashbrown 0.17.1",
  "hmac",
  "http-body-util",
+ "hya-proto-build",
  "hyper",
  "hyper-util",
  "log",
  "mio",
  "prost",
- "prost-types",
- "protoc-bin-vendored",
  "rand_core 0.9.5",
  "rcgen",
  "rustls",
@@ -1919,88 +2255,133 @@ dependencies = [
 ]
 
 [[package]]
+name = "hya-runtime-catalog"
+version = "0.0.0"
+dependencies = [
+ "arc-swap",
+ "futures",
+ "hashlink",
+ "hya-builtins",
+ "hya-bundle-catalog",
+ "hya-bundle-package",
+ "hya-domain",
+ "hya-model",
+ "hya-tool-runtime",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "hya-server"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "async-trait",
+ "axum",
+ "chrono",
+ "futures",
+ "hashlink",
+ "hex",
+ "hya-api",
+ "hya-app",
+ "hya-domain",
+ "hya-engine",
+ "hya-install-layout",
+ "hya-relay-host",
+ "hya-session",
+ "hya-tool-runtime",
+ "hya-version",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "prost",
+ "reqwest",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
+ "tower",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "hya-session"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures",
+ "hya-domain",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "hya-sqlite-migrations"
+version = "0.0.0"
+dependencies = [
+ "sha2",
+ "sqlx",
+ "tokio",
+]
+
+[[package]]
 name = "hya-store"
 version = "0.0.0"
 dependencies = [
  "allocator-api2",
  "arc-swap",
  "async-trait",
- "base64 0.22.1",
  "bytes",
- "chrono",
- "ed25519-dalek",
  "futures",
  "futures-channel",
  "futures-io",
  "hashbrown 0.17.1",
  "hashlink",
- "hex",
  "hya-domain",
+ "hya-install-layout",
+ "hya-session",
+ "hya-sqlite-migrations",
  "hya-version",
  "libc",
  "libsqlite3-sys",
  "log",
  "mio",
- "p256",
- "p384",
- "ring",
- "rsa",
- "serde",
  "serde_json",
- "serde_norway",
- "sevenz-rust2",
- "sha2",
- "sigstore-trust-root",
- "sigstore-types",
- "sigstore-verify",
  "sqlx",
  "tempfile",
- "thiserror",
  "tokio",
  "tokio-util",
  "tracing",
  "uuid",
- "x509-cert",
 ]
 
 [[package]]
-name = "hya-tools"
+name = "hya-tool-runtime"
 version = "0.0.0"
 dependencies = [
- "allocator-api2",
- "async-trait",
- "base64 0.22.1",
  "brush-parser",
- "bytes",
- "chrono",
- "eventsource-stream",
  "futures",
- "futures-channel",
- "futures-io",
- "hashbrown 0.17.1",
- "http-body-util",
- "httpdate",
  "hya-domain",
- "hya-version",
- "hyper",
- "hyper-util",
+ "hya-model",
  "libc",
- "log",
- "mio",
- "oxc_allocator",
- "oxc_ast",
- "oxc_ast_visit",
- "oxc_parser",
- "oxc_semantic",
- "oxc_span",
- "oxc_syntax",
- "rcgen",
  "regex",
- "reqwest",
- "rquickjs",
- "rustls",
- "rustls-native-certs",
- "secrecy",
  "serde",
  "serde_json",
  "sha2",
@@ -2008,15 +2389,8 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "tokio-rustls",
- "tokio-stream",
  "tokio-util",
- "toml",
- "tower",
- "tracing",
  "url",
- "uuid",
- "zeroize",
 ]
 
 [[package]]
@@ -5771,6 +6145,8 @@ dependencies = [
  "hashbrown 0.17.1",
  "heck",
  "hya-native-v3-wire",
+ "hya-proto-build",
+ "hya-version",
  "indexmap 2.14.2",
  "log",
  "memchr",
@@ -5779,7 +6155,6 @@ dependencies = [
  "proc-macro2",
  "prost",
  "prost-types",
- "protoc-bin-vendored",
  "quote",
  "regex",
  "semver",

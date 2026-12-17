@@ -22,7 +22,7 @@ workspace = true
 
 [dependencies]
 hya-domain = { path = "../hya-domain" }
-base64.workspace = true
+hya-protojson = { path = "../hya-protojson" }
 indexmap.workspace = true
 memchr.workspace = true
 prost.workspace = true
@@ -32,18 +32,14 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [build-dependencies]
+hya-proto-build = { path = "../hya-proto-build", features = ["native", "protojson"] }
 anyhow.workspace = true
-heck = "0.5"
-prost-build.workspace = true
-prost-types.workspace = true
 prost.workspace = true
+prost-types.workspace = true
 
 [dev-dependencies]
 uuid.workspace = true
-futures.workspace = true
-libc.workspace = true
 prost-types.workspace = true
-tempfile = "3"
 
 [features]
 bundle-runtime = ["dep:tokio", "dep:tokio-util"]

@@ -1,0 +1,84 @@
+//! One short-lived wait graph per host, across sessions. Keys identify
+//! physical instances. No owner, payload or authorization is stored here.
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+
+use crate::app::lock_unpoison as lock;
+use crate::engine::hya_bus::Error;
+
+#[derive(Default)]
+pub(in crate::app) struct Waits(Mutex<HashMap<u64, HashMap<u64, usize>>>);
+
+pub(in crate::app) struct Edge<'a>(&'a Waits, u64, u64);
+
+impl Waits {
+    pub(in crate::app) fn enter(&self, caller: u64, provider: u64) -> Result<Edge<'_>, Error> {
+        let mut graph = lock(&self.0);
+        if caller == provider {
+            return Err(Error::Unavailable);
+        }
+        // A leaf cannot close a cycle. In particular a single hop needs
+        // neither a work stack nor a visited set.
+        if let Some(next) = graph.get(&provider) {
+            let mut stack: Vec<_> = next.keys().copied().collect();
+            let mut seen = HashSet::new();
+            while let Some(id) = stack.pop() {
+                if id == caller {
+                    return Err(Error::Unavailable);
+                }
+                if seen.insert(id)
+                    && let Some(outgoing) = graph.get(&id)
+                {
+                    stack.extend(outgoing.keys().copied());
+                }
+            }
+        }
+        *graph
+            .entry(caller)
+            .or_default()
+            .entry(provider)
+            .or_default() += 1;
+        Ok(Edge(self, caller, provider))
+    }
+}
+
+impl Drop for Edge<'_> {
+    fn drop(&mut self) {
+        let Self(graph, caller, provider) = self;
+        let mut graph = lock(&graph.0);
+        if let Some(outgoing) = graph.get_mut(caller)
+            && let Some(count) = outgoing.get_mut(provider)
+        {
+            *count -= 1;
+            if *count == 0 {
+                outgoing.remove(provider);
+            }
+            if outgoing.is_empty() {
+                graph.remove(caller);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_reject_cycles_and_count_overlapping_edges() -> Result<(), Error> {
+        let graph = Waits::default();
+        let mut calls = (0..32)
+            .map(|_| graph.enter(1, 2))
+            .collect::<Result<Vec<_>, _>>()?;
+        let edge = graph.enter(2, 3)?;
+        assert!(graph.enter(3, 1).is_err());
+        calls.truncate(1);
+        assert!(graph.enter(2, 1).is_err());
+        drop(calls);
+        drop(graph.enter(3, 1)?);
+        drop(edge);
+        assert!(graph.enter(1, 1).is_err());
+        assert!(lock(&graph.0).is_empty());
+        Ok(())
+    }
+}

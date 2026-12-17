@@ -502,7 +502,7 @@ async fn full_observer_fifo_releases_lease_for_same_session_callback_turn() {
             let Some(entered) = self.entered.lock().unwrap().take() else {
                 return;
             };
-            let finished = self.finished.lock().unwrap().take().unwrap();
+            let mut finished = self.finished.lock().unwrap().take().unwrap();
             let session = envelope.event.session().unwrap();
             let result = tokio::runtime::Handle::current().block_on(async {
                 let turn = self.host.run_turn(
@@ -510,12 +510,16 @@ async fn full_observer_fifo_releases_lease_for_same_session_callback_turn() {
                     CancellationToken::new(),
                 );
                 entered.send(()).unwrap();
-                tokio::time::timeout(Duration::from_secs(5), turn)
-                    .await
-                    .expect("callback turn remained blocked")
-                    .map(|outcome| outcome.finish_reason)
+                // Filling the FIFO deliberately holds the lease. The caller bounds progress
+                // after release and drops the receiver if setup or the emit check fails.
+                tokio::select! {
+                    result = turn => Some(result.map(|outcome| outcome.finish_reason)),
+                    () = finished.closed() => None,
+                }
             });
-            finished.send(result).unwrap();
+            if let Some(result) = result {
+                let _ = finished.send(result);
+            }
         }
     }
 

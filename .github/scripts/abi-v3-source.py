@@ -21,9 +21,10 @@ def registry(root, entry):
     source = root / "source"
     shutil.copytree(FIXTURE / "native/src", source / "native/src")
     suffix = "dylib" if sys.platform == "darwin" else "so"
-    (source / "bundle.yaml").write_text((FIXTURE / "bundle.yaml").read_text().replace(
-        "crate_dir: native", f"crate_dir: native\n  library: native/example.{suffix}"
-    ))
+    manifest = (FIXTURE / "bundle.yaml").read_text()
+    if entry == "hya-bundle-sdk":
+        manifest = manifest.replace("crate_dir: native", f"crate_dir: native\n  library: native/example.{suffix}")
+    (source / "bundle.yaml").write_text(manifest)
     # Compile the exact same source against either public crate. The old
     # import name also verifies that re-exported macros remain hygienic.
     (source / "native/Cargo.toml").write_text(f"""

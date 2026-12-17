@@ -7,9 +7,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use clap::Command as ClapCommand;
 use hya_api::sdk::{Sdk, SdkError};
 use hya_api::v2::{ApprovalScope, PageRequest};
-use hya_native_v3_wire::domain::{
-    SessionId, permission::PermissionGrantScope, session_archive_event,
-};
+use hya_domain::domain::{SessionId, permission::PermissionGrantScope, session_archive_event};
 use serde_json::{Value, json};
 
 use crate::app::config::{
@@ -85,7 +83,12 @@ pub(crate) fn cmd_profile(cmd: ProfileCommand) -> Result<()> {
 pub(crate) async fn cmd_agent(cmd: AgentCommand, rt: &crate::app::RuntimeFlags) -> Result<()> {
     let AgentCommand::List(jf) = cmd;
     let sel = crate::app::builtin_selection_for(rt.bare, rt.bundles.as_deref())?;
-    let cat = crate::app::installed_agent_catalog(&sel, rt.pure).await?;
+    let cat = crate::app::installed_agent_catalog(
+        &sel,
+        rt.pure,
+        &crate::app::bundle_registry::installed(),
+    )
+    .await?;
     let mut list = cat.selectable();
     if rt.pure {
         list.retain(|a| matches!(a.origin, crate::engine::AgentOrigin::Builtin));
@@ -1173,7 +1176,9 @@ pub(crate) async fn cmd_acp_login(
             .into_iter()
             .find(|d| d.id == provider);
         if let Some(d) = declaration {
-            let kinds = flags.load_provider_kinds().await?;
+            let kinds = flags
+                .load_provider_kinds(&crate::app::bundle_registry::installed())
+                .await?;
             if let Some(protocol) = kinds.protocol(&d.kind) {
                 oauth_type = kinds
                     .oauth_types()
@@ -1283,7 +1288,9 @@ pub(crate) async fn cmd_auth(
             base_url,
             ..
         } => {
-            let kinds = flags.load_provider_kinds().await?;
+            let kinds = flags
+                .load_provider_kinds(&crate::app::bundle_registry::installed())
+                .await?;
             let (provider, ot, loopback, browser) = if let Some(id) = provider {
                 (
                     id,
@@ -1383,7 +1390,10 @@ pub(crate) async fn cmd_auth(
             })?;
             let lbl = cred_label(logout.credential());
             let kinds = if logout.credential().oauth().is_some() {
-                flags.load_provider_kinds().await.ok()
+                flags
+                    .load_provider_kinds(&crate::app::bundle_registry::installed())
+                    .await
+                    .ok()
             } else {
                 None
             };
@@ -1514,6 +1524,36 @@ pub(crate) async fn cmd_auth(
 mod tests {
     use super::*;
     use clap::CommandFactory as _;
+
+    #[test]
+    fn login_summary_keeps_provider_url_and_account_endpoint_separate() {
+        let provider_url = "https://configured.invalid/v1";
+        let account_url = "https://account.invalid/v1";
+        let result = oauth::OAuthLoginResult {
+            provider: "oauth-test".into(),
+            oauth_type: "test".into(),
+            kind: "test-oauth".into(),
+            account: 1,
+            auth_path: "auth.json".into(),
+            config_path: "models.toml".into(),
+            provider_base_url: Some(provider_url.into()),
+            endpoint: account_url.into(),
+            model: "model".into(),
+            models: Vec::new(),
+            models_from_catalog: false,
+        };
+        let summary = crate::admin::oauth_login_summary(&result);
+        let config_line = summary
+            .lines()
+            .find(|line| line.contains("config:"))
+            .unwrap();
+        assert!(config_line.contains(provider_url), "{summary}");
+        assert!(!config_line.contains(account_url), "{summary}");
+        assert!(
+            summary.contains(&format!("endpoint: {account_url}")),
+            "{summary}"
+        );
+    }
 
     #[test]
     fn suggested_id_and_completions_work() {

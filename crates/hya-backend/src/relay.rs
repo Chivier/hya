@@ -26,8 +26,8 @@ use crate::relay_net::proto::RelayErrorCode;
 use crate::relay_net::proxy::{ProxyLimits, STREAM_IDLE_MESSAGE};
 use crate::relay_net::server::{RelayServer, RelayServerConfig, TlsFiles};
 use crate::relay_net::tunnel::{NoiseStream, TunnelConfig, TunnelError};
-use crate::server::relay_host::{RelayHostConfig, RelaySettings, parse_proxy_url};
 use hya_daemon::discovery::DiscoveredRelay;
+use hya_relay_host::relay_host::{RelayHostConfig, RelaySettings, parse_proxy_url};
 
 pub(crate) const LINK_ENV: &str = "HYA_RELAY_LINK";
 pub(crate) const TOKEN_HEADER: &str = "x-hya-bridge-token";
@@ -40,7 +40,7 @@ const IDLE_SCOPE: &str = "Doctor sends no application traffic between health pro
 
 pub(crate) type Log = Arc<dyn Fn(&str) + Send + Sync>;
 pub(crate) fn stderr_log() -> Log {
-    Arc::new(|l| eprintln!("hya bridge: {}", crate::server::display_text(l)))
+    Arc::new(|l| eprintln!("hya bridge: {}", hya_relay_host::display_text(l)))
 }
 
 pub(crate) fn read_link(src: &LinkSource, flag: &str) -> Result<RelayLink> {
@@ -293,7 +293,7 @@ impl Bridge {
         );
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let sh = Arc::new(Shared {
-            session: crate::private_store::random()?,
+            session: hya_relay_host::profiles::random()?,
             device,
             client,
             link,
@@ -431,7 +431,7 @@ async fn serve_conn(mut tcp: TcpStream, sh: &Shared) {
     let mut tunnel = match sh.open().await {
         Ok(t) => t,
         Err((h, m)) => {
-            let msg = crate::server::display_text(&m);
+            let msg = hya_relay_host::display_text(&m);
             sh.report(h, &msg).await;
             send_err(tcp, "503 Service Unavailable", "unavailable", &msg).await;
             return;
@@ -969,7 +969,7 @@ fn print_status(st: &Value) {
     let txt = |k: &str| {
         st[k]
             .as_str()
-            .map(|v| crate::server::display_text(v).replace('\n', " "))
+            .map(|v| hya_relay_host::display_text(v).replace('\n', " "))
             .filter(|v| !v.is_empty())
     };
     println!("relay {word}");
@@ -1061,7 +1061,7 @@ pub(crate) async fn run_control(action: RelayCommand, db: &str) -> Result<()> {
         Err(e) => {
             eprintln!(
                 "hya relay: {}",
-                crate::server::display_text(&format!("{e:#}"))
+                hya_relay_host::display_text(&format!("{e:#}"))
             );
             std::process::exit(1);
         }

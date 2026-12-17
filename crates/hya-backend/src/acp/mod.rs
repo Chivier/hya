@@ -1,10 +1,5 @@
 //! ACP v1 stdio frontend to the local database's backend.
-use crate::app::config;
-use crate::app::pending::{QuestionInfo, QuestionOption};
 use crate::daemon;
-use crate::server::{
-    ACP_SESSION_DEFAULTS_PATH, AcpSessionDefaultsRequest, AcpSessionDefaultsResponse,
-};
 use agent_client_protocol::{
     Client, ConnectTo, Error, Result, Stdio,
     schema::ProtocolVersion,
@@ -20,7 +15,12 @@ use hya_api::{
     sdk::{Sdk, SdkError, SessionMirror},
     v2 as pb,
 };
+use hya_app::app::config;
+use hya_app::app::pending::{QuestionInfo, QuestionOption};
 use hya_engine::engine::SessionEngine;
+use hya_server::server::{
+    ACP_SESSION_DEFAULTS_PATH, AcpSessionDefaultsRequest, AcpSessionDefaultsResponse,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -51,6 +51,7 @@ use pb::{
 type Editor = ConnectionTo<Client>;
 type Live<'a> = BoxStream<'a, std::result::Result<pb::StreamFrame, SdkError>>;
 type SdkRes<T> = std::result::Result<T, SdkError>;
+const TUI_COMMANDS: [&str; 4] = ["help", "model", "clear", "sessions"];
 const TURN_POLL: Duration = Duration::from_millis(350);
 const BUSY_MS: [u64; 10] = [100, 150, 250, 400, 600, 800, 1000, 1000, 1000, 1000];
 const GROUP_ALLOW: [(&str, &str, ASc); 4] = [
@@ -96,7 +97,8 @@ fn peers(e: &anyhow::Error) -> Error {
         Some(s) if s.code() == tonic::Code::Unavailable => {
             Error::new(-32012, s.message()).data(json!({"code": "mcp_startup_failed"}))
         }
-        _ => inv(e.to_string()),
+        Some(status) => inv(status.message()),
+        None => inv(e.to_string()),
     }
 }
 fn unk(id: &str) -> Error {
@@ -307,7 +309,7 @@ async fn checked_cwd(cwd: &Path) -> Result<PathBuf> {
         .is_ok_and(|m| m.is_dir())
         .then_some(())
         .ok_or_else(bad)?;
-    crate::app::config::preflight_trust(&canon, None).map_err(|e| inv(e.to_string()))?;
+    hya_app::app::config::preflight_trust(&canon, None).map_err(|e| inv(e.to_string()))?;
     Ok(canon)
 }
 
@@ -501,10 +503,9 @@ async fn open_peers(
                         dir.insert(b.tempdir_in("/tmp")?)
                     }
                 };
-                let sock = d.path().join(format!(
-                    "peer-{}",
-                    hya_native_v3_wire::domain::SessionId::new()
-                ));
+                let sock = d
+                    .path()
+                    .join(format!("peer-{}", hya_domain::domain::SessionId::new()));
                 let lis = UnixListener::bind(&sock)?;
                 (p.name, p.socket) = (s.name.clone(), sock.to_string_lossy().into());
                 peers.push(p);
@@ -563,6 +564,8 @@ async fn open_peers(
 struct Backend {
     spec: Option<daemon::DaemonSpec>,
     url: Mutex<String>,
+    /// The daemon at `url` predates `CreateTurnRequest.await_background_work`.
+    no_follow: AtomicBool,
 }
 impl Backend {
     /// The URL of the daemon now serving the database. With `start`, launch one when none
@@ -587,6 +590,9 @@ impl Backend {
                 .ok_or_else(|| Error::internal_error().data("the hya daemon is not running"))?
                 .url
         };
+        if *lock(&self.url) != url {
+            self.no_follow.store(false, Relaxed);
+        }
         lock(&self.url).clone_from(&url);
         Ok(url)
     }
@@ -609,6 +615,7 @@ struct Session {
     sdk: Mutex<(String, Arc<Sdk>)>,
     id: String,
     workdir: PathBuf,
+    observed: Mutex<(SessionMirror, Updates)>,
     active: Mutex<Option<CancellationToken>>,
     idle: Arc<Notify>,
     seen: AtomicU64,
@@ -672,6 +679,38 @@ impl Session {
         if let Some(t) = lock(&self.active).as_ref() {
             t.cancel();
         }
+    }
+    // Idle streaming and pre-prompt catch-up continue the same load replay.
+    fn observe(&self, c: &Editor, ev: pb::StreamEvent) -> Result<()> {
+        if ev.seq != 0 && ev.seq <= self.wm() {
+            return Ok(());
+        }
+        if ev.session.is_empty() || ev.session == self.id {
+            let (mirror, updates) = &mut *lock(&self.observed);
+            // A new turn no longer needs the preceding turn's message bodies or offsets.
+            if let Some(P::MessageStarted(m)) = &ev.payload
+                && m.role == Role::User as i32
+                && mirror.message(&m.message).is_none()
+            {
+                *mirror = SessionMirror::default();
+                updates.1.clear();
+                updates.2.clear();
+            }
+            let frame = pb::StreamFrame {
+                frame: Some(pb::stream_frame::Frame::Event(ev)),
+            };
+            mirror.apply(&frame);
+            let Some(pb::stream_frame::Frame::Event(ev)) = &frame.frame else {
+                return Ok(());
+            };
+            if let Some(msg) = updated_message(mirror, ev) {
+                for update in updates.message(msg) {
+                    self.send(c, update)?;
+                }
+            }
+            return self.publish(c, ev);
+        }
+        self.publish(c, &ev)
     }
     fn publish(&self, c: &Editor, ev: &pb::StreamEvent) -> Result<()> {
         if ev.seq != 0 && ev.seq <= self.wm() {
@@ -936,7 +975,7 @@ impl Agent {
             let mut a = lock(&s.active);
             let _ = rp.respond_with_result(r);
             a.take();
-            s.idle.notify_one();
+            s.idle.notify_waiters();
         });
         Ok(())
     }
@@ -1121,6 +1160,9 @@ impl Agent {
             .await?;
             let (mut cmds, mut names) = (Vec::new(), Vec::new());
             for c in raw {
+                if c.scope == "builtin" && TUI_COMMANDS.contains(&c.name.as_str()) {
+                    continue;
+                }
                 let i = ne(&c.argument_hint)
                     .map(|h| AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(h)));
                 names.push(c.name.clone());
@@ -1132,8 +1174,11 @@ impl Agent {
             }
             let workdir = PathBuf::from(&info.workdir);
             let mut replay = Vec::new();
+            let mut u = Updates(workdir.clone(), HashMap::new(), HashMap::new());
+            let mut mirror = SessionMirror::default();
+            // Later setup writes may advance info.last_seq past events missing from the replay.
+            let since = info.last_seq;
             if do_replay {
-                let mut u = Updates(workdir.clone(), HashMap::new(), HashMap::new());
                 let msgs = paginate(
                     |p| async move { sr.list_messages_page(ir, &p).await },
                     |r| (r.messages, r.page),
@@ -1159,6 +1204,13 @@ impl Agent {
                         replay.extend(u.message(m));
                     }
                 }
+                // Only the latest turn can still receive deltas.
+                let start = msgs
+                    .iter()
+                    .rposition(|m| m.role == Role::User as i32)
+                    .unwrap_or(0);
+                mirror =
+                    SessionMirror::from_messages(msgs.into_iter().skip(start).collect(), since);
                 let todo = ok(sdk.todo(&id).await)?;
                 if !todo.items.is_empty() {
                     replay.push(plan(&todo.items, &id, plan_operations));
@@ -1221,12 +1273,13 @@ impl Agent {
             let stop = self.shutdown.child_token();
             let sess = Arc::new(Session {
                 workdir,
+                observed: Mutex::new((mirror, u)),
                 backend: self.backend.clone(),
                 sdk: Mutex::new((url.clone(), sdk.clone())),
                 id: id.clone(),
                 active: Mutex::default(),
                 idle: Arc::default(),
-                seen: AtomicU64::new(info.last_seq),
+                seen: AtomicU64::new(if do_replay { since } else { info.last_seq }),
                 plan_operations,
                 stopping: AtomicBool::default(),
                 peers,
@@ -1429,7 +1482,7 @@ async fn watch_run(
                     Err(_) => break false,
                     Ok(Some((next, evs))) => {
                         for ev in evs {
-                            if when_idle(&session, |t| t.publish(&c, &ev))
+                            if when_idle(&session, |t| t.observe(&c, ev))
                                 .await
                                 .transpose()
                                 .is_err()
@@ -1457,7 +1510,7 @@ async fn watch_run(
                         Some(P::ServerStopping(st)) => session
                             .upgrade()
                             .map_or(Ok(()), |t| t.stop_notice(&c, w, st)),
-                        _ => when_idle(&session, |t| t.publish(&c, &ev))
+                        _ => when_idle(&session, |t| t.observe(&c, ev))
                             .await
                             .unwrap_or(Ok(())),
                     };
@@ -1495,10 +1548,13 @@ async fn when_idle<T>(s: &Weak<Session>, f: impl FnOnce(&Session) -> T) -> Optio
     loop {
         let idle = {
             let t = s.upgrade()?;
-            if lock(&t.active).is_none() {
+            // Register before checking active so prompt completion cannot be missed.
+            let notified = t.idle.clone().notified_owned();
+            let active = lock(&t.active);
+            if active.is_none() {
                 return Some(f(&t));
             }
-            t.idle.clone().notified_owned()
+            notified
         };
         idle.await;
     }
@@ -1530,7 +1586,7 @@ fn patch_kind(input: &Value) -> Option<ToolKind> {
         return None;
     }
     let first = lines.next()?;
-    let targets = hya_tools::tool::path::patch_input_paths(input).count();
+    let targets = crate::tool::path::patch_input_paths(input).count();
     match targets {
         1 if first.starts_with("*** Delete File: ") && lines.next().is_none() => {
             Some(ToolKind::Delete)
@@ -1614,6 +1670,10 @@ fn prompt_turn(
             (cmd.command, cmd.arguments) = (name.into(), args.trim().into());
             return Ok(pb::create_turn_request::Kind::Command(cmd));
         }
+        // A project or user command with the same name takes precedence above.
+        if TUI_COMMANDS.contains(&name) {
+            return Err(inv(format!("/{name} is only available in the TUI")));
+        }
     }
     Ok(pb::create_turn_request::Kind::Prompt(pb::PromptTurn {
         text,
@@ -1641,9 +1701,23 @@ async fn run_turn(
             if cancel.is_cancelled() {
                 return cancelled();
             }
-            match sdk.create_turn(sid, kind.clone()).await {
+            match create_turn(session, &sdk, kind.clone()).await {
                 Ok(t) => break 'admit t,
-                Err(SdkError::Api { code, .. }) if code == "session_busy" => {}
+                Err(SdkError::Api { code, .. }) if code == "session_busy" => {
+                    // Only the admitted prompt drives interactions. Check on each
+                    // retry since the running turn can ask after we start waiting.
+                    let pending = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return cancelled(),
+                        r = read_during_turn(|| sdk.has_pending_interactions(sid)) => ok(r)?,
+                    };
+                    if pending {
+                        return Err(Error::new(
+                            -32010,
+                            "Session is busy. Resolve the pending permission or question in Hya, then retry this prompt.",
+                        ));
+                    }
+                }
                 Err(e) => return Err(api(e)),
             }
             let Some(&ms) = delay else { break };
@@ -1681,6 +1755,7 @@ async fn run_turn(
         }
     };
     let mut out = Output::new(session, client, turn.id.clone(), wm, wants);
+    out.16 = !session.backend.no_follow.load(Relaxed);
     let res = async {
         // Backfill only pre-turn events here; applying this turn's durable
         // events before its live stream could put Applied ahead of Progress.
@@ -1700,6 +1775,26 @@ async fn run_turn(
         let _ = sdk.cancel_matching_turn(sid, &turn.id).await;
     }
     res.map(|reason| PromptResponse::new(reason).usage(out.10))
+}
+
+/// Admit `kind` as a turn that stays open until the background jobs and
+/// subagents it starts have finished and their results have been reported
+/// (`await_background_work`), so `session/prompt` ends with the real end of
+/// the work. A daemon that predates that field gets a plain turn.
+async fn create_turn(
+    session: &Session,
+    sdk: &Sdk,
+    kind: pb::create_turn_request::Kind,
+) -> SdkRes<pb::TurnInfo> {
+    if !session.backend.no_follow.load(Relaxed) {
+        if let Some(t) =
+            crate::headless::create_turn_awaiting_work(sdk, &session.id, kind.clone()).await?
+        {
+            return Ok(t);
+        }
+        session.backend.no_follow.store(true, Relaxed);
+    }
+    sdk.create_turn(&session.id, kind).await
 }
 
 async fn run_compact(
@@ -1805,10 +1900,12 @@ struct Output<'a>(
     HashMap<String, BoxFuture<'a, Result<()>>>,
     crate::headless::Asks,
     Option<Usage>,
-    Option<String>,       // Assistant message that owns this turn’s usage.
+    Option<String>,       // Latest assistant message of this turn.
     Option<CompactionId>, // Active ACP compaction, if any.
     bool,                 // A compaction ended without a fold; its outcome is still open.
     Option<UsageUpdate>,  // Latest context usage sent this turn; refreshed with cost at the end.
+    HashSet<String>,      // Assistant messages of this turn, wake-up turns included.
+    bool,                 // The turn awaits background work: wake-up turns belong to this prompt.
 );
 impl<'a> Output<'a> {
     fn new(session: &'a Session, client: Editor, turn: String, wm: u64, wants: u8) -> Self {
@@ -1828,6 +1925,8 @@ impl<'a> Output<'a> {
             None,
             false,
             None,
+            HashSet::new(),
+            false,
         )
     }
 
@@ -2034,13 +2133,20 @@ impl<'a> Output<'a> {
                 }
             }
             Some(P::MessageStarted(m)) if own && m.message == self.2 => self.3 = true,
-            Some(P::MessageStarted(m)) if own && !manual && m.role == Role::User as i32 => {
+            // A later user message starts another turn. With `await_background_work`
+            // the session admits no other prompt until this one ends, so it is a
+            // wake-up turn reporting background work (a job notice, subagent mail):
+            // its output belongs to this prompt.
+            Some(P::MessageStarted(m))
+                if own && !manual && !self.16 && m.role == Role::User as i32 =>
+            {
                 self.3 = false
             }
-            // Turn IDs identify user messages; usage belongs to the first assistant
-            // message that follows. The kernel reuses it across tool-call rounds.
+            // Turn IDs identify user messages; usage belongs to the assistant messages
+            // that follow. The kernel reuses one across a turn's tool-call rounds.
             Some(P::MessageStarted(m)) if own && self.3 && m.role == Role::Assistant as i32 => {
-                self.11.get_or_insert_with(|| m.message.clone());
+                self.11 = Some(m.message.clone());
+                self.15.insert(m.message.clone());
             }
             Some(P::PermissionRequested(p)) if self.3 => {
                 if let Some(a) = &p.interaction {
@@ -2063,17 +2169,21 @@ impl<'a> Output<'a> {
         if let Some(P::ServerStopping(s)) = &ev.payload {
             self.0.stop_notice(&self.1, self.6, s)?;
         }
-        self.0.publish(&self.1, &ev)?;
-        if !self.3 && !manual {
+        if manual {
+            // Compaction needs its own summary mirror, but does not own the running turn.
+            self.0.observe(&self.1, ev.clone())?;
+        } else if !self.3 {
             self.4.last_seq = self.4.last_seq.max(ev.seq);
-            return Ok(());
+            return self.0.observe(&self.1, ev);
+        } else {
+            self.0.publish(&self.1, &ev)?;
         }
         if let Some(P::TokensRecorded(t)) = &ev.payload
             && own
             && !t.message.is_empty()
         {
-            if let Some(message) = self.11.as_deref() {
-                record_turn_usage(&mut self.10, message, t);
+            if self.15.contains(&t.message) {
+                record_turn_usage(&mut self.10, &t.message, t);
             }
             let sz = lock(&self.0.config).cur().map_or(0, |m| m.context_limit);
             if let Some(u) = t.usage.as_ref().filter(|_| sz > 0) {
@@ -2110,15 +2220,7 @@ impl<'a> Output<'a> {
         if manual {
             return Ok(());
         }
-        let mid = match &ev.payload {
-            Some(P::PartStarted(p)) => &p.message,
-            Some(P::PartAppended(p)) => &p.message,
-            Some(P::PartReplaced(p)) => &p.message,
-            Some(P::PartsAdded(p)) => &p.message,
-            Some(P::ToolStateChanged(p)) => &p.message,
-            _ => return Ok(()),
-        };
-        if let Some(msg) = self.4.message(mid)
+        if let Some(msg) = updated_message(&self.4, ev)
             && msg.role == Role::Assistant as i32
         {
             for u in self.5.message(msg) {
@@ -2453,6 +2555,21 @@ async fn choose_answers(
     Some(answers)
 }
 
+fn updated_message<'a>(
+    mirror: &'a SessionMirror,
+    ev: &pb::StreamEvent,
+) -> Option<&'a pb::MessageInfo> {
+    let mid = match &ev.payload {
+        Some(P::PartStarted(p)) => &p.message,
+        Some(P::PartAppended(p)) => &p.message,
+        Some(P::PartReplaced(p)) => &p.message,
+        Some(P::PartsAdded(p)) => &p.message,
+        Some(P::ToolStateChanged(p)) => &p.message,
+        _ => return None,
+    };
+    mirror.message(mid)
+}
+
 struct Updates(PathBuf, HashMap<String, usize>, HashMap<String, i32>);
 impl Updates {
     fn message(&mut self, msg: &pb::MessageInfo) -> Vec<SessionUpdate> {
@@ -2509,10 +2626,16 @@ impl Updates {
         })
     }
     fn tool(&mut self, t: &pb::ToolCallPart) -> Option<SessionUpdate> {
-        let prev = self.2.insert(t.call_id.clone(), t.state);
-        if prev == Some(t.state) {
+        // Load can already include a later state than the first event in catch-up.
+        let prev = self.2.get(&t.call_id).copied();
+        if prev.is_some_and(|state| {
+            state == t.state
+                || state == TES::Running as i32 && t.state == TES::Pending as i32
+                || matches!(TES::try_from(state), Ok(TES::Ok | TES::Error | TES::Denied))
+        }) {
             return None;
         }
+        self.2.insert(t.call_id.clone(), t.state);
         let st = TES::try_from(t.state).unwrap_or_default();
         let status = match st {
             TES::Running => ToolCallStatus::InProgress,
@@ -2690,9 +2813,13 @@ fn plan(items: &[pb::TodoItem], session_id: &str, operations: bool) -> SessionUp
     }
 }
 
-pub(super) async fn run(db: String, flags: crate::app::RunFlags, temp: bool) -> anyhow::Result<()> {
+pub(super) async fn run(
+    db: String,
+    flags: hya_app::app::RunFlags,
+    temp: bool,
+) -> anyhow::Result<()> {
     let _ =
-        crate::app::builtin_selection_for(flags.runtime.bare, flags.runtime.bundles.as_deref())?;
+        hya_app::app::builtin_selection_for(flags.runtime.bare, flags.runtime.bundles.as_deref())?;
     let model = flags.model.clone();
     let spec = daemon::DaemonSpec {
         db,
@@ -2715,6 +2842,7 @@ pub(super) async fn run(db: String, flags: crate::app::RunFlags, temp: bool) -> 
         backend: Arc::new(Backend {
             spec: Some(spec),
             url: Mutex::new(url),
+            no_follow: AtomicBool::default(),
         }),
         model,
         temp,
@@ -2795,12 +2923,14 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
             a.ready()?;
             let sdk = a.backend.sdk("").await?;
             root_session(&sdk, &r.session_id.0).await?;
-            let out = sok(&r.session_id.0, sdk.delete_session(&r.session_id.0).await)
-                .map(|()| DeleteSessionResponse::new());
-            if let Some(s) = lock(&a.sessions).remove(&r.session_id) {
+            let session = lock(&a.sessions).remove(&r.session_id);
+            if let Some(s) = session {
                 s.cancel();
+                // The prompt still needs the daemon session to observe the cancelled turn.
+                when_idle(&Arc::downgrade(&s), |_| ()).await;
             }
-            out
+            sok(&r.session_id.0, sdk.delete_session(&r.session_id.0).await)
+                .map(|()| DeleteSessionResponse::new())
         }
         .await;
         rp.respond_with_result(res)
@@ -3389,6 +3519,7 @@ mod tests {
             backend: Arc::new(Backend {
                 url: Mutex::new(url.clone()),
                 spec: None,
+                no_follow: AtomicBool::default(),
             }),
             ..Default::default()
         };
@@ -3417,6 +3548,10 @@ mod tests {
                 )),
                 id: id.0.to_string(),
                 workdir: "/w".into(),
+                observed: Mutex::new((
+                    SessionMirror::default(),
+                    Updates("/w".into(), HashMap::new(), HashMap::new()),
+                )),
                 active: Mutex::new(Some(cancel.clone())),
                 idle: Arc::default(),
                 seen: AtomicU64::default(),

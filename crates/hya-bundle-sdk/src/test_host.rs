@@ -90,7 +90,7 @@ impl TestHost {
         let h = mk_ctx(ffi::ENCODING_PROTOBUF, d, b, 0);
         CallContext(
             h,
-            Transport::Test(self),
+            Transport::Local(self),
             &self.2,
             Default::default(),
             stg,
@@ -207,26 +207,6 @@ impl TestHost {
     fn st(&self) -> MutexGuard<'_, State> {
         lock(&self.1)
     }
-    pub(crate) fn conduit(&self, id: u64) -> Res<Conduit<'_>> {
-        ok(self.st().conduits.contains_key(&id), CLOSED)?;
-        Ok(Conduit::memory(id, self))
-    }
-    pub(crate) fn close_conduit(&self, id: u64) -> Res<u64> {
-        let q = self.st().conduits.remove(&id).ok_or(CLOSED)?;
-        self.3.notify_waiters();
-        let loss = q.0.delivery_class == DELIVERY_LOSSLESS_ORDERED;
-        Ok(if loss {
-            q.1.values().map(|r| r.len() as u64).sum()
-        } else {
-            0
-        })
-    }
-    pub(crate) fn release_handles(&self, ids: &[u64]) {
-        let mut s = self.st();
-        for id in ids {
-            s.prepared.remove(id);
-        }
-    }
     async fn wait_on<T>(&self, mut f: impl FnMut(&mut State) -> Res<(bool, Option<T>)>) -> Res<T> {
         loop {
             let n = self.3.notified();
@@ -242,12 +222,7 @@ impl TestHost {
             }
         }
     }
-    pub(crate) async fn push_dir(
-        &self,
-        id: u64,
-        r: &mut ConduitBatch,
-        d: u32,
-    ) -> Res<ConduitPushBatchResult> {
+    async fn push_dir(&self, id: u64, r: &mut ConduitBatch, d: u32) -> Res<ConduitPushBatchResult> {
         let mut tot = ConduitPushBatchResult::default();
         if r.is_empty() {
             return Ok(tot);
@@ -258,13 +233,63 @@ impl TestHost {
         })
         .await
     }
-    pub(crate) async fn read_dir(&self, id: u64, sess: u64, c: usize, d: u32) -> Res<ConduitBatch> {
+    async fn read_dir(&self, id: u64, sess: u64, c: usize, d: u32) -> Res<ConduitBatch> {
         ok(c != 0, INVALID)?;
         self.wait_on(|s| {
             let out = s.conduit_mut(id, d)?.read(sess, c);
             Ok((!out.is_empty(), (!out.is_empty()).then_some(out)))
         })
         .await
+    }
+}
+
+impl LocalHost for TestHost {
+    fn owned(&self) -> Box<dyn LocalHost> {
+        Box::new(self.clone())
+    }
+
+    fn open_conduit(&self, config: ConduitConfig) -> Res<Conduit<'_>> {
+        TestHost::open_conduit(self, config)
+    }
+
+    fn dispatch<'a>(&'a self, ctx: &'a C<'_>, id: MethodId, packet: Disp) -> FutureReply<'a, Disp> {
+        Box::pin(TestHost::dispatch(self, ctx, id, packet))
+    }
+
+    fn conduit(&self, id: u64) -> Res<Conduit<'_>> {
+        ok(self.st().conduits.contains_key(&id), CLOSED)?;
+        Ok(Conduit::memory(id, self))
+    }
+    fn release_handles(&self, ids: &[u64]) {
+        let mut s = self.st();
+        for id in ids {
+            s.prepared.remove(id);
+        }
+    }
+}
+
+impl LocalEndpoint for TestHost {
+    fn push<'a>(
+        &'a self,
+        id: u64,
+        batch: &'a mut ConduitBatch,
+    ) -> FutureReply<'a, ConduitPushBatchResult> {
+        Box::pin(self.push_dir(id, batch, BUNDLE_TO_HOST))
+    }
+
+    fn read(&self, id: u64, session: u64, cap: usize) -> FutureReply<'_, ConduitBatch> {
+        Box::pin(self.read_dir(id, session, cap, HOST_TO_BUNDLE))
+    }
+
+    fn close(&self, id: u64) -> Res<u64> {
+        let q = self.st().conduits.remove(&id).ok_or(CLOSED)?;
+        self.3.notify_waiters();
+        let loss = q.0.delivery_class == DELIVERY_LOSSLESS_ORDERED;
+        Ok(if loss {
+            q.1.values().map(|r| r.len() as u64).sum()
+        } else {
+            0
+        })
     }
 }
 
@@ -347,7 +372,7 @@ macro_rules! handlers {
         $(rpc_impl!($svc, TestHost { $($body)* });)*
         $(impl $sc::Handler<C<'_>, AttachmentData> for TestHost {})*
         impl TestHost {
-            pub(crate) async fn dispatch(
+            async fn dispatch(
                 &self,
                 c: &C<'_>,
                 id: MethodId,

@@ -4,8 +4,9 @@
 //! `saved_permission`; never event-sourced. Sessions name their Project in
 //! `session_created`, mirrored in `session.project_id` / `session.kind`.
 
+use crate::store::error::sqlite;
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::str::FromStr;
 
 use hya_domain::domain::{ProjectId, now_millis};
@@ -13,75 +14,11 @@ use sqlx::Row;
 
 use crate::store::{SessionStore, StoreError, decode_session_key};
 
-/// One Project row with its ordered roots.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Project {
-    /// Stable Project id (`prj_…`).
-    pub id: ProjectId,
-    /// Display name (non-empty).
-    pub name: String,
-    /// Absolute, normalized, distinct roots in order; `roots[0]` is the
-    /// primary root. Never empty.
-    pub roots: Vec<String>,
-    /// Creation time, unix epoch milliseconds.
-    pub created_at_ms: i64,
-    /// Last rename / root replacement, unix epoch milliseconds. Strictly
-    /// increases on every update.
-    pub updated_at_ms: i64,
-    /// Archived Projects are hidden from [`SessionStore::list_projects`] and
-    /// never match [`SessionStore::resolve_project_by_path`].
-    pub archived: bool,
-}
+pub use hya_session::store::Project;
 
-/// One [`SessionStore::list_projects`] entry.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProjectSummary {
-    /// The Project.
-    pub project: Project,
-    /// Root sessions (not subagent sessions) that belong to the Project and
-    /// still have an event log, archived ones included.
-    pub session_count: u64,
-}
+pub use hya_session::store::ProjectSummary;
 
-/// Normalize one Project root, or a path to resolve against roots: it must be
-/// absolute; `.` components, repeated and trailing separators are dropped.
-/// A `..` component is rejected rather than resolved, because resolving it
-/// lexically can disagree with the filesystem when a symlink precedes it.
-/// The path is not canonicalized and need not exist.
-///
-/// # Errors
-/// [`StoreError::ProjectRootNotAbsolute`] for a relative or empty path;
-/// [`StoreError::ProjectRootInvalid`] for a `..` component.
-pub fn normalize_project_path(path: &str) -> Result<String, StoreError> {
-    let raw = Path::new(path);
-    if !raw.is_absolute() {
-        return Err(StoreError::ProjectRootNotAbsolute {
-            path: path.to_string(),
-        });
-    }
-    let mut normalized = PathBuf::new();
-    for component in raw.components() {
-        match component {
-            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
-                normalized.push(component);
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                return Err(StoreError::ProjectRootInvalid {
-                    path: path.to_string(),
-                    reason: "a `..` component is not allowed",
-                });
-            }
-        }
-    }
-    normalized
-        .to_str()
-        .map(str::to_owned)
-        .ok_or_else(|| StoreError::ProjectRootInvalid {
-            path: path.to_string(),
-            reason: "not valid UTF-8",
-        })
-}
+pub use hya_session::store::normalize_project_path;
 
 /// Normalize and de-duplicate an ordered root list (first occurrence wins).
 fn normalize_roots(roots: &[String]) -> Result<Vec<String>, StoreError> {
@@ -146,7 +83,8 @@ impl SessionStore {
         .bind(now)
         .bind(now)
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(sqlite)?;
         insert_roots(&mut tx, id, &roots).await?;
         tx.commit().await?;
         Ok(Project {
@@ -164,7 +102,7 @@ impl SessionStore {
     /// # Errors
     /// SQLite failures or corrupt rows ([`StoreError::ProjectData`]).
     pub async fn get_project(&self, id: ProjectId) -> Result<Option<Project>, StoreError> {
-        let mut conn = self.read_pool_checked()?.acquire().await?;
+        let mut conn = self.read_pool_checked()?.acquire().await.map_err(sqlite)?;
         load_project(&mut conn, id).await
     }
 
@@ -183,26 +121,28 @@ impl SessionStore {
             live_root_sessions("p.id")
         ))
         .fetch_all(pool)
-        .await?;
+        .await
+        .map_err(sqlite)?;
         let root_rows = sqlx::query(
             "SELECT r.project_id, r.path FROM project_root r \
              JOIN project p ON p.id = r.project_id WHERE p.archived = 0 \
              ORDER BY r.project_id, r.ord",
         )
         .fetch_all(pool)
-        .await?;
+        .await
+        .map_err(sqlite)?;
         let mut roots: HashMap<String, Vec<String>> = HashMap::new();
         for row in root_rows {
             roots
-                .entry(row.try_get("project_id")?)
+                .entry(row.try_get("project_id").map_err(sqlite)?)
                 .or_default()
-                .push(row.try_get("path")?);
+                .push(row.try_get("path").map_err(sqlite)?);
         }
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            let raw_id: String = row.try_get("id")?;
+            let raw_id: String = row.try_get("id").map_err(sqlite)?;
             let project_roots = roots.remove(&raw_id).unwrap_or_default();
-            let session_count: i64 = row.try_get("session_count")?;
+            let session_count: i64 = row.try_get("session_count").map_err(sqlite)?;
             out.push(ProjectSummary {
                 project: project_from_row(&row, project_roots)?,
                 session_count: session_count.max(0) as u64,
@@ -226,6 +166,18 @@ impl SessionStore {
         name: Option<&str>,
         roots: Option<&[String]>,
     ) -> Result<Project, StoreError> {
+        Ok(self
+            .update_project_with_changes(id, name, roots)
+            .await?
+            .project)
+    }
+
+    pub(super) async fn update_project_with_changes(
+        &self,
+        id: ProjectId,
+        name: Option<&str>,
+        roots: Option<&[String]>,
+    ) -> Result<hya_session::store::application::ProjectUpdate, StoreError> {
         let name = name.map(validate_name).transpose()?;
         let roots = roots.map(normalize_roots).transpose()?;
         let mut tx = self.begin_transaction().await?;
@@ -238,23 +190,32 @@ impl SessionStore {
             .bind(now_millis())
             .bind(id.to_string())
             .execute(&mut *tx)
-            .await?;
+            .await
+            .map_err(sqlite)?;
             if updated.rows_affected() == 0 {
                 return Err(StoreError::ProjectNotFound { project: id });
             }
         }
+        // The UPDATE above acquired the write lock. An earlier unlocked read
+        // can miss a concurrent root replacement and skip catalog invalidation.
+        let mut roots_changed = false;
         if let Some(roots) = &roots {
+            roots_changed = read_roots(&mut tx, &id.to_string()).await? != *roots;
             sqlx::query("DELETE FROM project_root WHERE project_id = ?")
                 .bind(id.to_string())
                 .execute(&mut *tx)
-                .await?;
+                .await
+                .map_err(sqlite)?;
             insert_roots(&mut tx, id, roots).await?;
         }
         let project = load_project(&mut tx, id)
             .await?
             .ok_or(StoreError::ProjectNotFound { project: id })?;
         tx.commit().await?;
-        Ok(project)
+        Ok(hya_session::store::application::ProjectUpdate {
+            project,
+            roots_changed,
+        })
     }
 
     /// Root sessions (not subagent sessions) of a Project that still have an
@@ -268,7 +229,8 @@ impl SessionStore {
             sqlx::query_scalar(&format!("SELECT count(*) {}", live_root_sessions("?")))
                 .bind(id.to_string())
                 .fetch_one(self.read_pool_checked()?)
-                .await?;
+                .await
+                .map_err(sqlite)?;
         Ok(count.max(0) as u64)
     }
 
@@ -286,7 +248,8 @@ impl SessionStore {
             sqlx::query_scalar(&format!("SELECT s.id {}", live_root_sessions("?")))
                 .bind(id.to_string())
                 .fetch_all(self.read_pool_checked()?)
-                .await?;
+                .await
+                .map_err(sqlite)?;
         let mut live = 0_u64;
         for key in keys {
             let session = decode_session_key(&key)?;
@@ -307,28 +270,26 @@ impl SessionStore {
         let deleted = sqlx::query("DELETE FROM project WHERE id = ?")
             .bind(id.to_string())
             .execute(&mut *tx)
-            .await?;
+            .await
+            .map_err(sqlite)?;
         // ADR-0026: the Project's remembered "allow always" rules go with it.
         sqlx::query("DELETE FROM saved_permission WHERE project_id = ?")
             .bind(id.to_string())
             .execute(&mut *tx)
-            .await?;
+            .await
+            .map_err(sqlite)?;
         tx.commit().await?;
         Ok(deleted.rows_affected() > 0)
     }
 
-    /// `EnsureProjectForPath`: the non-archived Project whose root contains
-    /// `path` (longest root wins, ties by most recently updated —
-    /// [`SessionStore::resolve_project_by_path`]'s rule, evaluated inside this
-    /// call's transaction), else a newly created Project named after `path`'s
-    /// last path component (`path` itself when it has none, e.g. `/`) with
-    /// `path` as its only root. Returns the Project and whether it was
-    /// created.
+    /// Find the active project with the deepest root containing `path`.
+    /// Break ties by the latest update time, then by project ID.
+    /// If no project matches, create one with `path` as its only root.
+    /// Its name is the final path component, or the path itself for a root.
+    /// Return the project and whether this call created it.
     ///
-    /// One `BEGIN IMMEDIATE` transaction: the lookup and the create-if-missing
-    /// insert are atomic, so concurrent callers for the same (or a containing)
-    /// path always converge on exactly one Project rather than racing to
-    /// create duplicates.
+    /// Lookup and insertion run in one `BEGIN IMMEDIATE` transaction so
+    /// concurrent calls for the same path cannot create duplicates.
     ///
     /// # Errors
     /// [`StoreError::ProjectRootNotAbsolute`] / [`StoreError::ProjectRootInvalid`]
@@ -355,7 +316,8 @@ impl SessionStore {
         .bind(now)
         .bind(now)
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(sqlite)?;
         insert_roots(&mut tx, id, std::slice::from_ref(&path)).await?;
         tx.commit().await?;
         Ok((
@@ -372,9 +334,8 @@ impl SessionStore {
     }
 }
 
-/// [`SessionStore::resolve_project_by_path`], evaluated against an open
-/// transaction so [`SessionStore::ensure_project_for_path`] sees a consistent
-/// snapshot alongside its create-if-missing insert.
+/// Use the caller's transaction to keep the lookup and any subsequent
+/// insert in [`SessionStore::ensure_project_for_path`] on one snapshot.
 async fn resolve_project_by_path_in_tx(
     tx: &mut crate::store::StoreTransaction<'_>,
     path: &str,
@@ -385,18 +346,19 @@ async fn resolve_project_by_path_in_tx(
          JOIN project p ON p.id = r.project_id WHERE p.archived = 0",
     )
     .fetch_all(&mut **tx)
-    .await?;
+    .await
+    .map_err(sqlite)?;
     let mut best: Option<(usize, i64, String)> = None;
     for row in rows {
-        let root: String = row.try_get("path")?;
+        let root: String = row.try_get("path").map_err(sqlite)?;
         let root = Path::new(&root);
         if !path.starts_with(root) {
             continue;
         }
         let candidate = (
             root.components().count(),
-            row.try_get::<i64, _>("updated_at")?,
-            row.try_get::<String, _>("project_id")?,
+            row.try_get::<i64, _>("updated_at").map_err(sqlite)?,
+            row.try_get::<String, _>("project_id").map_err(sqlite)?,
         );
         if best.as_ref().is_none_or(|current| candidate > *current) {
             best = Some(candidate);
@@ -419,7 +381,8 @@ async fn insert_roots(
             .bind(root)
             .bind(i64::try_from(ord).unwrap_or(i64::MAX))
             .execute(&mut **tx)
-            .await?;
+            .await
+            .map_err(sqlite)?;
     }
     Ok(())
 }
@@ -437,31 +400,43 @@ async fn load_project(
     )
     .bind(id.to_string())
     .fetch_all(&mut *conn)
-    .await?;
+    .await
+    .map_err(sqlite)?;
     let Some(row) = rows.first() else {
         return Ok(None);
     };
     let mut roots = Vec::with_capacity(rows.len());
     for entry in &rows {
-        if let Some(path) = entry.try_get::<Option<String>, _>("path")? {
+        if let Some(path) = entry.try_get::<Option<String>, _>("path").map_err(sqlite)? {
             roots.push(path);
         }
     }
     project_from_row(row, roots).map(Some)
 }
 
+async fn read_roots(
+    conn: &mut sqlx::SqliteConnection,
+    key: &str,
+) -> Result<Vec<String>, StoreError> {
+    sqlx::query_scalar("SELECT path FROM project_root WHERE project_id = ? ORDER BY ord")
+        .bind(key)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(sqlite)
+}
+
 fn project_from_row(
     row: &sqlx::sqlite::SqliteRow,
     roots: Vec<String>,
 ) -> Result<Project, StoreError> {
-    let raw_id: String = row.try_get("id")?;
-    let archived: i64 = row.try_get("archived")?;
+    let raw_id: String = row.try_get("id").map_err(sqlite)?;
+    let archived: i64 = row.try_get("archived").map_err(sqlite)?;
     Ok(Project {
         id: parse_project_id(&raw_id)?,
-        name: row.try_get("name")?,
+        name: row.try_get("name").map_err(sqlite)?,
         roots,
-        created_at_ms: row.try_get("created_at")?,
-        updated_at_ms: row.try_get("updated_at")?,
+        created_at_ms: row.try_get("created_at").map_err(sqlite)?,
+        updated_at_ms: row.try_get("updated_at").map_err(sqlite)?,
         archived: archived != 0,
     })
 }

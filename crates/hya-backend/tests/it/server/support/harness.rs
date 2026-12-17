@@ -175,7 +175,7 @@ pub fn engine_on<P: Provider + 'static>(
     let (perm, asks) = PermissionPlane::new(policy);
     let engine = Arc::new(
         SessionEngine::new(
-            store,
+            store.clone(),
             Arc::new(ProviderRouter::new().with(Arc::new(provider))),
             support::test_runtime(support::hashline_tools()),
             perm,
@@ -186,8 +186,12 @@ pub fn engine_on<P: Provider + 'static>(
     (engine, asks)
 }
 
-pub fn state_of(engine: Arc<SessionEngine>, workdir: impl Into<PathBuf>) -> AppStateBuilder {
-    AppState::builder(engine, default_agent(workdir.into()))
+pub fn state_of(
+    store: SessionStore,
+    engine: Arc<SessionEngine>,
+    workdir: impl Into<PathBuf>,
+) -> AppStateBuilder {
+    AppState::builder(store, engine, default_agent(workdir.into()))
 }
 
 pub async fn state_with_rules<P: Provider + 'static>(
@@ -200,8 +204,20 @@ pub async fn state_with_rules<P: Provider + 'static>(
     Arc<SessionEngine>,
 ) {
     let store = SessionStore::connect_memory().await.unwrap();
-    let (engine, asks) = engine_on(store, provider, policy);
-    (state_of(Arc::clone(&engine), workdir), asks, engine)
+    let (engine, asks) = engine_on(store.clone(), provider, policy);
+    (
+        state_of(store.clone(), Arc::clone(&engine), workdir),
+        asks,
+        engine,
+    )
+}
+
+pub async fn engine_and_store<P: Provider + 'static>(
+    provider: P,
+) -> (Arc<SessionEngine>, SessionStore) {
+    let store = SessionStore::connect_memory().await.unwrap();
+    let (engine, _) = engine_on(store.clone(), provider, PermissionPolicy::default());
+    (engine, store)
 }
 
 pub async fn state_with_provider<P: Provider + 'static>(provider: P) -> AppStateBuilder {

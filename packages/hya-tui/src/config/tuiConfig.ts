@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import { sandboxPolicies, type SandboxPolicy } from "../extensions/sandbox"
-import { validateCustomKeybindings, type CustomKeybindings } from "../keys"
+import { validateCustomKeybindings, type CustomKeybindings } from "../keyBindings"
 import { hyaConfigDir, hyaProfileStateDir } from "../paths"
 import { extensionPanelKey, parsePaneLayout, type PaneLayout } from "../state/panes"
 import { autoThemeSetting, findTheme } from "../theme"
@@ -183,3 +183,6 @@ export function savePreferences(path: string, patch: Partial<TuiPreferences>) {
   const temp = join(dir, `.${basename(path)}.${process.pid}.${++writes}.tmp`)
   try { writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`); renameSync(temp, path) } catch (e) { rmSync(temp, { force: true }); throw e }
 }
+
+export type SwitchableComponent = typeof switchableComponents[number]
+export interface StructureControl { readonly path: string; resolved(): ResolvedTuiConfig; reload(): ResolvedTuiConfig; reloadPreference(t: "theme" | "keybindings"): string | undefined; preferredPermissionMode(): string | undefined; setPreset(name: string): void; setEnabled(c: SwitchableComponent, on: boolean): void; init(): void; edit(): Promise<string>; presets(): string[]; describe(): string }

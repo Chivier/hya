@@ -34,26 +34,12 @@ pub(crate) use fixture_path;
 
 pub type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// Runs before `main` in this test binary, so no test fetches the remote model
-/// catalogs (models.dev, LiteLLM) by default: in-process config resolution and
-/// every child that inherits the environment see `HYA_DISABLE_MODELS_FETCH=1`.
-#[used]
-#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
-#[cfg_attr(
-    target_vendor = "apple",
-    unsafe(link_section = "__DATA,__mod_init_func")
-)]
-static DISABLE_MODELS_FETCH: extern "C" fn() = {
-    extern "C" fn init() {
-        // SAFETY: no other thread exists before `main`.
-        unsafe { std::env::set_var("HYA_DISABLE_MODELS_FETCH", "1") };
-    }
-    init
-};
+#[path = "../../../../tests/fixtures/offline_catalogs.rs"]
+mod offline_catalogs;
 
 #[tokio::test]
 async fn test_process_disables_remote_catalogs_by_default() {
-    let _env = crate::app::support::env_read_lock().await;
+    let _env = crate::environment::env_read_lock().await;
     assert_eq!(
         std::env::var("HYA_DISABLE_MODELS_FETCH").as_deref(),
         Ok("1")
@@ -406,4 +392,70 @@ pub(crate) async fn ran_in_child(qualified: &str, key: Option<&str>) -> bool {
         output.status,
     );
     true
+}
+
+// Shared by the ACP and hot-reload integration tests.
+pub(super) fn serve_mock_llm(
+    lis: std::net::TcpListener,
+    reply: impl Fn(String) -> &'static str + Clone + Send + 'static,
+) {
+    use std::io::Write as _;
+
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = lis.accept() {
+            let reply = reply.clone();
+            std::thread::spawn(move || {
+                let Ok(cloned) = stream.try_clone() else {
+                    return;
+                };
+                let mut reader = BufReader::new(cloned);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    return;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body_text = String::new();
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body);
+                    body_text = String::from_utf8_lossy(&body).into_owned();
+                }
+
+                let sse = reply(body_text);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            });
+        }
+    });
+}
+
+pub(super) const MOCK_CONFIG: &str = "schema_version = 3\ndefault_model = \"mock/test-model\"\n";
+
+pub(super) fn configure_mock(scratch: &Scratch, mock_url: &str) -> std::io::Result<PathBuf> {
+    let cfg_dir = scratch.0.join("config/hya");
+    std::fs::create_dir_all(cfg_dir.join("auth"))?;
+    std::fs::write(cfg_dir.join("config.toml"), MOCK_CONFIG)?;
+    std::fs::write(
+        cfg_dir.join("models.toml"),
+        format!(
+            "schema_version = 1\n\n[providers.mock]\nkind = \"openai\"\nbase_url = \"{mock_url}\"\nmodels = [\"test-model\"]\n"
+        ),
+    )?;
+    std::fs::write(cfg_dir.join("auth/mock.key"), "sk-test\n")?;
+    Ok(cfg_dir)
 }

@@ -203,14 +203,19 @@ See **[Projects, Permissions & Trust](docs/guide/projects-and-permissions.md)** 
 
 ## Architecture & Workspace
 
-This monorepo contains the Rust core runtime, protocol contracts, and Bun/TypeScript interactive frontend:
+The CLI assembles the runtime. Embedders can use the engine, application or server as separate Rust libraries.
 
 | Component | Description |
 | --- | --- |
-| **[`crates/hya-backend`](crates/hya-backend)** | Unified `hya` CLI binary, detached daemon, `core_kernel`, `engine`, SQLite WAL `store`, `server`, `relay_net`, and `code_mode` |
+| **[`crates/hya-backend`](crates/hya-backend)** | The `hya` executable, CLI commands, database selection and daemon startup |
+| **[`crates/hya-server`](crates/hya-server)** | HTTP, SSE, WebSocket and gRPC handlers over the application services |
+| **[`crates/hya-app`](crates/hya-app)** | Session and project operations, provider setup and host controls. Built-in tools, Native v3 and Code Mode can each be omitted. |
+| **[`crates/hya-engine`](crates/hya-engine)** | Turn orchestration and the kernel loop over injected models, storage and tools |
+| **[`crates/hya-session`](crates/hya-session)** | Storage contracts implemented by the [SQLite store](crates/hya-store) or an embedding host |
+| **[`crates/hya-domain`](crates/hya-domain)** | Session events, identifiers and `Projection` replay |
 | **[`crates/hya-api`](crates/hya-api)** | Generated `hya.v2` Protobuf/JSON types, gRPC stubs, and typed Rust client SDK (`SessionMirror`) |
 | **[`crates/hya-bundle-sdk`](crates/hya-bundle-sdk)** | Rust SDK for authoring compiled Native ABI v3 bundles |
-| **[`crates/hya-native-v3-wire`](crates/hya-native-v3-wire)** | Pure domain `Projection`, event types, and Native ABI v3 wire bindings |
+| **[`crates/hya-native-v3-wire`](crates/hya-native-v3-wire)** | Native ABI v3 messages and domain conversions |
 | **[`packages/hya-tui`](packages/hya-tui)** | Interactive Bun/OpenTUI terminal frontend (`hya.v2` client + modular panes) |
 | **[`packages/hya-tui-web`](packages/hya-tui-web)** | Real-PTY + xterm.js WebUI host rendering the identical TUI in the browser |
 | **[`packages/hya-tui-sdk`](packages/hya-tui-sdk)** | `@hya/tui-sdk` v2 package and sandboxed extension runner for custom TUI panels |
@@ -268,4 +273,4 @@ See **[Architecture & Contributing](docs/developers/contributing.md)** and **[AG
 
 ## Status
 
-`hya` is under active development (unified version `0.66.5`, minimum compatible backend `0.56.0` for remote/daemon connections).
+`hya` is under active development (unified version `0.67.0`, minimum compatible backend `0.56.0` for remote/daemon connections).

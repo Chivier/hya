@@ -1,8 +1,10 @@
 import { readdir, readFile, stat } from "node:fs/promises"
 import { join } from "node:path"
 import { buildBundleApiUrlPath } from "./extensions/wire"
-import type { PermissionModeInfo, RespondBody } from "./state/store"
 
+export interface PermissionModeInfo { id: string; title?: string; description?: string; source?: string }
+export type GroupResponse = { decision: "PERMISSION_GROUP_DECISION_ALLOW"; scope: ApprovalScope } | { decision: "PERMISSION_GROUP_DECISION_DENY_GROUP" } | { decision: "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" }
+export type RespondBody = { permissionGroup: GroupResponse } | { permission: { allowed: boolean; persist: boolean } } | { question: { answer: string } | { rejected: true; unsupportedReason?: string } } | { questionBatch: { answers: { labels: string[] }[] } }
 export type SessionKind = "SESSION_KIND_PROJECT" | "SESSION_KIND_TEMPORARY"
 export type ProjectTrust = "none" | "limited" | "all"
 export type ApprovalScope = "APPROVAL_SCOPE_CALL" | "APPROVAL_SCOPE_STEP" | "APPROVAL_SCOPE_TURN" | "APPROVAL_SCOPE_SESSION" | "APPROVAL_SCOPE_ALWAYS"
@@ -113,6 +115,7 @@ export class HyaClient {
   constructor(baseUrl: string, directory: string, private readonly fetcher: FetchLike = fetch, token?: string) { this.base = baseUrl.replace(/\/+$/, ""); this.scope = directory; this.bridgeToken = token || undefined }
   get directory() { return this.scope }; setDirectory(d: string) { this.scope = d }
   get baseUrl() { return this.base }; get token() { return this.bridgeToken }
+  get revision() { return this.backendRevision }
   get drainUrl() { return this.drainBase }
   setBaseUrl(baseUrl: string, token?: string, _opts?: { forceReconnect?: boolean }) { this.backendRevision++; this.base = baseUrl.replace(/\/+$/, ""); this.bridgeToken = token || undefined; this.drainBase = undefined; this.drainSessionPrefix = undefined; this.workspaceFilesMissing = false; this.etags.clear() }
   setDrainTarget(sessionId: string | undefined, drainUrl: string | undefined) {

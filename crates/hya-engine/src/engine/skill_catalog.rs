@@ -9,12 +9,12 @@ pub(crate) use crate::tool::{
 };
 
 pub fn discover(w: Option<&Path>, rs: &[PathBuf]) -> SkillDiscovery {
-    let ps = w.map(|d| crate::engine::catalog_scope::inert_catalog_dirs(Some(d), rs));
+    let ps = w.map(|d| hya_runtime_catalog::catalog_scope::inert_catalog_dirs(Some(d), rs));
     let ps = ps.as_deref().unwrap_or(&[]);
     discover_skill_dirs(&skill_dirs(ps), ps)
 }
 pub fn skill_dirs_for(w: &Path, rs: &[PathBuf]) -> Vec<PathBuf> {
-    skill_dirs(&crate::engine::catalog_scope::inert_catalog_dirs(
+    skill_dirs(&hya_runtime_catalog::catalog_scope::inert_catalog_dirs(
         Some(w),
         rs,
     ))

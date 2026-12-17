@@ -1,0 +1,100 @@
+[package]
+name = "hya-app"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[package.metadata.hya]
+version-reference = "hya"
+
+[[example]]
+name = "test_v3_host_peer"
+path = "tests/fixtures/test_v3_host_peer.rs"
+crate-type = ["cdylib"]
+required-features = ["native-v3"]
+
+[[example]]
+name = "test_v3_provider_peer"
+path = "tests/fixtures/test_v3_provider_peer.rs"
+crate-type = ["cdylib"]
+required-features = ["native-v3"]
+
+[[example]]
+name = "test_bus_client"
+path = "tests/fixtures/bus/client.rs"
+crate-type = ["cdylib"]
+required-features = ["native-v3"]
+
+[[example]]
+name = "test_bus_a"
+path = "tests/fixtures/bus/a.rs"
+crate-type = ["cdylib"]
+required-features = ["native-v3"]
+
+[[example]]
+name = "test_bus_b"
+path = "tests/fixtures/bus/b.rs"
+crate-type = ["cdylib"]
+required-features = ["native-v3"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["builtins", "native-v3", "code-mode"]
+builtins = ["dep:hya-builtins"]
+code-mode = ["dep:hya-code-mode"]
+native-v3 = ["dep:hya-native-v3-host", "dep:hya-native-v3-wire"]
+
+[dependencies]
+async-trait = { workspace = true }
+anyhow = { workspace = true }
+arc-swap = { workspace = true }
+base64 = { workspace = true }
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+hashlink = "0.10"
+futures = { workspace = true }
+hex = "0.4"
+hya-bundle-package.workspace = true
+hya-domain.workspace = true
+hya-builtins = { workspace = true, optional = true }
+hya-engine = { workspace = true }
+hya-native-v3-host = { workspace = true, optional = true }
+hya-session.workspace = true
+hya-code-mode = { workspace = true, optional = true }
+hya-plugin-host.workspace = true
+hya-providers.workspace = true
+hya-tool-runtime.workspace = true
+hya-version = { workspace = true }
+libc = { workspace = true }
+notify = "8.2"
+reqwest = { workspace = true }
+secrecy = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = "3"
+thiserror = { workspace = true }
+tokio-util = { workspace = true }
+toml = { workspace = true }
+toml_edit = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+serde_norway.workspace = true
+hya-api = {workspace = true, features = ["json"]}
+hya-native-v3-wire = { workspace = true, optional = true, features = ["bundle-runtime"] }
+tokio = { workspace = true, features = ["process"] }
+
+[dev-dependencies]
+hya-bus = { path = "../hya-bus" }
+hya-bundle-registry.workspace = true
+hya-store = { workspace = true }
+axum = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+prost = { workspace = true }
+hya-model.workspace = true

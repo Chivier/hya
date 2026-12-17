@@ -2,8 +2,6 @@
 #![deny(missing_docs)]
 
 pub(crate) use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::OnceLock;
 pub(crate) use std::sync::{Arc, Mutex};
 
@@ -26,11 +24,13 @@ pub use serde_json;
 pub mod bus;
 pub mod conduit;
 pub mod reducer;
+mod support;
 pub mod test_host;
 pub mod tools;
 
 use crate::conduit::{Conduit, ConduitConfig, Conduits};
 use crate::wire::handshake::{Concurrency, DescribeResponse, InterfaceGrant, NegotiateRequest};
+pub(crate) use support::{FutureReply, Res, err, lock, mk_ctx, ok, pub_struct};
 
 /// Native terminal status codes.
 pub mod status {
@@ -42,12 +42,12 @@ pub mod status {
         STATUS_UNIMPLEMENTED,
     };
 }
-pub(crate) use status::{
+pub(crate) use hya_native_v3_wire::ffi::{
     STATUS_ABORTED as ABORTED, STATUS_ALREADY_EXISTS as EXISTS, STATUS_CANCELLED as CANCELLED,
     STATUS_CLOSED as CLOSED, STATUS_FAILED_PRECONDITION as PRECOND, STATUS_INTERNAL as INTERNAL,
     STATUS_INVALID_ARGUMENT as INVALID, STATUS_NOT_FOUND as NOT_FOUND, STATUS_OK as OK,
     STATUS_PERMISSION_DENIED as DENIED, STATUS_RESOURCE_EXHAUSTED as EXHAUSTED,
-    STATUS_TRY_AGAIN as TRY_AGAIN, STATUS_UNIMPLEMENTED as UNIMPL,
+    STATUS_UNIMPLEMENTED as UNIMPL,
 };
 
 /// This crate's independent SDK version.
@@ -130,50 +130,14 @@ pub fn decode_provider_attempt_observation(
 }
 
 pub(crate) type P<M> = Packet<M, AttachmentData>;
-pub(crate) type Res<T> = std::result::Result<T, CallError>;
 pub(crate) type R<M> = Res<P<M>>;
-pub(crate) type FutureReply<'a, T> = Pin<Box<dyn Future<Output = Res<T>> + Send + 'a>>;
 pub(crate) type C<'a> = CallContext<'a>;
 type Disp = Encoded<AttachmentData>;
 type Req<'a> = Request<'a>;
-type F<'a, T> = FutureReply<'a, T>;
 type Exports = HashMap<u32, HashSet<u64>>;
 type GenLocks = (OnceLock<NegotiateRequest>, Mutex<()>, Mutex<HashSet<u64>>);
 type GrantsRef<'a> = &'a [InterfaceGrant];
 
-pub(crate) fn ok(cond: bool, code: u32) -> Res<()> {
-    if cond { Ok(()) } else { Err(code.into()) }
-}
-pub(crate) fn err(code: u32, m: impl Into<String>) -> CallError {
-    let mut e = CallError::from(code);
-    e.message = m.into();
-    e
-}
-pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-pub(crate) fn mk_ctx(
-    encoding: u32,
-    deadline_mono_ns: u64,
-    budget_ns: u64,
-    context_token: u64,
-) -> rt::Context {
-    rt::Context {
-        encoding,
-        deadline_mono_ns,
-        budget_ns,
-        context_token,
-    }
-}
-
-macro_rules! pub_struct {
-    ($($(#[$m:meta])* $name:ident $(<$($g:tt),*>)? { $($f:ident : $t:ty),* $(,)? };)*) => {$(
-        #[doc = concat!("SDK type `", stringify!($name), "`.")] $(#[$m])*
-        pub struct $name $(<$($g),*>)? {
-            $(#[doc = concat!("Field `", stringify!($f), "`.")] pub $f: $t,)*
-        }
-    )*};
-}
 macro_rules! rpc_impl {
     ($($svc:ident)::+, $ty:ty $(, $g:ident : $b:path)? {
         $(
@@ -196,7 +160,7 @@ macro_rules! rpc_impl {
         }
     };
 }
-pub(crate) use {pub_struct, rpc_impl};
+pub(crate) use rpc_impl;
 
 /// A generation's authoring entry point; implement generated handler traits for routed interfaces.
 pub trait BundleAuthor: Send + Sync + 'static {
@@ -247,7 +211,7 @@ impl HostRuntime<'_> {
                 host.call_counted(c.0, m, req, initial_credit, on_frame)
                     .await
             },
-            Transport::Test(_) => Err(UNIMPL.into()),
+            Transport::Local(_) => Err(UNIMPL.into()),
         }
     }
 
@@ -340,14 +304,24 @@ impl HostRuntime<'_> {
     pub fn release_handles(&self, handles: &[u64]) {
         match self.0.1 {
             Transport::Native(_, c) => c.release_handles(handles),
-            Transport::Test(h) => h.release_handles(handles),
+            Transport::Local(h) => h.release_handles(handles),
         }
     }
 }
 
+/// An in-process reverse client. A spawned service must own its host for
+/// the full lifetime of the service, even after the initiating call returns.
+pub(crate) trait LocalHost: Send + Sync {
+    fn owned(&self) -> Box<dyn LocalHost>;
+    fn release_handles(&self, ids: &[u64]);
+    fn open_conduit(&self, config: ConduitConfig) -> Res<Conduit<'_>>;
+    fn conduit(&self, id: u64) -> Res<Conduit<'_>>;
+    fn dispatch<'a>(&'a self, ctx: &'a C<'_>, id: MethodId, packet: Disp) -> FutureReply<'a, Disp>;
+}
+
 pub(crate) enum Transport<'a> {
     Native(rt::Host, &'a Arc<Conduits>),
-    Test(&'a test_host::TestHost),
+    Local(&'a dyn LocalHost),
 }
 
 /// Call lifetime, cancellation, inherited budget, and typed reverse client.
@@ -398,20 +372,20 @@ impl<'a> CallContext<'a> {
     pub fn open_conduit(&self, config: ConduitConfig) -> Res<Conduit<'_>> {
         match self.1 {
             Transport::Native(_, c) => c.open(self.0.context_token, config),
-            Transport::Test(h) => h.open_conduit(config),
+            Transport::Local(h) => h.open_conduit(config),
         }
     }
     /// Bind a conduit returned by the peer or supplied by negotiation.
     pub fn conduit(&self, id: u64) -> Res<Conduit<'_>> {
         match self.1 {
             Transport::Native(_, c) => Ok(c.bind(id)),
-            Transport::Test(h) => h.conduit(id),
+            Transport::Local(h) => h.conduit(id),
         }
     }
     /// Start generation-owned work from `Service.Start` and stop it from `Service.Stop`.
     pub fn spawn_service(
         &self,
-        work: impl for<'t> FnOnce(&'t C<'t>) -> F<'t, ()> + Send + 'static,
+        work: impl for<'t> FnOnce(&'t C<'t>) -> FutureReply<'t, ()> + Send + 'static,
     ) -> Res<ServiceTask> {
         ok(self.5, PRECOND)?;
         let h = tokio::runtime::Handle::try_current();
@@ -420,12 +394,12 @@ impl<'a> CallContext<'a> {
         let cancel = tok.clone();
         let owned = match self.1 {
             Transport::Native(host, c) => Ok((host, Arc::clone(c))),
-            Transport::Test(h) => Err(h.clone()),
+            Transport::Local(h) => Err(h.owned()),
         };
         let worker = h.spawn(async move {
             let tr = match &owned {
                 Ok((host, c)) => Transport::Native(*host, c),
-                Err(h) => Transport::Test(h),
+                Err(h) => Transport::Local(h.as_ref()),
             };
             let ctx = CallContext(mk_ctx(enc, 0, 0, 0), tr, &grants, cancel, 0, false);
             let fut = hya_native_v3_wire::panic::contain_future("native service", work(&ctx));
@@ -441,7 +415,7 @@ impl<'a> CallContext<'a> {
                 let r = unsafe { h.call_packet(self.0, id.interface, id.method, pkt).await };
                 r.into()
             }
-            Transport::Test(h) => h.dispatch(self, id, pkt).await,
+            Transport::Local(h) => h.dispatch(self, id, pkt).await,
         }
     }
 }
@@ -468,8 +442,9 @@ impl Drop for ServiceTask {
     }
 }
 
-type Route<B> =
-    dyn for<'a, 'c> Fn(&'a B, &'a C<'a>, &'a mut Req<'c>, Disp) -> F<'a, Disp> + Send + Sync;
+type Route<B> = dyn for<'a, 'c> Fn(&'a B, &'a C<'a>, &'a mut Req<'c>, Disp) -> FutureReply<'a, Disp>
+    + Send
+    + Sync;
 
 /// Map generated interfaces to their bundle handlers.
 pub struct Router<B>(
@@ -483,7 +458,7 @@ impl<B> Router<B> {
     pub fn register(
         &mut self,
         id: u32,
-        f: impl for<'a, 'c> Fn(&'a B, &'a C<'a>, &'a mut Req<'c>, Disp) -> F<'a, Disp>
+        f: impl for<'a, 'c> Fn(&'a B, &'a C<'a>, &'a mut Req<'c>, Disp) -> FutureReply<'a, Disp>
         + Send
         + Sync
         + 'static,

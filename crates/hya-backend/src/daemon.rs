@@ -3,7 +3,7 @@ mod launch;
 mod reload;
 
 pub(crate) use launch::{DaemonSpec, Ready, open_log, start, take_ready_fd, unix_ms};
-use launch::{pid_text, start_with_relay, upgrade_with_relay};
+use launch::{EXIT_DB_IN_USE, POLL, pid_text, start_with_relay, upgrade_with_relay};
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
@@ -20,7 +20,7 @@ use futures::future::BoxFuture;
 pub(crate) use hya_daemon::discovery::{
     DiscoveredLaunch, Discovery, ProfileLaunchSource, log_path, paths, read_discovery,
 };
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::domain::SessionId;
 use serde_json::{Value, json};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
@@ -42,9 +42,7 @@ use crate::server::{ServeOutcome, ServerState, ShutdownReason, compute_tui_build
 use crate::signals::Signals;
 use crate::store::{DatabasePaths, DelegatedWriteTransport, MigrationCompat, SessionStore};
 
-pub(crate) const EXIT_DB_IN_USE: i32 = 75;
 pub(crate) const START_WAIT: Duration = Duration::from_secs(60);
-const POLL: Duration = Duration::from_millis(100);
 
 pub(crate) fn atomic_write(path: &Path, body: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
@@ -261,10 +259,14 @@ impl DrainControlHandler for ServerDrainHandler {
         Box::pin(async move {
             // A child cancellation must leave the root tree pinned.
             if !self.state.is_root_session(session).await {
-                return self.state.cancel_run(session).await;
+                return self.state.session_runs().cancel_run(session).await;
             }
-            let tree = self.state.collect_session_tree(session).await;
-            let cancelled = self.state.cancel_tree_and_wait(&tree).await;
+            let tree = self
+                .state
+                .session_runs()
+                .collect_session_tree(session)
+                .await;
+            let cancelled = self.state.session_runs().cancel_tree_and_wait(&tree).await;
             // Publish each ServerStopping event before releasing the sessions.
             self.state.notify_session_handoff(&tree);
             tokio::task::yield_now().await;
@@ -281,7 +283,12 @@ impl DrainControlHandler for ServerDrainHandler {
         force_cancel: bool,
     ) -> BoxFuture<'_, ReloadUnpinResult> {
         Box::pin(async move {
-            let Some(tree) = self.state.prepare_reload_tree(session, force_cancel).await else {
+            let Some(tree) = self
+                .state
+                .session_runs()
+                .prepare_reload_tree(session, force_cancel)
+                .await
+            else {
                 return ReloadUnpinResult {
                     unpinned: false,
                     busy: true,
@@ -542,6 +549,7 @@ pub(crate) async fn cmd_serve(
             flags.model.clone(),
             flags.runtime.clone(),
             crate::tool::host_runtime::HostProcessKind::Server,
+            crate::app::bundle_registry::installed(),
         )
         .await?
         .with_yolo(yolo);
@@ -612,6 +620,7 @@ pub(crate) async fn cmd_serve(
                     flags.model.clone(),
                     flags.runtime.clone(),
                     crate::tool::host_runtime::HostProcessKind::Server,
+                    crate::app::bundle_registry::installed(),
                 )
                 .await?
                 .with_yolo(yolo);
@@ -621,7 +630,7 @@ pub(crate) async fn cmd_serve(
         };
         let sel = cfg.settings.builtin_bundles().clone();
         let settings = crate::app::config::user_settings::SettingsContext::capture(
-            cfg.settings.permissions_store.as_ref(),
+            cfg.settings.permissions_store(),
             &flags,
         );
         let exclude_recovery: HashSet<SessionId> = adopted
@@ -661,18 +670,20 @@ pub(crate) async fn cmd_serve(
             }));
         }
         let profile = crate::app::config::state_profile()?;
+        let manager = Arc::new(crate::bundle_tooling::manager::BundleManager::new(
+            sel,
+            profile,
+            db.clone(),
+        ));
         let mut rt = engine.assemble(|st| {
             st.with_user_settings(settings)
                 .with_allowed_hosts(handoff_hosts.clone())
                 .with_relay_host(rh.clone())
                 .with_instance_id(instance_id.clone())
                 .with_server_generation(server_generation)
-                .with_draining_peers(Arc::clone(&draining_peers))
-                .with_bundle_control(crate::bundle_tooling::manager::BundleManager::new(
-                    sel,
-                    profile,
-                    db.clone(),
-                ))
+                .with_draining_peers(draining_peers.clone())
+                .with_bundle_control(manager.clone())
+                .with_registry_control(manager)
         })?;
         // Attach Tier 1 live reloader control to AppState and start zero-polling file watcher.
         let reloader = reload::ServerReloader::new(
@@ -721,10 +732,7 @@ pub(crate) async fn cmd_serve(
                 matches!(ack, ControlResponse::Committed),
                 "predecessor did not confirm HandoffCommit: {ack:?}"
             );
-            let eng = Arc::clone(&rt.app_state().engine);
-            let publisher: crate::daemon_handoff::EnvelopePublisher = Arc::new(move |envs| {
-                eng.publish_envelopes(envs.to_vec());
-            });
+            let publisher = rt.app_state().delegated_publisher();
             draining_peers.attach_inherited(ho.inherited, &store, &publisher);
             draining_peers.attach_peer(
                 ho.stream,
@@ -759,7 +767,7 @@ pub(crate) async fn cmd_serve(
             .and_then(|l| l.local_addr().ok())
             .map(|a| format!("http://{a}"));
         let server = crate::server::build(rt.app_state().clone());
-        rh.set_service(server.clone());
+        rh.set_service(&server);
         let resumed = rt.resume_interrupted().await?;
         if !resumed.is_empty() {
             eprintln!(
@@ -958,12 +966,10 @@ pub(crate) async fn cmd_serve(
                                 };
                                 match req {
                                     ControlRequest::Status => {
-                                        let pinned = st
-                                            .drain_client()
-                                            .map_or(0, |c| c.pinned_count());
+                                        let pinned = st.pinned_session_count();
                                         let resp = ControlResponse::Status {
                                             pid: std::process::id(),
-                                            instance_id: st.instance_id.clone(),
+                                            instance_id: st.instance_id().to_owned(),
                                             version: env!("CARGO_PKG_VERSION").into(),
                                             generation: st.server_generation(),
                                             draining: st.is_draining(),
@@ -1210,7 +1216,11 @@ pub(crate) async fn cmd_serve(
                 // Fast pre-quiesce compatibility gate: reject breaking schema migrations or
                 // event codec downgrades while active sessions are pinned, while allowing
                 // zero-downtime FD handoff when pinned_sessions is empty.
-                let pre_pinned = rt.app_state().collect_pinned_sessions().await;
+                let pre_pinned = rt
+                    .app_state()
+                    .session_runs()
+                    .collect_pinned_sessions()
+                    .await;
                 let inherited_pinned_count = draining_peers.pinned_session_count();
                 let pre_total_pinned = pre_pinned.len() + inherited_pinned_count;
                 if let Some((code, message)) = drain_required(
@@ -1239,10 +1249,8 @@ pub(crate) async fn cmd_serve(
 
                 let suspended = draining_peers.suspend_for_handoff().await;
                 let resume_after_abort = |peers| {
-                    let eng = Arc::clone(&rt.app_state().engine);
-                    let publisher: crate::daemon_handoff::EnvelopePublisher =
-                        Arc::new(move |envs| eng.publish_envelopes(envs.to_vec()));
-                    draining_peers.attach_inherited(peers, rt.app_state().store(), &publisher);
+                    let publisher = rt.app_state().delegated_publisher();
+                    draining_peers.attach_inherited(peers, rt.store(), &publisher);
                 };
                 if suspended.len() + 1 + usize::from(cur_extra.is_some()) > MAX_HANDOFF_FDS {
                     resume_after_abort(suspended);
@@ -1256,7 +1264,7 @@ pub(crate) async fn cmd_serve(
                     extra_lis = cur_extra;
                     continue;
                 }
-                let quiesce_guard = match rt.app_state().store().quiesce_for_handoff(owner).await {
+                let quiesce_guard = match rt.store().quiesce_for_handoff(owner).await {
                     Ok(g) => g,
                     Err(err) => {
                         reply_error(&mut stream, "quiesce_failed", err.to_string()).await;
@@ -1279,7 +1287,11 @@ pub(crate) async fn cmd_serve(
                     }
                 };
                 let drain_url = connect_url(drain_lis.local_addr()?);
-                let pinned_sessions = rt.app_state().collect_pinned_sessions().await;
+                let pinned_sessions = rt
+                    .app_state()
+                    .session_runs()
+                    .collect_pinned_sessions()
+                    .await;
                 let total_pinned = pinned_sessions.len()
                     + suspended
                         .iter()
@@ -1298,7 +1310,7 @@ pub(crate) async fn cmd_serve(
                     extra_lis = cur_extra;
                     continue;
                 }
-                let pinned_ptys = rt.app_state().pty.active_ids().await;
+                let pinned_ptys = rt.app_state().active_pty_ids().await;
                 let mut fds = vec![cur_main.as_raw_fd()];
                 let mut fd_kinds = vec![HandoffFdKind::MainListener];
                 if let Some(ex) = &cur_extra {
@@ -1318,7 +1330,7 @@ pub(crate) async fn cmd_serve(
                     db: db.clone(),
                     main_url: url.clone(),
                     grpc_url: extra_url.clone(),
-                    old_instance_id: rt.app_state().instance_id.clone(),
+                    old_instance_id: rt.app_state().instance_id().to_owned(),
                     old_generation: rt.app_state().server_generation(),
                     drain_url: drain_url.clone(),
                     allow_hosts: handoff_hosts.extra_hosts(),
@@ -1370,7 +1382,7 @@ pub(crate) async fn cmd_serve(
                         // keep-alive sockets so pooled clients reconnect to $G_{new}$ cleanly,
                         // while keeping active SSE streams and in-flight requests alive.
                         for c in &drain_conns {
-                            c.graceful.cancel();
+                            c.begin_shutdown();
                         }
                         tokio::task::yield_now().await;
                         // Keep the routing table available until the retiring
@@ -1399,7 +1411,7 @@ pub(crate) async fn cmd_serve(
                         rt.app_state().mark_draining(
                             drain_url.clone(),
                             replacement_url.clone(),
-                            Arc::clone(&drain_client),
+                            drain_client.clone(),
                         );
                         rt.app_state().notify_server_generation_available(
                             hya_api::v2::ServerGenerationAvailable {

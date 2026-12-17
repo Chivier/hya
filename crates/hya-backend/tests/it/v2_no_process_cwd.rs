@@ -60,7 +60,7 @@ async fn nothing_reads_the_server_process_working_directory() {
     let (perm, _rx) = PermissionPlane::new(PermissionPolicy::default());
     let store = SessionStore::connect_memory().await.unwrap();
     let engine = SessionEngine::new(
-        store,
+        store.clone(),
         providers,
         support::test_runtime(tools),
         perm,
@@ -68,6 +68,7 @@ async fn nothing_reads_the_server_process_working_directory() {
     );
     let app = router(
         AppState::builder(
+            store.clone(),
             Arc::new(engine),
             Arc::new(AgentSpec {
                 name: AgentName::new("build"),

@@ -81,11 +81,11 @@ fn catalog(ids: &[&str]) -> Arc<AgentCatalog> {
     let bundles: Vec<_> = ids
         .iter()
         .map(|id| {
-            let mut b = crate::fixtures::agent_bundle(
+            let mut b = crate::engine::test_support::agents::agent_bundle(
                 (*id).into(),
                 "1.0.0",
                 "v1".into(),
-                crate::fixtures::prepared_agent("consumer", AgentRole::Main),
+                crate::engine::test_support::agents::prepared_agent("consumer", AgentRole::Main),
             );
             if *id != USER {
                 b.agents.clear();

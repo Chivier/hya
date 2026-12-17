@@ -1,0 +1,29 @@
+[package]
+name = "hya-bundle-package"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[package.metadata.hya]
+version-reference = "hya"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+hex = "0.4"
+hya-bundle-catalog = { workspace = true, features = ["tool-descriptors"] }
+hya-domain.workspace = true
+hya-version = { workspace = true }
+ring = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_norway = { workspace = true }
+sha2.workspace = true
+sevenz-rust2 = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

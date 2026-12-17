@@ -5,9 +5,9 @@
 pub mod binding;
 pub mod cursor;
 pub mod error;
+#[cfg(feature = "json")]
+pub mod json;
 pub mod protobuf;
-#[path = "../../hya-native-v3-wire/src/protojson.rs"]
-pub(crate) mod protojson;
 #[cfg(feature = "client")]
 #[allow(missing_docs)]
 pub mod sdk;

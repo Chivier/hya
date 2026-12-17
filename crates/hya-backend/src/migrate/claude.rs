@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use super::Builtin;
 use super::inspect::{
+    Builtin,
     Directory::{Markdown, Skills},
     Inspection, Settings, probe,
 };

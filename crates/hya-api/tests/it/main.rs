@@ -62,6 +62,14 @@ fn cursor_and_wire_error_codes_round_trip() {
 
 #[test]
 fn timestamp_and_value_protojson_mapping() {
+    for (ms, seconds, nanos) in [
+        (-1001, -2, 999_000_000),
+        (-1, -1, 999_000_000),
+        (0, 0, 0),
+        (1234, 1, 234_000_000),
+    ] {
+        assert_eq!(Timestamp::from_millis(ms), Timestamp { seconds, nanos });
+    }
     let text = |seconds, nanos| serde_json::to_string(&Timestamp { seconds, nanos });
     assert_eq!(text(0, 0).unwrap(), r#""1970-01-01T00:00:00+00:00""#);
     assert_eq!(

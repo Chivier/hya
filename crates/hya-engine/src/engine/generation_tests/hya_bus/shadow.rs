@@ -261,8 +261,13 @@ fn compare_legacy(view: &TurnBinding, a: &Arc<Legacy>, b: &Arc<Legacy>, user: &A
     for (id, handler) in all {
         if active(id) {
             listed.push(id);
-            let api: Arc<dyn BundleApiProvider> = handler.clone();
-            assert!(Arc::ptr_eq(&view.bundle_apis(id).unwrap().provider, &api));
+            // An API snapshot holds one clone of the selected provider. Check
+            // its identity without exposing the provider through the catalog.
+            let refs = Arc::strong_count(handler);
+            let api = view.bundle_apis(id).unwrap();
+            assert_eq!(Arc::strong_count(handler), refs + 1);
+            drop(api);
+            assert_eq!(Arc::strong_count(handler), refs);
         } else {
             assert!(view.bundle_apis(id).is_none());
             assert!(view.bundle_hook_entries(id).is_empty());

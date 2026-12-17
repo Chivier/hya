@@ -1,33 +1,36 @@
 import { stat } from "node:fs/promises"
 import { homedir } from "node:os"
 import { basename, resolve } from "node:path"
-import type { KeyEvent, PasteEvent } from "@opentui/core"
-import { batch, createContext, createRoot, useContext } from "solid-js"
+import { batch, createRoot } from "solid-js"
 import { containsRelayLink, parseConnectRemote, redactRelayLinks, type Bridge, type BridgeFlags, probeHealth } from "../cli"
 import { HttpError, type CommandSummary, HyaClient, type HydrateTuiRequest, type HydrateTuiResponse, type Interaction, type ProjectInfo, type ProjectTrustInfo, type PromptAttachment, type ServerGenerationAvailable, type SessionInfo, type SkillListing, type StreamEvent, type StreamFrame } from "../client"
-import { completeCommand, createCommandRegistry, helpPickerHint, helpPickerRows, mergeCommandEntries, openModelPicker, SecretEntry, selectAgent, toBackground, type AppActions, type CommandEntry, type CommandRegistry, type ReloadOptions } from "../commands"
+import { completeCommand, createCommandRegistry, helpPickerHint, helpPickerRows, mergeCommandEntries, openModelPicker, selectAgent, toBackground, type AppActions, type CommandEntry, type CommandRegistry, type ReloadOptions } from "../commands"
 import { attachmentName, ChipTable, editText, exceedsTurnBudget, findPattern, imageMentionPaths, inSshSession, inside, isPastedImagePath, looksLikeText, maxAttachmentBytes, maxTurnAttachmentBytes, mimeForPath, prepareImage, quoteMentionPath, rankPaths, readClipboard, shellCommand, spacedImageError, spacedImageMentions, sshPathHint, validateAttachmentBytes, type AttachmentPreview, type Chip, type ClipboardPaste, fileHistory, InputHistory, promptHistoryPath, type PastedPath } from "../composer/input"
 import { printable } from "../composer/text"
+import { SecretEntry } from "../composer/secretEntry"
 import { builtinPresetNames, defaultPreset, initTuiConfig, loadTuiConfig, presetDescriptions, presetNames, resolveTuiConfig, statusSegments, structureEntries, switchableComponents, type LoadedTuiConfig, type ResolvedTuiConfig, type SessionOverrides, type TuiStructure, loadPaneLayout, loadPreferences, savePreferences, type TuiPreferences } from "../config/tuiConfig"
 import { extensionManager, type CommandOrigin } from "../extensions/manager"
 import { isJson, resolveBundleApiRequest, type HostCommand, type JsonValue, type PaneHostCommand, type ResolvedBundleApiRequest } from "../extensions/wire"
-import { customKeybindings, setCustomKeybindings, type KeyLike } from "../keys"
+import { customKeybindings, setCustomKeybindings, type KeyLike } from "../keyBindings"
 import type { ExitMetadata, ReloadReason } from "../reload"
-import { chatPaneLayout, closeExtensionPane, defaultPaneLayout, focusExtensionPane, openExtensionPane, paneLeaves, pinExtensionPane, projectsSidebarVisible, type PaneLayout, type Rect } from "../state/panes"
-import { activeProject, askFrameRoute, askSessionLabel, assistantRole, canonicalMode, confirmKey, createAppStore, createPicker, currentModel, defaultMode, effectiveMode, errorLine, forkHeadId, forkRows, formatUpdateProgress, globalAskRoute, hasBusyDescendant, isQuestion, isSessionPinnedToOlderGeneration, modeCycle, modeDisplay, modelReference, newestTopLevelSession, nextMode, noProjectStatus, otherAskNotice, pickerHighlighted, pickerKey as pickerKeyOutcome, projectScope, promptQueue, questionsOf, requestMode, requiredQuestionOptions, respondBody, resumeRows, revertSummary, sessionPlacement, sessionRow, stripTerminalControls, toolCallsFinish, transcriptLimit, transcriptViews, treeSessionIds, truncate, turnActive, webNotice, type AppState, type AppStore, type FinishedInfo, type OverlayEffect, type PickerRow, type PickerSpec, type PromptChoice, type QueuedPrompt, type ReloadOutcome, type ReloadTarget, type SessionMetaPatch, type StartupInput } from "../state/store"
+import { chatPaneLayout, closeExtensionPane, defaultPaneLayout, focusExtensionPane, openExtensionPane, paneLeaves, pinExtensionPane, projectsSidebarVisible, type PaneLayout } from "../state/panes"
+import { activeProject, askFrameRoute, askSessionLabel, assistantRole, canonicalMode, confirmKey, createAppStore, createPicker, currentModel, defaultMode, effectiveMode, errorLine, forkHeadId, forkRows, formatUpdateProgress, globalAskRoute, hasBusyDescendant, isQuestion, isSessionPinnedToOlderGeneration, modeCycle, modeDisplay, modelReference, newestTopLevelSession, nextMode, noProjectStatus, otherAskNotice, pickerHighlighted, pickerKey as pickerKeyOutcome, projectScope, promptQueue, requestMode, resumeRows, revertSummary, sessionPlacement, sessionRow, stripTerminalControls, toolCallsFinish, transcriptLimit, transcriptViews, treeSessionIds, truncate, turnActive, webNotice, type AppState, type AppStore, type FinishedInfo, type OverlayEffect, type PickerRow, type PickerSpec, type PromptChoice, type QueuedPrompt, type ReloadOutcome, type ReloadTarget, type SessionMetaPatch } from "../state/store"
 import { autoThemeSetting, resolveThemeSetting, setThemeSetting, themeSetting } from "../theme"
 import { backendVersionError } from "../version"
-import { createViewsController, errorText, serverStateText } from "../views/views"
+import { createViewsController } from "../views/controller"
+import { serverStateText } from "../views/model"
+import { errorText } from "../state/errors"
+import { createDebounce } from "./debounce"
+import type { UiHandles } from "./handles"
+import { readOnlyStatus, answerPrompt, pagePromptMembers } from "./sessionActions"
+import type { StructureControl } from "../config/tuiConfig"
 
-export interface Timers { setTimeout(fn: () => void, ms: number): unknown; clearTimeout(id: unknown): void; now(): number }
-const realTimers: Timers = { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (id) => clearTimeout(id as ReturnType<typeof setTimeout>), now: () => Date.now() }
+export type * from "./handles"
+export * from "./debounce"
+export * from "./sessionActions"
+export type { SwitchableComponent, StructureControl } from "../config/tuiConfig"
+
 const abortSleep = (sig: AbortSignal, ms: number) => new Promise<void>((res) => { const done = () => { clearTimeout(t); sig.removeEventListener("abort", done); res() }; const t = setTimeout(done, ms); sig.addEventListener("abort", done, { once: true }) })
-export function createDebounce(fn: () => void, opts: { wait: number; maxWait?: number; timers?: Timers }) {
-  const t = opts.timers ?? realTimers; let timer: unknown, firstAt: number | undefined
-  const run = () => { timer = undefined; firstAt = undefined; fn() }
-  return { schedule() { const now = t.now(); firstAt ??= now; if (timer !== undefined) t.clearTimeout(timer); timer = t.setTimeout(run, Math.max(0, Math.min(opts.wait, firstAt + (opts.maxWait ?? Infinity) - now))) }, cancel() { if (timer !== undefined) t.clearTimeout(timer); timer = undefined; firstAt = undefined } }
-}
-
 export type ExitMode = "archive" | "background" | "signal"
 export type LeaveOutcome = "unused" | "archived" | "kept"
 export interface ExitResolution { outcome: LeaveOutcome; sessionId?: string; resumable: boolean }
@@ -483,8 +486,17 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     let rows: Awaited<ReturnType<HyaClient["listMessages"]>>, pagination: { hasOlder?: boolean; olderCursor?: string } | undefined
     if (typeof client.listMessagesTail === "function") {
       const keep = Math.max(50, Math.min(transcriptLimit, store.state.messages.length + 16))
-      const p = await client.listMessagesTail(sel.id, { tail: keep })
-      rows = p.messages; pagination = { hasOlder: p.hasMore, olderCursor: p.nextCursor }
+      let page = await client.listMessagesTail(sel.id, { tail: keep })
+      rows = page.messages
+      // A long tool loop can push the user message needed to identify the turn off the tail.
+      while (store.state.running && store.state.selected?.id === sel.id && page.hasMore && page.nextCursor && !page.messages.some((m) => m.role === "ROLE_USER")) {
+        const before = page.nextCursor
+        const older = await client.listMessagesTail(sel.id, { before, limit: 50 }).catch(() => undefined)
+        if (!older?.messages.length || older.nextCursor === before) break
+        rows = [...older.messages, ...rows]
+        page = older
+      }
+      pagination = { hasOlder: page.hasMore, olderCursor: page.nextCursor }
     } else rows = await client.listMessages(sel.id)
     if (ticket < readApplied) return; readApplied = ticket
     if (store.setMessages(sel.id, rows, pagination)) for (const [part, mid] of activeTools) if (store.isProjectedFinished(mid)) activeTools.delete(part)
@@ -813,14 +825,6 @@ export class TitleWriter {
   stop() { if (this.started) { this.started = false; this.last = undefined; this.write(popTitleSequence) } }
 }
 
-export interface PaneInputHandle { onKey(event: KeyEvent): void; onPaste?(event: PasteEvent): void }
-export interface CommandPaneHandle { active(): boolean; open(text?: string): void; key(event: KeyEvent): boolean; paste(text: string): void }
-export interface TranscriptScroller { page(direction: -1 | 1): void; top(): void; bottom(): void }
-export interface DiffScroller { line(direction: -1 | 1): void; page(direction: -1 | 1): void; top(): void; bottom(): void }
-export interface UiHandles { workspaceInput?: { onKey(e: KeyEvent): void; onPaste(e: PasteEvent): void }; paneInputs?: Map<string, PaneInputHandle>; paneBounds?: Map<string, () => Rect>; invalidateLayout?: () => void; transcript?: TranscriptScroller; pageApprovalDetails?: (d: -1 | 1) => boolean; panes?: Map<string, DiffScroller>; viewers?: Map<string, TranscriptScroller>; diff?: DiffScroller; command?: CommandPaneHandle; composerHistory?: InputHistory; commandHistory?: InputHistory; composerHeight?: () => number; expandChip?: (i?: number) => boolean; pasteClipboard?: (raw: boolean) => Promise<boolean>; composerInput?: { text: string; cursor: number }; commandInput?: { text: string; active: boolean; originSidebar: boolean } }
-export interface AppContextValue { store: AppStore; controller: Controller; server: string; ui: UiHandles }
-export const AppContext = createContext<AppContextValue>()
-export function useApp(): AppContextValue { const v = useContext(AppContext); if (!v) throw new Error("useApp needs <AppContext.Provider>"); return v }
 
 export const defaultBackoffMs = [100, 150, 250, 400, 600, 800, 1000, 1000, 1000, 1000]
 const isSessionBusy = (e: unknown) => e instanceof HttpError && e.status === 409 && /^session_busy(?::|$)/.test(e.detail)
@@ -836,6 +840,13 @@ export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms),
     status(cancelled ? "Cancelled · Ready" : text)
     if (!cancelled) onEnd?.({ ok: !(Boolean(err) || end.finish === "FINISH_REASON_ERROR"), detail: err ? `${err.code ? `${err.code}: ` : ""}${err.message}` : "" })
     cancelRequested = false; if (!holdDrainForHandoff) drain()
+  }
+  // A refresh can prune the finished reply from the overlay before we learn the turn ID.
+  function reconcileTurn() {
+    const id = store.state.turnId
+    if (!id) return
+    const end = store.fold.turnEnd(id, store.state.messages)
+    if (end) complete(end)
   }
   function failedSubmission(error: unknown, shell: boolean) {
     const detail = String(error)
@@ -870,7 +881,7 @@ export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms),
     status("Sending prompt…")
     for (let attempt = 0; ; attempt++) {
       if (store.state.selected?.id !== item.session) return true
-      try { const turn = await client.createTurn(item.session, item.text, item.attachments); if (store.state.selected?.id !== item.session) return true; store.dequeue(item.id); const ended = store.fold.turnEnd(turn.id); store.set("turnId", turn.id); if (ended) complete(ended); else status(runningStatus()); return true }
+      try { const turn = await client.createTurn(item.session, item.text, item.attachments); if (store.state.selected?.id !== item.session) return true; store.dequeue(item.id); store.set("turnId", turn.id); reconcileTurn(); if (store.state.running) status(runningStatus()); return true }
       catch (e) {
         if (store.state.selected?.id !== item.session) return true
         if (!isSessionBusy(e)) { store.dequeue(item.id); store.endTurn(); failedSubmission(e, false); return true }
@@ -896,7 +907,23 @@ export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms),
       cancelRequested = true; status("Cancelling…"); await runCancel(store.state.turnId || "current")
     },
     releaseHandoffHold() { if (!holdDrainForHandoff) return; holdDrainForHandoff = false; if (!store.state.running && waiting().length) drain() },
-    observe(eff: OverlayEffect) { const fin = eff.finished; if (!fin || fin.finish === toolCallsFinish) return; const role = fin.role ?? store.state.messages.find((m) => m.id === fin.message)?.role; if (role !== undefined && role !== assistantRole) return; const tid = store.state.turnId; if (tid) { const end = store.fold.knows(tid) ? store.fold.turnEnd(tid) : fin; if (end) complete(end); return }; if (store.state.running) wake?.(); else if (waiting().length && !holdDrainForHandoff) drain() },
+    observe(eff: OverlayEffect) {
+      const fin = eff.finished
+      if (!fin || fin.finish === toolCallsFinish) return
+      const role = fin.role ?? store.state.messages.find((m) => m.id === fin.message)?.role
+      if (role !== undefined && role !== assistantRole) return
+      const tid = store.state.turnId
+      if (tid) {
+        // A replayed finish may belong to a turn already completed by a refresh.
+        if (store.isProjectedFinished(fin.message)) return reconcileTurn()
+        const end = store.fold.knows(tid) ? store.fold.turnEnd(tid) : fin
+        if (end) complete(end)
+        return
+      }
+      if (store.state.running) wake?.()
+      else if (waiting().length && !holdDrainForHandoff) drain()
+    },
+    reconcileTurn,
     idle: () => draining,
   }
 }
@@ -928,7 +955,6 @@ export function createModeSwitcher({ store, client, preferredMode, saveMode }: {
   }
 }
 
-export const readOnlyStatus = "Read-only: this is a subagent's session · send mail to steer this subagent · Esc returns to the parent", revertReadOnlyStatus = readOnlyStatus
 const busyText = "a turn is running · wait for it to finish or press Esc to cancel it"
 export function createRevertController({ store, client, composer, openSession, refresh, openPicker }: { store: AppStore; client: Pick<HyaClient, "revertSession" | "forkSession" | "listMessages">; composer(): ComposerAccess | undefined; openSession(id: string): Promise<boolean>; refresh(): Promise<void>; openPicker(spec: PickerSpec): void }) {
   let prefilled: string | undefined, forking = false
@@ -1012,8 +1038,6 @@ export function createProjectTrust({ client, openPicker, status, quit, refresh, 
   }
 }
 
-export type SwitchableComponent = typeof switchableComponents[number]
-export interface StructureControl { readonly path: string; resolved(): ResolvedTuiConfig; reload(): ResolvedTuiConfig; reloadPreference(t: "theme" | "keybindings"): string | undefined; preferredPermissionMode(): string | undefined; setPreset(name: string): void; setEnabled(c: SwitchableComponent, on: boolean): void; init(): void; edit(): Promise<string>; presets(): string[]; describe(): string }
 export const statuslineDefaultNotice = "statusline-default", statuslineDefaultText = `[Layout] The default layout is now ${defaultPreset}. For the sidebars, write preset = "workspace" in tui.toml (/config init writes a template), or run /set preset workspace for this session.`
 const shortHomePath = (p: string) => { const h = homedir(); return h && p.startsWith(`${h}/`) ? `~${p.slice(h.length)}` : p }
 const tomlVal = (v: unknown) => Array.isArray(v) ? `[${v.map((i) => JSON.stringify(i)).join(", ")}]` : typeof v === "string" ? JSON.stringify(v) : String(v)
@@ -1062,51 +1086,6 @@ export async function resolvePastedPaths(paths: readonly PastedPath[], ctx: { ch
   }
   return { insert: pieces.length ? `${pieces.join(" ")} ` : "", notices }
 }
-export async function answerPrompt({ store, client }: { store: AppStore; client: HyaClient }, interaction: Interaction, choice: PromptChoice) {
-  const t = interaction.title, decided = choice.kind === "group" ? (choice.response.decision === "PERMISSION_GROUP_DECISION_DENY_GROUP" ? `Denied group · ${t}` : choice.response.decision === "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" ? `Reviewing individually · ${t}` : `Allowed · ${choice.response.scope.slice(15).toLowerCase()} · ${t}`) : choice.kind === "allowOnce" ? `Allowed once · ${t}` : choice.kind === "allowAlways" ? `Always allowed · ${t}` : choice.kind === "deny" ? `Denied · ${t}` : choice.kind === "answer" ? `Answered · ${choice.answer}` : choice.kind === "reject" ? "Rejected the question" : "Type the answer in the input · Enter sends it"
-  const id = interaction.id, prior = store.state.questionAnswers[id] ?? []
-  if (choice.kind === "answer") {
-    const questions = questionsOf(interaction), required = requiredQuestionOptions(questions[prior.length])
-    if (required.length && !required.includes(choice.answer)) {
-      store.set("status", "Choose one of the listed options")
-      return
-    }
-    if (prior.length + 1 < questions.length) {
-      batch(() => {
-        store.set("questionAnswers", { ...store.state.questionAnswers, [id]: [...prior, choice.answer] })
-        if (store.state.promptSelection?.id === id) store.set("promptSelection", undefined)
-        store.set("status", `Answered ${prior.length + 1} of ${questions.length} · ${choice.answer}`)
-      })
-      return
-    }
-  }
-  const body = respondBody(choice, prior)
-  if (!body) { store.set("status", decided); return }
-  if (!store.beginInteractionResponse(id)) return
-  try {
-    const useDrain = Boolean(client.drainUrl && interaction.session && store.inSelectedTree(interaction.session))
-    const r = await client.respondInteraction(id, body, useDrain ? { drain: true } : undefined)
-    store.resolveInteraction(id)
-    store.set("status", r.applied === false ? `Already answered elsewhere · ${t}` : decided)
-  } catch (e) {
-    const restartQuestion = choice.kind === "answer" && prior.length > 0 && e instanceof HttpError && e.status === 400
-    store.unresolveInteraction(interaction, restartQuestion)
-    store.set("status", `Answer failed: ${String(e)}${restartQuestion ? " · Start again at question 1" : ""}`)
-    await store.refreshInteractions(client.listInteractions).catch(() => undefined)
-  }
-}
-export async function pagePromptMembers({ store, client }: { store: AppStore; client: HyaClient }, id: string, action: "toggle" | "next") {
-  const prev = store.state.promptMemberPage, page = prev?.id === id ? prev : undefined
-  if (action === "toggle" && page) { store.set("promptMemberPage", undefined); return }
-  if (page && (page.loading || !page.next)) return
-  const offset = page ? page.offset + page.members.length : 0; store.set("promptMemberPage", { id, members: page?.members ?? [], offset: page?.offset ?? 0, loading: true })
-  const req = store.state.promptMemberPage
-  const inter = store.state.interactions.find((i) => i.id === id)
-  const useDrain = Boolean(client.drainUrl && inter?.session && store.inSelectedTree(inter.session))
-  try { const res = await client.listInteractionMembers(id, 5, page?.next, useDrain ? { drain: true } : undefined); if (store.state.promptMemberPage === req) store.set("promptMemberPage", { id, offset, members: res.members ?? [], next: res.page?.nextCursor, loading: false }) }
-  catch (e) { if (store.state.promptMemberPage === req) { store.set("promptMemberPage", page); store.set("status", `Could not list group members: ${String(e)}`) } }
-}
-export const startupInput = (state: AppState, localNames: readonly string[] = []): StartupInput => { const cat = extensionManager.catalogStatus(); return { notices: state.startupNotices, ...(state.ready ? { skills: state.skills, skillDiagnostics: state.skillDiagnostics, commands: state.backendCommands, commandDiagnostics: state.commandDiagnostics, shadowedCommands: state.backendCommands.filter((c) => (c.scope === "project" || c.scope === "user") && localNames.includes(`/${c.name}`)), ...(state.contextFiles ? { contextFiles: state.contextFiles } : {}) } : {}), ...(state.startupReady ? { mcp: state.mcpServers, bundles: state.bundles } : {}), ...(cat.loaded ? { extensions: extensionManager.list() } : {}), ...(cat.error ? { extensionsError: cat.error } : {}) } }
 
 export interface TerminalAccess { copy(t: string): boolean; suspend(): void; resume(): void; notify?(seq: string): void; onFocusChange?(h: (f: boolean) => void): () => void }
 export interface ComposerAccess { text(): string; setText(text: string): void }
@@ -1190,11 +1169,14 @@ export function createController({ client, store, directory, remote: startedRemo
     let scopeChanged = false
     if (!session.parent) { if (project) { const nextScope = projectScope(project, directory, backend.remote); scopeChanged = store.state.activeProjectId !== project.id || client.directory !== nextScope; activateProject(project, { skipScopeRefresh: true }) } else if (session.kind === "SESSION_KIND_TEMPORARY" && session.workdir) { scopeChanged = client.directory !== session.workdir; client.setDirectory(session.workdir) } }
     selectedRequest = ticket
-    store.openSession(opened)
+    const keepTurn = store.state.selected?.id === opened.id && (store.state.running || store.state.queued.length > 0)
+    if (keepTurn) { store.syncSession(opened); store.set("view", "chat") }
+    else store.openSession(opened)
     if (!o?.skipMessages) await refreshMessages()
     // A newer selection may already have a live stream, including /new
     // which skips the transcript read. Never abort that stream on return.
     if (ticket !== selectedRequest || subscriptions.closing || store.state.selected?.id !== opened.id) return false
+    if (keepTurn) turns.reconcileTurn()
     void refreshTodos(); void refreshVcs(); startStream(opened.id)
     if (scopeChanged || (opened.runtimeGeneration && opened.runtimeGeneration !== prevGen)) { void onScopeChanged?.(opened.id); void refreshPinnedCatalog(opened.id) }
     return true
@@ -1335,17 +1317,30 @@ export function createController({ client, store, directory, remote: startedRemo
       if (backend.bridgeDown) { await reported(() => status(bridgeDownPromptStatus)); return }
       const cmd = shellCommand(text); if (cmd === "") throw new Error("Usage: !<shell command>")
       if (!store.state.selected) await newSession()
-      keeper.used(store.state.selected!.id)
-      if (cmd !== undefined) { store.followTranscript(); await Promise.race([subscriptions.streamReady, Bun.sleep(3000)]); await turns.submit(cmd, { shell: true }); return }
-      let prompt = text; if (interceptSubmit) { const r = await interceptSubmit(text); if ("blocked" in r) { status(`Not sent · ${r.blocked}`); return }; prompt = r.text }
+      const sid = store.state.selected!.id, revision = client.revision
+      keeper.used(sid)
+      const destinationChanged = () => {
+        if (store.state.selected?.id === sid && client.revision === revision) return false
+        if (composer && !composer.text()) composer.setText(value)
+        status("Not sent · session or backend changed")
+        return true
+      }
+      const send = async (body: string, opts: { shell?: boolean; attachments?: PromptAttachment[] }) => {
+        store.followTranscript()
+        await Promise.race([subscriptions.streamReady, Bun.sleep(3000)])
+        if (!destinationChanged()) await turns.submit(body, opts)
+      }
+      if (cmd !== undefined) { await send(cmd, { shell: true }); return }
+      let prompt = text; if (interceptSubmit) { const r = await interceptSubmit(text); if (destinationChanged()) return; if ("blocked" in r) { status(`Not sent · ${r.blocked}`); return }; prompt = r.text }
       remotePreviews.clear()
       const previews = await loadAttachments(prompt), failed = [...previews.filter((i) => i.error), ...chips.present(prompt).filter((c) => c.error).map((c) => ({ name: c.name ?? c.token, error: c.error }))]
+      if (destinationChanged()) return
       if (failed.length) { status(`Not sent · ${failed.map((i) => `${i.name}: ${i.error}`).join(" · ")}`); return }
       const exp = chips.expand(prompt, { wrap: store.state.structure.composer.paste.wrap }), imgs: PromptAttachment[] = [...exp.images.map((i) => ({ name: i.name, mime: i.mime, data: i.data, path: i.path })), ...previews.map((i) => ({ name: i.name, mime: i.mime ?? "", data: i.data ?? "", path: i.path }))]
       if (containsRelayLink(exp.text)) { await reported(() => status(relayLinkRefusedStatus)); return }
       if (imgs.length && currentModel(store.state)?.imageInput === false) { status(`Not sent · ${modelReference(store.state.selected!)} does not accept image attachments`); return }
       if (exp.chips.reduce((s, c) => s + (c.image?.size ?? 0), 0) + previews.reduce((s, i) => s + (i.size ?? 0), 0) > maxTurnAttachmentBytes) { status("Not sent · attachments over 20 MiB for this turn"); return }
-      store.followTranscript(); await Promise.race([subscriptions.streamReady, Bun.sleep(3000)]); await turns.submit(exp.text, imgs.length ? { attachments: imgs } : {})
+      await send(exp.text, imgs.length ? { attachments: imgs } : {})
     } catch (e) { if (!(e instanceof NoProjectError)) status(`Error: ${String(e)}`) }
   }
   const closeSecretEntry = () => { secret.clear(); secretFlags = {}; store.set("secretEntry", undefined) }

@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail, ensure};
 use hya_api::sdk::{Sdk, SdkError};
 use hya_api::v2 as pb;
-use hya_native_v3_wire::domain::{Envelope, Event, FinishCause, Projection, SessionId};
+use hya_domain::domain::{Envelope, Event, FinishCause, FinishReason, Projection, SessionId};
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -81,13 +81,14 @@ impl HeadlessRt {
                     flags.model,
                     flags.runtime,
                     driver_policy.is_some(),
+                    crate::app::bundle_registry::installed(),
                 )
                 .await?;
                 crate::app::startup_trace::mark("runtime_resolved", None);
                 (rt, flags.yolo, true)
             };
             if matches!(launch, Launch::FreshRun | Launch::Driver) {
-                rt.settings.permission_mode = crate::app::config::RuntimePermissionMode::Headless;
+                rt.settings.set_headless();
             }
             let rt = rt.with_yolo(yolo);
             let agent = crate::app::agent_for_runtime(&rt, None)?;
@@ -152,7 +153,7 @@ impl HeadlessRt {
             let a = &mut self.agent;
             a.workdir = crate::engine::catalog_scope::canonical_project_path(&a.workdir)?;
             eng.validate_scope_trust(&a.workdir, &[])?;
-            let st = eng.store();
+            let st = self.built.store();
             let proj = match crate::engine::catalog_scope::resolve_project(st, &a.workdir).await? {
                 Some(p) => p,
                 None => {
@@ -181,7 +182,7 @@ impl HeadlessRt {
                 model,
                 workdir: a.workdir.to_string_lossy().into_owned(),
                 project: Some(proj.id),
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
+                kind: hya_domain::domain::SessionKind::Project,
                 additional_roots: Vec::new(),
             })
             .await?
@@ -205,9 +206,9 @@ impl HeadlessRt {
         eprintln!("hya: stopping — draining in-flight turns (Ctrl-C again to exit now)");
         self.built.engine().begin_drain(stop.cause());
         cancel.cancel();
-        let st = self.built.engine().store().clone();
+        let st = self.built.store();
         let (out, _, ()) = sigs
-            .guard_turns(&st, || async {
+            .guard_turns(st, || async {
                 tokio::join!(
                     &mut work,
                     self.built.drain_turns(stop.cause()),
@@ -233,16 +234,8 @@ impl HeadlessRt {
     }
 }
 
-pub(crate) fn apply_trust_override(cli: &Cli) -> crate::app::config::ProjectTrustStatus {
-    let t = cli
-        .trust
-        .as_deref()
-        .and_then(crate::app::config::ProjectTrust::parse);
-    crate::app::config::set_cli_trust_override(t);
-    t
-}
 pub(crate) fn preflight_project_trust(cli: &Cli) -> Result<()> {
-    crate::app::config::preflight_trust(&std::env::current_dir()?, apply_trust_override(cli))
+    crate::app::config::preflight_trust(&std::env::current_dir()?, cli.trust_override())
 }
 
 struct JsonStream<W: Write> {
@@ -421,6 +414,30 @@ fn sdk_client(url: &str) -> Result<(Sdk, String)> {
         wd,
     ))
 }
+/// Admit `kind` in `session` as a turn that stays open until the background
+/// work it leaves behind (finite jobs, subagents) has finished and its
+/// wake-up turns ran (`CreateTurnRequest.await_background_work`). `None`:
+/// the daemon predates that field and admitted nothing.
+pub(crate) async fn create_turn_awaiting_work(
+    sdk: &Sdk,
+    session: &str,
+    kind: pb::create_turn_request::Kind,
+) -> std::result::Result<Option<pb::TurnInfo>, SdkError> {
+    let req = pb::CreateTurnRequest {
+        session: session.into(),
+        kind: Some(kind),
+        await_background_work: true,
+    };
+    match sdk.create_turn_request(&req).await {
+        Err(SdkError::Api { code, message })
+            if code == "invalid_argument" && message.contains("awaitBackgroundWork") =>
+        {
+            Ok(None)
+        }
+        r => r.map(Some),
+    }
+}
+
 async fn create_remote_session(sdk: &Sdk, wd: &str, model: Option<String>) -> Result<String> {
     let req = pb::CreateSessionRequest {
         model: model.unwrap_or_default(),
@@ -524,17 +541,28 @@ async fn routed_exec(
     let id = if let Some(ex) = session {
         ex
     } else if cont {
-        sdk.list_sessions(None)
-            .await
-            .map_err(sdk_err)?
-            .sessions
-            .into_iter()
-            .filter(|s| s.parent.is_empty() && s.workdir == wd)
-            .max_by_key(|s| {
+        let mut page = None;
+        let mut latest = None;
+        loop {
+            let resp = sdk.list_sessions(page).await.map_err(sdk_err)?;
+            let roots = resp
+                .sessions
+                .into_iter()
+                .filter(|s| s.parent.is_empty() && s.workdir == wd);
+            latest = latest.into_iter().chain(roots).max_by_key(|s| {
                 s.time_created
                     .as_ref()
                     .map_or((0, 0), |t| (t.seconds, t.nanos))
-            })
+            });
+            let Some(info) = resp.page.filter(|p| p.has_more) else {
+                break;
+            };
+            page = Some(pb::PageRequest {
+                cursor: info.next_cursor,
+                ..Default::default()
+            });
+        }
+        latest
             .map(|s| s.id)
             .with_context(|| format!("no active session found for {wd} to --continue"))?
     } else {
@@ -553,7 +581,16 @@ async fn routed_exec(
         text: prompt,
         ..Default::default()
     });
-    let turn = sdk.create_turn(&id, kind).await.map_err(sdk_err)?.id;
+    // The server keeps the turn open until the jobs and subagents it starts
+    // have reported, as `exec` waits for them in process; an older daemon
+    // ends it with the model's reply.
+    let (turn, follow) = match create_turn_awaiting_work(&sdk, &id, kind.clone())
+        .await
+        .map_err(sdk_err)?
+    {
+        Some(t) => (t.id, true),
+        None => (sdk.create_turn(&id, kind).await.map_err(sdk_err)?.id, false),
+    };
     let mut sigs = Signals::install()?;
     let mut printer = json.then(|| JsonStream::new(std::io::stdout(), sid, None));
     let (mut since, mut asks, mut stop, mut idle) = (0u64, Asks::new(id.clone()), None, 0u8);
@@ -571,6 +608,9 @@ async fn routed_exec(
             info = sdk.wait_turn(&id, &turn, POLL) => {
                 let info = info.map_err(sdk_err)?;
                 if matches!(pb::TurnState::try_from(info.state), Ok(pb::TurnState::Finished | pb::TurnState::Failed | pb::TurnState::Cancelled)) { break info; }
+                // A turn awaiting background work stays running until that work
+                // has reported; the session is not busy while it waits for it.
+                if follow && info.state == pb::TurnState::Running as i32 { idle = 0; continue; }
                 idle = if sdk.get_session(&id).await.map_or(true, |r| r.busy) { 0 } else { idle.saturating_add(1) };
                 if idle >= 4 { break info; }
             }
@@ -726,32 +766,33 @@ pub(crate) async fn exec_entry(run: ExecRun, db: &str, flags: RunFlags) -> Resul
                 let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
                 let mut list = store.list_sessions().await?;
                 list.sort_by_key(|a| std::cmp::Reverse(a.started_millis));
-                let mut fb = None;
+                let mut matched = None;
                 for row in list {
                     let p = store.read_projection_shared(row.session).await?;
                     if p.session.parent.is_some() || p.session.archived_at_millis().is_some() {
                         continue;
                     }
                     if p.session.workdir.as_deref() == Some(cwd.as_str()) {
-                        fb = Some(row.session);
+                        matched = Some(row.session);
                         break;
                     }
-                    fb.get_or_insert(row.session);
                 }
-                Some(fb.context("no active session found to --continue")?)
+                Some(matched.context("no active session found to --continue")?)
             } else {
                 None
             };
-            cmd_exec(
-                run.prompt,
-                store,
-                flags,
-                run.output,
-                run.time_budget,
-                existing,
-                run.actions,
-            )
-            .await
+            let context =
+                crate::tool::deadline::RunContext::new(run.time_budget.map(Duration::from_secs));
+            context
+                .scope(cmd_exec(
+                    run.prompt,
+                    store,
+                    flags,
+                    run.output,
+                    existing,
+                    run.actions,
+                ))
+                .await
         }
     }
 }
@@ -761,14 +802,10 @@ async fn cmd_exec(
     store: SessionStore,
     flags: RunFlags,
     output: ExecOutput,
-    budget: Option<u64>,
     existing: Option<SessionId>,
     actions: Option<crate::cli_args::ActionOutput>,
 ) -> Result<()> {
     let mut sigs = Signals::install()?;
-    if let Some(secs) = budget {
-        crate::tool::deadline::install(Duration::from_secs(secs));
-    }
     let es = store.clone();
     let launch = if existing.is_some() {
         Launch::Configured
@@ -796,11 +833,11 @@ async fn cmd_exec(
             actions.map(|mode| engine.for_actions(mode == crate::cli_args::ActionOutput::Tables));
         let eng = focused.as_ref().unwrap_or(&engine);
         let mut jp = (output != ExecOutput::Transcript).then(|| {
-            let ts = (output == ExecOutput::TreeJson).then(|| eng.store().clone());
+            let ts = (output == ExecOutput::TreeJson).then(|| rt.built.store().clone());
             let (tx, rx) = oneshot::channel();
             let js = JsonStream::new(std::io::stdout(), session, ts);
             (
-                tokio::spawn(js.run_bus(eng.bus().subscribe(), rx, eng.store().clone())),
+                tokio::spawn(js.run_bus(eng.bus().subscribe(), rx, rt.built.store().clone())),
                 tx,
             )
         });
@@ -823,7 +860,7 @@ async fn cmd_exec(
                 .await;
         }
         if let Some((task, tx)) = jp.take() {
-            let st = eng.store().clone();
+            let st = rt.built.store().clone();
             sigs.guard_drain(&es, stopped, || async move {
                 let _ = tx.send(());
                 task.await
@@ -849,7 +886,10 @@ async fn cmd_exec(
     let (turn, stop) = body?;
     shut?;
     exit_if_stopped(stop);
-    turn?;
+    ensure!(
+        turn? != FinishReason::Error,
+        "run turn: provider returned an error"
+    );
     Ok(())
 }
 
@@ -925,9 +965,8 @@ pub(crate) async fn cmd_database_api(
             body,
             cwd.clone(),
             roots,
-            r.bare,
-            r.bundles.as_deref(),
-            r.pure,
+            r,
+            &crate::app::bundle_registry::installed(),
         )
         .await?
         {
@@ -1122,7 +1161,7 @@ pub(crate) fn print_api_report(bundle: &str, api: &str, body: serde_json::Value)
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::EventSeq;
+    use hya_domain::domain::EventSeq;
 
     #[test]
     fn only_explicit_session_drivers_can_use_a_bus_policy() {

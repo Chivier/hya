@@ -1,0 +1,943 @@
+//! `/v2` catalog, provider management, auth, agent-model preferences, bundles, commands, skills, tools, modes, and saved rules.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::response::IntoResponse as _;
+use hya_api::error::Code;
+use hya_api::v2 as pb;
+use hya_domain::domain::SessionId;
+use serde_json::{Map, Value, json};
+
+use crate::app::bundle_control::{self, BundleControl, RegistryControl};
+use crate::app::bundle_view;
+use crate::app::commands::{
+    CatalogPlace, CommandInfo, SkillInfo, command_listing as sup_commands, session_skill_listing,
+    skill_listing as sup_skills,
+};
+use crate::app::config::ModelEntryOverride;
+use crate::app::provider_catalog::{
+    self, ProviderCatalog, check_model_id, check_provider_id, with_agent_effort,
+};
+use crate::app::provider_control::ProviderChange;
+use crate::app::{AgentModelIdentity, PersistentAgentModelControl, ProviderManager};
+use crate::engine::{CatalogScope, TurnBinding, permission_mode};
+use crate::server::{BundleControlError, ServerState, SharedState};
+use crate::tool::SkillDiagnostic;
+use hya_session::store::ModelEffortPreference;
+
+use super::{
+    Json, QMap, V2Error, V2Res, ep, paginate, parse_session, query_request,
+    scope::{catalog_scope, request_scope, scope_session},
+};
+
+pub(crate) async fn agent_rows(
+    st: &ServerState,
+    place: &CatalogPlace,
+) -> Result<Vec<pb::AgentSummary>, V2Error> {
+    let binding = place
+        .bind(st.command_catalog())
+        .await
+        .map_err(|e| V2Error::internal(e.to_string()))?;
+    let def = st.default_agent();
+    let def = def.as_deref();
+    let mut rows: Vec<_> = binding
+        .agent_catalog()
+        .all()
+        .into_iter()
+        .map(|a| {
+            let summary = pb::AgentSummary {
+                name: a.stable_id.into(),
+                model: a
+                    .model_policy
+                    .model
+                    .as_deref()
+                    .and_then(crate::app::session_view::model_ref),
+                description: a.description.unwrap_or_default().into(),
+                hidden: a.private,
+            };
+            (
+                def.is_some_and(|d| d == a.stable_id && a.selector_mode() == "primary"),
+                summary,
+            )
+        })
+        .collect();
+    rows.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    Ok(rows.into_iter().map(|(_, r)| r).collect())
+}
+
+fn bundle_err(e: BundleControlError) -> V2Error {
+    match e.code.as_str() {
+        bundle_control::BUNDLE_INVALID_REQUEST => V2Error::invalid_argument(e.message),
+        bundle_control::BUNDLE_NOT_FOUND => V2Error::not_found(e.message),
+        bundle_control::BUNDLE_CONFLICT => V2Error::new(Code::FailedPrecondition, e.message),
+        _ => V2Error::internal(e.message),
+    }
+}
+fn bundles_mgr(st: &ServerState) -> Result<&dyn BundleControl, V2Error> {
+    st.bundle_control
+        .as_deref()
+        .ok_or_else(|| V2Error::unavailable("bundle control is unavailable"))
+}
+fn change_target(dir: &str, project: bool) -> Result<Option<PathBuf>, V2Error> {
+    if !project {
+        return Ok(None);
+    }
+    if dir.is_empty() {
+        return Err(V2Error::invalid_argument(
+            "a project bundle change needs a directory",
+        ));
+    }
+    Ok(Some(Path::new(dir).join(".hya/bundles")))
+}
+
+async fn refresh_scope(
+    st: &ServerState,
+    dir: &str,
+    session: Option<SessionId>,
+) -> Result<pb::RefreshBundlesResponse, V2Error> {
+    let r = match session {
+        Some(s) => st.engine.refresh_session_bundles(s).await?,
+        None => {
+            catalog_scope(st, dir)
+                .await?
+                .refresh_bundles(st.command_catalog())
+                .await?
+        }
+    };
+    if r.changed || session.is_some() {
+        st.notify_catalog_updated_with_generation(None, st.server_generation(), r.changed);
+    }
+    if let Some(s) = session {
+        let info = st.engine.session_generation_info(s);
+        st.notify_session_generation_changed(
+            s,
+            pb::SessionGenerationChanged {
+                runtime_generation: info.runtime_generation,
+                latest_generation: info.latest_generation,
+                reload_pending: info.reload_pending,
+            },
+        );
+    }
+    Ok(bundle_view::refresh(
+        &r,
+        dir,
+        st.engine.bundle_session_idle_secs(),
+    ))
+}
+
+pub(super) async fn bundle_verb(
+    State(st): State<SharedState>,
+    AxumPath(verb): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Result<axum::response::Response, V2Error> {
+    fn parse<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, V2Error> {
+        serde_json::from_value(v)
+            .map_err(|e| V2Error::invalid_argument(format!("invalid request body: {e}")))
+    }
+    // Installed bundles are shared by every profile; enable state is not.
+    let mut shared_change = false;
+    let (bundle_id, dir) = match verb.as_str() {
+        "refresh" => {
+            let req: pb::RefreshBundlesRequest = parse(body)?;
+            let s = scope_session(&st, req.session.as_deref().unwrap_or_default()).await?;
+            return Ok(Json(refresh_scope(&st, &req.directory, s).await?).into_response());
+        }
+        "install" => {
+            let req: pb::InstallBundleRequest = parse(body)?;
+            catalog_scope(&st, &req.directory).await?;
+            let path = PathBuf::from(&req.path);
+            if !path.is_absolute() {
+                return Err(V2Error::invalid_argument(format!(
+                    "path must be absolute: `{}`",
+                    req.path
+                )));
+            }
+            let target = change_target(&req.directory, req.project)?;
+            let id = bundles_mgr(&st)?
+                .install(&path, target.as_deref(), req.overwrite)
+                .await
+                .map_err(bundle_err)?;
+            shared_change = target.is_none();
+            (id, req.directory)
+        }
+        "uninstall" => {
+            let req: pb::UninstallBundleRequest = parse(body)?;
+            catalog_scope(&st, &req.directory).await?;
+            let target = change_target(&req.directory, req.project)?;
+            bundles_mgr(&st)?
+                .uninstall(&req.bundle_id, target.as_deref())
+                .await
+                .map_err(bundle_err)?;
+            shared_change = target.is_none();
+            (req.bundle_id, req.directory)
+        }
+        "install-from-registry" => {
+            let req: pb::InstallRegistryBundleRequest = parse(body)?;
+            catalog_scope(&st, &req.directory).await?;
+            let registry = Some(req.registry.trim()).filter(|r| !r.is_empty());
+            let id = bundles_mgr(&st)?
+                .install_from_registry(&req.bundle, registry, req.overwrite)
+                .await
+                .map_err(bundle_err)?;
+            shared_change = true;
+            (id, req.directory)
+        }
+        "update" => {
+            let req: pb::UpdateBundlesRequest = parse(body)?;
+            catalog_scope(&st, &req.directory).await?;
+            let registry = Some(req.registry.trim()).filter(|r| !r.is_empty());
+            let mgr = bundles_mgr(&st)?;
+            let bundle_ids = mgr
+                .update_from_registry(&req.bundles, registry)
+                .await
+                .map_err(bundle_err)?;
+            // One refresh for the whole batch: sessions move to a single new
+            // bundle generation.
+            mgr.refresh_other_profiles();
+            st.engine.invalidate_catalog_inputs();
+            let refresh = refresh_scope(&st, &req.directory, None).await?;
+            return Ok(Json(pb::BundlesUpdate {
+                bundle_ids,
+                refresh: Some(refresh),
+            })
+            .into_response());
+        }
+        "set-enabled" => {
+            let req: pb::SetBundleEnabledRequest = parse(body)?;
+            catalog_scope(&st, &req.directory).await?;
+            bundles_mgr(&st)?
+                .set_enabled(&req.bundle_id, req.enabled)
+                .await
+                .map_err(bundle_err)?;
+            (req.bundle_id, req.directory)
+        }
+        other => return Err(V2Error::not_found(format!("no bundle method `{other}`"))),
+    };
+    if shared_change {
+        bundles_mgr(&st)?.refresh_other_profiles();
+    }
+    st.engine.invalidate_catalog_inputs();
+    let refresh = refresh_scope(&st, &dir, None).await?;
+    Ok(Json(pb::BundleChange {
+        bundle_id,
+        refresh: Some(refresh),
+    })
+    .into_response())
+}
+
+fn registries(st: &ServerState) -> Result<&dyn RegistryControl, V2Error> {
+    st.registry_control
+        .as_deref()
+        .ok_or_else(|| V2Error::unavailable("registry control is unavailable"))
+}
+
+ep!(list_bundle_registries(st) -> pb::ListBundleRegistriesResponse {
+    let registries = registries(&st)?.registries().await.map_err(bundle_err)?;
+    pb::ListBundleRegistriesResponse {
+        registries,
+    }
+});
+
+ep!(add_bundle_registry(st, path name, json req: pb::AddBundleRegistryRequest) -> pb::BundleRegistryInfo {
+    if !req.name.is_empty() && req.name != name {
+        return Err(V2Error::invalid_argument(format!(
+            "body name `{}` does not match path name `{name}`",
+            req.name
+        )));
+    }
+    registries(&st)?.add_registry(name, req.url).await.map_err(bundle_err)?
+});
+
+ep!(remove_bundle_registry(st, path name) -> pb::RemoveBundleRegistryResponse {
+    let left = registries(&st)?.remove_registry(name).await.map_err(bundle_err)?;
+    pb::RemoveBundleRegistryResponse {
+        registries: left,
+    }
+});
+
+ep!(search_registry_bundles(st, query req: pb::SearchRegistryBundlesRequest) -> pb::SearchRegistryBundlesResponse {
+    let registry = Some(req.registry.trim()).filter(|r| !r.is_empty());
+    registries(&st)?
+        .search_registries(&req.query, registry)
+        .await
+        .map_err(bundle_err)?
+});
+
+pub(crate) async fn bundle_summaries(
+    st: &ServerState,
+    dir: Option<&Path>,
+) -> Result<Vec<pb::BundleSummary>, V2Error> {
+    let inv = dir.map(|d| d.join(".hya/bundles"));
+    Ok(bundles_mgr(st)?
+        .list(inv.as_deref())
+        .await
+        .map_err(bundle_err)?
+        .into_iter()
+        .map(|l| pb::BundleSummary {
+            id: l.id,
+            version: l.version,
+            publisher: l.publisher,
+            scope: l.scope,
+            kind: l.kind,
+            state: l.state,
+            enabled: l.enabled,
+            removable: l.removable,
+            description: l.description,
+            prepared_digest: l.prepared_digest,
+            error: l.error,
+            components: Some(pb::BundleComponents {
+                agents: l.components.agents,
+                skills: l.components.skills,
+                tools: l.components.tools,
+                mcp_servers: l.components.mcp_servers,
+                permission_modes: l.components.permission_modes,
+                apis: l.components.apis,
+                hooks: l.components.hooks,
+                tui: l.components.tui,
+                tui_permissions: l.components.tui_permissions,
+            }),
+        })
+        .collect())
+}
+
+pub(crate) fn validate_known_digests(digests: &[String]) -> Result<BTreeSet<String>, V2Error> {
+    if digests.len() > 64
+        || digests
+            .iter()
+            .any(|d| d.len() != 64 || !d.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(V2Error::invalid_argument(
+            "known must contain at most 64 64-character hexadecimal digests",
+        ));
+    }
+    Ok(digests.iter().map(|d| d.to_ascii_lowercase()).collect())
+}
+
+pub(crate) async fn tui_extension_rows(
+    st: &ServerState,
+    place: &CatalogPlace,
+    known: &BTreeSet<String>,
+) -> Result<Vec<pb::TuiExtensionDescriptor>, V2Error> {
+    let b = place.bind(st.command_catalog()).await?;
+    Ok(bundle_view::tui_extensions(&b, known))
+}
+
+async fn reload_catalog(st: &ServerState) {
+    if let Some(c) = &st.provider_control
+        && matches!(c.reload_catalog().await, Ok(true))
+    {
+        st.notify_catalog_updated();
+    }
+}
+pub(crate) fn provider_protocols(st: &ServerState) -> Vec<pb::ProviderProtocol> {
+    st.provider_control
+        .as_ref()
+        .map(|c| c.list_protocols())
+        .unwrap_or_default()
+}
+
+pub(super) fn provider_catalog(st: &ServerState) -> ProviderCatalog {
+    let catalog = ProviderCatalog::capture(&st.engine);
+    match st
+        .provider_control
+        .as_ref()
+        .and_then(|c| c.list_settings().ok())
+    {
+        Some(settings) => catalog.with_settings(settings),
+        None => catalog,
+    }
+}
+
+pub(super) fn provider_info(st: &ServerState, pid: &str) -> Option<pb::ProviderInfo> {
+    provider_catalog(st).provider(pid)
+}
+
+pub(super) fn provider_control(st: &ServerState) -> Result<&ProviderManager, V2Error> {
+    st.provider_control
+        .as_deref()
+        .ok_or_else(|| V2Error::unavailable("provider control is unavailable"))
+}
+fn p_update(st: &ServerState, pid: &str, ch: ProviderChange) -> pb::ProviderUpdate {
+    st.notify_catalog_updated();
+    pb::ProviderUpdate {
+        provider: provider_info(st, pid),
+        discovery: ch.discovery,
+    }
+}
+
+ep!(get_provider(st, path pid as "provider_id", query req: pb::GetProviderRequest) -> pb::ProviderInfo {
+    provider_info(&st, &req.provider_id).ok_or_else(|| V2Error::not_found(format!("provider not found: {}", req.provider_id)))?
+});
+ep!(upsert_provider(st, path pid, json req: pb::UpsertProviderRequest) -> pb::ProviderUpdate {
+    check_provider_id(&pid)?;
+    if pid == "hya" { return Err(V2Error::invalid_argument("provider id `hya` is reserved for the offline provider")); }
+    let key = req.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
+    let proxy = req.proxy.as_deref().map(str::trim);
+    p_update(&st, &pid, provider_control(&st)?.upsert_provider(&pid, req.kind.trim(), req.base_url.trim(), key, proxy).await?)
+});
+pub(super) async fn refresh_provider(
+    State(st): State<SharedState>,
+    AxumPath(pid): AxumPath<String>,
+    _: Option<Json<pb::RefreshProviderRequest>>,
+) -> V2Res<pb::ProviderUpdate> {
+    check_provider_id(&pid)?;
+    Ok(Json(p_update(
+        &st,
+        &pid,
+        provider_control(&st)?.refresh_provider(&pid).await?,
+    )))
+}
+pub(super) async fn set_provider_model(
+    State(st): State<SharedState>,
+    AxumPath(pid): AxumPath<String>,
+    Json(req): Json<pb::SetProviderModelRequest>,
+) -> V2Res<pb::ProviderUpdate> {
+    check_provider_id(&pid)?;
+    let (mid, display_name) = (
+        check_model_id(&req.model_id)?,
+        req.display_name.map(|n| n.trim().to_owned()),
+    );
+    if display_name
+        .as_deref()
+        .is_some_and(|n| n.len() > 256 || n.chars().any(char::is_control))
+    {
+        return Err(V2Error::invalid_argument(
+            "invalid display name: at most 256 characters without control characters",
+        ));
+    }
+    if let (Some(c), Some(o)) = (req.context_limit, req.output_limit)
+        && c > 0
+        && o > c
+    {
+        return Err(V2Error::invalid_argument(format!(
+            "outputLimit {o} exceeds contextLimit {c}"
+        )));
+    }
+    let ov = ModelEntryOverride {
+        display_name,
+        context_limit: req.context_limit,
+        output_limit: req.output_limit,
+        reasoning: req.reasoning,
+    };
+    Ok(Json(p_update(
+        &st,
+        &pid,
+        provider_control(&st)?.set_model(&pid, &mid, &ov).await?,
+    )))
+}
+ep!(remove_provider_model(st, path pid as "provider_id", query req: pb::RemoveProviderModelRequest) -> pb::ProviderUpdate {
+    check_provider_id(&req.provider_id)?;
+    let mid = check_model_id(&req.model_id)?;
+    p_update(&st, &pid, provider_control(&st)?.remove_model(&pid, &mid).await?)
+});
+pub(super) async fn test_provider_model(
+    State(st): State<SharedState>,
+    AxumPath(pid): AxumPath<String>,
+    Json(req): Json<pb::TestProviderModelRequest>,
+) -> V2Res<pb::TestProviderModelResponse> {
+    Ok(Json(
+        provider_catalog::test_model(&st.engine, &pid, &req.model_id).await?,
+    ))
+}
+
+pub(crate) async fn command_listing(
+    st: &ServerState,
+    place: &CatalogPlace,
+    s: Option<SessionId>,
+) -> Result<(Vec<pb::CommandSummary>, Vec<pb::CatalogDiagnostic>), V2Error> {
+    let (cmds, diags) = sup_commands(st.command_catalog(), place, s).await?;
+    let cmds = cmds
+        .into_iter()
+        .map(|r: CommandInfo| pb::CommandSummary {
+            name: r.name,
+            description: r.description.unwrap_or_default(),
+            argument_hint: r.argument_hint.unwrap_or_default(),
+            hints: r.hints,
+            source: r.source.into(),
+            template: r.template,
+            agent: r.agent.unwrap_or_default(),
+            model: r.model.unwrap_or_default(),
+            subtask: r.subtask,
+            scope: r.scope.into(),
+        })
+        .collect();
+    let diags = diags
+        .into_iter()
+        .map(|d| pb::CatalogDiagnostic {
+            path: d.path.to_string_lossy().into_owned(),
+            kind: d.kind.into(),
+            message: d.message,
+        })
+        .collect();
+    Ok((cmds, diags))
+}
+fn map_skills(
+    skills: Vec<SkillInfo>,
+    diags: Vec<SkillDiagnostic>,
+) -> (Vec<pb::SkillSummary>, Vec<pb::CatalogDiagnostic>) {
+    let skills = skills
+        .into_iter()
+        .map(|r| pb::SkillSummary {
+            name: r.name,
+            description: r.description,
+            source: r.source.into(),
+            content: r.content,
+            location: r.location,
+            disable_model_invocation: r.disable_model_invocation,
+            bundle_id: r.bundle_id.unwrap_or_default(),
+        })
+        .collect();
+    let diags = diags
+        .into_iter()
+        .map(|d| pb::CatalogDiagnostic {
+            path: d.path.to_string_lossy().into_owned(),
+            kind: d.kind.as_str().into(),
+            message: d.message,
+        })
+        .collect();
+    (skills, diags)
+}
+pub(crate) fn skill_listing(
+    st: &ServerState,
+    place: &CatalogPlace,
+) -> (Vec<pb::SkillSummary>, Vec<pb::CatalogDiagnostic>) {
+    let (s, d) = sup_skills(st.command_catalog(), place);
+    map_skills(s, d)
+}
+pub(crate) fn tool_rows(st: &ServerState) -> Vec<pb::ToolSummary> {
+    st.engine
+        .tool_schemas()
+        .into_iter()
+        .map(|s| pb::ToolSummary {
+            name: s.name.to_string(),
+            description: s.description.clone(),
+            kind: "builtin".into(),
+            hidden: false,
+        })
+        .collect()
+}
+pub(crate) async fn permission_mode_rows(
+    st: &ServerState,
+    place: &CatalogPlace,
+    s: Option<SessionId>,
+) -> Result<Vec<pb::PermissionModeSummary>, V2Error> {
+    let modes = match s {
+        Some(sid) => st.engine.session_permission_modes(sid).await?,
+        None if matches!(place.scope(), CatalogScope::Global) => st.engine.permission_modes().await,
+        None => {
+            let mut m = permission_mode::builtin_permission_modes();
+            m.extend(
+                place
+                    .bind(st.command_catalog())
+                    .await?
+                    .published_permission_modes(),
+            );
+            m
+        }
+    };
+    Ok(modes.into_iter().map(permission_mode_summary).collect())
+}
+
+pub(super) fn permission_mode_summary(
+    m: permission_mode::PublishedPermissionMode,
+) -> pb::PermissionModeSummary {
+    pb::PermissionModeSummary {
+        id: m.id,
+        title: m.title,
+        description: m.description,
+        source: m.source,
+    }
+}
+pub(crate) async fn saved_rule_rows(st: &ServerState) -> Result<Vec<pb::SavedRule>, V2Error> {
+    let mut rules = Vec::new();
+    if let Some(ctrl) = st.controls.rules() {
+        for r in ctrl.list_rules().map_err(V2Error::internal)? {
+            let (tool, pat) = r
+                .rule
+                .trim()
+                .strip_suffix(')')
+                .and_then(|s| s.split_once('('))
+                .unwrap_or((r.rule.trim(), ""));
+            let bucket = match r.permission {
+                pb::RulePermission::Allow => "allow",
+                pb::RulePermission::Ask => "ask",
+                pb::RulePermission::Deny => "deny",
+                _ => "",
+            };
+            rules.push(pb::SavedRule {
+                id: r.id,
+                permission: r.permission as i32,
+                tool: tool.trim().into(),
+                pattern: pat.trim().into(),
+                project_id: if r.project_path.is_none() {
+                    "global"
+                } else {
+                    ""
+                }
+                .into(),
+                rule: Some(r.rule),
+                bucket: Some(bucket.into()),
+                project_path: r.project_path.map(|p| p.to_string_lossy().into_owned()),
+                time_created: None,
+            });
+        }
+    }
+    for r in st.controls.permissions().list_saved(None).await? {
+        if st.controls.rules().is_some() && !crate::app::pending::is_group_rule(&r) {
+            continue;
+        }
+        let (exact, grp) = (r.resource != "*", r.id.starts_with("psv_selector_"));
+        let (tool, pattern) = match r.action.as_str() {
+            "tool" | "mcp" if exact => (r.resource, String::new()),
+            "bash_simple" | "bash_exact" if grp => ("bash".into(), r.resource),
+            "webfetch_origin" if grp => ("webfetch".into(), r.resource),
+            "websearch_exact" if grp => ("websearch".into(), r.resource),
+            _ => (r.action, r.resource),
+        };
+        rules.push(pb::SavedRule {
+            id: r.id,
+            permission: pb::RulePermission::Allow as i32,
+            tool,
+            pattern,
+            time_created: r
+                .time_created_ms
+                .and_then(crate::app::session_view::timestamp),
+            project_id: r.project_id,
+            ..Default::default()
+        });
+    }
+    rules.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    Ok(rules)
+}
+
+ep!(list_agents(st, query req: pb::ListAgentsRequest) -> pb::ListAgentsResponse {
+    let place = match scope_session(&st, &req.session).await? {
+        Some(sid) => CatalogPlace::for_session(st.command_catalog(), sid).await?,
+        None => catalog_scope(&st, &req.directory).await?,
+    };
+    let (agents, page) = paginate(agent_rows(&st, &place).await?, &req.page)?;
+    pb::ListAgentsResponse { agents, page: Some(page) }
+});
+ep!(list_bundles(st, query req: pb::ListBundlesRequest) -> pb::ListBundlesResponse {
+    if let Some(sid) = scope_session(&st, &req.session).await? {
+        let binding = st.engine.acquire_session_catalog(sid).await?;
+        let bundles = bundle_view::active(&binding);
+        return Ok(Json(pb::ListBundlesResponse { bundles }));
+    }
+    pb::ListBundlesResponse { bundles: bundle_summaries(&st, request_scope(&req.directory)?.as_deref()).await? }
+});
+ep!(list_models(st, query req: pb::ListModelsRequest) -> pb::ListModelsResponse {
+    reload_catalog(&st).await;
+    let mut rows = ProviderCatalog::capture(&st.engine).models();
+    if !req.provider_id.is_empty() { rows.retain(|m| m.provider_id == req.provider_id); }
+    let (models, page) = paginate(rows, &req.page)?;
+    pb::ListModelsResponse { models, page: Some(page) }
+});
+ep!(list_providers(st, query req: pb::ListProvidersRequest) -> pb::ListProvidersResponse {
+    reload_catalog(&st).await;
+    let (providers, page) = paginate(provider_catalog(&st).providers(), &req.page)?;
+    pb::ListProvidersResponse { providers, page: Some(page), protocols: provider_protocols(&st) }
+});
+ep!(list_commands(st, query req: pb::ListCommandsRequest) -> pb::ListCommandsResponse {
+    let s = scope_session(&st, &req.session).await?;
+    let place = match s {
+        Some(s) => CatalogPlace::for_session(st.command_catalog(), s).await?,
+        None => catalog_scope(&st, &req.directory).await?.with_trust(st.command_catalog()).await?,
+    };
+    let (cmds, diagnostics) = command_listing(&st, &place, s).await?;
+    let (commands, page) = paginate(cmds, &req.page)?;
+    pb::ListCommandsResponse { commands, page: Some(page), diagnostics }
+});
+ep!(list_skills(st, query req: pb::ListSkillsRequest) -> pb::ListSkillsResponse {
+    let (s, d) = match scope_session(&st, &req.session).await? {
+        Some(sid) => session_skill_listing(st.command_catalog(), sid, &CatalogPlace::for_session(st.command_catalog(), sid).await?).await,
+        None => sup_skills(st.command_catalog(), &catalog_scope(&st, &req.directory).await?.with_trust(st.command_catalog()).await?),
+    };
+    let (skills, diagnostics) = map_skills(s, d);
+    let (skills, page) = paginate(skills, &req.page)?;
+    pb::ListSkillsResponse { skills, page: Some(page), diagnostics }
+});
+ep!(list_tools(st, query req: pb::ListToolsRequest) -> pb::ListToolsResponse {
+    let rows = if let Some(sid) = scope_session(&st, &req.session).await? {
+        st.engine
+            .acquire_session_catalog(sid)
+            .await?
+            .tool_schemas()
+            .into_iter()
+            .map(|s| pb::ToolSummary {
+                name: s.name.to_string(),
+                description: s.description.clone(),
+                kind: "builtin".into(),
+                hidden: false,
+            })
+            .collect()
+    } else {
+        tool_rows(&st)
+    };
+    let (tools, page) = paginate(rows, &req.page)?;
+    pb::ListToolsResponse { tools, page: Some(page) }
+});
+ep!(list_permission_modes(st, query req: pb::ListPermissionModesRequest) -> pb::ListPermissionModesResponse {
+    let modes = permission_mode_rows(&st, &catalog_scope(&st, &req.directory).await?, scope_session(&st, &req.session).await?).await?;
+    pb::ListPermissionModesResponse { modes }
+});
+ep!(list_saved_rules(st, query req: pb::ListSavedRulesRequest) -> pb::ListSavedRulesResponse {
+    let (rules, page) = paginate(saved_rule_rows(&st).await?, &req.page)?;
+    pb::ListSavedRulesResponse { rules, page: Some(page) }
+});
+ep!(list_agent_models(st, query req: pb::ListAgentModelsRequest) -> pb::ListAgentModelsResponse {
+    let (ctrl, b) = (am_ctrl(&st)?, model_binding(&st, &req.directory, &req.session).await?);
+    let mut agents = Vec::new();
+    for r in ctrl.states(&b, &st.agent.model) { agents.push(with_agent_effort(&st.engine, &b, r).await?); }
+    pb::ListAgentModelsResponse { agents }
+});
+
+pub(super) async fn list_tui_extensions(
+    State(st): State<SharedState>,
+    Query(mut q): Query<QMap>,
+) -> V2Res<pb::ListTuiExtensionsResponse> {
+    let known = match q.remove("known") {
+        Some(v) => validate_known_digests(&v.split(',').map(str::to_owned).collect::<Vec<_>>())?,
+        None => BTreeSet::new(),
+    };
+    let req: pb::ListTuiExtensionsRequest = query_request(&[], &q)?;
+    let (place, generation) = match scope_session(&st, &req.session).await? {
+        Some(sid) => (
+            CatalogPlace::for_session(st.command_catalog(), sid).await?,
+            st.engine
+                .pinned_generation(sid)
+                .map_or_else(|| st.server_generation(), |g| g.id()),
+        ),
+        None => (
+            catalog_scope(&st, &req.directory).await?,
+            st.server_generation(),
+        ),
+    };
+    Ok(Json(pb::ListTuiExtensionsResponse {
+        extensions: tui_extension_rows(&st, &place, &known).await?,
+        generation,
+    }))
+}
+pub(super) async fn list_runtime_schemas(State(st): State<SharedState>) -> Json<Value> {
+    let (reg, eff) = (
+        st.engine.runtime_registry(),
+        st.engine.runtime_registry().effective_schemes(),
+    );
+    let schemas: Vec<_> = eff
+        .schemes
+        .iter()
+        .map(|(s, b)| {
+            let chain: Vec<_> = reg.scheme_chain(s).into_iter().map(|(o, t)| json!({"owner": o, "canonicalTool": t})).collect();
+            json!({ "scheme": s, "owner": b.owner(), "canonicalTool": b.canonical_tool(), "writable": b.writable(), "chain": chain })
+        })
+        .collect();
+    Json(json!({"generation": eff.generation.get(), "schemas": schemas}))
+}
+ep!(delete_saved_rule(st, path rule) -> pb::DeleteSavedRuleResponse {
+    if let Some(c) = st.controls.rules() && c.delete_rule(&rule).await.map_err(V2Error::internal)? {
+        st.notify_catalog_updated();
+    }
+    st.controls.permissions().remove_saved(&rule, st.engine.permission_plane()).await?;
+    pb::DeleteSavedRuleResponse {}
+});
+ep!(list_provider_auth(st) -> pb::ListProviderAuthResponse {
+    pb::ListProviderAuthResponse { provider_ids: provider_control(&st)?.list_saved_keys()? }
+});
+pub(super) async fn set_provider_auth(
+    State(st): State<SharedState>,
+    AxumPath(pid): AxumPath<String>,
+    Json(req): Json<pb::SetProviderAuthRequest>,
+) -> V2Res<pb::SetProviderAuthResponse> {
+    check_provider_id(&pid)?;
+    let tok = match &req.secret {
+        Some(pb::set_provider_auth_request::Secret::ApiKey(k)) => k.trim(),
+        Some(pb::set_provider_auth_request::Secret::Oauth(o)) => o.access_token.trim(),
+        None => return Err(V2Error::invalid_argument("missing credential payload")),
+    };
+    if tok.is_empty() {
+        return Err(V2Error::invalid_argument("credential payload is empty"));
+    }
+    if tok.chars().any(char::is_control) {
+        return Err(V2Error::invalid_argument(
+            "credential payload contains control characters",
+        ));
+    }
+    let ch = provider_control(&st)?.set_key(&pid, tok).await?;
+    st.notify_catalog_updated();
+    Ok(Json(pb::SetProviderAuthResponse {
+        status: pb::AuthStatus::Credentialed as i32,
+        provider: ch.configured.then(|| provider_info(&st, &pid)).flatten(),
+        discovery: ch.discovery,
+    }))
+}
+ep!(remove_provider(st, path pid) -> pb::RemoveProviderResponse {
+    check_provider_id(&pid)?;
+    let (removed, references) = provider_control(&st)?.remove_provider(&pid).await?;
+    st.notify_catalog_updated();
+    pb::RemoveProviderResponse { removed, references }
+});
+ep!(remove_provider_auth(st, path pid) -> pb::RemoveProviderAuthResponse {
+    check_provider_id(&pid)?;
+    let ch = provider_control(&st)?.remove_key(&pid).await?;
+    st.notify_catalog_updated();
+    pb::RemoveProviderAuthResponse { provider: ch.configured.then(|| provider_info(&st, &pid)).flatten() }
+});
+
+fn am_ctrl(st: &ServerState) -> Result<&PersistentAgentModelControl, V2Error> {
+    st.agent_model_control
+        .as_deref()
+        .ok_or_else(|| V2Error::unavailable("agent model control is unavailable"))
+}
+async fn model_binding(st: &ServerState, dir: &str, session: &str) -> Result<TurnBinding, V2Error> {
+    if session.trim().is_empty() {
+        return Ok(catalog_scope(st, dir)
+            .await?
+            .bind(st.command_catalog())
+            .await?);
+    }
+    let s = parse_session(session)?;
+    st.require_session(s).await?;
+    Ok(st
+        .engine
+        .bind_session_runtime(s, &super::scope::session_workdir(st, s).await?)
+        .await?)
+}
+async fn parse_am_body(
+    st: &ServerState,
+    body: Option<&Map<String, Value>>,
+    field: &str,
+) -> Result<(TurnBinding, Option<AgentModelIdentity>), V2Error> {
+    let text = |k: &str| match body.and_then(|v| v.get(k)) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(_) => Err(V2Error::invalid_argument(format!(
+            "invalid request body: `{k}` must be a string"
+        ))),
+    };
+    let (dir, sess) = (text("directory")?, text("session")?);
+    let sel = match body.and_then(|v| v.get(field)) {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s: pb::AgentModelSelection = serde_json::from_value(v.clone())
+                .map_err(|e| V2Error::invalid_argument(format!("invalid {field}: {e}")))?;
+            if s.provider_id.trim().is_empty() || s.model_id.trim().is_empty() {
+                return Err(V2Error::invalid_argument(
+                    "agent model providerId and modelId must not be empty",
+                ));
+            }
+            if s.provider_id.chars().count() > 1024 || s.model_id.chars().count() > 4096 {
+                return Err(V2Error::invalid_argument("agent model id is too long"));
+            }
+            Some(AgentModelIdentity::new(s.provider_id, s.model_id))
+        }
+    };
+    Ok((model_binding(st, &dir, &sess).await?, sel))
+}
+pub(super) async fn set_agent_model(
+    State(st): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<Map<String, Value>>>,
+) -> V2Res<pb::AgentModelState> {
+    let (b, pref) = parse_am_body(&st, body.as_ref().map(|j| &j.0), "preference").await?;
+    let r = am_ctrl(&st)?
+        .set_state(&b, &id, pref, &st.agent.model)
+        .await?;
+    st.bump_metadata_epoch();
+    Ok(Json(with_agent_effort(&st.engine, &b, r).await?))
+}
+pub(super) async fn save_agent_model_configuration(
+    State(st): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<Map<String, Value>>>,
+) -> V2Res<pb::AgentModelState> {
+    let (b, m) = parse_am_body(&st, body.as_ref().map(|j| &j.0), "model").await?;
+    let r = am_ctrl(&st)?
+        .save_configuration(&b, &id, m, &st.agent.model)
+        .await?;
+    st.notify_catalog_updated();
+    Ok(Json(with_agent_effort(&st.engine, &b, r).await?))
+}
+fn effort_pb(r: ModelEffortPreference) -> pb::ModelEffortPreference {
+    pb::ModelEffortPreference {
+        provider_id: r.provider_id,
+        model_id: r.model_id,
+        effort: r.effort,
+        updated_at: r.updated_at,
+    }
+}
+ep!(list_model_effort_preferences(st) -> pb::ListModelEffortPreferencesResponse {
+    let preferences = am_ctrl(&st)?.list_model_effort_preferences().await?.into_iter().map(effort_pb).collect();
+    pb::ListModelEffortPreferencesResponse { preferences }
+});
+pub(super) async fn set_model_effort_preference(
+    State(st): State<SharedState>,
+    AxumPath((pid, mid)): AxumPath<(String, String)>,
+    body: Option<Json<Map<String, Value>>>,
+) -> V2Res<pb::ModelEffortPreference> {
+    let ctrl = am_ctrl(&st)?;
+    let effort = match body.as_ref().and_then(|Json(v)| v.get("effort")) {
+        None | Some(Value::Null) => "",
+        Some(Value::String(s)) => s,
+        Some(_) => {
+            return Err(V2Error::invalid_argument(
+                "invalid request body: `effort` must be a string",
+            ));
+        }
+    };
+    ctrl.set_model_effort_preference(&pid, &mid, effort).await?;
+    st.notify_catalog_updated();
+    let row = ctrl
+        .list_model_effort_preferences()
+        .await?
+        .into_iter()
+        .find(|r| r.provider_id == pid && r.model_id == mid);
+    Ok(Json(row.map_or(
+        pb::ModelEffortPreference {
+            provider_id: pid,
+            model_id: mid,
+            ..Default::default()
+        },
+        effort_pb,
+    )))
+}
+pub(super) async fn set_agent_effort(
+    State(st): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<Map<String, Value>>>,
+) -> V2Res<pb::AgentEffort> {
+    let ctrl = am_ctrl(&st)?;
+    let effort = match body.as_ref().and_then(|Json(v)| v.get("effort")) {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.trim().to_owned(),
+        Some(_) => {
+            return Err(V2Error::invalid_argument(
+                "invalid request body: `effort` must be a string",
+            ));
+        }
+    };
+    provider_catalog::validate_agent_effort(&effort)?;
+    let dir = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("directory"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if catalog_scope(&st, dir)
+        .await?
+        .bind(st.command_catalog())
+        .await?
+        .agent_catalog()
+        .resolve(&id)
+        .is_none()
+    {
+        return Err(V2Error::not_found(format!("unknown Agent `{id}`")));
+    }
+    ctrl.set_agent_effort(&id, (!effort.is_empty()).then_some(effort.as_str()))
+        .await?;
+    st.notify_catalog_updated();
+    Ok(Json(pb::AgentEffort {
+        agent_id: id,
+        effort,
+    }))
+}

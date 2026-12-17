@@ -1,11 +1,22 @@
-use super::*;
+use super::tracking::{MAX_ENTRIES, Reader, allowed, opt};
+use hashlink::LinkedHashMap;
+use hya_domain::domain::SessionId;
 use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::{CString, OsStr},
+    fs, io,
     io::Read as _,
+    os::fd::{AsRawFd as _, FromRawFd as _},
     os::unix::{ffi::OsStrExt as _, fs::FileExt as _},
-    sync::LazyLock,
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 
+#[derive(Default)]
+pub(super) struct Registry {
+    pub(super) sessions: HashMap<(PathBuf, SessionId), Reader>,
+}
 const SELF_EV: u32 = libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
 const TOPO_EV: u32 = libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO;
 // When the workspace includes TMPDIR, the anonymous fence file can also

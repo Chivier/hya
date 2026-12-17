@@ -1,15 +1,8 @@
 use crate::engine::{EventBus, SessionActivity, SessionActivityObserver};
-use crate::tool::host_runtime::HostError;
-use futures::future::BoxFuture;
 use hya_domain::domain::SessionId;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio_util::sync::CancellationToken;
-
-pub trait PushService: Send + Sync {
-    fn cancel_session<'a>(&'a self, session: SessionId) -> BoxFuture<'a, Result<bool, HostError>>;
-    fn wait_session_idle<'a>(&'a self, session: SessionId) -> BoxFuture<'a, Result<(), HostError>>;
-}
 
 #[derive(Default)]
 pub(crate) struct ServiceActivity(Mutex<HashMap<SessionId, (usize, CancellationToken)>>);
@@ -18,7 +11,7 @@ impl ServiceActivity {
     fn lock(&self) -> MutexGuard<'_, HashMap<SessionId, (usize, CancellationToken)>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    pub(crate) fn acquire(self: &Arc<Self>, bus: EventBus, session: SessionId) -> ServiceLease {
+    pub(crate) fn acquire(self: &Arc<Self>, bus: EventBus, session: SessionId) -> ActivityLease {
         self.lock()
             .entry(session)
             .and_modify(|(n, _)| *n += 1)
@@ -26,11 +19,10 @@ impl ServiceActivity {
                 bus.publish_activity(SessionActivity::ServiceLease(session, true));
                 (1, CancellationToken::new())
             });
-        ServiceLease {
+        ActivityLease {
             activity: self.clone(),
             bus,
             session,
-            _work: None,
         }
     }
     pub(crate) fn contains(&self, s: SessionId) -> bool {
@@ -54,22 +46,12 @@ impl ServiceActivity {
     }
 }
 
-pub struct ServiceLease {
+pub(crate) struct ActivityLease {
     activity: Arc<ServiceActivity>,
     bus: EventBus,
     session: SessionId,
-    _work: Option<crate::engine::engine::bundle_sessions::BundleWork>,
 }
-impl ServiceLease {
-    pub(crate) fn with_bundle_work(
-        mut self,
-        work: crate::engine::engine::bundle_sessions::BundleWork,
-    ) -> Self {
-        self._work = Some(work);
-        self
-    }
-}
-impl Drop for ServiceLease {
+impl Drop for ActivityLease {
     fn drop(&mut self) {
         let mut active = self.activity.lock();
         let Some((n, idle)) = active.get_mut(&self.session) else {

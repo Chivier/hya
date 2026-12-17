@@ -7,6 +7,8 @@ pub const ABI_VERSION: &str = env!("HYA_ABI_VERSION");
 pub const RUSTC: &str = env!("HYA_RUSTC");
 pub const TARGET: &str = env!("HYA_TARGET_TRIPLE");
 
+pub mod handoff;
+
 pub mod paths {
     use std::{env::var_os, ffi::OsStr, path::PathBuf};
 
@@ -40,6 +42,12 @@ pub mod paths {
                 pub fn $ff(h: OptOs, x: OptOs, u: OptOs) -> OptPath { resolve(h, x, u, $bucket, $dot) }
             )*
         };
+    }
+
+    pub fn bundle_dir() -> PathBuf {
+        data_dir()
+            .unwrap_or_else(|| PathBuf::from(".local/share/hya"))
+            .join("bundles")
     }
 
     dir_buckets! {

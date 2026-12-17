@@ -7,7 +7,7 @@ use axum::{Json, Router, extract::State, http::StatusCode, response::*, routing:
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-use crate::E2eError;
+use crate::error::E2eError;
 
 const TITLE_MARKER: &str = "You are a title generator.";
 

@@ -184,14 +184,34 @@ fn exec_db_persists_workdir_time_budget_and_tail_replays_selected_session() -> T
         "exec --continue must reuse the latest session rather than creating a new one"
     );
 
+    // A shared database must not make another directory's sessions implicit targets.
+    let other = scratch.0.join("other");
+    std::fs::create_dir(&other)?;
+    let missing = scratch
+        .hya()
+        .current_dir(&other)
+        .arg("--db")
+        .arg(&db_a)
+        .args(["exec", "-c", "--json", "unmatched turn"])
+        .output()?;
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8(missing.stderr)?;
+    assert!(stderr.contains("no active session found"), "{stderr}");
+
     let by_id = scratch
         .hya()
+        .current_dir(&other)
         .arg("--db")
         .arg(&db_a)
         .args(["exec", "--session", &first_id, "--json", "targeted turn"])
         .output()?;
     assert_success("exec --session", &by_id);
-    assert!(String::from_utf8(by_id.stdout)?.contains("targeted turn"));
+    let by_id_out = String::from_utf8(by_id.stdout)?;
+    assert!(by_id_out.contains("targeted turn"));
+    assert_eq!(
+        session_created_field(&by_id_out, "session")?.as_deref(),
+        Some(first_id.as_str())
+    );
     Ok(())
 }
 

@@ -99,7 +99,7 @@ async fn fixture_with_store(dir: PathBuf, provider: FakeProvider, store: Session
         model,
         session,
         dir,
-        tools: kernel::tools::builtin()
+        tools: hya_builtins::tools::builtin()
             .into_iter()
             .filter(|tool| !hya_backend::tool::is_reserved_kernel_tool(tool.name()))
             .collect(),
@@ -207,7 +207,7 @@ fn tool_ctx(workdir: &Path, cancel: &CancellationToken) -> ToolCtx {
 }
 
 fn builtin_tool(name: &str) -> Arc<dyn Tool> {
-    kernel::tools::builtin()
+    hya_builtins::tools::builtin()
         .into_iter()
         .find(|tool| tool.name() == name)
         .unwrap()
@@ -2014,7 +2014,7 @@ impl Drop for BashGroupFile {
 #[tokio::test]
 async fn bash_pipe_holder_and_detached_writer_cleanup_suite() {
     const CAP: u64 = 128 * 1024;
-    hya_backend::core_kernel::kernel::tools::with_bash_max_capture(CAP, async {
+    hya_builtins::tools::with_bash_max_capture(CAP, async {
         bash_stops_capture_writers_after_the_shell_exits().await;
         bash_stops_separate_group_writer(true).await;
         bash_stops_separate_group_writer(false).await;
@@ -2387,8 +2387,6 @@ fn assert_owner_only(path: &Path) {
 
 #[tokio::test]
 async fn bash_does_not_spill_or_log_through_symlinked_dirs() {
-    use hya_backend::tool::jobs;
-
     for link in [".hya", ".hya/tool-output"] {
         let dir = super::support::TestDir::new("kernel-tool");
         let target = super::support::TestDir::new("kernel-tool-target");
@@ -2450,7 +2448,8 @@ async fn bash_does_not_spill_or_log_through_symlinked_dirs() {
             json!({"command": "echo secret-job-output", "background": true})
         );
         let id = out["job_id"].as_str().unwrap().to_owned();
-        let (_, finished, _) = jobs::hub()
+        let (_, finished, _) = ctx
+            .job_hub
             .wait(
                 session,
                 Some(std::slice::from_ref(&id)),
@@ -2956,11 +2955,10 @@ async fn bash_background_job_list_wait_and_notice() {
 }
 
 async fn bash_background_job_stop_wake_and_subagent_turn_end() {
-    use hya_backend::tool::jobs;
     let dir = super::support::TestDir::new("bash-bg-stop");
     let store = SessionStore::connect_memory().await.unwrap();
     let wakes = Arc::new(Mutex::new(Vec::new()));
-    let sink: Arc<dyn jobs::JobSink> = Arc::new(StoreJobSink {
+    let sink: Arc<dyn hya_backend::tool::jobs::JobSink> = Arc::new(StoreJobSink {
         store: store.clone(),
         busy: false,
         wakes: wakes.clone(),
@@ -3036,10 +3034,10 @@ async fn bash_background_job_stop_wake_and_subagent_turn_end() {
         json!({"command": "sleep 30", "background": true})
     );
     assert!(tool_result_text(&out).contains("stopped when its turn ends"));
-    assert_eq!(jobs::hub().running(child), 1);
-    jobs::turn_released(child);
+    assert_eq!(ctx.job_hub.running(child), 1);
+    ctx.job_hub.turn_released(child);
     tokio::time::timeout(Duration::from_secs(10), async {
-        while jobs::hub().running(child) > 0 {
+        while ctx.job_hub.running(child) > 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -3051,8 +3049,6 @@ async fn bash_background_job_stop_wake_and_subagent_turn_end() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn bash_services_survive_subagent_turn_and_can_be_stopped() {
-    use hya_backend::tool::jobs;
-
     let dir = super::support::TestDir::new("bash-service");
     let _group = BashGroupFile(dir.path().join("pgid"));
     let store = SessionStore::connect_memory().await.unwrap();
@@ -3100,8 +3096,8 @@ async fn bash_services_survive_subagent_turn_and_can_be_stopped() {
     let id = out["job_id"].as_str().unwrap();
     let pgid = out["metadata"]["pgid"].as_i64().unwrap() as libc::pid_t;
     wait_for_bash_test_file(&dir.path().join("pgid")).await;
-    jobs::hub().turn_ended(session).await;
-    assert!(jobs::hub().is_running(session, id));
+    ctx.job_hub.turn_ended(session).await;
+    assert!(ctx.job_hub.is_running(session, id));
     assert_eq!(unsafe { libc::killpg(pgid, 0) }, 0);
 
     let waiting = tokio::time::timeout(
@@ -3128,7 +3124,6 @@ async fn bash_services_survive_subagent_turn_and_can_be_stopped() {
 }
 
 async fn bash_background_job_tty_input_and_notify() {
-    use hya_backend::tool::jobs;
     let dir = super::support::TestDir::new("bash-bg-tty");
     let store = SessionStore::connect_memory().await.unwrap();
     let wakes = Arc::new(Mutex::new(Vec::new()));
@@ -3167,7 +3162,8 @@ async fn bash_background_job_tty_input_and_notify() {
         &ctx,
         json!({"op": "input", "ids": [id], "text": "two\n", "timeout": 10})
     );
-    let (notices, finished, _) = jobs::hub()
+    let (notices, finished, _) = ctx
+        .job_hub
         .wait(
             session,
             Some(std::slice::from_ref(&id)),
@@ -3248,7 +3244,7 @@ async fn bash_background_job_tty_input_and_notify() {
         !lines.contains("noise") && !lines.contains("boot"),
         "{wake}"
     );
-    assert!(jobs::hub().is_running(session, &nid));
+    assert!(ctx.job_hub.is_running(session, &nid));
     tool_ok!(job, &ctx, json!({"op": "stop", "ids": [nid]}));
     let fold = |events: Vec<_>| {
         let mut proj = Projection::default();
@@ -3651,7 +3647,7 @@ async fn budgeted_bash_releases_redirected_background_jobs() {
 }
 
 async fn bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns() {
-    use hya_backend::core_kernel::kernel::tools::process_group::BudgetGroup;
+    use hya_builtins::tools::process_group::BudgetGroup;
     use tokio::{process::Command, time::sleep};
 
     // Budgeted case runs in-process on its own ScopedDeadline.
@@ -3661,7 +3657,7 @@ async fn bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns() {
         let run = |command, wait| {
             BudgetGroup::run(
                 command,
-                deadline::current(),
+                Some(deadline.deadline()),
                 &cancel,
                 sleep(wait),
                 (tempfile::tempfile().unwrap(), 1024),
@@ -3704,7 +3700,7 @@ async fn bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns() {
 
 #[tokio::test]
 async fn bash_unbudgeted_shutdown_child() {
-    use hya_backend::core_kernel::kernel::tools::process_group::BudgetGroup;
+    use hya_builtins::tools::process_group::BudgetGroup;
     use tokio::{process::Command, time::sleep};
 
     if std::env::var_os("HYA_BASH_UNBUDGETED_SHUTDOWN").is_none() {
@@ -5284,10 +5280,8 @@ async fn reasoning_drop_check_uses_the_serving_route() {
         let engine = fx.engine().await;
         let publish = |entry: Envelope| {
             if case == "live" && matches!(entry.event, Event::StepFinished { step: 0, .. }) {
-                engine.publish_provider_catalog(
-                    Arc::clone(&reloaded),
-                    engine.provider_catalog_snapshot(),
-                );
+                engine
+                    .publish_provider_catalog(reloaded.clone(), engine.provider_catalog_snapshot());
             }
         };
         fx.turn_with_publish("work", &CancellationToken::new(), &publish)
@@ -5561,7 +5555,7 @@ async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() 
             store.clone(),
             Arc::new(router),
             perm,
-            hya_backend::core_kernel::kernel::tools::standard_registry(),
+            hya_builtins::tools::standard_registry(),
         )
         .with_token_accounting(
             hya_native_v3_wire::domain::context_tokens::TokenAccounting::new(mode),
@@ -5676,7 +5670,7 @@ async fn auto_compaction_folds_oversized_final_tool_result_through_hard_admissio
         store.clone(),
         Arc::new(router),
         perm,
-        hya_backend::core_kernel::kernel::tools::standard_registry(),
+        hya_builtins::tools::standard_registry(),
     )
     .with_compact_max_context(4_000);
     let agent = crate::fixtures::agent(
@@ -5768,7 +5762,7 @@ async fn goal_checkpoint_uses_prepared_tools_on_round_zero() {
         store.clone(),
         Arc::new(router),
         perm,
-        hya_backend::core_kernel::kernel::tools::standard_registry(),
+        hya_builtins::tools::standard_registry(),
     );
     let agent = crate::fixtures::agent(
         hya_backend::engine::BARE_AGENT_ID,

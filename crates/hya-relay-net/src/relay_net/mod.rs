@@ -31,6 +31,7 @@ pub mod client;
 pub mod device;
 pub mod keys;
 pub mod link;
+mod link_types;
 pub mod proto;
 pub mod proxy;
 pub mod secure;
