@@ -351,35 +351,8 @@ impl SessionStore {
                 .fetch_all(&mut *read)
                 .await
                 .map_err(sqlite)?;
-                let creates: std::collections::HashSet<_> = queued
-                    .iter()
-                    .flat_map(|batch| &batch.events)
-                    .filter_map(|(_, envelope, _)| match envelope.event {
-                        Event::SessionCreated { session, .. } => Some(session),
-                        _ => None,
-                    })
-                    .collect();
-                let mut known = std::collections::HashSet::new();
                 // Read both tables at one snapshot even if the queue flushes meanwhile.
-                let ids: Vec<_> = creates.into_iter().collect();
-                for chunk in ids.chunks(500) {
-                    let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                        "SELECT id FROM session WHERE id IN (",
-                    );
-                    let mut values = query.separated(",");
-                    for id in chunk {
-                        values.push_bind(id.storage_key());
-                    }
-                    query.push(")");
-                    for key in query
-                        .build_query_scalar::<Vec<u8>>()
-                        .fetch_all(&mut *read)
-                        .await
-                        .map_err(sqlite)?
-                    {
-                        known.insert(decode_session_key(&key)?);
-                    }
-                }
+                let known = known_queued_sessions(&mut read, &queued).await?;
                 read.commit().await.map_err(sqlite)?;
                 Ok((rows, known))
             })
@@ -575,6 +548,71 @@ impl SessionStore {
             }
         }
         Ok(children)
+    }
+
+    /// Return every descendant of `root` with its parent, in creation order,
+    /// with one recursive query instead of one per tree node. Merges
+    /// acknowledged queued `SessionCreated` events like `replay_tree`.
+    pub async fn list_descendant_sessions(
+        &self,
+        root: SessionId,
+    ) -> Result<Vec<(SessionId, SessionId)>, StoreError> {
+        let queued = self
+            .write_queue
+            .as_ref()
+            .map(|q| q.acknowledged_batches())
+            .unwrap_or_default();
+        async fn rows(
+            conn: &mut SqliteConnection,
+            root: SessionId,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
+            sqlx::query_as(
+                "WITH RECURSIVE tree(id, parent_id, rid) AS (
+                SELECT id, parent_id, rowid FROM session WHERE parent_id = ?
+                UNION SELECT s.id, s.parent_id, s.rowid FROM session s JOIN tree t ON s.parent_id = t.id
+            ) SELECT id, parent_id FROM tree ORDER BY rid",
+            )
+            .bind(root.storage_key())
+            .fetch_all(conn)
+            .await
+            .map_err(sqlite)
+        }
+        let (rows, mut known_sessions) = self
+            .run_read_bounded("list_descendant_sessions", async |conn| {
+                if queued.is_empty() {
+                    return Ok((rows(conn, root).await?, Default::default()));
+                }
+                // Read both tables at one snapshot even if the queue flushes meanwhile.
+                let mut read = conn.begin().await.map_err(sqlite)?;
+                let tree = rows(&mut read, root).await?;
+                let known = known_queued_sessions(&mut read, &queued).await?;
+                read.commit().await.map_err(sqlite)?;
+                Ok((tree, known))
+            })
+            .await?;
+        let mut tree = Vec::with_capacity(rows.len());
+        let mut sessions = std::collections::HashSet::from([root]);
+        for (id, parent) in rows {
+            let session = decode_session_key(&id)?;
+            if sessions.insert(session) {
+                tree.push((session, decode_session_key(&parent)?));
+            }
+        }
+        // Queued creates are in submission order, with parents before children.
+        for batch in &queued {
+            for (_, envelope, _) in &batch.events {
+                if let Event::SessionCreated {
+                    session, parent, ..
+                } = envelope.event
+                    && known_sessions.insert(session)
+                    && let Some(parent) = parent.filter(|p| sessions.contains(p))
+                {
+                    sessions.insert(session);
+                    tree.push((session, parent));
+                }
+            }
+        }
+        Ok(tree)
     }
 
     /// Delete all state owned by a session and every descendant in one
@@ -1619,3 +1657,39 @@ pub(crate) async fn file_store_test_lock() -> tokio::sync::MutexGuard<'static, (
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod event_contract_tests;
+
+/// Sessions created by queued batches that SQLite already holds, read in the
+/// caller's snapshot: a queued create for a known session does not move it.
+async fn known_queued_sessions(
+    read: &mut SqliteConnection,
+    queued: &[Arc<write_queue::QueuedOp>],
+) -> Result<std::collections::HashSet<SessionId>, StoreError> {
+    let ids: std::collections::HashSet<_> = queued
+        .iter()
+        .flat_map(|batch| &batch.events)
+        .filter_map(|(_, envelope, _)| match envelope.event {
+            Event::SessionCreated { session, .. } => Some(session),
+            _ => None,
+        })
+        .collect();
+    let ids: Vec<_> = ids.into_iter().collect();
+    let mut known = std::collections::HashSet::new();
+    for chunk in ids.chunks(500) {
+        let mut query =
+            sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT id FROM session WHERE id IN (");
+        let mut values = query.separated(",");
+        for id in chunk {
+            values.push_bind(id.storage_key());
+        }
+        query.push(")");
+        for key in query
+            .build_query_scalar::<Vec<u8>>()
+            .fetch_all(&mut *read)
+            .await
+            .map_err(sqlite)?
+        {
+            known.insert(decode_session_key(&key)?);
+        }
+    }
+    Ok(known)
+}

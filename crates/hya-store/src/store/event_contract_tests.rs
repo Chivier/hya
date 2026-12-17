@@ -84,6 +84,8 @@ async fn tree_replay_merges_persisted_and_queued_descendants()
         vec![root, child, grandchild]
     );
     assert!(queued.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+    let tree = vec![(child, root), (grandchild, child)];
+    assert_eq!(store.list_descendant_sessions(root).await?, tree);
     held.rollback().await?;
     let report = store.drain_for_exit(Duration::from_secs(5)).await;
     assert!(matches!(report, ExitDrainReport::Recovered { .. }));
@@ -91,6 +93,7 @@ async fn tree_replay_merges_persisted_and_queued_descendants()
         serde_json::to_value(store.replay_tree(root).await?)?,
         serde_json::to_value(queued)?
     );
+    assert_eq!(store.list_descendant_sessions(root).await?, tree);
     drop(store);
     std::fs::remove_dir_all(dir)?;
     Ok(())
