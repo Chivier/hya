@@ -1059,7 +1059,7 @@ impl SessionStore {
     /// enough events were folded since the last one.
     async fn cached_projection(&self, session: SessionId) -> Result<Arc<Projection>, StoreError> {
         self.projections
-            .render_async(session, &self.cached_base(session).await?)
+            .render_async(session, &mut self.cached_base(session).await?)
             .await
     }
 
@@ -1092,7 +1092,7 @@ impl SessionStore {
         {
             return Ok(projection);
         }
-        let (projection, persisted_seq, unpersisted, allow_snapshot) = match &self.write_queue {
+        let (mut projection, persisted_seq, unpersisted, allow_snapshot) = match &self.write_queue {
             None => {
                 let (prepared, p, u) = self
                     .run_read_bounded("read_projection", async |conn| {
@@ -1208,7 +1208,7 @@ impl SessionStore {
                     if self.projections.reducers_epoch() == reducers_epoch {
                         let payload = self
                             .projections
-                            .render_async(session, &projection)
+                            .render_async(session, &mut projection)
                             .await?
                             .encode_snapshot_with(&self.projections.signature())?;
                         let mut conn = self.writer_pool.acquire().await.map_err(sqlite)?;
