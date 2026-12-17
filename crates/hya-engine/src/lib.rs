@@ -9,9 +9,11 @@ pub mod engine;
 pub(crate) use hya_bundle_catalog::bundle;
 pub(crate) use hya_model::provider;
 pub mod storage;
+#[cfg(not(test))]
+pub(crate) use hya_session::store;
+#[cfg(test)]
 pub(crate) mod store {
     pub use hya_session::store::*;
-    #[cfg(test)]
     pub use hya_store::store::{ExitDrainReport, SessionStore, WriteQueueConfig};
 }
 pub(crate) use hya_tool_runtime::tool;

@@ -14,8 +14,8 @@ pub use client::{
     ChildGuard, DEFAULT_CALL_TIMEOUT, INITIALIZE_TIMEOUT, PluginClient, ProviderStreamFrame,
     ProviderStreamHandle,
 };
-pub use error::PluginError;
 pub use host::{PluginConn, PluginHost, PluginStatus, PreparedPlugin};
+pub use hya_plugin_wire::PluginError;
 pub use messages::{
     HostInfo, MAX_SKILL_CONTENT_BYTES, MAX_SKILL_DIGEST_BYTES, MAX_SKILL_ID_BYTES,
     PROTOCOL_VERSION, PluginContributionSet, SkillContribution,

@@ -104,7 +104,7 @@ fn id(s: &str) -> Result<&str> {
 }
 pub(crate) async fn run(args: Args, cli: &Cli, db: &str) -> Result<()> {
     let vault =
-        Vault::new(crate::app::config::state::active_state_dir()?.join("remote-devices.v2"));
+        Vault::new(hya_app::app::config::state::active_state_dir()?.join("remote-devices.v2"));
     let mut devices: Devices = vault.load()?.unwrap_or_default();
     let action = match args.command {
         Action::Join {
@@ -203,8 +203,8 @@ pub(crate) async fn run(args: Args, cli: &Cli, db: &str) -> Result<()> {
                 backend: None,
                 resume: None,
                 flags: cli.run_flags()?,
-                state_dir: crate::app::config::state::active_state_dir()?,
-                profile: Some(crate::app::config::state_profile()?),
+                state_dir: hya_app::app::config::state::active_state_dir()?,
+                profile: Some(hya_app::app::config::state_profile()?),
                 connect: None,
                 connect_relay_ca: None,
                 allow_hosts: vec![],

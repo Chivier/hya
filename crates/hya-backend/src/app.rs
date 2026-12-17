@@ -21,7 +21,7 @@ pub mod provider_kinds {
 
 pub(crate) fn offline_runtime(
     model: Option<String>,
-    kinds: std::sync::Arc<provider_kinds::ProviderKinds>,
+    kinds: std::sync::Arc<hya_app::app::provider_kinds::ProviderKinds>,
 ) -> RuntimeConfig {
     hya_app::app::offline_runtime(model, kinds, bundle_registry::installed())
 }

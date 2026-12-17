@@ -1,7 +1,7 @@
 //! Global tool-output size guard for default and coding tool envelopes.
 
-use crate::tool::handle::{ArtifactId, ArtifactStore};
 use crate::tool::preview::Preview;
+use crate::tool::uri::{ArtifactId, ArtifactStore};
 use crate::tool::{MAX_CODING_ATTACHMENT_BYTES as ATT, ToolResultPolicy};
 use hya_domain::domain::{Message, Part, ToolPartState, context::current_turn_start};
 use serde_json::{Map, Value, json};

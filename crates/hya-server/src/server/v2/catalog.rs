@@ -53,7 +53,7 @@ pub(crate) async fn agent_rows(
                     .model_policy
                     .model
                     .as_deref()
-                    .and_then(super::convert::model_ref),
+                    .and_then(crate::app::session_view::model_ref),
                 description: a.description.unwrap_or_default().into(),
                 hidden: a.private,
             };
@@ -601,7 +601,9 @@ pub(crate) async fn saved_rule_rows(st: &ServerState) -> Result<Vec<pb::SavedRul
             permission: pb::RulePermission::Allow as i32,
             tool,
             pattern,
-            time_created: r.time_created_ms.and_then(super::convert::timestamp),
+            time_created: r
+                .time_created_ms
+                .and_then(crate::app::session_view::timestamp),
             project_id: r.project_id,
             ..Default::default()
         });

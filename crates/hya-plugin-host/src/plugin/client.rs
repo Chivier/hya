@@ -15,7 +15,6 @@ use tokio_util::sync::CancellationToken;
 use crate::plugin::child_io::codec::{FrameError, MAX_LINE_BYTES};
 use crate::plugin::child_io::rpc::scope_reverse_rpc;
 use crate::plugin::child_io::{ChildReaper, StdioTransport, lock, spawn_child};
-use crate::plugin::error::PluginError;
 use crate::plugin::messages::{
     ActivationMetadata, ApiRequestParams, ApiRequestResult, FULL_HISTORY_FRAME_BYTES,
     HostCapabilityParams, HostInfo, InitializeParams, InitializeResult, METHOD_API_REQUEST,
@@ -34,6 +33,7 @@ use crate::plugin::messages::{
 use crate::plugin::protocol::{
     Frame, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, codes,
 };
+use hya_plugin_wire::PluginError;
 
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -712,8 +712,8 @@ async fn dispatch_host_capability(
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
-    use crate::plugin::error::PluginError;
     use crate::plugin::stdio_tests::PendingReader;
+    use hya_plugin_wire::PluginError;
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
 

@@ -28,12 +28,7 @@ mod test_support;
 pub(crate) use effort::{agent_effort, resolve_effort};
 pub use {
     agent_catalog::{AgentCatalog, AgentDefinition, AgentOrigin},
-    bundle_apis::{
-        ApiMethod, ApiPathTemplate, ApiScope, BundleApiCall, BundleApiError, BundleApiOutcome,
-        BundleApiProvider, BundleApiReply, BundleApiRequest, HostSessionReads,
-        MAX_BUNDLE_API_BODY_BYTES, PublishedBundleApis, SessionUsageReport, SourceApi, SourceApis,
-        StoreSessionReads, UsageScope,
-    },
+    bundle_apis::{HostSessionReads, SessionUsageReport, StoreSessionReads, UsageScope},
     bus::{EventBus, SessionActivity, SessionActivityObserver},
     catalog_scope::{CatalogScope, ScopeKey},
     category::{
@@ -62,6 +57,11 @@ pub use {
     },
     hooks::{HookChain, HookEntry, HookPoint, ModelFailureClass, NativeHook},
     hya_domain::domain::context_tokens as tokens,
+    hya_runtime_catalog::bundle_apis::{
+        ApiMethod, ApiPathTemplate, ApiScope, BundleApiCall, BundleApiError, BundleApiOutcome,
+        BundleApiProvider, BundleApiReply, BundleApiRequest, MAX_BUNDLE_API_BODY_BYTES,
+        PublishedBundleApis, SourceApi, SourceApis,
+    },
     permission_mode::{PublishedPermissionMode, RuntimePermissionMode, SessionPermissionMode},
     prompt::context_file_entries,
     runtime_registry::{

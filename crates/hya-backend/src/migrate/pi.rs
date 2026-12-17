@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use super::Builtin;
 use super::inspect::{
+    Builtin,
     Directory::{Markdown, Skills},
     Inspection, Settings, probe,
 };
@@ -13,8 +13,8 @@ use super::plan::{
     ActionScope, CredentialNote, CredentialNoteKind, MigratedModelEntry, MigratedProvider,
     MigrationAction, MigrationContext, Scope, SecretClassification, SourceKind, classify_api_key,
 };
-use crate::app::config;
 use crate::provider::{ReasoningEffort, SecretString, valid_provider_id};
+use hya_app::app::config;
 
 pub(super) struct PiAdapter;
 

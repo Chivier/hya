@@ -1,11 +1,9 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use hya_domain::domain::ToolSchema;
+use hya_domain::domain::{ToolSchema, tool_error::ToolError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-use crate::tool::tool::ToolError;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

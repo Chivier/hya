@@ -2,11 +2,11 @@
 use crate::app::bundle_registry::{
     BundleCliCacheEntry, BundleProfileOverrides, BundleRegistry, bundle_registry_path,
 };
-use crate::app::installed_bundle_refresh::{
-    PrerequisiteFailures, UnmetPrerequisites, partition_prerequisites,
-};
 use crate::bundle::CliCommand;
 use anyhow::Context as _;
+use hya_app::app::installed_bundle_refresh::{
+    PrerequisiteFailures, UnmetPrerequisites, partition_prerequisites,
+};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug)]
@@ -36,7 +36,7 @@ impl CliResolution {
         let Some(lookup) = &self.profile_lookup else {
             return Ok(Vec::new());
         };
-        let config = super::config::active_config_path();
+        let config = hya_app::app::config::active_config_path();
         let matches = |entry: &BundleCliCacheEntry| {
             entry
                 .cli
@@ -50,7 +50,8 @@ impl CliResolution {
             .filter_map(|e| e.dedicated_profile.as_deref())
             .filter(|profile| {
                 *profile != lookup.current
-                    && super::config::profile_path(&config, profile).is_ok_and(|p| p.is_file())
+                    && hya_app::app::config::profile_path(&config, profile)
+                        .is_ok_and(|p| p.is_file())
             })
             .collect();
         let mut hints = Vec::new();
@@ -59,11 +60,10 @@ impl CliResolution {
             let selection = match &lookup.selection_override {
                 Some(selection) => selection,
                 None => {
-                    configured =
-                        super::config::configured_builtin_bundles_for_profile(&config, profile)
-                            .with_context(|| {
-                                format!("load bundle selection for profile {profile}")
-                            })?;
+                    configured = hya_app::app::config::configured_builtin_bundles_for_profile(
+                        &config, profile,
+                    )
+                    .with_context(|| format!("load bundle selection for profile {profile}"))?;
                     &configured
                 }
             };
@@ -96,13 +96,13 @@ pub async fn cli_resolution_for(
     if bare && bundles.is_some() {
         return Ok(CliResolution::default());
     }
-    let selection_override = super::config::selection_override(bare, bundles)?;
+    let selection_override = hya_app::app::config::selection_override(bare, bundles)?;
     let path = bundle_registry_path();
     let configured;
     let selection = match &selection_override {
         Some(selection) => selection,
         None => {
-            configured = super::config::configured_builtin_bundles()?;
+            configured = hya_app::app::config::configured_builtin_bundles()?;
             &configured
         }
     };

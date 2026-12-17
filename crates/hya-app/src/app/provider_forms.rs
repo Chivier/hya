@@ -1,8 +1,8 @@
 //! Provider setup forms and interactive sign-in views for embedded hosts.
 use super::{
     config,
-    provider_kinds::ProviderKinds,
     provider_login::{CODE_FIELD, LoginPhase, LoginSnapshot, LoginStep, LoginWait},
+    provider_registry::{ProviderKinds, suggested_oauth_id, suggested_provider_id},
 };
 use hya_api::v2 as pb;
 
@@ -207,7 +207,7 @@ pub fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
         let Some(kind) = kinds.oauth_kind(oauth_type) else {
             continue;
         };
-        let suggested = crate::app::provider_kinds::suggested_oauth_id(oauth_type);
+        let suggested = suggested_oauth_id(oauth_type);
         out.push(pb::ProviderType {
             bundle_id: kinds.flow_source(oauth_type).unwrap_or_default().to_owned(),
             id: format!("sign-in:{oauth_type}"),
@@ -256,7 +256,7 @@ pub fn provider_types(kinds: &ProviderKinds) -> Vec<pb::ProviderType> {
 /// * `bundle_id` - the bundle that registered it.
 fn process_type(kind: &str, description: &str, bundle_id: String) -> pb::ProviderType {
     use pb::FormFieldKind as K;
-    let suggested = crate::app::provider_kinds::suggested_provider_id(kind);
+    let suggested = suggested_provider_id(kind);
     // Subscription support does not exclude API key authentication.
     let fields = vec![
         id_field(&suggested),

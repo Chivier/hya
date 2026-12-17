@@ -54,35 +54,27 @@ use std::time::Duration;
 use hya_domain::domain::{Envelope, Event, EventSeq, ProjectId, Projection, SessionId};
 use projection_cache::ProjectionCache;
 mod stateful_reducer;
-use sqlx::{Connection as _, Row, SqliteConnection};
-pub use stateful_reducer::{
-    ReducerBatch, ReducerRegistry, ReducerState, STATEFUL_REDUCER_BATCH_EVENTS, StateHandle,
-    StatefulReducer,
-};
-
 pub use hya_sqlite_migrations::{EmbeddedMigrations, embedded_migrator};
 use io::run_on_detached_thread;
 use preference_cache::PreferenceCache;
 use session_index::SessionSummaryIndex;
+use sqlx::{Connection as _, Row, SqliteConnection};
 
-pub use bundle_claim::BundleClaim;
-pub use bundle_state::BundleStateEntry;
-pub use durable_write::{ClaimRequest, GuardedAppend};
-pub use error::StoreError;
-pub use file_blob::FileBlob;
 pub use handle::SessionStore;
-pub use handoff::PendingResume;
+pub use hya_database_paths::{DatabasePaths, database_paths, validate_database_arg};
 pub use hya_domain::domain::OwnerRunId;
-pub use hya_session::store::{INTERRUPTED_REASON, InterruptedTurnRecovery};
+pub use hya_session::store::{
+    AgentEffortPreference, AgentModelPreference, BundleClaim, BundleStateEntry, ClaimRequest,
+    FileBlob, GuardedAppend, INTERRUPTED_REASON, InterruptedTurnRecovery, ModelEffortPreference,
+    PendingResume, Project, ProjectSummary, ReducerBatch, ReducerRegistry, ReducerState,
+    STATEFUL_REDUCER_BATCH_EVENTS, SavedPermission, StateHandle, StatefulReducer, StoreError,
+    normalize_project_path,
+};
 pub use migration_compat::{EVENT_CODEC_VERSION, MigrationCompat};
 pub use paths::user_cache_dir;
-pub use permission::SavedPermission;
-pub use preferences::{AgentEffortPreference, AgentModelPreference, ModelEffortPreference};
-pub use project::{Project, ProjectSummary, normalize_project_path};
 pub use projection_cache::{
     DEFAULT_PROJECTION_CACHE_BYTES, ProjectionPinGuard, TranscriptChange, TranscriptChanges,
 };
-pub use runtime_owner::{DatabasePaths, database_paths, validate_database_arg};
 pub use session_placement::{SessionPlacement, SessionPlacementChange, SessionPlacementObserver};
 pub use write_queue::{
     EXIT_DRAIN_TIMEOUT, ExitDrainReport, OPEN_TIMEOUT, READ_TIMEOUT, StoreHealth, WRITE_TIMEOUT,

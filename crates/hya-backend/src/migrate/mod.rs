@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
-use inspect::Inspection;
+use inspect::{Builtin, Inspection};
 pub use plan::{
     ActionDisposition, ActionScope, CredentialNote, CredentialNoteKind, DetectedSource,
     InteroperableNote, MigratedMcpServer, MigratedModelEntry, MigratedProvider, MigrationAction,
@@ -31,15 +31,6 @@ pub trait MigrationAdapter: Send + Sync {
     fn detect(&self, ctx: &MigrationContext) -> Vec<PathBuf>;
     /// Read-only inspection producing migration actions, unsupported items, and notes.
     fn inspect(&self, ctx: &MigrationContext, scope: Scope) -> Result<SourceDiscovery>;
-}
-
-/// Each source owns its file formats. The driver visits home before project
-/// so that notes and conflicting actions retain their original order.
-trait Builtin: Send + Sync {
-    const SOURCE: SourceKind;
-    fn files(ctx: &MigrationContext) -> Vec<PathBuf>;
-    fn inspect_home(ctx: &MigrationContext, scope: Scope, out: &mut Inspection);
-    fn inspect_project(ctx: &MigrationContext, proj: &Path, out: &mut Inspection);
 }
 
 impl<T: Builtin> MigrationAdapter for T {

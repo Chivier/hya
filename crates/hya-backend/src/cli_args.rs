@@ -280,16 +280,16 @@ cli_enums! {
 pub(crate) type Cli = Root<Command>;
 
 impl Cli {
-    pub(crate) fn trust_override(&self) -> crate::app::config::ProjectTrustStatus {
+    pub(crate) fn trust_override(&self) -> hya_app::app::config::ProjectTrustStatus {
         self.trust
             .as_deref()
-            .and_then(crate::app::config::ProjectTrust::parse)
+            .and_then(hya_app::app::config::ProjectTrust::parse)
     }
-    pub(crate) fn run_flags(&self) -> anyhow::Result<crate::app::RunFlags> {
-        Ok(crate::app::RunFlags {
+    pub(crate) fn run_flags(&self) -> anyhow::Result<hya_app::app::RunFlags> {
+        Ok(hya_app::app::RunFlags {
             model: merge_model_effort(self.model.clone(), self.effort.clone())?,
             yolo: self.yolo,
-            runtime: crate::app::RuntimeFlags {
+            runtime: hya_app::app::RuntimeFlags {
                 trust: self.trust_override(),
                 bare: self.bare,
                 bundles: self.bundles.clone(),
@@ -358,7 +358,7 @@ root_commands! {
         Completions { #[arg(value_enum)] shell: CompletionShell },
 }
 
-impl From<TrustLevel> for crate::app::config::ProjectTrust {
+impl From<TrustLevel> for hya_app::app::config::ProjectTrust {
     fn from(l: TrustLevel) -> Self {
         match l {
             TrustLevel::None => Self::None,
@@ -367,7 +367,7 @@ impl From<TrustLevel> for crate::app::config::ProjectTrust {
         }
     }
 }
-impl From<Bucket> for crate::app::config::RuleBucket {
+impl From<Bucket> for hya_app::app::config::RuleBucket {
     fn from(b: Bucket) -> Self {
         match b {
             Bucket::Allow => Self::Allow,
@@ -464,7 +464,7 @@ pub(crate) fn allow_host_names(names: &[String]) -> anyhow::Result<Vec<String>> 
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    crate::server::HostPolicy::with_hosts(names)
+    hya_server::server::HostPolicy::with_hosts(names)
         .map(|p| p.extra_hosts())
         .map_err(anyhow::Error::msg)
 }
@@ -472,7 +472,7 @@ pub(crate) fn allow_host_names(names: &[String]) -> anyhow::Result<Vec<String>> 
 pub(crate) fn serve_host_policy(
     bind: &str,
     allow_hosts: &[String],
-) -> anyhow::Result<crate::server::HostPolicy> {
+) -> anyhow::Result<hya_server::server::HostPolicy> {
     let h = bind.rsplit_once(':').map_or(bind, |(h, _)| h).trim();
     let b = h
         .strip_prefix('[')
@@ -483,10 +483,10 @@ pub(crate) fn serve_host_policy(
         || b.parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_unspecified());
     let mut names = allow_hosts.to_vec();
-    if !wild && crate::server::HostPolicy::with_hosts([b]).is_ok() {
+    if !wild && hya_server::server::HostPolicy::with_hosts([b]).is_ok() {
         names.push(b.to_owned());
     }
-    crate::server::HostPolicy::with_hosts(&names).map_err(anyhow::Error::msg)
+    hya_server::server::HostPolicy::with_hosts(&names).map_err(anyhow::Error::msg)
 }
 
 pub(crate) fn resolve_resume(cont: bool, resume: Option<&str>) -> Option<Resume> {

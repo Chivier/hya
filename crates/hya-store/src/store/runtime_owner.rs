@@ -10,6 +10,7 @@ use std::time::Duration;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use crate::store::{OwnerRunId, StoreError};
+use hya_database_paths::DatabasePaths;
 
 pub(super) struct RuntimeOwnerState {
     paths: Option<DatabasePaths>,
@@ -140,8 +141,6 @@ impl RuntimeOwnerState {
         Ok(())
     }
 }
-
-pub use hya_database_paths::{DatabasePaths, database_paths, validate_database_arg};
 
 pub(super) fn runtime_owner_lock_error(path: Option<&Path>, source: std::io::Error) -> StoreError {
     StoreError::RuntimeOwnerLock {

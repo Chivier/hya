@@ -59,6 +59,7 @@ pub mod tool;
 #[doc(hidden)]
 pub mod tool_host;
 
+pub use hya_domain::domain::tool_error::ToolError;
 pub use interaction::{
     InteractionError, InteractionPlane, QuestionAnswer, QuestionInfo, QuestionKind, QuestionOption,
     QuestionPrompt, QuestionReply, QuestionRequest,
@@ -71,7 +72,7 @@ pub use permission::{
     Action, AskOutcome, AskRequest, Decision, GrantScope, Invocation, InvocationDecision, Mode,
     ParsedRule, PermissionError, PermissionInterceptor, PermissionModel, PermissionPlane,
     PermissionPolicy, PermissionRuleError, PermissionRuleSpec, PermissionToolCall, ProjectTrust,
-    ProjectTrustStatus, RememberScope, Resource, external_directory_grant_matches,
+    ProjectTrustStatus, RememberScope, Resource, ToolPermission, external_directory_grant_matches,
     format_rule_for_grant, glob_match,
 };
 pub use post_write::{PostWriteNormalizer, PostWriteOutcome, PostWritePlane};
@@ -83,8 +84,8 @@ pub use skill::{
 };
 pub use tool::{
     AgentDef, AliasVisibility, DuplicateName, NamedTool, Notices, RESERVED_KERNEL_TOOLS,
-    ResolvedTool, Tool, ToolCtx, ToolError, ToolOperation, ToolPermission, ToolRegistry,
-    ToolRegistrySnapshot, ToolResultPolicy, ToolViewFlags, ToolViewInject, is_reserved_kernel_tool,
+    ResolvedTool, Tool, ToolCtx, ToolOperation, ToolRegistry, ToolRegistrySnapshot,
+    ToolResultPolicy, ToolViewFlags, ToolViewInject, is_reserved_kernel_tool,
 };
 
 pub const MAX_CODING_ATTACHMENT_BYTES: usize = 2 * 1024 * 1024;

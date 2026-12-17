@@ -20,6 +20,7 @@ pub mod wire;
 pub use hya_model::provider::*;
 
 pub use {
+    authorization::OAuthError,
     catalog_discovery::{
         AuthPresence, CatalogDiscoveryRequest, CatalogFailure, DiscoveredModel,
         ProviderDiscoveryOutcome, discover_models, parse_catalog_payload,
@@ -28,8 +29,8 @@ pub use {
     http::HttpProvider,
     kinds::{KindConflict, OAuthKind, ProviderKindEntry, ProviderKinds},
     oauth::{
-        OAuthCredential, OAuthError, OAuthHttpClient, OAuthHttpResponse, OAuthLoginRequest,
-        ProviderAuthFlow, ReqwestOAuthHttpClient,
+        OAuthCredential, OAuthHttpClient, OAuthHttpResponse, OAuthLoginRequest, ProviderAuthFlow,
+        ReqwestOAuthHttpClient,
     },
     openai::{OpenAiChatDecoder, OpenAiChatProtocol},
     process::{ProcessProvider, ProcessProviderKind},

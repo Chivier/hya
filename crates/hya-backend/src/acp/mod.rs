@@ -1,10 +1,5 @@
 //! ACP v1 stdio frontend to the local database's backend.
-use crate::app::config;
-use crate::app::pending::{QuestionInfo, QuestionOption};
 use crate::daemon;
-use crate::server::{
-    ACP_SESSION_DEFAULTS_PATH, AcpSessionDefaultsRequest, AcpSessionDefaultsResponse,
-};
 use agent_client_protocol::{
     Client, ConnectTo, Error, Result, Stdio,
     schema::ProtocolVersion,
@@ -20,7 +15,12 @@ use hya_api::{
     sdk::{Sdk, SdkError, SessionMirror},
     v2 as pb,
 };
+use hya_app::app::config;
+use hya_app::app::pending::{QuestionInfo, QuestionOption};
 use hya_engine::engine::SessionEngine;
+use hya_server::server::{
+    ACP_SESSION_DEFAULTS_PATH, AcpSessionDefaultsRequest, AcpSessionDefaultsResponse,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -307,7 +307,7 @@ async fn checked_cwd(cwd: &Path) -> Result<PathBuf> {
         .is_ok_and(|m| m.is_dir())
         .then_some(())
         .ok_or_else(bad)?;
-    crate::app::config::preflight_trust(&canon, None).map_err(|e| inv(e.to_string()))?;
+    hya_app::app::config::preflight_trust(&canon, None).map_err(|e| inv(e.to_string()))?;
     Ok(canon)
 }
 
@@ -2689,9 +2689,13 @@ fn plan(items: &[pb::TodoItem], session_id: &str, operations: bool) -> SessionUp
     }
 }
 
-pub(super) async fn run(db: String, flags: crate::app::RunFlags, temp: bool) -> anyhow::Result<()> {
+pub(super) async fn run(
+    db: String,
+    flags: hya_app::app::RunFlags,
+    temp: bool,
+) -> anyhow::Result<()> {
     let _ =
-        crate::app::builtin_selection_for(flags.runtime.bare, flags.runtime.bundles.as_deref())?;
+        hya_app::app::builtin_selection_for(flags.runtime.bare, flags.runtime.bundles.as_deref())?;
     let model = flags.model.clone();
     let spec = daemon::DaemonSpec {
         db,

@@ -9,7 +9,6 @@ use crate::plugin::client::{
     ChildGuard, DEFAULT_CALL_TIMEOUT, HostCapabilityHandler, PluginClient, ProviderStreamHandle,
 };
 use crate::plugin::config::{PluginSpec, ProcessLaunch};
-use crate::plugin::error::PluginError;
 use crate::plugin::messages::{
     ApiInfo, ApiRequestParams, ApiRequestResult, ChatParamsScope, EventNotificationParams,
     FULL_HISTORY_FRAME_BYTES, HookId, HookName, HostInfo, InitializeResult, METHOD_EVENT,
@@ -23,6 +22,7 @@ use crate::plugin::native_capability::{BundleCapability, SessionUsageReader};
 use crate::tool::{Action, Resource, Tool, ToolCtx, ToolError};
 use futures::future::BoxFuture;
 use hya_domain::domain::{Envelope, SessionId, ToolCallId, ToolName, ToolSchema};
+use hya_plugin_wire::PluginError;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};

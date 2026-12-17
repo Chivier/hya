@@ -6,7 +6,6 @@ use std::time::Duration;
 use super::scope_work::{ScopeInvalidations, SessionScopeWorkLease};
 use super::{SessionEngine, locks::lock as mlock, turn_gate::TurnLease};
 use crate::core_kernel::CoreError as E;
-use crate::engine::bundle_apis::{BundleApiCall, BundleApiOutcome, PublishedBundleApis};
 pub use crate::engine::catalog_scope::CatalogScopeCacheConfig;
 use crate::engine::catalog_scope::{CatalogScope, ScopeKey, ScopePin};
 use crate::engine::runtime_registry::TurnBinding;
@@ -16,6 +15,7 @@ use hya_domain::domain::{
     AgentName, ConfigGeneration, Event, ModelRef, ProjectId, Projection, SessionId as Sid,
     SessionKind, ToolSchema,
 };
+use hya_runtime_catalog::bundle_apis::{BundleApiCall, BundleApiOutcome, PublishedBundleApis};
 use tokio::sync::broadcast;
 
 type R<T> = Result<T, E>;

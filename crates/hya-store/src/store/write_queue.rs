@@ -19,7 +19,6 @@ use sqlx::{Connection as _, Row as _, Sqlite, SqlitePool, Transaction};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::store::StoreError;
-use crate::store::bundle_claim::BundleClaim;
 use crate::store::durable_write::{DurableWrite, MutationKind, WriteResult, insert_blobs};
 use crate::store::projection_cache::{
     Folded, PreparedFold, ProjectionCache, STATEFUL_PUBLICATION_LIMIT, encode_snapshot_bounded,
@@ -28,6 +27,7 @@ use crate::store::projection_cache::{
 use crate::store::session_index::SessionSummaryIndex;
 use crate::store::session_placement::PlacementFeed;
 use crate::store::wal::{self, WalCheckpointer};
+use hya_session::store::BundleClaim;
 
 /// Maximum wait for opening and migrating a file-backed store before falling back to memory.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(5);

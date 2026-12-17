@@ -6,9 +6,9 @@ use std::path::{Component, Path, PathBuf};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::app::{auth, config};
 use crate::plugin::mcp::bridge::valid_server_name;
 use crate::provider::SecretString;
+use hya_app::app::{auth, config};
 
 /// Supported configuration sources for `hya migrate`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -93,7 +93,7 @@ pub struct MigrationContext {
 impl MigrationContext {
     /// Resolve migration paths from the active process environment and optional `--dir`.
     pub fn from_env(project_dir: Option<PathBuf>, scope: Scope) -> anyhow::Result<Self> {
-        let home_dir = crate::app::files::env_path("HOME");
+        let home_dir = hya_app::app::files::env_path("HOME");
         let config_file = config::active_config_path();
         let config_dir = config_file
             .parent()
@@ -188,7 +188,7 @@ impl MigrationContext {
 }
 
 fn resolve_models_file(config_file: &Path) -> PathBuf {
-    if let Some(env_models) = crate::app::files::env_path("HYA_MODELS_CONFIG") {
+    if let Some(env_models) = hya_app::app::files::env_path("HYA_MODELS_CONFIG") {
         return env_models;
     }
     if let Ok(rep) = config::load_existing_layers(config_file, &[]) {

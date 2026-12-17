@@ -6,12 +6,13 @@ use std::time::Duration;
 
 use super::preference_cache::PreferenceCache;
 use super::projection_cache::ProjectionCache;
-use super::runtime_owner::{DatabasePaths, RuntimeOwnerState};
+use super::runtime_owner::RuntimeOwnerState;
 use super::session_index::SessionSummaryIndex;
 use super::session_placement::{PlacementFeed, SessionPlacementObserver};
 use super::write_queue::WriteQueue;
 use super::write_routing::WriterHandoffState;
 use super::{OwnerRunId, StoreError};
+use hya_database_paths::DatabasePaths;
 
 #[derive(Clone, Debug)]
 pub(super) struct MemoryFallbackInfo {

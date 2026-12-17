@@ -495,7 +495,7 @@ impl ActionViews {
                 else {
                     continue;
                 };
-                if name.as_str() != super::tools::BASH {
+                if name.as_str() != crate::tool::standard::BASH {
                     continue;
                 }
                 let Some(text) = action_capture(output) else {

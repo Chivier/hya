@@ -11,8 +11,6 @@ use crate::store::{BundleClaim, StoreError, claim_sql};
 
 pub use hya_session::store::ClaimRequest;
 
-pub use hya_session::store::GuardedAppend;
-
 pub(super) type Value = Box<dyn Any + Send + Sync>;
 
 #[derive(Default)]

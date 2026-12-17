@@ -13,7 +13,6 @@ use super::model_binding::{CodeTool, ProviderSnapshot};
 use crate::bundle::BundleCatalog;
 use crate::core_kernel::CoreError;
 use crate::engine::agent_catalog::AgentCatalog;
-use crate::engine::bundle_apis::PublishedBundleApis;
 use crate::engine::category::CategoryRegistry;
 use crate::engine::hooks::HookChain;
 use crate::engine::permission_mode::PublishedPermissionMode;
@@ -22,6 +21,7 @@ use crate::provider::{ModelRouting, ProviderCatalogSnapshot, ReasoningEffort};
 use crate::store::ReducerRegistry;
 use crate::tool::ToolRegistrySnapshot;
 use hya_domain::domain::{ConfigGeneration, ModelRef, ToolSchema};
+use hya_runtime_catalog::bundle_apis::PublishedBundleApis;
 use std::time::Duration;
 
 /// Monotonic identifier of a published [`RuntimeGeneration`].

@@ -16,7 +16,7 @@ use tokio::time::{sleep, timeout, timeout_at};
 use uuid::Uuid;
 
 use super::route::{Accounts, AuthDefaults, RouteModel, RouteModels};
-use crate::provider::login::{LoginPrompt, LoginWait};
+use crate::provider::authorization::{LoginPrompt, LoginWait};
 use crate::provider::route::{
     AccountLister, AccountRefresher, AccountResolver, Attempts, AuthRefresher, CredentialResolver,
     ModelLimitOverride, ModelMetadata, RetryConfig, merge_account_headers,
