@@ -8,8 +8,8 @@ use hya_domain::domain::context_tokens::{CalibratedTokenizer, Tokenizer};
 use regex::Regex;
 use serde_json::Value;
 
-/// The same size bound applies when choosing a preview and reading the file body.
-pub(super) const MAX_FILE_URI_BODY: u64 = 16 * 1024 * 1024;
+use super::path::MAX_FILE_URI_BODY;
+
 const MAX_TERMS: usize = 16;
 const TOP: usize = 32;
 const LINE_BYTES: usize = 768;

@@ -6,6 +6,9 @@ use std::{
 
 use serde_json::Value;
 
+/// The same size bound applies when choosing a preview and reading the file body.
+pub(super) const MAX_FILE_URI_BODY: u64 = 16 * 1024 * 1024;
+
 pub fn resolve_file(wd: &Path, fp: &str) -> PathBuf {
     let c = Path::new(fp);
     normalize(&if c.is_absolute() {
