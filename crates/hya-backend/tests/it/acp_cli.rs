@@ -205,7 +205,7 @@ fn background_job_model() -> Result<String, Box<dyn std::error::Error>> {
     }
     let lis = std::net::TcpListener::bind("127.0.0.1:0")?;
     let url = format!("http://{}/v1", lis.local_addr()?);
-    crate::hot_reload_server::serve_mock_llm(lis, |body| {
+    crate::common::serve_mock_llm(lis, |body| {
         let req: Value = serde_json::from_str(&body).unwrap_or_default();
         let msgs = req["messages"].as_array().cloned().unwrap_or_default();
         let text = |m: &Value| match &m["content"] {
@@ -321,7 +321,7 @@ fn acp_prompt_reports_background_work_before_end_turn() -> crate::common::TestRe
     let scratch = Scratch::new("hya-acp-background")?;
     let work = scratch.0.join("work");
     std::fs::create_dir_all(&work)?;
-    let cfg = crate::hot_reload_server::configure_mock(&scratch, &background_job_model()?)?;
+    let cfg = crate::common::configure_mock(&scratch, &background_job_model()?)?;
     std::fs::write(
         cfg.join("permissions.toml"),
         format!(
@@ -395,7 +395,7 @@ fn routed_exec_prints_the_background_job_report() -> crate::common::TestResult {
     let scratch = Scratch::new("hya-exec-background")?;
     let work = scratch.0.join("work");
     std::fs::create_dir_all(&work)?;
-    let cfg = crate::hot_reload_server::configure_mock(&scratch, &background_job_model()?)?;
+    let cfg = crate::common::configure_mock(&scratch, &background_job_model()?)?;
     std::fs::write(
         cfg.join("permissions.toml"),
         format!(

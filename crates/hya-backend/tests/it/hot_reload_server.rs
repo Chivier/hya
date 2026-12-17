@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 use hya_backend::store::{DatabasePaths, database_paths};
 use serde_json::{Value, json};
 
-use crate::common::{Daemons, Scratch, TestResult, assert_success, run_bounded, wait_until};
+use crate::common::{
+    Daemons, MOCK_CONFIG, Scratch, TestResult, assert_success, configure_mock, run_bounded,
+    serve_mock_llm, wait_until,
+};
 
 fn serve(scratch: &Scratch, db: &Path, args: &[&str]) -> Command {
     let mut cmd = scratch.hya_with_runtime();
@@ -141,69 +144,6 @@ fn parse_u64_field(v: &Value, key: &str) -> u64 {
         .as_u64()
         .or_else(|| v[key].as_str().and_then(|s| s.parse().ok()))
         .unwrap_or(0)
-}
-
-pub(super) fn serve_mock_llm(
-    lis: TcpListener,
-    reply: impl Fn(String) -> &'static str + Clone + Send + 'static,
-) {
-    std::thread::spawn(move || {
-        while let Ok((mut stream, _)) = lis.accept() {
-            let reply = reply.clone();
-            std::thread::spawn(move || {
-                let Ok(cloned) = stream.try_clone() else {
-                    return;
-                };
-                let mut reader = BufReader::new(cloned);
-                let mut req_line = String::new();
-                if reader.read_line(&mut req_line).is_err() {
-                    return;
-                }
-                let mut content_len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.eq_ignore_ascii_case("content-length")
-                    {
-                        content_len = v.trim().parse().unwrap_or(0);
-                    }
-                }
-                let mut body_text = String::new();
-                if content_len > 0 {
-                    let mut body = vec![0u8; content_len];
-                    let _ = reader.read_exact(&mut body);
-                    body_text = String::from_utf8_lossy(&body).into_owned();
-                }
-
-                let sse = reply(body_text);
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    sse.len(),
-                    sse
-                );
-                let _ = stream.write_all(resp.as_bytes());
-            });
-        }
-    });
-}
-
-const MOCK_CONFIG: &str = "schema_version = 3\ndefault_model = \"mock/test-model\"\n";
-
-pub(super) fn configure_mock(scratch: &Scratch, mock_url: &str) -> std::io::Result<PathBuf> {
-    let cfg_dir = scratch.0.join("config/hya");
-    std::fs::create_dir_all(cfg_dir.join("auth"))?;
-    std::fs::write(cfg_dir.join("config.toml"), MOCK_CONFIG)?;
-    std::fs::write(
-        cfg_dir.join("models.toml"),
-        format!(
-            "schema_version = 1\n\n[providers.mock]\nkind = \"openai\"\nbase_url = \"{mock_url}\"\nmodels = [\"test-model\"]\n"
-        ),
-    )?;
-    std::fs::write(cfg_dir.join("auth/mock.key"), "sk-test\n")?;
-    Ok(cfg_dir)
 }
 
 struct GatedMockLlm {
