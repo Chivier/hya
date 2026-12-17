@@ -779,18 +779,12 @@ impl SessionStore {
         };
         require_durable_view()?;
         self.run_read_bounded("find_sessions_with_extension", async |conn| {
-            let rows = sqlx::query(
-                "SELECT DISTINCT session_id FROM event_log \
-                 WHERE json_extract(payload, '$.type') = 'extension' \
-                   AND json_extract(payload, '$.bundle') = ? \
-                   AND json_extract(payload, '$.kind') = ? \
-                 ORDER BY session_id",
-            )
-            .bind(bundle)
-            .bind(kind)
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(sqlite)?;
+            let rows = sqlx::query(EXTENSION_SESSIONS)
+                .bind(bundle)
+                .bind(kind)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(sqlite)?;
             require_durable_view()?;
             rows.into_iter()
                 .map(|row| {
@@ -1615,6 +1609,13 @@ pub(crate) async fn file_store_test_lock() -> tokio::sync::MutexGuard<'static, (
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     LOCK.lock().await
 }
+
+/// Sessions holding an `Event::Extension` of `(bundle, kind)`. The `GLOB`
+/// prefix (serde writes the tag first) skips JSON parsing of other events.
+const EXTENSION_SESSIONS: &str = "SELECT DISTINCT session_id FROM event_log \
+     WHERE payload GLOB '{\"type\":\"extension\",*' \
+       AND json_extract(payload, '$.bundle') = ? AND json_extract(payload, '$.kind') = ? \
+     ORDER BY session_id";
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
