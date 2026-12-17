@@ -4,19 +4,24 @@ use crate::app::bundle_runtime::{BundleRuntimeConfig, start_process_provider_hos
 use crate::app::installed_bundle_refresh::{ActiveBundles, resolve_active_bundles};
 #[cfg(all(unix, feature = "native-v3"))]
 use crate::app::native_generation::{Negotiated, descriptor_cache};
-use crate::app::provider_registry::{BundleKinds, ProviderKinds};
+use crate::app::provider_registry::ProviderKinds;
+use crate::app::provider_sources::{BundleKinds, StartupProviders};
 use crate::bundle::{PreparedJsRuntimeMode, PreparedNativeCapability, PreparedRuntimeKind};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub(crate) async fn load_from_active(active: &ActiveBundles) -> anyhow::Result<Arc<ProviderKinds>> {
-    load_from_file(active, &crate::app::config::active_config_path()).await
+    Ok(
+        load_from_file(active, &crate::app::config::active_config_path())
+            .await?
+            .kinds,
+    )
 }
 
 pub(super) async fn load_from_file(
     active: &ActiveBundles,
     file: &std::path::Path,
-) -> anyhow::Result<Arc<ProviderKinds>> {
+) -> anyhow::Result<StartupProviders> {
     let mut native_specs = Vec::new();
     let mut process_specs = Vec::new();
     // A bundle that fails to load is skipped and reported as unavailable.
@@ -129,12 +134,15 @@ pub(super) async fn load_from_file(
             }
         }
     }
-    let mut kinds = ProviderKinds::from_bundles(bundles)?;
+    let mut kinds = ProviderKinds::from_bundles(&bundles)?;
     for (id, e) in failed {
         eprintln!("hya: provider bundle {id} not loaded: {e:#}");
         kinds.mark_unavailable(&id, format!("{e:#}"));
     }
-    Ok(Arc::new(kinds))
+    Ok(StartupProviders {
+        kinds: Arc::new(kinds),
+        bundles,
+    })
 }
 
 pub async fn configured(source: &super::InstalledSource) -> anyhow::Result<Arc<ProviderKinds>> {

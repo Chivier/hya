@@ -12,7 +12,8 @@ use crate::app::bundle_config::{BundleConfigLocation, BundleConfigResolver};
 #[cfg(all(unix, feature = "native-v3"))]
 use crate::app::bundle_runtime::NativeGeneration;
 use crate::app::bundle_runtime::{BundleRuntimeConfig, BundleRuntimeParts, CachedBundleSource};
-use crate::app::provider_registry::{BundleKinds, ProviderKinds};
+use crate::app::provider_registry::ProviderKinds;
+use crate::app::provider_sources::{BundleKinds, StartupProviders};
 use crate::app::{ProviderManager, lock_unpoison};
 use crate::bundle::installed::{BundleProfileOverrides, VerifiedRegistrySnapshot};
 use crate::bundle::{BuiltinBundleSelection, Bundle, BundleCatalog, PreparedCatalog};
@@ -65,7 +66,7 @@ pub(crate) struct SourceCache {
 }
 #[derive(Default)]
 struct SourceCacheState {
-    startup_provider_kinds: Option<Arc<ProviderKinds>>,
+    startup_providers: Option<Arc<StartupProviders>>,
     entries: HashMap<SourceKey, (CachedBundleSource, usize)>,
     base: BTreeSet<SourceKey>,
     scopes: HashMap<ScopeKey, BTreeSet<SourceKey>>,
@@ -499,7 +500,7 @@ async fn compose_with_options(
             _ => {
                 let parts = {
                     let cache = cache.lock();
-                    let startup = cache.startup_provider_kinds.as_ref();
+                    let startup = cache.startup_providers.as_ref();
                     BundleRuntimeParts {
                         reads,
                         #[cfg(all(unix, feature = "native-v3"))]
@@ -770,8 +771,8 @@ impl InstalledBundleRefresh {
         pub(crate) fn host_reads(&self) -> Option<&Arc<dyn crate::engine::HostSessionReads>> => self.host_reads.as_ref();
         pub(crate) fn base_catalogs(&self) -> Arc<BaseCatalogs> => Arc::clone(&lock_unpoison(&self.base));
     }
-    pub(crate) fn with_startup_provider_kinds(self, kinds: Option<Arc<ProviderKinds>>) -> Self {
-        self.sources.lock().startup_provider_kinds = kinds;
+    pub(crate) fn with_startup_providers(self, providers: Option<Arc<StartupProviders>>) -> Self {
+        self.sources.lock().startup_providers = providers;
         self
     }
     pub(crate) fn with_preloaded_registry(mut self, p: Option<PreloadedRegistry>) -> Self {
@@ -1015,7 +1016,7 @@ impl InstalledBundleRefresh {
                     {
                         let mut upd = provider_candidates.clone();
                         upd.insert(id.clone(), Arc::clone(next));
-                        ProviderKinds::from_bundles(upd.clone())
+                        ProviderKinds::from_bundles(&upd)
                             .map(|_| Some(upd))
                             .map_err(|e| CoreError::Invalid(e.to_string()))
                     } else {
@@ -1277,7 +1278,7 @@ impl InstalledBundleRefresh {
                 unreadable_errors: errors.clone(),
             });
         }
-        self.sources.lock().startup_provider_kinds.take();
+        self.sources.lock().startup_providers.take();
         state.applied = Some(generation);
         #[cfg(all(unix, feature = "native-v3"))]
         {

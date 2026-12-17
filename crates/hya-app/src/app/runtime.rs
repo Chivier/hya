@@ -170,7 +170,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
     let (process_model, mut settings) = tool_config;
     let code_mode = settings.code_mode();
     let code_tool = code_mode.active_tool(options.pure)?;
-    let startup_provider_kinds = settings.startup_provider_kinds.take();
+    let startup_providers = settings.startup_providers.take();
     let store = settings
         .file
         .projection_cache_budget_bytes
@@ -280,7 +280,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
             .with_io_tasks(lifecycle.io_tasks.clone())
             .with_host_reads(Arc::new(StoreSessionReads::new(store.clone())))
             .with_host_runtime(app_host_runtime.clone())
-            .with_startup_provider_kinds(startup_provider_kinds.clone())
+            .with_startup_providers(startup_providers.clone())
             .with_preloaded_registry(preloaded_bundles)
             .with_defer_cached_services(options.defer_cached_services)
             .with_process_kind(options.process_kind)
@@ -324,7 +324,9 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
     );
     let provider_manager = Arc::new(ProviderManager::for_config(
         Arc::clone(&engine),
-        startup_provider_kinds.unwrap_or_else(|| Arc::new(ProviderKinds::core())),
+        startup_providers
+            .map(|startup| Arc::clone(&startup.kinds))
+            .unwrap_or_else(|| Arc::new(ProviderKinds::core())),
         config_file.clone(),
     ));
     installed_refresh.attach_providers(&provider_manager);

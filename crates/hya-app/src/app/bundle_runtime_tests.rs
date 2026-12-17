@@ -48,7 +48,9 @@ runtime:
         installed: vec![catalog],
         ..Default::default()
     };
-    let kinds = super::provider_loader::load_from_file(&active, &file).await?;
+    let kinds = super::provider_loader::load_from_file(&active, &file)
+        .await?
+        .kinds;
     assert_eq!(
         kinds.unavailable().collect::<Vec<_>>(),
         [("test/native", reason)]

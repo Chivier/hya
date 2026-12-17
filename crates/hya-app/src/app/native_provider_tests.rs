@@ -24,11 +24,46 @@ use hya_domain::domain::{Event, MessageId, SessionId};
 use hya_native_v3_wire::{rpc::Packet, wire::provider as p};
 use std::sync::Arc;
 
+#[tokio::test]
+async fn registry_pins_the_serving_generation_and_distinguishes_restarts() {
+    use super::provider_sources::BundleKinds;
+    let bundle = &catalog().bundles()[0];
+    let id = bundle.identity().id.clone();
+    let source = Arc::new(BundleKinds::load(bundle, false).unwrap());
+    let BundleKinds::Native { generation, .. } = &*source else {
+        panic!("expected a native fixture")
+    };
+    let weak = Arc::downgrade(generation);
+    let kinds =
+        ProviderKinds::from_bundles(&BTreeMap::from([(id.clone(), Arc::clone(&source))])).unwrap();
+    let same = Arc::new(BundleKinds::negotiated(
+        bundle,
+        false,
+        Arc::clone(generation),
+    ));
+    assert!(
+        kinds
+            .replacement(&BTreeMap::from([(id.clone(), same)]))
+            .unwrap()
+            .is_none()
+    );
+    drop(source);
+    assert!(weak.upgrade().is_some());
+    let fresh = Arc::new(BundleKinds::load(bundle, false).unwrap());
+    let replacement = kinds
+        .replacement(&BTreeMap::from([(id, fresh)]))
+        .unwrap()
+        .unwrap();
+    assert!(replacement.protocol("fixture").is_some());
+    drop(kinds);
+    assert!(weak.upgrade().is_none());
+}
+
 fn kinds() -> ProviderKinds {
     let bundle = &catalog().bundles()[0];
-    ProviderKinds::from_bundles(BTreeMap::from([(
+    ProviderKinds::from_bundles(&BTreeMap::from([(
         bundle.identity().id.clone(),
-        Arc::new(crate::app::provider_registry::BundleKinds::load(bundle, false).unwrap()),
+        Arc::new(crate::app::provider_sources::BundleKinds::load(bundle, false).unwrap()),
     )]))
     .unwrap()
 }

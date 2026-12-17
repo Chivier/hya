@@ -15,7 +15,8 @@ use crate::app::config::{
     str_enum,
 };
 use crate::app::provider_login::{AfterLogin, LoginError, LoginSnapshot, LoginStart};
-use crate::app::provider_registry::{BundleKinds, ProviderKinds};
+use crate::app::provider_registry::ProviderKinds;
+use crate::app::provider_sources::BundleKinds;
 use crate::core_kernel::CoreError;
 use crate::engine::SessionEngine;
 
@@ -223,7 +224,7 @@ impl ProviderManager {
             .state
             .kinds
             .load()
-            .replacement(bundles)
+            .replacement(&bundles)
             .map_err(|e| CoreError::Invalid(e.to_string()))?
         else {
             return Ok(None);

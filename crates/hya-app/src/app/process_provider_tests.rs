@@ -192,6 +192,7 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn process_provider_end_to_end_discovery_streaming_retry_cancel_and_env() {
+    use std::sync::Arc;
     if std::env::var_os("HYA_PROCESS_PROVIDER_TEST_DIR").is_none() {
         let dir = tempfile::tempdir().unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -277,7 +278,11 @@ assets:
         installed: vec![prepared.clone(), other],
         ..Default::default()
     };
-    let kinds = load_from_active(&active).await.unwrap();
+    let startup =
+        super::provider_loader::load_from_file(&active, &super::config::active_config_path())
+            .await
+            .unwrap();
+    let kinds = Arc::clone(&startup.kinds);
     assert!(kinds.protocol("mock-proc").is_some());
     // "Add provider" names the bundle that registered the kind.
     assert_eq!(kinds.source("mock-proc"), Some("hya/provider-anthropic"));
@@ -294,12 +299,27 @@ assets:
         &["low".to_string(), "medium".to_string(), "high".to_string()]
     );
 
-    // Preload reuse check.
+    // Only a matching configuration and trust decision may reuse this host.
+    let bundle = &prepared.bundles()[0];
+    let host = startup.preloaded_process(bundle, None, true).unwrap();
+    assert!(startup.preloaded_process(bundle, None, false).is_none());
     assert!(
-        kinds
-            .preloaded_process(&prepared.bundles()[0], None, true)
-            .is_some()
+        startup
+            .preloaded_process(bundle, Some([0; 32]), true)
+            .is_none()
     );
+    let mut rewrapped = startup.bundles.clone();
+    rewrapped.insert(
+        bundle.identity().id.clone(),
+        Arc::new(super::provider_sources::BundleKinds::process(bundle, host)),
+    );
+    assert!(kinds.replacement(&rewrapped).unwrap().is_none());
+    rewrapped.remove(&bundle.identity().id);
+    let reduced = kinds.replacement(&rewrapped).unwrap().unwrap();
+    assert!(reduced.process_provider("mock-proc").is_none());
+    drop(rewrapped);
+    drop(startup);
+    // All following requests use the original registry after the startup handles are gone.
 
     // 1. Discovery without API key (subscription auth -> credentialed) via discover_raw and probe_provider.
     let sub = crate::app::config::discover_raw(
@@ -470,10 +490,7 @@ assets:
     // A pre-stream auth refresh has its own one-shot allowance.
     {
         use crate::provider::{ProcessProvider, Provider as _, RetryConfig};
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
+        use std::sync::atomic::{AtomicBool, Ordering};
         let refreshed = Arc::new(AtomicBool::new(false));
         let (read, write) = (refreshed.clone(), refreshed.clone());
         let provider = ProcessProvider::new(

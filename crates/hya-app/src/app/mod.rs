@@ -90,6 +90,7 @@ pub mod provider_kinds {
 pub mod provider_loader;
 pub mod provider_login;
 mod provider_registry;
+mod provider_sources;
 pub mod runs;
 /// Runtime assembly for storage, the engine and native bundles.
 pub mod runtime;

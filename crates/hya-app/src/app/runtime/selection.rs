@@ -227,7 +227,9 @@ pub async fn resolve_runtime_at(
             .map_or_else(Default::default, |p| p.builtin_bundles().clone())
     });
     let active_bundles = resolve_profile_bundles(&selection, flags.pure, &source, &profile).await?;
-    let kinds = crate::app::provider_loader::load_from_file(&active_bundles, &config_file).await?;
+    let startup =
+        crate::app::provider_loader::load_from_file(&active_bundles, &config_file).await?;
+    let kinds = Arc::clone(&startup.kinds);
     let perm_settings = parsed
         .as_ref()
         .map(config::ParsedConfig::permission_settings);
@@ -258,7 +260,7 @@ pub async fn resolve_runtime_at(
         runtime.apply_selection(selection);
     }
     runtime.settings.bind_config(config_file, profile);
-    runtime.settings.startup_provider_kinds = Some(Arc::clone(&runtime.kinds));
+    runtime.settings.startup_providers = Some(Arc::new(startup));
     let mut runtime = runtime.with_flags(flags);
     runtime.settings.installed_source = source;
     runtime.active_bundles = Some(active_bundles);

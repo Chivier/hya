@@ -3,11 +3,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::app::files::DirGuard;
-#[cfg(all(unix, feature = "native-v3"))]
-use crate::app::native_generation::{Negotiated, model_provider::NativeKind};
-use crate::bundle::Bundle;
-use crate::plugin::PluginHost;
 use crate::provider::http::host_codec::HostProtocol;
 use crate::provider::process::ProcessProviderKind;
 use crate::provider::{
@@ -20,42 +15,10 @@ pub struct ProviderKinds {
     aliases: BTreeMap<String, String>,
     codecs: BTreeMap<String, Arc<dyn HostProtocol>>,
     process_kinds: BTreeMap<String, Arc<ProcessProviderKind>>,
-    bundles: BTreeMap<String, Arc<BundleKinds>>,
+    // Readers keep each contributing generation alive, including a provider
+    // bundle that currently exports no kinds. Only startup can reuse a host.
+    pub(super) leases: BTreeMap<String, Arc<dyn Send + Sync>>,
 }
-pub(crate) struct ProcessProviderHost {
-    pub(crate) host: Arc<PluginHost>,
-    pub(crate) official: bool,
-    pub(crate) config_digest: Option<[u8; 32]>,
-    pub(super) _root: DirGuard,
-}
-
-impl ProcessProviderHost {
-    fn kinds(self: &Arc<Self>) -> Vec<Arc<ProcessProviderKind>> {
-        let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::clone(self) as _;
-        self.host
-            .providers()
-            .into_iter()
-            .map(|(conn, info)| {
-                Arc::new(ProcessProviderKind::new(conn, info).with_owner(Arc::clone(&owner)))
-            })
-            .collect()
-    }
-}
-
-pub(crate) enum BundleKinds {
-    #[cfg(all(unix, feature = "native-v3"))]
-    Native {
-        digest: String,
-        generation: Arc<Negotiated>,
-        official: bool,
-    },
-    Process {
-        digest: String,
-        host: Arc<ProcessProviderHost>,
-        kinds: Vec<Arc<ProcessProviderKind>>,
-    },
-}
-
 impl std::fmt::Debug for ProviderKinds {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list().entries(self.labels()).finish()
@@ -112,7 +75,7 @@ impl ProviderKinds {
             aliases: BTreeMap::new(),
             codecs: BTreeMap::new(),
             process_kinds: BTreeMap::new(),
-            bundles: BTreeMap::new(),
+            leases: BTreeMap::new(),
         }
     }
 
@@ -127,11 +90,15 @@ impl ProviderKinds {
         self.kinds.register(src, entry)
     }
 
-    #[cfg(all(unix, feature = "native-v3"))]
-    fn register_host(&mut self, src: &str, k: &NativeKind) -> Result<(), KindConflict> {
-        let kind = k.entry.protocol.kind().to_owned();
+    fn register_aliased(
+        &mut self,
+        src: &str,
+        entry: ProviderKindEntry,
+        aliases: &[String],
+    ) -> Result<String, KindConflict> {
+        let kind = entry.protocol.kind().to_owned();
         let mut seen = std::collections::HashSet::from([kind.as_str()]);
-        for l in &k.aliases {
+        for l in aliases {
             if !seen.insert(l.as_str()) {
                 return Err(conflict(src, l, src));
             }
@@ -139,10 +106,22 @@ impl ProviderKinds {
                 return Err(conflict(src, l, ex.kind()));
             }
         }
-        self.register(src, k.entry.clone())?;
+        self.register(src, entry)?;
         self.aliases
-            .extend(k.aliases.iter().map(|l| (l.clone(), kind.clone())));
-        self.codecs.insert(kind, k.codec.clone());
+            .extend(aliases.iter().map(|l| (l.clone(), kind.clone())));
+        Ok(kind)
+    }
+
+    #[cfg(all(unix, feature = "native-v3"))]
+    pub(super) fn register_host(
+        &mut self,
+        src: &str,
+        entry: ProviderKindEntry,
+        aliases: &[String],
+        codec: Arc<dyn HostProtocol>,
+    ) -> Result<(), KindConflict> {
+        let kind = self.register_aliased(src, entry, aliases)?;
+        self.codecs.insert(kind, codec);
         Ok(())
     }
 
@@ -151,23 +130,11 @@ impl ProviderKinds {
         src: &str,
         k: &Arc<ProcessProviderKind>,
     ) -> Result<(), KindConflict> {
-        let kind = k.kind().to_owned();
-        let mut seen = std::collections::HashSet::from([kind.as_str()]);
-        for l in k.aliases() {
-            if !seen.insert(l.as_str()) {
-                return Err(conflict(src, l, src));
-            }
-            if let Some(ex) = self.protocol(l) {
-                return Err(conflict(src, l, ex.kind()));
-            }
-        }
         let entry = ProviderKindEntry {
             protocol: k.protocol_facts(),
             auth_flow: k.auth_flow(),
         };
-        self.register(src, entry)?;
-        self.aliases
-            .extend(k.aliases().iter().map(|l| (l.clone(), kind.clone())));
+        let kind = self.register_aliased(src, entry, k.aliases())?;
         self.process_kinds.insert(kind, Arc::clone(k));
         Ok(())
     }
@@ -225,127 +192,7 @@ impl ProviderKinds {
         v.into_iter()
     }
 
-    #[cfg(all(unix, feature = "native-v3"))]
-    pub(crate) fn preloaded(&self, b: &Bundle, official: bool) -> Option<Arc<Negotiated>> {
-        let l = self.bundles.get(&b.identity().id)?;
-        match l.as_ref() {
-            BundleKinds::Native {
-                digest,
-                generation,
-                official: off,
-            } if *digest == b.digest() && *off == official => Some(Arc::clone(generation)),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn preloaded_process(
-        &self,
-        b: &Bundle,
-        config_digest: Option<[u8; 32]>,
-        official: bool,
-    ) -> Option<Arc<ProcessProviderHost>> {
-        let l = self.bundles.get(&b.identity().id)?;
-        match l.as_ref() {
-            BundleKinds::Process { digest, host, .. }
-                if *digest == b.digest()
-                    && host.config_digest == config_digest
-                    && host.official == official =>
-            {
-                Some(Arc::clone(host))
-            }
-            _ => None,
-        }
-    }
-
-    pub(crate) fn replacement(
-        &self,
-        bundles: BTreeMap<String, Arc<BundleKinds>>,
-    ) -> Result<Option<Self>, KindConflict> {
-        let same = bundles.len() == self.bundles.len()
-            && bundles.iter().all(|(id, n)| {
-                self.bundles
-                    .get(id)
-                    .is_some_and(|o| BundleKinds::same_gen(o, n))
-            });
-        if same {
-            return Ok(None);
-        }
-        Self::from_bundles(bundles).map(Some)
-    }
-
     pub(super) fn mark_unavailable(&mut self, id: &str, reason: String) {
         self.kinds.mark_unavailable(id, reason);
-    }
-
-    pub(crate) fn from_bundles(
-        bundles: BTreeMap<String, Arc<BundleKinds>>,
-    ) -> Result<Self, KindConflict> {
-        let mut kinds = Self::core();
-        for (id, b) in &bundles {
-            b.mount(&mut kinds, id)?;
-        }
-        kinds.bundles = bundles;
-        Ok(kinds)
-    }
-}
-
-impl BundleKinds {
-    fn same_gen(a: &Arc<Self>, b: &Arc<Self>) -> bool {
-        match (a.as_ref(), b.as_ref()) {
-            #[cfg(all(unix, feature = "native-v3"))]
-            (
-                BundleKinds::Native { generation: ag, .. },
-                BundleKinds::Native { generation: bg, .. },
-            ) => Arc::ptr_eq(ag, bg),
-            (BundleKinds::Process { host: ah, .. }, BundleKinds::Process { host: bh, .. }) => {
-                Arc::ptr_eq(ah, bh)
-            }
-            #[cfg(all(unix, feature = "native-v3"))]
-            _ => Arc::ptr_eq(a, b),
-        }
-    }
-
-    #[cfg(all(test, unix, feature = "native-v3"))]
-    pub(crate) fn load(b: &Bundle, official: bool) -> anyhow::Result<Self> {
-        Ok(Self::negotiated(
-            b,
-            official,
-            Arc::new(Negotiated::load(&b.clone().into(), official)?),
-        ))
-    }
-
-    #[cfg(all(unix, feature = "native-v3"))]
-    pub(crate) fn negotiated(b: &Bundle, official: bool, generation: Arc<Negotiated>) -> Self {
-        Self::Native {
-            digest: b.digest().to_owned(),
-            generation,
-            official,
-        }
-    }
-
-    pub(crate) fn process(b: &Bundle, host: Arc<ProcessProviderHost>) -> Self {
-        let kinds = host.kinds();
-        Self::Process {
-            digest: b.digest().to_owned(),
-            host,
-            kinds,
-        }
-    }
-
-    fn mount(&self, kinds: &mut ProviderKinds, id: &str) -> Result<(), KindConflict> {
-        match self {
-            #[cfg(all(unix, feature = "native-v3"))]
-            BundleKinds::Native { generation, .. } => {
-                for k in &generation.kinds {
-                    kinds.register_host(id, k)?;
-                }
-            }
-            BundleKinds::Process { kinds: pk, .. } => {
-                for k in pk {
-                    kinds.register_process(id, k)?;
-                }
-            }
-        }
-        Ok(())
     }
 }

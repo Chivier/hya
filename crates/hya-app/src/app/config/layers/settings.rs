@@ -16,7 +16,7 @@ use super::{
     CodeMode, FileConfig, FileLayers, builtin_selection_for, load_layers_for_profile,
     merge_from_base, resolve_categories, split_bundle_id, user_bundle_config_root,
 };
-use crate::app::{files::env_path, provider_registry::ProviderKinds};
+use crate::app::{files::env_path, provider_sources::StartupProviders};
 use crate::bundle::BuiltinBundleSelection;
 use crate::engine::{
     AgentModelConfiguration, CatalogScopeCacheConfig, CategoryRegistry, StreamGovernorPolicy,
@@ -46,7 +46,7 @@ impl std::fmt::Debug for HostTools {
 pub struct EngineSettings {
     base_tools: Option<HostTools>,
     pub(crate) installed_source: crate::app::InstalledSource,
-    pub(crate) startup_provider_kinds: Option<Arc<ProviderKinds>>,
+    pub(crate) startup_providers: Option<Arc<StartupProviders>>,
     pub(crate) file: FileConfig,
     config_file: Option<PathBuf>,
     pub(crate) permissions_store: Option<Arc<PermissionsStore>>,
@@ -108,7 +108,7 @@ impl EngineSettings {
     #[must_use]
     pub fn with_installed_source(mut self, source: crate::app::InstalledSource) -> Self {
         self.installed_source = source;
-        self.startup_provider_kinds = None;
+        self.startup_providers = None;
         self
     }
 
