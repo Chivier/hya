@@ -13,8 +13,11 @@ CI runs the full suite.
 import argparse
 from fnmatch import fnmatchcase
 import os
+from pathlib import Path
 import subprocess
 import sys
+
+CRATES = Path(__file__).resolve().parents[1] / "crates"
 
 BUN = {
     "crates/hya-plugin-bun/adapter": "bun run typecheck && bun test",
@@ -94,6 +97,9 @@ def commands(files: list[str]) -> list[tuple[str, str]]:
     # assets belong to the crate just like its Rust sources.
     crates = {f.split("/")[1] for f in files if f.startswith("crates/") and f.count("/") >= 2
               and not f.endswith(".md") and not any(f.startswith(p + "/") for p in BUN)}
+    # Deleted inputs still affect their consumers. Only select a package itself
+    # if its manifest survives the diff.
+    crates = {name for name in crates if (CRATES / name / "Cargo.toml").is_file()}
     for pattern, consumers in CONSUMERS.items():
         if any(fnmatchcase(f, pattern) for f in files):
             crates.update(consumers)

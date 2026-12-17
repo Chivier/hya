@@ -682,6 +682,8 @@ class WorkflowTests(unittest.TestCase):
     def test_local_checks_cover_embedded_build_and_test_inputs(self) -> None:
         commands = runpy.run_path(str(REPO / "scripts/check-changed.py"))["commands"]
         cases = {
+            "crates/removed-package/Cargo.toml": set(),
+            "crates/removed-package/src/lib.rs": set(),
             "crates/hya-store/migrations/0008_perf_event_log_indexes.sql": {"hya-store"},
             "crates/hya-bundle-registry/bundle_migrations/0005_listing_cache.sql": {"hya-bundle-registry"},
             "crates/hya-providers/src/provider/registry.json": {"hya-providers"},
