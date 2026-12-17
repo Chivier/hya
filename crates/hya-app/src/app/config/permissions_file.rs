@@ -349,3 +349,50 @@ pub fn list_project_trusts(cfg: &Path) -> anyhow::Result<Vec<(PathBuf, PT)>> {
         .filter_map(|(k, e)| Some((k.into(), e.trust?)))
         .collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    #[test]
+    fn unresolvable_or_colliding_project_keys_keep_the_file_loadable() -> anyhow::Result<()> {
+        let Some(tmp) = crate::app::test_env::isolated_home(
+            unresolvable_or_colliding_project_keys_keep_the_file_loadable,
+        )?
+        else {
+            return Ok(());
+        };
+        let root = tmp.canonicalize()?;
+        fs::write(root.join("file"), "")?;
+        std::os::unix::fs::symlink(root.join("loop"), root.join("loop"))?;
+        let healthy = root.join("healthy");
+        fs::create_dir(&healthy)?;
+        std::os::unix::fs::symlink(&healthy, root.join("alias"))?;
+        let perms = root.join("permissions.toml");
+        for (stale, trust) in [
+            (root.join("file/sub"), "all"),
+            (root.join("loop/sub"), "all"),
+            (root.join("alias"), "none"),
+        ] {
+            fs::write(
+                &perms,
+                format!(
+                    "schema_version = 1\n[projects.\"{}\"]\ntrust = 'all'\n[projects.\"{}\"]\ntrust = '{trust}'\n",
+                    healthy.display(),
+                    stale.display()
+                ),
+            )?;
+            let f = PermissionsStore::open(perms.clone())?.snapshot();
+            assert_eq!(inspect_trust_snapshot(&f, &healthy)?.trust, Some(PT::All));
+            assert!(f.projects.contains_key(stale.to_str().unwrap_or_default()));
+
+            set_project_trust(&root.join("config.toml"), &healthy, PT::Limited)?;
+            let f = PermissionsStore::open(perms.clone())?.snapshot();
+            assert_eq!(
+                inspect_trust_snapshot(&f, &healthy)?.trust,
+                Some(PT::Limited)
+            );
+        }
+        Ok(())
+    }
+}

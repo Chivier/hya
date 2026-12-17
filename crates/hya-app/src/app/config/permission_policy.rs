@@ -580,7 +580,6 @@ impl PermissionsStore {
 
 #[cfg(test)]
 mod tests {
-    use super::super::permissions_file::set_project_trust;
     use super::*;
 
     #[test]
@@ -664,45 +663,6 @@ mod tests {
         let spec = effective_permission_spec(&f, Some("review"), &[canon], None)?;
         assert_eq!(spec.default_mode, PM::DontAsk);
         assert_eq!(spec.project_trust, Some(PT::All));
-        Ok(())
-    }
-
-    #[test]
-    fn unresolvable_or_colliding_project_keys_keep_the_file_loadable() -> anyhow::Result<()> {
-        let Some(tmp) = crate::app::test_env::isolated_home(
-            unresolvable_or_colliding_project_keys_keep_the_file_loadable,
-        )?
-        else {
-            return Ok(());
-        };
-        let root = tmp.canonicalize()?;
-        fs::write(root.join("file"), "")?;
-        std::os::unix::fs::symlink(root.join("loop"), root.join("loop"))?;
-        let healthy = root.join("healthy");
-        fs::create_dir(&healthy)?;
-        std::os::unix::fs::symlink(&healthy, root.join("alias"))?;
-        let perms = root.join("permissions.toml");
-        for (stale, trust) in [
-            (root.join("file/sub"), "all"),
-            (root.join("loop/sub"), "all"),
-            (root.join("alias"), "none"),
-        ] {
-            fs::write(
-                &perms,
-                format!(
-                    "schema_version = 1\n[projects.\"{}\"]\ntrust = 'all'\n[projects.\"{}\"]\ntrust = '{trust}'\n",
-                    healthy.display(),
-                    stale.display()
-                ),
-            )?;
-            let f = PermissionsStore::open(perms.clone())?.snapshot();
-            assert_eq!(recorded_trust(&f, &healthy), Some(PT::All));
-            assert!(f.projects.contains_key(stale.to_str().unwrap_or_default()));
-
-            set_project_trust(&root.join("config.toml"), &healthy, PT::Limited)?;
-            let f = PermissionsStore::open(perms.clone())?.snapshot();
-            assert_eq!(recorded_trust(&f, &healthy), Some(PT::Limited));
-        }
         Ok(())
     }
 

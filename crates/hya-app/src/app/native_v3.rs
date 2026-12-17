@@ -73,33 +73,7 @@ pub(super) fn load_read_only(
 }
 
 #[cfg(test)]
-pub(crate) fn load(
-    bundle: &Bundle,
-    host: &Arc<AppHostRuntime>,
-) -> anyhow::Result<(Arc<LoadedV3>, Registrations, Vec<Arc<Service>>)> {
-    let (neg, regs, svcs) = load_generation(bundle, host, false, None)?;
-    Ok((
-        neg.loaded
-            .get_or_load_sync()
-            .map_err(|e| anyhow::anyhow!("{e}"))?,
-        regs,
-        svcs,
-    ))
-}
-
-#[cfg(test)]
-pub(crate) fn load_generation(
-    bundle: &Bundle,
-    host: &Arc<AppHostRuntime>,
-    official: bool,
-    preload: Option<Arc<Negotiated>>,
-) -> anyhow::Result<(Arc<Negotiated>, Registrations, Vec<Arc<Service>>)> {
-    let g = match preload {
-        Some(g) => g,
-        None => Arc::new(Negotiated::load(&bundle.clone().into(), official)?),
-    };
-    attach_generation(bundle, host, official, g, false)
-}
+pub(super) mod fixture;
 
 pub(crate) async fn load_generation_async(
     source: &RuntimeBundle,
@@ -644,9 +618,3 @@ impl stream_governor::Handler<Incoming, Attachment> for GovHandler {
         configure(pkt: h::ConfigureRequest) -> w::Empty { self.0.configure(&self.1, pkt.message)?; Ok(Packet::default()) }
     }
 }
-
-#[cfg(test)]
-#[path = "native_v3_tests.rs"]
-mod tests;
-#[cfg(test)]
-pub(super) use tests::prepared as test_host_catalog;

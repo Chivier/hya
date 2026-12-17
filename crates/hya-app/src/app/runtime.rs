@@ -8,6 +8,8 @@ use anyhow::Context as _;
 use hya_domain::domain::{AgentName, FinishCause, ModelRef, OwnerRunId, SessionId};
 
 use super::control::McpControl;
+use super::defaults::catalog_from_prepared;
+pub use super::defaults::{bare_tool_registry, builtin_agent_catalog};
 use super::tasks::TaskGroup;
 use crate::app::agent_model_config::AgentModelConfigFiles;
 use crate::app::agent_model_control::PersistentAgentModelControl;
@@ -26,7 +28,7 @@ use crate::app::{
     InstalledBundleRefresh, InstalledSource, ProjectScopeRefresh, ProviderManager, plugins,
     startup_trace,
 };
-use crate::bundle::{BuiltinBundleSelection, BundleCatalog, BundleError, PreparedCatalog};
+use crate::bundle::{BuiltinBundleSelection, BundleError};
 use crate::core_kernel::CoreError;
 use crate::engine::agent_catalog::AgentCatalog;
 use crate::engine::{
@@ -50,16 +52,6 @@ pub(crate) const HARNESS_AGENT_BASE: &str = "You are hya, a coding agent.";
 pub(crate) const BUILTIN_DEFAULT_AGENT_ID: &str = crate::engine::MAIN_AGENT_ID;
 const CATALOG_SCOPE_SWEEP_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
 
-pub fn builtin_agent_catalog() -> anyhow::Result<Arc<AgentCatalog>> {
-    catalog_from_prepared(&[])
-}
-
-fn catalog_from_prepared(prepared: &[&PreparedCatalog]) -> anyhow::Result<Arc<AgentCatalog>> {
-    Ok(Arc::new(AgentCatalog::new(Arc::new(
-        BundleCatalog::from_verified_catalogs(prepared)?,
-    ))?))
-}
-
 pub async fn installed_agent_catalog(
     selection: &BuiltinBundleSelection,
     pure: bool,
@@ -67,18 +59,6 @@ pub async fn installed_agent_catalog(
 ) -> anyhow::Result<Arc<AgentCatalog>> {
     let active = resolve_active_bundles(selection, pure, source).await?;
     catalog_from_prepared(&active.installed.iter().collect::<Vec<_>>())
-}
-
-/// Default tools for this build, before adding any runtime sources.
-pub fn bare_tool_registry() -> crate::tool::ToolRegistry {
-    #[cfg(feature = "builtins")]
-    {
-        hya_builtins::tools::standard_registry()
-    }
-    #[cfg(not(feature = "builtins"))]
-    {
-        crate::tool::ToolRegistry::default()
-    }
 }
 
 pub fn offline_router(model_override: Option<String>) -> (ProviderRouter, String) {

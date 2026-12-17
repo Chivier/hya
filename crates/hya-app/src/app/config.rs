@@ -10,6 +10,8 @@ pub(crate) use toml_input::format_toml_error;
 pub(super) use toml_input::parse_toml_err;
 mod permission_policy;
 pub mod permissions_file;
+#[cfg(test)]
+pub(super) use provider::provider_checks;
 mod provider;
 mod redaction;
 pub mod state;

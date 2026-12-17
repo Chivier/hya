@@ -1342,7 +1342,7 @@ impl RuntimeCatalogRefresh for InstalledBundleRefresh {
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
-    use crate::app::installed_source::test_registry;
+    use crate::app::test_registry;
 
     async fn snapshot(
         state: &mut RefreshState,

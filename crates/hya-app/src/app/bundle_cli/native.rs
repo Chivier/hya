@@ -305,7 +305,7 @@ mod tests {
     #[tokio::test]
     async fn offline_non_global_and_missing_routes_finish_the_peer() {
         let dir = tempfile::tempdir().unwrap();
-        let bundle = &crate::app::native_v3::test_host_catalog().bundles()[0];
+        let bundle = &crate::app::native_test_support::host_catalog().bundles()[0];
         for (endpoint, stateless, expected_error) in [
             ("offer", true, None),
             ("offer", false, Some("must be Global-scoped")),

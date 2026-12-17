@@ -349,11 +349,3 @@ impl BundleKinds {
         Ok(())
     }
 }
-
-#[cfg(test)]
-#[path = "provider_kinds_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "process_provider_tests.rs"]
-mod process_provider_tests;

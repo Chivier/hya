@@ -481,7 +481,7 @@ impl LoginInteraction for ApiInteraction {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(super) mod fixture {
     use super::*;
     use crate::provider::{
         CompletionRequest, Decoder, OAuthCredential, OAuthHttpClient, OAuthLoginRequest, Protocol,
@@ -579,7 +579,7 @@ mod tests {
     }
 
     /// Flows with [`TestFlow`] registered.
-    fn kinds(local_only: bool) -> Arc<ProviderKinds> {
+    pub(in crate::app) fn kinds(local_only: bool) -> Arc<ProviderKinds> {
         let mut k = ProviderKinds::core();
         k.register(
             "test",
@@ -592,6 +592,27 @@ mod tests {
         Arc::new(k)
     }
 
+    /// Long-polls until the sign-in leaves `Working`.
+    pub(in crate::app) async fn next(logins: &ProviderLogins, s: &LoginSnapshot) -> LoginSnapshot {
+        let mut cur = s.clone();
+        for _ in 0..50 {
+            cur = logins
+                .get(&s.id, cur.revision, Duration::from_millis(200))
+                .await
+                .unwrap();
+            if !matches!(cur.phase, LoginPhase::Working | LoginPhase::Saving) {
+                return cur;
+            }
+        }
+        panic!("sign-in stayed working: {cur:?}");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::fixture::{kinds, next};
+    use super::*;
     /// Starts a test sign-in writing under `dir`; `after` records the
     /// providers it ran for.
     fn launch(
@@ -632,74 +653,6 @@ mod tests {
             },
             after,
         )
-    }
-
-    /// Long-polls until the sign-in leaves `Working`.
-    async fn next(logins: &ProviderLogins, s: &LoginSnapshot) -> LoginSnapshot {
-        let mut cur = s.clone();
-        for _ in 0..50 {
-            cur = logins
-                .get(&s.id, cur.revision, Duration::from_millis(200))
-                .await
-                .unwrap();
-            if !matches!(cur.phase, LoginPhase::Working | LoginPhase::Saving) {
-                return cur;
-            }
-        }
-        panic!("sign-in stayed working: {cur:?}");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn waiting_for_a_login_does_not_own_its_application() {
-        use crate::app::{PreparedServer, RuntimeFlags, offline_runtime};
-        use hya_store::store::SessionStore;
-        let runtime =
-            offline_runtime(None, kinds(false), Default::default()).with_flags(RuntimeFlags {
-                pure: true,
-                bare: true,
-                ..Default::default()
-            });
-        let store = SessionStore::connect_memory().await.unwrap();
-        let mut app = PreparedServer::build(store, runtime).await.unwrap();
-        let engine = Arc::downgrade(&app.built.engine());
-        let manager = app.built.provider_manager();
-        // Pin the test flow independently of any provider discovery at startup.
-        manager.shared_kinds().store(kinds(false));
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let first = manager
-            .start_login(
-                LoginStart {
-                    provider: "acme".into(),
-                    oauth_type: "test-plan".into(),
-                    local: false,
-                    label: None,
-                    new_account: false,
-                    account: None,
-                    base_url: None,
-                    proxy: None,
-                },
-                move || {
-                    let _ = tx.send(());
-                },
-            )
-            .unwrap();
-        let current = next(manager.logins(), &first).await;
-        assert!(
-            matches!(current.phase, LoginPhase::Waiting(_)),
-            "{current:?}"
-        );
-        drop(manager);
-        app.built.shutdown().await.unwrap();
-        drop(app);
-        // The answer never arrives. The refresh callback must be dropped, never invoked.
-        assert!(
-            matches!(
-                tokio::time::timeout(Duration::from_secs(3), rx).await,
-                Ok(Err(_))
-            ),
-            "pending login kept its host alive or issued an unexpected refresh"
-        );
-        assert!(engine.upgrade().is_none());
     }
 
     #[tokio::test]

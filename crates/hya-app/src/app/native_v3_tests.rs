@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::sync::{
-    Mutex, OnceLock,
+    Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
@@ -9,8 +9,9 @@ use std::time::Duration;
 use crate::app::InstalledBundleRefresh;
 use crate::app::bundle_config::BundleConfigResolver;
 use crate::app::bundle_runtime::{BundleRuntimeConfig, fingerprint};
-use crate::app::installed_source::test_registry;
-use crate::bundle::{BundleCatalog, BundleSource, PreparedCatalog, SourceFile};
+use crate::app::native_test_support::{host_catalog, prepare_host_peer};
+use crate::app::test_registry;
+use crate::bundle::{BundleCatalog, PreparedCatalog};
 use crate::engine::{
     AgentCatalog, CategoryRegistry, CreateSession, EventBus, RuntimeCatalogRefresh,
     RuntimeRegistry, SessionEngine,
@@ -35,17 +36,34 @@ use hya_store::store::SessionStore;
 use serde_json::json;
 use tokio::sync::{Notify, oneshot};
 
-use super::*;
+use super::{
+    host_runtime::AppHostRuntime,
+    native_generation::Negotiated,
+    native_rpc::attach_json,
+    native_v3::{
+        PeerSource,
+        fixture::{attach_without_services, load, send_observation},
+    },
+};
 use crate::app::native_generation::{model_provider, reverse_route};
 use crate::tool_loader::{Attachment, CallOptions, RUNTIME_HOST_INTERFACES, V3Client};
+use crate::tool_loader::{HostRpc, LoadedV3};
+use hya_domain::domain::Event;
 use hya_native_v3_wire::dispatch::provider::oauth_host;
+use hya_native_v3_wire::{
+    ffi::*,
+    rpc::Packet,
+    wire::{self as w, bundle as b},
+};
+use serde_json::Value;
+use std::{collections::BTreeMap, sync::Arc};
 
 const ID: &str = "test/host-peer";
 
 #[tokio::test]
 async fn pending_and_attached_generation_route_oauth_independently() {
     let fixture = Fixture::build_without_direct_load().await;
-    let bundle = &prepared().bundles()[0];
+    let bundle = &host_catalog().bundles()[0];
     let generation = Arc::new(Negotiated::load(&bundle.clone().into(), false).unwrap());
     let oauth = Arc::new(model_provider::Flows::default()).offer();
     let runtime = &generation.runtime;
@@ -61,105 +79,19 @@ async fn pending_and_attached_generation_route_oauth_independently() {
         reverse_route(oauth_host::ID, &HostRpc::default(), runtime),
         Err(STATUS_UNAVAILABLE)
     ));
-    attach_generation(bundle, &fixture.host, false, generation.clone(), true).unwrap();
+    attach_without_services(bundle, &fixture.host, generation.clone()).unwrap();
     let first = reverse_route(session_store::ID, &oauth, runtime).unwrap();
     assert!(first.interfaces.starts_with(RUNTIME_HOST_INTERFACES));
     assert!(std::ptr::eq(
         reverse_route(oauth_host::ID, &oauth, runtime).unwrap(),
         &oauth
     ));
-    let error = attach_generation(bundle, &fixture.host, false, generation.clone(), true)
+    let error = attach_without_services(bundle, &fixture.host, generation.clone())
         .err()
         .unwrap();
     assert!(error.to_string().contains("already attached"));
     assert!(std::ptr::eq(first, runtime.get().unwrap()));
     generation.loaded.shutdown().await;
-}
-
-pub(in crate::app) fn prepared() -> &'static PreparedCatalog {
-    static CATALOG: OnceLock<PreparedCatalog> = OnceLock::new();
-    CATALOG.get_or_init(|| prepare_host_peer(1))
-}
-
-use crate::app::native_test_support::native_library;
-
-fn host_peer_library_bytes() -> &'static [u8] {
-    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-    BYTES.get_or_init(|| {
-        let path = std::env::current_exe()
-            .unwrap()
-            .ancestors()
-            .map(|p| {
-                p.join(format!(
-                    "examples/{}test_v3_host_peer{}",
-                    std::env::consts::DLL_PREFIX,
-                    std::env::consts::DLL_SUFFIX
-                ))
-            })
-            .find(|p| p.is_file())
-            .unwrap();
-        let tmp = tempfile::tempdir().unwrap();
-        let out = tmp.path().join(path.file_name().unwrap());
-        let stripped = native_library::strip(&path, &out).is_ok();
-        std::fs::read(if stripped { &out } else { &path }).unwrap()
-    })
-}
-
-fn prepare_host_peer(revision: u8) -> PreparedCatalog {
-    let library = host_peer_library_bytes().to_vec();
-    crate::bundle::prepare::prepare_package(BundleSource::new(
-            "test-host-peer",
-            vec![
-                SourceFile::new(
-                    "bundle.yaml",
-                    br#"kind: Bundle
-schema_version: 2
-identity: { id: test/host-peer, version: 1.0.0, publisher: test }
-runtime:
-  kind: native
-  abi_version: 3
-  required_interfaces:
-    - { interface_id: 1, min_revision: 1 }
-    - { interface_id: 2, min_revision: 1 }
-    - { interface_id: 3, min_revision: 1 }
-    - { interface_id: 4, min_revision: 1 }
-    - { interface_id: 5, min_revision: 1 }
-    - { interface_id: 6, min_revision: 1 }
-    - { interface_id: 7, min_revision: 1 }
-  optional_interfaces:
-    - { interface_id: 11, min_revision: 1 }
-    - { interface_id: 14, min_revision: 1 }
-    - { interface_id: 15, min_revision: 1 }
-  library: native/libhost-peer.so
-  capabilities: [apis, hooks, services]
-resources:
-  hooks:
-    - { id: permission.approve, path: approve.json }
-    - { id: interaction.requested, path: observe.json }
-    - { id: interaction.resolved, path: observe.json }
-permission_modes:
-  - { id: careful, title: Careful, description: Approves reads }
-default_agent: build
-agents:
-  - path: agents/build.md
-  - path: agents/worker.md
-"#
-                    .as_slice(),
-                ),
-                SourceFile::new("native/libhost-peer.so", library),
-                SourceFile::new("approve.json", "{}"),
-                SourceFile::new("observe.json", "{}"),
-                SourceFile::new(
-                    "agents/build.md",
-                    format!("---\nid: build\nrole: main\ncan_spawn: [worker]\n---\nUse tools. Fixture revision {revision}.\n"),
-                ),
-                SourceFile::new(
-                    "agents/worker.md",
-                    b"---\nid: worker\nrole: subagent\n---\nHandle delegated task.\n".as_slice(),
-                ),
-            ],
-        ))
-        .unwrap()
 }
 
 struct Fixture {
@@ -218,7 +150,7 @@ impl Fixture {
             .with_account_files(dir.path().join("auth.json"), dir.path().join("models.toml")),
         );
         host.declare_native_v3_hook_points(&[format!("{ID}:probe")]);
-        let catalog = BundleCatalog::from_verified_catalogs(&[prepared()]).unwrap();
+        let catalog = BundleCatalog::from_verified_catalogs(&[host_catalog()]).unwrap();
         let registry = crate::app::bare_tool_registry();
         for (tool, permission) in tools {
             registry.register_with_permission(tool, permission).unwrap();
@@ -236,9 +168,9 @@ impl Fixture {
             EventBus::default(),
         )
         .with_fenced_sidecars(host.fenced_sidecars.clone());
-        let bundle = &prepared().bundles()[0];
+        let bundle = &host_catalog().bundles()[0];
         let loaded = direct_load.then(|| {
-            let (loaded, _, _) = super::load(bundle, &host).unwrap();
+            let (loaded, _, _) = load(bundle, &host).unwrap();
             loaded
         });
         if install_hooks {
@@ -399,11 +331,11 @@ async fn shutdown_sources_bounds_hanging_native_service_stop() {
         .with_config_file(f._dir.path().join("config.toml"))
         .with_host_runtime(f.host.clone());
     let runtime = f.engine.runtime_registry();
-    install_host_peer(&registry, prepared(), 1).await;
+    install_host_peer(&registry, host_catalog(), 1).await;
     assert!(refresh.refresh_explicit(&runtime).await.unwrap());
 
     let resolver = BundleConfigResolver::new(refresh.config_file().to_path_buf(), BTreeMap::new());
-    let bundle = &prepared().bundles()[0];
+    let bundle = &host_catalog().bundles()[0];
     let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(ID).unwrap());
     let key = (
         ID.to_owned(),
@@ -713,9 +645,9 @@ async fn installed_refresh_stops_pinned_native_services_on_upgrade_and_disable()
     let resolver = BundleConfigResolver::new(refresh.config_file().to_path_buf(), BTreeMap::new());
     let upgraded = prepare_host_peer(2);
 
-    install_host_peer(&registry, prepared(), 1).await;
+    install_host_peer(&registry, host_catalog(), 1).await;
     assert!(refresh.refresh_explicit(&runtime).await.unwrap());
-    for (current, next) in [(prepared(), Some(&upgraded)), (&upgraded, None)] {
+    for (current, next) in [(host_catalog(), Some(&upgraded)), (&upgraded, None)] {
         let binding = runtime.bind_turn(f._dir.path()).unwrap();
         let bundle = &current.bundles()[0];
         let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(ID).unwrap());
@@ -768,7 +700,7 @@ async fn failed_native_catalog_binds_cache_failure_until_explicit_refresh() {
     let registry = test_registry::connect(path.to_str().unwrap())
         .await
         .unwrap();
-    install_host_peer(&registry, prepared(), 1).await;
+    install_host_peer(&registry, host_catalog(), 1).await;
     // This peer requires host interfaces unavailable without a host runtime.
     let refresh = InstalledBundleRefresh::new(test_registry::source(path))
         .with_config_file(f._dir.path().join("config.toml"));
@@ -810,7 +742,7 @@ async fn pinned_native_turn_does_not_keep_intermediate_generations_alive() {
         .with_host_runtime(f.host.clone());
     let runtime = f.engine.runtime_registry();
     let resolver = BundleConfigResolver::new(refresh.config_file().to_path_buf(), BTreeMap::new());
-    install_host_peer(&registry, prepared(), 1).await;
+    install_host_peer(&registry, host_catalog(), 1).await;
     refresh.refresh_explicit(&runtime).await.unwrap();
     let _turn = runtime.bind_turn(f._dir.path()).unwrap();
     let native = |refresh: &InstalledBundleRefresh, catalog: &PreparedCatalog| {
@@ -823,7 +755,12 @@ async fn pinned_native_turn_does_not_keep_intermediate_generations_alive() {
         );
         refresh.source_cache().get(&key).unwrap().native.unwrap()
     };
-    let first = Arc::downgrade(native(&refresh, prepared()).loaded.get_if_loaded().unwrap());
+    let first = Arc::downgrade(
+        native(&refresh, host_catalog())
+            .loaded
+            .get_if_loaded()
+            .unwrap(),
+    );
     let mut previous = None;
     for revision in 2..=6 {
         let catalog = prepare_host_peer(revision);
@@ -856,7 +793,7 @@ async fn pinned_native_turn_does_not_keep_intermediate_generations_alive() {
 
 #[tokio::test]
 async fn deferred_service_start_handles_retirement_late_start_and_failure_replacement() {
-    cache_host_peer_descriptor(prepared()).await;
+    cache_host_peer_descriptor(host_catalog()).await;
     // 1. Retired generation blocks deferred start before the detached stop_services task runs.
     {
         let f = Fixture::build_without_direct_load().await;
@@ -874,7 +811,7 @@ async fn deferred_service_start_handles_retirement_late_start_and_failure_replac
         );
         let runtime = f.engine.runtime_registry();
 
-        install_host_peer(&registry, prepared(), 1).await;
+        install_host_peer(&registry, host_catalog(), 1).await;
         assert!(refresh.refresh_if_changed(&runtime).await.unwrap());
         let deferred = refresh.take_deferred_services();
         assert_eq!(deferred.len(), 1);
@@ -925,7 +862,7 @@ async fn deferred_service_start_handles_retirement_late_start_and_failure_replac
                 .with_host_runtime(f.host.clone())
                 .with_defer_cached_services(true),
         );
-        install_host_peer(&registry, prepared(), 1).await;
+        install_host_peer(&registry, host_catalog(), 1).await;
         assert!(
             refresh
                 .refresh_if_changed(&f.engine.runtime_registry())
@@ -986,7 +923,7 @@ async fn deferred_service_start_handles_retirement_late_start_and_failure_replac
         let resolver =
             BundleConfigResolver::new(refresh.config_file().to_path_buf(), BTreeMap::new());
 
-        install_host_peer(&registry, prepared(), 1).await;
+        install_host_peer(&registry, host_catalog(), 1).await;
         assert!(refresh.refresh_if_changed(&runtime).await.unwrap());
         let (failed, _ready) = refresh.take_deferred_services().into_iter().next().unwrap();
         let peer = failed.loaded.get_or_load_async().await.unwrap().client();
@@ -996,7 +933,7 @@ async fn deferred_service_start_handles_retirement_late_start_and_failure_replac
         failed.start_services().await.unwrap_err();
 
         assert!(refresh.refresh_after_failed_start(&runtime).await.unwrap());
-        let bundle = &prepared().bundles()[0];
+        let bundle = &host_catalog().bundles()[0];
         let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(ID).unwrap());
         let key = (
             ID.to_owned(),
@@ -1013,7 +950,7 @@ async fn deferred_service_start_handles_retirement_late_start_and_failure_replac
 // Current-thread runtime: a load started in the background cannot finish before `send` returns.
 #[tokio::test(flavor = "current_thread")]
 async fn failed_lazy_load_retries_on_background_observation_and_next_use() {
-    cache_host_peer_descriptor(prepared()).await;
+    cache_host_peer_descriptor(host_catalog()).await;
     let f = Fixture::build_without_direct_load().await;
     let path = f._dir.path().join("registry.sqlite3");
     let registry = test_registry::connect(path.to_str().unwrap())
@@ -1023,7 +960,7 @@ async fn failed_lazy_load_retries_on_background_observation_and_next_use() {
         .with_config_file(f._dir.path().join("config.toml"))
         .with_host_runtime(f.host.clone())
         .with_defer_cached_services(true);
-    install_host_peer(&registry, prepared(), 1).await;
+    install_host_peer(&registry, host_catalog(), 1).await;
     assert!(
         refresh
             .refresh_if_changed(&f.engine.runtime_registry())
@@ -1046,8 +983,7 @@ async fn failed_lazy_load_retries_on_background_observation_and_next_use() {
         .unwrap();
     assert!(native.loaded.get_if_loaded().is_none());
 
-    let sink = hooks::observe::ObservationSink::lazy(Arc::clone(&native.loaded), "hooks".into());
-    sink.send(1, 1, "event", None, &json!({}));
+    send_observation(Arc::clone(&native.loaded));
     assert!(native.loaded.get_if_loaded().is_none());
     tokio::time::timeout(Duration::from_secs(15), async {
         while native.loaded.get_if_loaded().is_none() {
@@ -1066,7 +1002,7 @@ async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
     let f = Fixture::build(vec![], false).await;
     let chain = HookChain::new(
         PeerSource::Eager(f.loaded())
-            .hook_entries(&prepared().bundles()[0], &f.host, false)
+            .hook_entries(&host_catalog().bundles()[0], &f.host, false)
             .unwrap(),
     );
     for point in HookPoint::ALL {
@@ -1827,7 +1763,7 @@ async fn v3_permission_ask_filters_agents_and_carries_defer_expiry() {
     use crate::tool::permission::{Action, Resource};
     let f = Fixture::build(vec![], false).await;
     let entries = PeerSource::Eager(f.loaded())
-        .hook_entries(&prepared().bundles()[0], &f.host, false)
+        .hook_entries(&host_catalog().bundles()[0], &f.host, false)
         .unwrap();
     let hook = entries[0].hook();
     let resource = Resource::Command("echo defer".into());
@@ -1849,7 +1785,7 @@ async fn recorded_permission_asks(f: &Fixture, session: SessionId) -> Vec<serde_
 
 /// Runs one turn in a new session that has the fixture's bundle hooks, including `permission.ask`.
 async fn run_turn_with_permission_hooks(f: &Fixture, prompt: &str) -> SessionId {
-    let bundle = &prepared().bundles()[0];
+    let bundle = &host_catalog().bundles()[0];
     let hooks = PeerSource::Eager(f.loaded())
         .hook_entries(bundle, &f.host, false)
         .unwrap();
@@ -1947,7 +1883,7 @@ async fn v3_permission_ask_cache_ignores_call_id_and_skips_truncated_input() {
     use hya_native_v3_wire::domain::ToolCallId;
     let f = Fixture::build(vec![], false).await;
     let entries = PeerSource::Eager(f.loaded())
-        .hook_entries(&prepared().bundles()[0], &f.host, false)
+        .hook_entries(&host_catalog().bundles()[0], &f.host, false)
         .unwrap();
     let hook = entries[0].hook();
     let path = Resource::Path("notes.md".into());
@@ -2393,29 +2329,3 @@ async fn counted_turn_runner_reports_the_lease_and_admission_keeps_it_on_skip() 
 }
 
 // The deadline passes while the bundle formats; its successful reply still counts.
-#[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn post_write_normalizer_reply_after_the_deadline_is_kept() {
-    use crate::tool::post_write::PostWriteNormalizer;
-    let bundle = &crate::app::native_test_support::provider_catalog().bundles()[0];
-    let generation = Negotiated::load(&bundle.clone().into(), false).unwrap();
-    let loaded = generation.loaded.get_or_load_sync().unwrap();
-    let normalizer = crate::app::native_v3::rewrite::Normalizer {
-        peer: crate::app::native_v3::PeerSource::Eager(&loaded).peer(),
-        handle: 4,
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("late.txt");
-    std::fs::write(&file, "raw").unwrap();
-    let _deadline = crate::tool::deadline::install_scoped(Duration::from_millis(200));
-    let out = normalizer.normalize(dir.path(), &file).await;
-    loaded.shutdown().await;
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "normalized");
-    assert!(out.modified);
-    assert_eq!(
-        out.warnings,
-        [
-            "late formatter",
-            "post-write normalizer exceeded its deadline"
-        ]
-    );
-}

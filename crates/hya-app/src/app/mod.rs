@@ -25,6 +25,7 @@ pub mod commands;
 /// `config.toml` load, first-run bootstrap, and Compat import.
 pub mod config;
 pub mod control;
+mod defaults;
 mod file_changes;
 pub mod files;
 #[cfg(all(unix, feature = "native-v3"))]
@@ -110,6 +111,7 @@ pub use agent_model_control::{
 };
 pub use bundle_cli::{invoke_read_only_bundle_api_for, invoke_stateless_bundle_api_for};
 pub use config::builtin_selection_for;
+pub use defaults::{bare_tool_registry, builtin_agent_catalog};
 pub use headless::prepare_driver;
 pub use headless_run::run_headless_lead;
 pub use installed_bundle_refresh::InstalledBundleRefresh;
@@ -118,9 +120,8 @@ pub use project_scope::ProjectScopeRefresh;
 pub use provider_control::ProviderManager;
 pub use runtime::{
     ApplicationStorage, BuiltSessionEngine, EngineBuild, OfflineNotice, PreparedServer,
-    RuntimeConfig, RuntimeFlags, agent_base_with_model, agent_with_model, bare_tool_registry,
-    build_session_engine, builtin_agent_catalog, offline_router, resolve_runtime,
-    resolve_runtime_at,
+    RuntimeConfig, RuntimeFlags, agent_base_with_model, agent_with_model, build_session_engine,
+    offline_router, resolve_runtime, resolve_runtime_at,
 };
 pub use runtime::{
     agent_for_runtime, installed_agent_catalog, offline_runtime, resolve_headless_agent_name,
@@ -128,3 +129,31 @@ pub use runtime::{
 
 pub use control::lock_unpoison;
 pub use plugin_adapter::host_info;
+
+#[cfg(test)]
+mod test_registry;
+
+#[cfg(all(test, not(feature = "native-v3")))]
+mod bundle_runtime_tests;
+
+#[cfg(test)]
+mod process_provider_tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod provider_probe_tests;
+
+#[cfg(test)]
+mod login_lifetime_tests;
+
+#[cfg(test)]
+mod provider_kinds_tests;
+
+#[cfg(all(test, unix, feature = "native-v3"))]
+mod native_provider_tests;
+
+#[cfg(all(test, unix, feature = "native-v3"))]
+mod native_v3_tests;
+
+#[cfg(test)]
+mod provider_config_tests;
