@@ -1699,6 +1699,7 @@ dependencies = [
  "hya-native-v3-wire",
  "hya-plugin-host",
  "hya-providers",
+ "hya-relay-host",
  "hya-relay-net",
  "hya-relay-profiles",
  "hya-server",
@@ -2205,6 +2206,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "hya-relay-host"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "futures",
+ "hya-api",
+ "hya-handoff",
+ "hya-relay-net",
+ "hya-relay-profiles",
+ "libc",
+ "rand_core 0.9.5",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "hya-relay-net"
 version = "0.0.0"
 dependencies = [
@@ -2295,7 +2319,6 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
- "ed25519-dalek",
  "futures",
  "hashlink",
  "hex",
@@ -2305,8 +2328,7 @@ dependencies = [
  "hya-engine",
  "hya-handoff",
  "hya-install-layout",
- "hya-relay-net",
- "hya-relay-profiles",
+ "hya-relay-host",
  "hya-session",
  "hya-tool-runtime",
  "hya-version",
@@ -2314,7 +2336,6 @@ dependencies = [
  "hyper-util",
  "libc",
  "prost",
- "rand_core 0.9.5",
  "reqwest",
  "rustix",
  "serde",
@@ -2328,7 +2349,6 @@ dependencies = [
  "tower",
  "tracing",
  "uuid",
- "zeroize",
 ]
 
 [[package]]

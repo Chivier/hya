@@ -56,6 +56,7 @@ fn foundation_crates_have_no_feature_splits() {
         "hya-native-v3-host",
         "hya-native-v3-loader",
         "hya-native-v3-transport",
+        "hya-relay-host",
         "hya-relay-net",
         "hya-relay-profiles",
         "hya-session",
@@ -531,6 +532,51 @@ fn handoff_contracts_need_only_domain_values() {
 }
 
 #[test]
+fn relay_host_accepts_streams_without_application_or_server() {
+    let tree = normal_tree("hya-relay-host");
+    for row in tree.lines() {
+        let name = row.split_whitespace().next().unwrap();
+        if name == "hya-api" {
+            assert!(
+                !row.split([',', ' '])
+                    .any(|s| matches!(s, "client" | "server")),
+                "relay host must only need API messages"
+            );
+        }
+        if name.starts_with("hya-") {
+            assert!(
+                matches!(
+                    name,
+                    "hya-api"
+                        | "hya-domain"
+                        | "hya-handoff"
+                        | "hya-protojson"
+                        | "hya-relay-host"
+                        | "hya-relay-net"
+                        | "hya-relay-profiles"
+                ),
+                "relay host pulled in {name}"
+            );
+        }
+    }
+    let packages = &crate::metadata::workspace().packages;
+    let server = packages.iter().find(|p| p.name == "hya-server").unwrap();
+    for pkg in packages
+        .iter()
+        .filter(|p| matches!(p.name.as_str(), "hya-relay-net" | "hya-relay-profiles"))
+    {
+        assert!(
+            !server
+                .dependencies
+                .iter()
+                .any(|d| d.path.as_deref() == pkg.manifest_path.parent()),
+            "server must use hya-relay-host instead of {}",
+            pkg.name
+        );
+    }
+}
+
+#[test]
 fn server_is_independent_of_the_executable_daemon_and_sqlite() {
     let tree = normal_tree("hya-server");
     for row in tree.lines() {
@@ -561,6 +607,7 @@ fn application_bootstrap_is_independent_of_transport_daemon_and_databases() {
             !matches!(
                 name,
                 "hya-backend"
+                    | "hya-relay-host"
                     | "hya-relay-net"
                     | "hya-relay-profiles"
                     | "axum"

@@ -24,14 +24,24 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug)]
-pub(crate) struct Principal {
-    pub session: String,
-    pub grant: pb::RemoteGrant,
-    pub cancel: CancellationToken,
+pub struct Principal {
+    session: String,
+    grant: pb::RemoteGrant,
+    cancel: CancellationToken,
     /// This exact HTTP transport is returning its own revocation receipt.
     pub(super) finish_reply: Arc<AtomicBool>,
 }
 impl Principal {
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+    pub fn grant(&self) -> &pb::RemoteGrant {
+        &self.grant
+    }
+    pub fn cancellation(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
     pub fn owner(&self) -> bool {
         self.grant.role() == pb::RemoteRole::Owner
     }
@@ -177,7 +187,7 @@ pub(super) trait RoomFactory: Send + Sync {
     ) -> BoxFuture<'_, Result<(RelayLink, Arc<dyn Room>)>>;
 }
 
-pub(crate) struct Manager {
+pub struct Manager {
     parent: Weak<dyn RoomFactory>,
     vault: Option<Vault>,
     live: AsyncMutex<Live>,

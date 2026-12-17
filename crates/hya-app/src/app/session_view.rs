@@ -135,8 +135,5 @@ pub fn reverted_file(f: &FileRestore, redo: bool) -> pb::RevertedFile {
     }
 }
 pub fn timestamp(ms: i64) -> Option<Timestamp> {
-    Some(Timestamp {
-        seconds: ms.div_euclid(1000),
-        nanos: (ms.rem_euclid(1000) * 1_000_000) as i32,
-    })
+    Some(Timestamp::from_millis(ms))
 }

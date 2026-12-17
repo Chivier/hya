@@ -1,7 +1,7 @@
 //! Route ownership and connection handling for TCP, handoff and relay streams.
 use super::{
-    AppState, Origin, RelayHost, V2Grpc,
-    relay_host::{StreamService, TunnelIo},
+    AppState, Origin, V2Grpc,
+    relay_host::{StreamService, TunnelIo, remote::Principal},
     runtime::GrpcHostGuard,
 };
 use crate::app::tasks::cancel_and_join;
@@ -220,12 +220,10 @@ impl Server {
     }
 }
 
-impl RelayHost {
-    /// Admit relay streams while the caller owns a running server. Routes
-    /// contain the relay host themselves, so the return link must be weak.
-    pub fn set_service(&self, server: &Server) {
+impl From<&Server> for std::sync::Weak<dyn StreamService> {
+    fn from(server: &Server) -> Self {
         let service: Arc<dyn StreamService> = server.0.clone();
-        self.install_service(Arc::downgrade(&service));
+        Arc::downgrade(&service)
     }
 }
 
@@ -233,11 +231,15 @@ impl StreamService for Routes {
     fn serve(
         self: Arc<Self>,
         io: Box<dyn TunnelIo>,
-        mut ext: Extensions,
+        principal: Option<Principal>,
         graceful: CancellationToken,
         kill: (CancellationToken, Duration),
     ) -> BoxFuture<'static, ()> {
+        let mut ext = Extensions::new();
         ext.insert(Origin::Relay);
+        if let Some(peer) = principal {
+            ext.insert(peer);
+        }
         Box::pin(async move { Server(self).serve_io(io, ext, graceful, Some(kill)).await })
     }
 }

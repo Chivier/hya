@@ -64,7 +64,7 @@ impl Scope {
             return Err(denied());
         }
         let resource = p
-            .grant
+            .grant()
             .scope
             .as_ref()
             .and_then(|s| s.resource.as_ref())

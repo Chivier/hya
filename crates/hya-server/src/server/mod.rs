@@ -2,14 +2,13 @@
 
 mod assembly;
 pub use assembly::ServerRuntime;
-mod display;
 mod error;
 pub use error::ApiError;
 mod pty;
-pub mod relay_host;
+pub use hya_relay_host::relay_host;
 mod runtime;
 mod transport;
-pub use display::display_text;
+pub use hya_relay_host::display_text;
 pub use transport::{ActiveServerConns, ServeOutcome};
 pub use transport::{Server, build};
 mod message_cache;

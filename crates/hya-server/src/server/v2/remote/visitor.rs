@@ -103,7 +103,7 @@ impl Scope {
             .find(|s| !s.is_empty());
         let initial = match selected {
             Some(id) => Some(self.info(st, id).await?),
-            None => match p.grant.scope.as_ref().and_then(|s| s.resource.as_ref()) {
+            None => match p.grant().scope.as_ref().and_then(|s| s.resource.as_ref()) {
                 Some(Resource::SessionId(id)) => self
                     .info(st, id)
                     .await
@@ -202,12 +202,12 @@ pub(in crate::server::v2) async fn authorize_pty(
     ticket: Option<&str>,
 ) -> Result<(), V2Error> {
     let scope = Scope::load(st, p).await?;
-    if !p.valid() || !p.grant.allow_shell {
+    if !p.valid() || !p.grant().allow_shell {
         return Err(missing());
     }
     let sid = st
         .pty
-        .visitor_session(id, &p.grant.id, p.grant.revision, ticket)
+        .visitor_session(id, &p.grant().id, p.grant().revision, ticket)
         .await
         .ok_or_else(missing)?;
     scope.check(st, &sid).await
@@ -228,16 +228,16 @@ pub(super) async fn dispatch(
     let method = method.as_str();
     let state = State(st.clone());
     match (method, route) {
-        ("GET", ["pty", "shells"]) if p.grant.allow_shell => {
+        ("GET", ["pty", "shells"]) if p.grant().allow_shell => {
             return Ok(Json(pb::ListShellsResponse {
                 shells: vec!["/bin/bash".into()],
             })
             .into_response());
         }
-        ("POST", ["pty"]) if p.grant.allow_shell => {
+        ("POST", ["pty"]) if p.grant().allow_shell => {
             let r: pb::CreatePtyRequest = body(st, req).await?;
             let id = if r.session.is_empty() {
-                match p.grant.scope.as_ref().and_then(|s| s.resource.as_ref()) {
+                match p.grant().scope.as_ref().and_then(|s| s.resource.as_ref()) {
                     Some(Resource::SessionId(id)) => id.clone(),
                     _ => return Err(denied()),
                 }
@@ -261,7 +261,7 @@ pub(super) async fn dispatch(
         ("GET" | "PUT" | "DELETE", ["pty", id])
         | ("POST", ["pty", id, "connect-token"])
         | ("GET", ["pty", id, "connect"])
-            if p.grant.allow_shell =>
+            if p.grant().allow_shell =>
         {
             authorize_pty(st, &p, id, None).await?;
             return Ok(next.run(req).await);
@@ -411,7 +411,7 @@ pub(super) async fn dispatch(
             match turn.kind.take() {
                 Some(Kind::Prompt(prompt)) => turn.kind = Some(Kind::Prompt(prompt)),
                 Some(Kind::Shell(cmd))
-                    if p.grant.allow_bash && cmd.agent.is_empty() && cmd.model.is_none() =>
+                    if p.grant().allow_bash && cmd.agent.is_empty() && cmd.model.is_none() =>
                 {
                     turn.kind = Some(Kind::Shell(cmd));
                 }
@@ -429,13 +429,13 @@ pub(super) async fn dispatch(
             let wd = v2::session_workdir(st, sid).await?;
             let tools = v2::visitor_sandbox::tools(
                 wd,
-                p.cancel.clone(),
-                p.grant.allow_bash,
-                scope.project().is_some() || p.grant.allow_bash,
+                p.cancellation(),
+                p.grant().allow_bash,
+                scope.project().is_some() || p.grant().allow_bash,
             );
             // Keep the capability-limited engine local to this visitor.
             let mut restricted = (**st).clone();
-            restricted.engine = std::sync::Arc::new(st.engine.for_visitor(tools, p.cancel));
+            restricted.engine = std::sync::Arc::new(st.engine.for_visitor(tools, p.cancellation()));
             Ok(
                 core::create_turn(State(std::sync::Arc::new(restricted)), path, Json(turn))
                     .await?

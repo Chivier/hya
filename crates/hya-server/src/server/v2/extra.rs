@@ -4,8 +4,7 @@ use hya_session::store::application::with_interactive_reads;
 use std::collections::BTreeSet;
 use std::hash::{Hash as _, Hasher as _};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::path::Path;
 
 use crate::server::pty::{ConnectError, Owner, PtyEvent};
 use axum::body::{Body, Bytes};
@@ -27,16 +26,13 @@ use crate::engine::{
     ApiMethod, BundleApiCall, BundleApiError, CatalogScope, MAX_BUNDLE_API_BODY_BYTES,
 };
 use crate::server::message_cache::MessagesQueryKey;
-use crate::server::relay_host::{RelaySettings, RelayState, RelayStatus};
 use crate::server::{ServerState, SharedState};
 use crate::tool::permission_batch::GrantId;
 
 use super::access::require_local_owner;
 use super::convert::{message as msg_info, session_grant, to_pb_value, todo_list};
 use super::visitor_sandbox::Sandbox;
-use super::{
-    Json, QMap, V2Error, V2Res, drain, enum_i32, ep, paginate, parse_session, scope_directory,
-};
+use super::{Json, QMap, V2Error, V2Res, drain, ep, paginate, parse_session, scope_directory};
 
 // --- Interactions & Grants ---
 
@@ -678,14 +674,14 @@ pub(super) async fn visitor_pty(
     let sandbox = Sandbox::prepare(cwd.clone())
         .await
         .map_err(|_| V2Error::failed_precondition("visitor sandbox unavailable"))?;
-    if !p.valid() || !p.grant.allow_shell {
+    if !p.valid() || !p.grant().allow_shell {
         return Err(V2Error::new(Code::PermissionDenied, "remote access denied"));
     }
     let owner = VisitorPty {
-        grant: p.grant.id.clone(),
-        revision: p.grant.revision,
+        grant: p.grant().id.clone(),
+        revision: p.grant().revision,
         session,
-        revoked: p.cancel.clone(),
+        revoked: p.cancellation(),
         sandbox,
     };
     start_pty(
@@ -849,36 +845,6 @@ async fn pty_ws_loop(st: SharedState, id: String, cursor: Option<i64>, sock: Web
 
 // --- Relay Control ---
 
-fn relay_status_pb(s: RelayStatus) -> pb::RelayStatus {
-    use {RelayState as R, pb::RelayState as P};
-    let since = s.connected_since.and_then(|t| {
-        t.duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|d| i64::try_from(d.as_millis()).ok())
-            .and_then(super::convert::timestamp)
-    });
-    pb::RelayStatus {
-        state: enum_i32!(s.state; R::Disconnected => P::Disconnected, R::Connecting => P::Connecting, R::Connected => P::Connected, R::Backoff => P::Backoff),
-        proxy: s.proxy.unwrap_or_default(),
-        room_id: s.room_id.unwrap_or_default(),
-        redacted_link: s.redacted_link.unwrap_or_default(),
-        transport: s.transport.map(|t| t.as_str().into()).unwrap_or_default(),
-        binding: s
-            .binding
-            .as_ref()
-            .map(|b| b.binding.as_str().into())
-            .unwrap_or_default(),
-        binding_reason: s
-            .binding
-            .as_ref()
-            .map(|b| b.reason.to_string())
-            .unwrap_or_default(),
-        last_error: s.last_error.unwrap_or_default(),
-        connected_since: since,
-        active_streams: u32::try_from(s.active_streams).unwrap_or(u32::MAX),
-        ephemeral: s.ephemeral,
-    }
-}
 macro_rules! relay_ep {
     ($fn:ident($st:ident $(, $req:ident: $Req:ty)?) -> $Resp:ty $body:block) => {
         pub(super) async fn $fn(
@@ -892,31 +858,14 @@ macro_rules! relay_ep {
         }
     };
 }
-relay_ep!(relay_status(st) -> pb::RelayStatus { relay_status_pb(st.relay.status()) });
+relay_ep!(relay_status(st) -> pb::RelayStatus { st.relay.status().into() });
 relay_ep!(relay_disconnect(st, _r: pb::DisconnectRelayRequest) -> pb::RelayStatus {
-    st.relay.disconnect().await;
-    relay_status_pb(st.relay.status())
+    st.relay.control().disconnect().await
 });
-relay_ep!(relay_link(st) -> pb::RelayLinkResponse {
-    let link = st.relay.link().ok_or_else(|| V2Error::new(Code::FailedPrecondition, "not connected to a relay (hya relay connect <url>)"))?;
-    pb::RelayLinkResponse { link: link.to_secret_string(), status: Some(relay_status_pb(st.relay.status())) }
-});
+relay_ep!(relay_link(st) -> pb::RelayLinkResponse { st.relay.control().link()? });
 relay_ep!(relay_rotate(st, _r: pb::RotateRelayKeyRequest) -> pb::RelayLinkResponse {
-    pb::RelayLinkResponse {
-        link: st.relay.rotate().await?.map(|l| l.to_secret_string()).unwrap_or_default(),
-        status: Some(relay_status_pb(st.relay.status())),
-    }
+    st.relay.control().rotate().await?
 });
 relay_ep!(relay_connect(st, req: pb::ConnectRelayRequest) -> pb::ConnectRelayResponse {
-    if req.proxy_url.trim().is_empty() { return Err(V2Error::invalid_argument("proxy_url is required")); }
-    let transport = match req.transport.trim() {
-        "" => crate::relay_net::link::Transport::Auto,
-        other => other.parse().map_err(|_| V2Error::invalid_argument(format!("unknown relay transport `{other}`")))?,
-    };
-    let extra_ca = Some(req.extra_ca_path.trim()).filter(|p| !p.is_empty()).map(PathBuf::from);
-    if extra_ca.as_ref().is_some_and(|p| !p.is_absolute()) {
-        return Err(V2Error::invalid_argument("the relay CA path must be absolute"));
-    }
-    let link = st.relay.connect(RelaySettings { proxy_url: req.proxy_url.trim().into(), transport, extra_ca, ephemeral: req.ephemeral }).await?;
-    pb::ConnectRelayResponse { status: Some(relay_status_pb(st.relay.status())), link: link.to_secret_string() }
+    st.relay.control().connect(req).await?
 });

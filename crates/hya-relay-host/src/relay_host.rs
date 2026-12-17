@@ -7,7 +7,7 @@ use anyhow::{Context as _, ensure};
 use futures::future::BoxFuture;
 use identity::RelayIdentity;
 use remote::Manager;
-pub(crate) mod remote;
+pub mod remote;
 use std::collections::VecDeque;
 use std::future::Future as _;
 use std::io::ErrorKind;
@@ -30,12 +30,16 @@ use crate::relay_net::client::{
     Backoff, BindingChoice, ClientConfig, ClientError, HeartbeatConfig, ReconnectPolicy,
     RelayClient, RetryKind, register_host,
 };
-use crate::relay_net::link::{RelayAddress, RelayLink, RoomId, Transport};
+use crate::relay_net::link::Transport;
+use crate::relay_net::link::{RelayAddress, RelayLink, RoomId};
 use crate::relay_net::proto::{ProxyToHost, proxy_to_host::Frame as PFrame};
 use crate::relay_net::transport::TransportError;
 use crate::relay_net::tunnel::{NoiseStream, TunnelConfig};
-use crate::server::lock;
 use std::sync::Weak;
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 pub(crate) const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const DEFAULT_REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -223,8 +227,11 @@ impl RelayHost {
     pub fn set_settings_hook(&self, hook: SettingsHook) {
         *lock(&self.inner.hook) = Some(hook);
     }
-    pub(super) fn install_service(&self, server: Weak<dyn StreamService>) {
-        *lock(&self.inner.service) = Some(server);
+    /// Register a weak reference so a service that owns its relay host can
+    /// still be dropped. Device rooms inherit the current service.
+    pub fn set_service(&self, service: impl Into<Weak<dyn StreamService>>) {
+        let service = service.into();
+        *lock(&self.inner.service) = Some(service);
     }
 
     pub async fn connect(&self, settings: RelaySettings) -> Result<RelayLink, RelayHostError> {
@@ -543,7 +550,7 @@ impl RelayHost {
             .set(Ok(remote))
             .map_err(|_| anyhow::anyhow!("remote access already initialized"))
     }
-    pub(crate) fn remote(&self) -> anyhow::Result<Arc<Manager>> {
+    pub fn remote(&self) -> anyhow::Result<Arc<Manager>> {
         self.inner
             .remote
             .get_or_init(|| {
@@ -578,7 +585,7 @@ impl remote::RoomFactory for Inner {
                 handshake_timeout: Duration::from_secs(15),
                 ..self.config.clone()
             });
-            host.install_service(server);
+            host.set_service(server);
             host.inner
                 .endpoint
                 .set(endpoint)
@@ -653,7 +660,7 @@ async fn host_loop(
         if cancel.is_cancelled() {
             return;
         }
-        let (delay, clean) = (backoff.next_delay(kind), crate::server::display_text(&err));
+        let (delay, clean) = (backoff.next_delay(kind), crate::display::display_text(&err));
         tracing::warn!(error = %clean, "relay host connection ended");
         {
             let mut s = lock(&inner.shared);
@@ -746,14 +753,14 @@ fn spawn_stream(inner: &Arc<Inner>, client: &RelayClient, room: &RoomId, stream_
         let Ok(Ok(tunnel)) = tokio::time::timeout(inner.config.handshake_timeout, hs).await else {
             return;
         };
-        let mut ext = axum::http::Extensions::new();
+        let mut principal = None;
         let tunnel: Pin<Box<dyn TunnelIo>> = if let Some(ep) = inner.endpoint.get() {
             let accepted = tokio::select! {
                 () = streams.cancelled() => return,
                 r = tokio::time::timeout(Duration::from_secs(620), ep.accept(tunnel, streams.clone())) => r,
             };
-            let Ok(Ok(Some((secured, principal)))) = accepted else { return; };
-            ext.insert(principal);
+            let Ok(Ok(Some((secured, peer)))) = accepted else { return; };
+            principal = Some(peer);
             Box::pin(secured)
         } else {
             Box::pin(tunnel)
@@ -766,7 +773,7 @@ fn spawn_stream(inner: &Arc<Inner>, client: &RelayClient, room: &RoomId, stream_
         // Authorization, tools and SSE use the original cancellation token.
         // Only the transport delivering a self-revocation receipt gets a
         // bounded flush. The guard follows upgrades and dies with the I/O.
-        let finish_reply = ext.get::<remote::Principal>().map(|p| p.finish_reply.clone());
+        let finish_reply = principal.as_ref().map(|p| p.finish_reply.clone());
         let (streams, watcher) = if let Some(receipt) = finish_reply.clone() {
             let transport = CancellationToken::new();
             let kill = transport.clone();
@@ -793,7 +800,7 @@ fn spawn_stream(inner: &Arc<Inner>, client: &RelayClient, room: &RoomId, stream_
         server
             .serve(
                 Box::new(io),
-                ext,
+                principal,
                 inner.graceful.clone(),
                 (streams, inner.config.shutdown_grace),
             )
@@ -803,16 +810,19 @@ fn spawn_stream(inner: &Arc<Inner>, client: &RelayClient, room: &RoomId, stream_
 
 /// The owner of the stream service controls its lifetime independently of
 /// the host, including any additional per-device rooms.
-pub(super) trait StreamService: Send + Sync {
+///
+/// A peer is present only for a verified device connection. A legacy
+/// connection is still remote and must never be treated as a local peer.
+pub trait StreamService: Send + Sync {
     fn serve(
         self: Arc<Self>,
         io: Box<dyn TunnelIo>,
-        ext: axum::http::Extensions,
+        principal: Option<remote::Principal>,
         graceful: CancellationToken,
         kill: (CancellationToken, Duration),
     ) -> BoxFuture<'static, ()>;
 }
-pub(super) trait TunnelIo: AsyncRead + AsyncWrite + Send + Unpin {}
+pub trait TunnelIo: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> TunnelIo for T {}
 struct Killable<T> {
     finish_reply: Option<Arc<AtomicBool>>,

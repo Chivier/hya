@@ -61,7 +61,7 @@ pub(in crate::server::v2) async fn frames(
     } else {
         (convert::StreamScope::Global { interactions_only }, None)
     };
-    let cancel = p.cancel.clone().cancelled_owned();
+    let cancel = p.cancellation().cancelled_owned();
     Ok(convert::frame_stream(st.clone(), route, since, watch)
         .take_until(cancel)
         .filter_map(move |(mut frame, deleted_project)| {

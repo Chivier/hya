@@ -64,6 +64,7 @@ adapters = ["crates/hya-builtins", "crates/hya-code-mode", "crates/hya-native-v3
 support = ["crates/hya-bundle-trust", "crates/hya-database-paths", "crates/hya-install-layout", "crates/hya-relay-net", "crates/hya-relay-profiles", "crates/hya-sqlite-migrations"]
 handoff = ["crates/hya-daemon"]
 services = ["crates/hya-bundle-registry", "crates/hya-store"]
+relay = ["crates/hya-relay-host"]
 transport = ["crates/hya-server"]
 application = ["crates/hya-app"]
 compatibility = ["crates/hya-tools", "crates/hya-native-v3-loader"]

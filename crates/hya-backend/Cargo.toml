@@ -41,6 +41,7 @@ hya-native-v3-host.workspace = true
 hya-abi-v3-conformance.workspace = true
 hya-domain.workspace = true
 hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"] }
+hya-relay-host.workspace = true
 hya-relay-net = { workspace = true }
 hya-relay-profiles.workspace = true
 hya-server.workspace = true

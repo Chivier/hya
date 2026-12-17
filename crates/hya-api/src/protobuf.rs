@@ -12,6 +12,17 @@ proto_defs! {
     "A point in time as seconds and nanoseconds since the Unix epoch." #[derive(Copy, Eq, Hash)] pub struct Timestamp { "Whole seconds since the Unix epoch." seconds: i64 => [int64, tag = "1"], "Nanoseconds within the second." nanos: i32 => [int32, tag = "2"] }
 }
 
+impl Timestamp {
+    /// Convert signed Unix milliseconds to a normalized protobuf timestamp.
+    #[must_use]
+    pub fn from_millis(ms: i64) -> Self {
+        Self {
+            seconds: ms.div_euclid(1000),
+            nanos: (ms.rem_euclid(1000) * 1_000_000) as i32,
+        }
+    }
+}
+
 impl Serialize for Timestamp {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let ns = u32::try_from(self.nanos).map_err(|_| ser::Error::custom("invalid nanos"))?;

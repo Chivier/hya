@@ -61,7 +61,7 @@ async fn authorize(
         return require_local_owner(ext, headers);
     };
     if path == "/v2/remote/me"
-        || (method == "DELETE" && path.strip_prefix("/v2/remote/grants/") == Some(&p.grant.id))
+        || (method == "DELETE" && path.strip_prefix("/v2/remote/grants/") == Some(&p.grant().id))
     {
         return Ok(());
     }
@@ -80,7 +80,7 @@ async fn authorize(
         .get("x-hya-remote-unlock")
         .and_then(|h| h.to_str().ok())
         .unwrap_or_default();
-    if !manager(st)?.unlocked(&p.session, t).await {
+    if !manager(st)?.unlocked(p.session(), t).await {
         return Err(V2Error::new(Code::PermissionDenied, "REMOTE_LOCKED"));
     }
     Ok(())
@@ -88,7 +88,7 @@ async fn authorize(
 pub(super) async fn me(ext: Extensions) -> V2Res<pb::RemoteGrant> {
     Ok(Json(
         ext.get::<Principal>()
-            .map(|p| p.grant.clone())
+            .map(|p| p.grant().clone())
             .unwrap_or_else(|| pb::RemoteGrant {
                 role: pb::RemoteRole::Owner as i32,
                 ..Default::default()
@@ -111,7 +111,7 @@ ep!(configure(st, extensions ext, json s: pb::RemoteSettings) -> pb::RemoteStatu
 });
 fn caller(ext: &Extensions) -> Result<&str, V2Error> {
     ext.get::<Principal>()
-        .map(|p| p.session.as_str())
+        .map(|p| p.session())
         .ok_or_else(denied)
 }
 ep!(challenge(st, extensions ext) -> pb::RemoteUnlock {
@@ -183,10 +183,7 @@ pub(super) async fn revoke_all(
         .revoke(None, None, ext.get::<Principal>())
         .await
         .map_err(failure)?;
-    if st.relay.status().state != crate::server::relay_host::RelayState::Disconnected {
-        st.relay.rotate().await?;
-        st.relay.disconnect().await;
-    }
+    st.relay.control().revoke_link().await?;
     empty()
 }
 pub(super) async fn update(
