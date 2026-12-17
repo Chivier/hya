@@ -80,18 +80,18 @@ mod tests {
                 BundleSource::new("fixture", vec![]).with_file("bundle.yaml", yaml.clone());
             let out = attach_library(source, declared.clone(), &library)?;
             let path = declared.as_deref().unwrap_or("native/libexample.so");
-            let file = |name| {
+            let file = |name: &str| {
                 out.files()
                     .iter()
                     .find(|f| f.path() == name)
-                    .unwrap()
-                    .bytes()
+                    .map(|f| f.bytes())
+                    .with_context(|| format!("missing staged file {name}"))
             };
-            let value: serde_json::Value = serde_norway::from_slice(file("bundle.yaml"))?;
+            let value: serde_json::Value = serde_norway::from_slice(file("bundle.yaml")?)?;
             assert_eq!(value["runtime"]["library"], path);
-            assert_eq!(file(path), b"demo");
+            assert_eq!(file(path)?, b"demo");
             if declared.is_some() {
-                assert_eq!(file("bundle.yaml"), yaml.as_bytes());
+                assert_eq!(file("bundle.yaml")?, yaml.as_bytes());
             }
         }
         Ok(())
