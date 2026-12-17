@@ -582,6 +582,8 @@ export function createSubscriptions({ client, store, backend, turns, status, not
   }
   const sessionListRefreshLater = createDebounce(() => { void refreshSessionList().catch(() => undefined) }, treeDbOpts)
   const sessionRefreshLater = createDebounce(() => { void refreshSession().catch(() => undefined) }, treeDbOpts)
+  // Each read runs a worktree scan on the daemon; a gap fill replays many finished messages at once.
+  const vcsRefreshLater = createDebounce(() => { void refreshVcs() }, dbOpts)
   const flushNow = () => {
     clearTimeout(flushTimer); flushTimer = undefined
     const hasPatches = pendingSessionPatches.size > 0, hasOverlay = overlayDirty
@@ -657,7 +659,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     if (folded && eff.changed) { if (ev.partStarted?.kind === "tool_call") activeTools.set(ev.partStarted.part, fp); if (ev.toolStateChanged) { const { part, state: st } = ev.toolStateChanged; if (st === "TOOL_EXECUTION_STATE_PENDING" || st === "TOOL_EXECUTION_STATE_RUNNING") activeTools.set(part, fp); else if (st) activeTools.delete(part) } }
     if (eff.durable && ev.partDeleted) activeTools.delete(ev.partDeleted.part)
     // Publish the finished message with the turn end below: its final re-render replaces the reply's text renderables, and a click before the next frame would miss them.
-    if (eff.finished) { flushNow(); for (const [p, m] of activeTools) if (m === eff.finished.message) activeTools.delete(p); void refreshVcs() }
+    if (eff.finished) { flushNow(); for (const [p, m] of activeTools) if (m === eff.finished.message) activeTools.delete(p); vcsRefreshLater.schedule() }
     if (boundary) quietRefreshDue = true
     if (quietRefreshDue && (boundary || eff.changed)) { if (activeTools.size) quietRefresh.cancel(); else quietRefresh.schedule() }
     turns.observe(eff)
@@ -730,7 +732,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
       }
     })()
   }
-  return { refreshMessages, loadOlderMessages, scheduleRefresh: () => refreshLater.schedule(), startStream, startGlobalStream, stopSessionStream, stopGlobalStream: () => globalAbort?.abort(), deleteSession: async (id: string) => { selfDeleting.add(id); setTimeout(() => selfDeleting.delete(id), 20_000); await client.deleteSession(id) }, dispose: () => { closing = true; clearReconcileTimer(); stopSessionStream(); globalAbort?.abort(); refreshLater.cancel(); projectsRefreshLater.cancel(); catalogRefreshLater.cancel(); sessionListRefreshLater.cancel(); sessionRefreshLater.cancel(); pendingSessionPatches.clear(); if (flushTimer) { clearTimeout(flushTimer); flushTimer = undefined } }, get closing() { return closing }, get streamReady() { return streamReady } }
+  return { refreshMessages, loadOlderMessages, scheduleRefresh: () => refreshLater.schedule(), startStream, startGlobalStream, stopSessionStream, stopGlobalStream: () => globalAbort?.abort(), deleteSession: async (id: string) => { selfDeleting.add(id); setTimeout(() => selfDeleting.delete(id), 20_000); await client.deleteSession(id) }, dispose: () => { closing = true; clearReconcileTimer(); stopSessionStream(); globalAbort?.abort(); refreshLater.cancel(); projectsRefreshLater.cancel(); catalogRefreshLater.cancel(); sessionListRefreshLater.cancel(); sessionRefreshLater.cancel(); vcsRefreshLater.cancel(); pendingSessionPatches.clear(); if (flushTimer) { clearTimeout(flushTimer); flushTimer = undefined } }, get closing() { return closing }, get streamReady() { return streamReady } }
 }
 
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`

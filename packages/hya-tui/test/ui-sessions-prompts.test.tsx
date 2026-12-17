@@ -221,6 +221,20 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     expect(turnActive(app.store.state)).toBe(false)
   })
 
+  test("a burst of finished messages reads the working-tree status once", async () => {
+    app = await renderApp({ startup: { session: "s1", continue: false }, seed: { sessions: [{ ...promptSession }] } })
+    const backend = app.backend, s = app.store.state
+    await Bun.sleep(300)
+    const vcsReads = () => backend.calls.filter((c) => c.path.split("?")[0] === "/v2/vcs").length, before = vcsReads()
+    for (let i = 0; i < 5; i++) {
+      backend.emitSession("s1", { messageStarted: { message: `a${i}`, role: "ROLE_ASSISTANT" } })
+      backend.emitSession("s1", { messageFinished: { message: `a${i}`, finish: "FINISH_REASON_TOOL_CALLS" } })
+    }
+    await app.waitFor(() => app!.store.fold.lastSeq === backend.sessions[0]!.lastSeq)
+    await Bun.sleep(300)
+    expect({ reads: vcsReads() - before, finished: s.mergedTranscript.filter((m) => m.finish).length }).toEqual({ reads: 1, finished: 5 })
+  })
+
   test("permission prompt routes early digits to composer, ignores transcript updates during arming, and approves when armed", async () => {
     const advance = armClock()
     app = await renderApp({
