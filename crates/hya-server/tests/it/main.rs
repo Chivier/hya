@@ -6,6 +6,8 @@ mod application;
 pub mod journal;
 #[path = "../../../../tests/fixtures/offline_catalogs.rs"]
 mod offline_catalogs;
+#[path = "../../../../tests/fixtures/private_home.rs"]
+mod private_home;
 
 use std::sync::Arc;
 
@@ -67,6 +69,98 @@ async fn get(state: &AppState, path: &str) -> anyhow::Result<(StatusCode, serde_
         res.status(),
         serde_json::from_slice(&to_bytes(res.into_body(), 65536).await?)?,
     ))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn embedded_settings_use_the_application_files_unless_overridden() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use hya_app::app::{config::user_settings::SettingsContext, resolve_runtime_at};
+    use serde_json::json;
+    use std::fs;
+
+    let Some(home) = private_home::run(
+        embedded_settings_use_the_application_files_unless_overridden,
+        |cmd, home| {
+            cmd.env("HYA_CONFIG", home.join("global.toml"))
+                .env_remove("HYA_MODEL")
+                .env_remove("HYA_BUILTIN_BUNDLES");
+            Ok(())
+        },
+    )?
+    else {
+        return Ok(());
+    };
+    let global = home.join("global.toml");
+    let config = home.join("app/config.toml");
+    let profiles = home.join("app/profiles");
+    fs::create_dir_all(&profiles)?;
+    fs::write(&global, "schema_version = 3\n")?;
+    fs::write(&config, "schema_version = 3\nprofile = 'red'\n")?;
+    fs::write(
+        profiles.join("red.toml"),
+        "permissions_file = 'rules.toml'\n",
+    )?;
+    let prepare = || async {
+        let flags = RuntimeFlags {
+            pure: true,
+            bare: true,
+            ..Default::default()
+        };
+        let runtime = resolve_runtime_at(&config, None, flags, Default::default()).await?;
+        PreparedServer::build(Journal::default(), runtime).await
+    };
+    let app = prepare().await?;
+    // A profile change on disk applies to the next launch, even before the first request.
+    fs::write(&config, "schema_version = 3\n")?;
+    let mut service = ServerRuntime::assemble(app, |b| b)?;
+    let state = service.app_state();
+    let (status, settings) = get(state, "/v2/settings").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(settings["config"]["path"], json!(config));
+    assert_eq!(settings["profile"], "red");
+    assert_eq!(
+        settings["permissions"]["path"],
+        json!(profiles.join("rules.toml"))
+    );
+    let overrides = settings["overrides"]
+        .as_array()
+        .context("missing launch overrides")?;
+    assert!(overrides.iter().any(|item| item["source"] == "profile:red"));
+    assert!(
+        !overrides
+            .iter()
+            .any(|item| item["source"] == "cli:--profile")
+    );
+
+    for (file, key, value) in [
+        ("SETTINGS_FILE_CONFIG", "reasoning", "high"),
+        ("SETTINGS_FILE_PERMISSIONS", "default_mode", "plan"),
+    ] {
+        let body = json!({"file": file, "edits": [{"path": [key], "value": value}]});
+        let req = Request::patch("/v2/settings")
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))?;
+        let res = router(state.clone()).oneshot(req).await?;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    assert!(fs::read_to_string(&config)?.contains("high"));
+    assert!(fs::read_to_string(profiles.join("rules.toml"))?.contains("plan"));
+    assert_eq!(fs::read_to_string(&global)?, "schema_version = 3\n");
+    assert!(!home.join("permissions.toml").exists());
+    service.drain(ShutdownReason::Stop, || {}).await;
+    service.finish_shutdown().await?;
+
+    let mut service = ServerRuntime::assemble(prepare().await?, |b| {
+        b.with_user_settings(SettingsContext::capture(None, &Default::default()))
+    })?;
+    let (status, settings) = get(service.app_state(), "/v2/settings").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(settings["config"]["path"], json!(global));
+    assert_eq!(settings["profile"], "default");
+    service.drain(ShutdownReason::Stop, || {}).await;
+    service.finish_shutdown().await?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

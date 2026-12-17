@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use crate::app::bundle_config::BundleConfigResolver;
 use crate::app::bundle_runtime::CachedBundleSource;
 use crate::app::config::permissions_file::{path_for_config, runtime_roots_trust};
+use crate::app::config::user_settings::SettingsContext;
 use crate::app::config::{PermissionsFile, PermissionsStore, RuntimePermissionMode};
 use crate::app::file_changes::{FileChanges, WatchPath};
 use crate::app::installed_bundle_refresh::{
@@ -278,6 +279,14 @@ impl ProjectScopeRefresh {
     }
     pub fn installed(&self) -> &Arc<InstalledBundleRefresh> {
         &self.installed
+    }
+    /// Bind the settings editor to this application's launch profile and live policy.
+    pub fn user_settings(&self) -> SettingsContext {
+        SettingsContext::for_application(
+            self.installed.config_file().to_owned(),
+            self.installed.profile().to_owned(),
+            self.permissions.as_ref().map(|p| &p.store),
+        )
     }
     fn global_paths(&self) -> Vec<(PathBuf, WatchPath)> {
         let cfg = self.installed.config_file();

@@ -33,7 +33,8 @@ impl<S: RuntimeLifecycle> ServerRuntime<S> {
             .take_questions()
             .context("questions receiver missing")?;
         let engine = app.built.engine();
-        let perms = PermissionsManager::new(engine.clone(), app.built.catalog_refresh());
+        let refresh = app.built.catalog_refresh();
+        let perms = PermissionsManager::new(engine.clone(), refresh.clone());
         let state = configure(
             AppState::builder(app.built.store().clone(), engine, app.agent)
                 .with_permissions_control(Arc::new(perms))
@@ -46,6 +47,8 @@ impl<S: RuntimeLifecycle> ServerRuntime<S> {
                 .with_permission_requests(asks),
         )
         .build();
+        // An explicit host context (including CLI overrides) takes precedence.
+        state.user_settings.get_or_init(|| refresh.user_settings());
         app.built
             .attach_interactions(&state.controls, &state.handlers);
         Ok(ServerRuntime {

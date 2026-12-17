@@ -18,11 +18,18 @@ pub fn load_effective_config(
     cfg: &Path,
     roots: &[PathBuf],
 ) -> anyhow::Result<EffectiveConfigReport> {
-    let mut r = load_existing_layers(cfg, roots)?;
+    let r = load_existing_layers(cfg, roots)?;
     if r.project_selected_preset().is_some() {
         let path = permissions_path_from_report(cfg, &load_existing_layers(cfg, &[])?);
         r.validate_project_permission_preset(&PermissionsStore::open(path)?.snapshot())?;
     }
+    apply_overrides(cfg, r)
+}
+
+pub(super) fn apply_overrides(
+    cfg: &Path,
+    mut r: EffectiveConfigReport,
+) -> anyhow::Result<EffectiveConfigReport> {
     add_external_bundles(cfg, &mut r)?;
     let mut set = |path: &[&str], val: TV, env: &str| {
         set_path(

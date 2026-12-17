@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-#[path = "../../tests/support/private_home.rs"]
+#[path = "../../../../tests/fixtures/private_home.rs"]
 pub(super) mod private_home;
 
 pub(crate) fn isolated_home<F>(test: F) -> anyhow::Result<Option<PathBuf>> {

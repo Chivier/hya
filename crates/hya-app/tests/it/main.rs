@@ -9,7 +9,7 @@ mod fixtures;
 pub mod journal;
 #[path = "../../../../tests/fixtures/offline_catalogs.rs"]
 mod offline_catalogs;
-#[path = "../support/private_home.rs"]
+#[path = "../../../../tests/fixtures/private_home.rs"]
 mod private_home;
 
 use async_trait::async_trait;

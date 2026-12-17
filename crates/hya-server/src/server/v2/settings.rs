@@ -56,7 +56,7 @@ fn live_setting(path: &[String]) -> bool {
     }
 }
 
-// Embedded routers built without the daemon capture their context on first access.
+// Only standalone AppState builders without an application fall back to process defaults.
 fn context(cell: &std::sync::OnceLock<us::SettingsContext>) -> &us::SettingsContext {
     cell.get_or_init(|| us::SettingsContext::capture(None, &Default::default()))
 }

@@ -4,7 +4,7 @@
 //! keys a higher layer overrides, and applies key-by-key edits that keep the
 //! files' comments and layout and pass the same validation as startup.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
@@ -12,10 +12,7 @@ use serde_json::{Map, Value as J};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 use super::redaction::{REDACTED, redact_settings};
-use super::{
-    ConfigSource as CS, PermissionsStore, active_config_path, load_effective_config,
-    permissions_file, read_opt,
-};
+use super::{ConfigSource as CS, PermissionsStore, active_config_path, permissions_file, read_opt};
 use crate::app::RunFlags;
 use crate::app::files::lock_for;
 
@@ -25,7 +22,27 @@ pub use context::{Edit, FileSnapshot, Override, SettingsContext, UserFile};
 impl SettingsContext {
     pub fn capture(store: Option<&Arc<PermissionsStore>>, flags: &RunFlags) -> Self {
         let config = active_config_path();
-        let report = load_effective_config(&config, &[]).ok();
+        let report = super::load_effective_config(&config, &[]).ok();
+        let profile = super::state_profile().unwrap_or_else(|_| "default".into());
+        Self::from_report(config, profile, store, flags, report)
+    }
+
+    pub(crate) fn for_application(
+        config: PathBuf,
+        profile: String,
+        store: Option<&Arc<PermissionsStore>>,
+    ) -> Self {
+        let report = launch_report(&config, &profile).ok();
+        Self::from_report(config, profile, store, &Default::default(), report)
+    }
+
+    fn from_report(
+        config: PathBuf,
+        profile: String,
+        store: Option<&Arc<PermissionsStore>>,
+        flags: &RunFlags,
+        report: Option<super::EffectiveConfigReport>,
+    ) -> Self {
         let (permissions, preset) = match store {
             Some(s) => (s.path().to_owned(), s.preset().map(str::to_owned)),
             None => match &report {
@@ -40,7 +57,6 @@ impl SettingsContext {
                 ),
             },
         };
-        let profile = super::state_profile().unwrap_or_else(|_| "default".into());
         Self {
             profile,
             overrides: report.map(|r| overrides(r, flags)).unwrap_or_default(),
@@ -93,6 +109,20 @@ impl SettingsContext {
             },
         }
     }
+}
+
+fn launch_report(config: &Path, profile: &str) -> anyhow::Result<super::EffectiveConfigReport> {
+    let mut report =
+        super::load_layers_from_base(config, &[], Some(profile), super::read_table(config)?)?;
+    // The layer loader treats an explicit profile as --profile. Only report a
+    // CLI or environment override when one actually selected the running profile.
+    let source = super::profile_override(None)
+        .filter(|(name, _)| name == profile)
+        .map_or_else(|| CS::BaseConfig(config.into()), |(_, source)| source);
+    report
+        .provenance
+        .insert(vec!["profile".into()], vec![source]);
+    super::effective::apply_overrides(config, report)
 }
 
 fn overrides(mut report: super::EffectiveConfigReport, flags: &RunFlags) -> Vec<Override> {
