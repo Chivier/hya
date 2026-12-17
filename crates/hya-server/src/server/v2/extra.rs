@@ -30,7 +30,10 @@ use crate::server::{ServerState, SharedState};
 use crate::tool::permission_batch::GrantId;
 
 use super::convert::{message as msg_info, session_grant, to_pb_value, todo_list};
-use super::{Json, QMap, V2Error, V2Res, drain, ep, paginate, parse_session, scope_directory};
+use super::{
+    Json, QMap, V2Error, V2Res, drain, ep, paginate, parse_session,
+    scope::{catalog_scope, scope_directory, scope_session},
+};
 
 // --- Interactions & Grants ---
 
@@ -496,10 +499,10 @@ fn bundle_err_resp(e: BundleApiError) -> Response {
     r
 }
 ep!(list_bundle_apis(st, query req: pb::ListBundleApisRequest) -> pb::ListBundleApisResponse {
-    let pub_apis = match super::scope_session(&st, &req.session).await? {
+    let pub_apis = match scope_session(&st, &req.session).await? {
         Some(s) => st.engine.session_bundle_apis(s).await?,
         None => {
-            let p = super::catalog_scope(&st, &req.directory).await?;
+            let p = catalog_scope(&st, &req.directory).await?;
             if matches!(p.scope(), CatalogScope::Global) {
                 st.engine.bundle_apis().await
             } else {

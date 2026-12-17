@@ -1,13 +1,16 @@
-//! Routing state and background drivers assembled for one server.
+//! Shared state and lifetime of one server. Session services borrow this state.
+pub(super) mod builder;
+mod drivers;
+mod services;
 use super::message_cache::MessageCache;
 use super::{
     authority::HostPolicy,
-    busy::{BusyIndex, SessionListNotice},
+    busy::SessionListNotice,
     frontend::{compute_tui_build_id, compute_tui_web_build_id},
     lifecycle::{ServerReloadControl, ShutdownReason, StreamShutdown},
-    watchers::{Check, EphemeralGrace, SessionWatchers, Wait},
+    watchers::{EphemeralGrace, SessionWatchers},
 };
-use crate::app::session_reader::{SessionIndex, SessionReader};
+use crate::app::session_reader::SessionIndex;
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
@@ -17,8 +20,8 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use hya_app::app::runs::{BusyUpdate, RunRegistry};
-use hya_domain::domain::{FinishCause, ProjectId, Projection, SessionId};
-use serde_json::{Value, json};
+use hya_domain::domain::{FinishCause, ProjectId, SessionId};
+use serde_json::Value;
 use tokio::sync::{RwLock, Semaphore, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -29,159 +32,15 @@ use crate::app::control::UpdateControl;
 use crate::app::tasks::{TaskGroup, spawn_cancellable};
 use crate::app::{HostControls, PersistentAgentModelControl, ProviderManager};
 use crate::core_kernel::CoreError;
-use crate::engine::{
-    AgentSpec, DRAIN_DEADLINE, SessionActivityObserver, SessionEngine, TurnDrainReport,
-};
+use crate::engine::{AgentSpec, DRAIN_DEADLINE, SessionEngine, TurnDrainReport};
 #[cfg(feature = "relay")]
 use crate::server::relay_host::RelayHost;
-use crate::server::{ApiError, EmptyMcpControl, McpControl, PermissionsControl, lock};
-use crate::tool::{AskRequest, QuestionRequest};
-use hya_app::app::{
-    projects::Projects,
-    service_storage::{ServiceStorage, SessionQueries},
-};
-use hya_session::store::{
-    SessionPlacementChange, SessionPlacementObserver, StoreError,
-    application::with_interactive_reads,
-};
+use crate::server::{ApiError, McpControl, lock};
+use hya_app::app::service_storage::{ServiceStorage, SessionQueries};
+use hya_session::store::{StoreError, application::with_interactive_reads};
 
-use crate::app::sessions::retention::ReapPlan;
 // Background drivers share the routing state. AppState owns handler cancellation.
 pub(super) type SharedState = Arc<ServerState>;
-
-fn spawn_reaper(state: SharedState) {
-    let Some(mut checks) = state.watchers.claim_receiver() else {
-        return;
-    };
-    let st = state.clone();
-    state.spawn_background(async move {
-        let scan = async {
-            st.sessions()
-                .scan_unwatched(|session| st.watchers.schedule(session, Wait::Startup))
-                .await;
-        };
-        let drive = async {
-            while let Some(c) = checks.recv().await {
-                let s = st.clone();
-                st.spawn_background(async move {
-                    let g = s.ephemeral_grace;
-                    let d = match c.wait {
-                        Wait::Unwatched => g.unwatched,
-                        Wait::Unclaimed => g.unclaimed,
-                        Wait::Startup => g.startup,
-                    };
-                    tokio::time::sleep(d).await;
-                    reap(&s, c).await;
-                });
-            }
-        };
-        tokio::join!(scan, drive);
-    });
-}
-
-async fn reap(st: &ServerState, c: Check) {
-    if !st.watchers.current(&c) {
-        return;
-    }
-    let pending_leaf = match st.sessions().prepare_reap(c.session).await {
-        Ok(ReapPlan::Keep) => {
-            st.watchers.forget(&c);
-            return;
-        }
-        Ok(ReapPlan::Retry) => {
-            st.watchers.schedule(c.session, Wait::Unwatched);
-            return;
-        }
-        Ok(ReapPlan::TemporaryChat) => None,
-        Ok(ReapPlan::Ephemeral(leaf)) => Some(leaf),
-        Err(error) => {
-            tracing::warn!(session = %c.session, %error, "ephemeral reap retries after an eligibility check failure");
-            st.watchers.schedule(c.session, Wait::Unwatched);
-            return;
-        }
-    };
-    // Recheck after awaiting the log. A viewer may have joined during preparation.
-    let Some(mut guard) = st.watchers.begin_reap(&c) else {
-        return;
-    };
-    let removed = match pending_leaf {
-        None => st.delete_session(c.session).await.is_ok(),
-        Some(leaf) => match leaf.commit(|| st.forget_sessions(&[c.session])).await {
-            Ok(done) => done,
-            Err(error) => {
-                tracing::warn!(session = %c.session, %error, "ephemeral reap retries after a delete failure");
-                false
-            }
-        },
-    };
-    if removed {
-        guard.mark_removed();
-    } else {
-        drop(guard);
-        st.watchers.schedule(c.session, Wait::Unwatched);
-    }
-}
-
-fn spawn_busy_tracker(state: &SharedState, mut updates: mpsc::UnboundedReceiver<BusyUpdate>) {
-    let tx = state.busy_updates.clone();
-    let parents = state.session_index.parents.clone();
-    let placement: Arc<SessionPlacementObserver> = Arc::new(move |c| {
-        match c {
-            SessionPlacementChange::Created(s, par, _) => parents.record_parent(s, par),
-            SessionPlacementChange::Deleted(s) => parents.forget_session(s),
-            SessionPlacementChange::Archived(_, _, _) => {}
-        }
-        let _ = tx.send(BusyUpdate::Placement(c));
-    });
-    state.store().observe_session_placements(&placement);
-    let tx = state.busy_updates.clone();
-    let activity: Arc<SessionActivityObserver> = Arc::new(move |a| {
-        let _ = tx.send(BusyUpdate::Engine(a));
-    });
-    state.engine.observe_session_activity(&activity);
-    state.runs.observe_busy(state.busy_updates.clone());
-    let st = state.clone();
-    state.spawn_background(async move {
-        let _keep = (placement, activity);
-        let Ok(rows) = st.store().session_placements().await else {
-            return;
-        };
-        let mut index = BusyIndex::new(rows);
-        while let Some(update) = updates.recv().await {
-            let change = index.observe(update);
-            if let Some(projects) = change.projects {
-                st.busy_projects.store(Arc::new(projects));
-            }
-            if change.refresh {
-                st.notify_projects_updated();
-            }
-            if let Some(notice) = change.session {
-                let _ = st.session_list.send(notice);
-            }
-        }
-    });
-}
-
-fn spawn_background_drivers(
-    state: &SharedState,
-    busy_updates: mpsc::UnboundedReceiver<BusyUpdate>,
-) {
-    spawn_busy_tracker(state, busy_updates);
-    let mut inv = state.engine.subscribe_catalog_scope_invalidations();
-    let catalog = state.controls.catalog().clone();
-    state.spawn_background(async move {
-        use tokio::sync::broadcast::error::RecvError;
-        loop {
-            let project = match inv.recv().await {
-                Ok(crate::engine::ScopeKey::Project(p)) => Some(p),
-                Ok(_) | Err(RecvError::Lagged(_)) => None,
-                Err(RecvError::Closed) => break,
-            };
-            catalog.publish(project, 0, false);
-        }
-    });
-    spawn_reaper(state.clone());
-}
 
 /// Resolve the current client when a child starts or a terminal exits.
 /// Keeping only this slot alive does not retain the server or engine.
@@ -194,18 +53,10 @@ impl DrainSlot {
     }
 }
 
-// --- AppState, AppStateBuilder, ServerState ---
-
 #[derive(Clone)]
 pub struct AppState {
     pub(crate) handlers: Arc<TaskGroup>,
     pub(super) state: SharedState,
-}
-#[must_use]
-pub struct AppStateBuilder {
-    handlers: Arc<TaskGroup>,
-    busy_updates: mpsc::UnboundedReceiver<BusyUpdate>,
-    state: ServerState,
 }
 #[derive(Clone)]
 pub struct ServerState {
@@ -294,80 +145,6 @@ impl AppState {
         self.handlers.shutdown().await;
         report
     }
-    pub fn builder(
-        store: impl Into<ServiceStorage>,
-        engine: Arc<SessionEngine>,
-        agent: Arc<AgentSpec>,
-    ) -> AppStateBuilder {
-        let handlers = Arc::<TaskGroup>::default();
-        let store = store.into();
-        let (busy_updates, busy_rx) = mpsc::unbounded_channel();
-        let drain = DrainSlot::default();
-        let child_drain = drain.clone();
-        AppStateBuilder {
-            state: ServerState {
-                storage: store.clone(),
-                update_control: None,
-                tasks: handlers.tracker(),
-                stop: handlers.stop_token(),
-                session_index: Arc::default(),
-                message_cache: Arc::default(),
-                runs: RunRegistry::default(),
-                controls: Arc::new(
-                    HostControls::new(store).with_child_session_pin(move |child| {
-                        let client = child_drain.client();
-                        async move {
-                            if let Some(client) = client {
-                                client.pin_sessions(vec![child]).await;
-                            }
-                        }
-                    }),
-                ),
-                drain,
-                interactive: Arc::new(Semaphore::new(128)),
-                config: Arc::new(RwLock::new(json!({}))),
-                user_settings: Arc::default(),
-                settings_edited: Arc::new(AtomicBool::new(false)),
-                mcp_control: Arc::new(EmptyMcpControl),
-                agent_model_control: None,
-                provider_control: None,
-                bundle_control: None,
-                registry_control: None,
-                pty: super::pty::PtyState::default(),
-                default_agent: Default::default(),
-                user_command_root: crate::version::paths::config_dir(),
-                scratch_root: crate::version::paths::cache_dir().map(|d| d.join("scratch")),
-                streams: StreamShutdown::default(),
-                pure_guidance: false,
-                session_list: broadcast::channel(4096).0,
-                busy_updates,
-                busy_projects: Arc::new(ArcSwap::from_pointee(HashSet::new())),
-                #[cfg(feature = "relay")]
-                relay: RelayHost::default(),
-                hosts: Arc::new(HostPolicy::loopback()),
-                ephemeral_grace: EphemeralGrace::default(),
-                watchers: SessionWatchers::default(),
-                instance_id: uuid::Uuid::now_v7().to_string(),
-                server_generation: Arc::new(AtomicU64::new(1)),
-                draining: Arc::new(AtomicBool::new(false)),
-                drain_token: CancellationToken::new(),
-                drain_url: Arc::new(Mutex::new(None)),
-                replacement_url: Arc::new(Mutex::new(None)),
-                tui_build_id: Arc::new(Mutex::new(compute_tui_build_id())),
-                tui_web_build_id: Arc::new(Mutex::new(compute_tui_web_build_id())),
-                draining_peers: Arc::new(hya_handoff::LocalOnly),
-                server_gen_updates: broadcast::channel(16).0,
-                session_gen_updates: broadcast::channel(256).0,
-                session_handoffs: broadcast::channel(256).0,
-                update_progress: broadcast::channel(64).0,
-                reload_control: Arc::new(std::sync::OnceLock::new()),
-                engine,
-                agent,
-            },
-            handlers,
-            busy_updates: busy_rx,
-        }
-    }
     pub(crate) fn server_state(&self) -> SharedState {
         self.state.clone()
     }
@@ -390,66 +167,6 @@ impl AppState {
     }
 }
 
-macro_rules! builder_with {
-    ($($vis:vis fn $name:ident($arg:ident: $ty:ty) => $field:ident = $val:expr;)*) => {$(
-        $vis fn $name(mut self, $arg: $ty) -> Self { self.state.$field = $val; self }
-    )*};
-}
-impl AppStateBuilder {
-    pub fn build(self) -> AppState {
-        let state = Arc::new(self.state);
-        spawn_background_drivers(&state, self.busy_updates);
-        AppState {
-            handlers: self.handlers,
-            state,
-        }
-    }
-    /// Override the user-level directory shared by command discovery and
-    /// execution. Pass None to read only project and bundled commands.
-    pub fn with_user_command_root(mut self, root: Option<PathBuf>) -> Self {
-        self.state.user_command_root = root;
-        self
-    }
-    #[cfg(feature = "relay")]
-    builder_with! {
-        pub fn with_relay_host(r: RelayHost) => relay = r;
-    }
-    builder_with! {
-        pub fn with_update_control(c: Arc<dyn UpdateControl>) => update_control = Some(c);
-        pub fn with_allowed_hosts(h: HostPolicy) => hosts = Arc::new(h);
-        pub fn with_scratch_root(r: impl Into<PathBuf>) => scratch_root = Some(r.into());
-        pub fn with_ephemeral_grace(g: EphemeralGrace) => ephemeral_grace = g;
-        pub fn with_user_settings(ctx: SettingsContext) => user_settings = Arc::new(OnceLock::from(ctx));
-        pub(crate) fn with_pure_guidance(p: bool) => pure_guidance = p;
-        pub(crate) fn with_default_agent(a: Option<String>) => default_agent = crate::app::sessions::DefaultAgent::new(a);
-        pub fn with_mcp_control(c: Arc<dyn McpControl>) => mcp_control = c;
-        pub fn with_agent_model_control(c: PersistentAgentModelControl) => agent_model_control = Some(Arc::new(c));
-        pub fn with_provider_control(c: Arc<ProviderManager>) => provider_control = Some(c);
-        pub fn with_bundle_control(c: Arc<dyn BundleControl>) => bundle_control = Some(c);
-        pub fn with_registry_control(c: Arc<dyn RegistryControl>) => registry_control = Some(c);
-        pub fn with_instance_id(id: String) => instance_id = id;
-        pub fn with_server_generation(g: u64) => server_generation = Arc::new(AtomicU64::new(g));
-        pub fn with_draining_peers(p: Arc<dyn hya_handoff::PeerDirectory>) => draining_peers = p;
-    }
-    pub fn with_permission_requests(mut self, rx: mpsc::UnboundedReceiver<AskRequest>) -> Self {
-        let s = &mut self.state;
-        Arc::make_mut(&mut s.controls).bind_permissions(rx, &s.engine, &self.handlers);
-        self
-    }
-    pub fn with_question_requests(mut self, rx: mpsc::UnboundedReceiver<QuestionRequest>) -> Self {
-        Arc::make_mut(&mut self.state.controls).bind_questions(rx, &self.handlers);
-        self
-    }
-    pub fn with_version_control(mut self, vcs: Arc<dyn crate::app::vcs::VersionControl>) -> Self {
-        Arc::make_mut(&mut self.state.controls).set_version_control(vcs);
-        self
-    }
-    pub fn with_permissions_control(mut self, control: Arc<dyn PermissionsControl>) -> Self {
-        Arc::make_mut(&mut self.state.controls).set_rules(control);
-        self
-    }
-}
-
 impl ServerState {
     pub(crate) fn default_agent(&self) -> Option<String> {
         self.default_agent.current()
@@ -468,64 +185,8 @@ impl ServerState {
     pub(super) fn store(&self) -> &dyn SessionQueries {
         self.storage.sessions()
     }
-    pub(super) fn command_catalog(&self) -> crate::app::commands::CommandCatalog<'_> {
-        crate::app::commands::CommandCatalog {
-            engine: &self.engine,
-            trust_configured: self.controls.rules().is_some(),
-            user_root: self.user_command_root.as_deref(),
-        }
-    }
-    pub(super) fn turns(&self) -> crate::app::turns::Turns<'_> {
-        crate::app::turns::Turns {
-            catalog: self.command_catalog(),
-            agent: &self.agent,
-            queries: self.storage.sessions(),
-            runs: &self.runs,
-        }
-    }
-    pub(super) fn sessions(&self) -> crate::app::sessions::Sessions<'_> {
-        crate::app::sessions::Sessions {
-            engine: &self.engine,
-            storage: &self.storage,
-            controls: &self.controls,
-            runs: &self.runs,
-        }
-    }
-    pub(super) fn session_defaults(&self) -> crate::app::sessions::SessionDefaults<'_> {
-        crate::app::sessions::SessionDefaults {
-            fallback: &self.agent,
-            preferred: &self.default_agent,
-            models: self.agent_model_control.as_deref(),
-            scratch_root: self.scratch_root.as_deref(),
-        }
-    }
-    pub(super) fn projects(&self) -> Projects<'_> {
-        Projects::new(&self.storage, &self.controls, &self.engine)
-    }
-    pub(crate) async fn proj(&self, s: SessionId) -> Result<Arc<Projection>, ApiError> {
-        Ok(self.engine.read_projection_shared(s).await?)
-    }
-    pub(crate) async fn proj_core(&self, s: SessionId) -> Result<Arc<Projection>, ApiError> {
-        Ok(self.store().read_projection_core(s).await?)
-    }
-    pub(crate) async fn require_session(&self, s: SessionId) -> Result<(), ApiError> {
-        Ok(self.sessions().require(s).await?)
-    }
-    pub(crate) async fn require_proj_core(
-        &self,
-        s: SessionId,
-    ) -> Result<Arc<Projection>, ApiError> {
-        let p = self.proj_core(s).await?;
-        if p.session.id.is_none() {
-            return Err(ApiError::session_not_found(&s.to_string()));
-        }
-        Ok(p)
-    }
     pub(crate) fn is_project_busy(&self, p: ProjectId) -> bool {
         self.busy_projects.load().contains(&p)
-    }
-    pub(super) fn reader(&self) -> SessionReader<'_> {
-        SessionReader::new(&self.sessions(), &self.session_index).with_owner(self)
     }
     pub(crate) fn bump_metadata_epoch(&self) {
         self.controls.catalog().invalidate();
@@ -724,20 +385,6 @@ impl ServerState {
     }
     pub async fn active_pty_ids(&self) -> Vec<String> {
         self.pty.active_ids().await
-    }
-
-    pub fn session_runs(&self) -> hya_app::app::runs::SessionRuns<'_> {
-        self.runs.for_engine(&self.engine)
-    }
-    pub(crate) async fn delete_session(&self, session: SessionId) -> Result<bool, ApiError> {
-        if let Some(peer) = self.draining_peers.peer_for_session(session) {
-            let _ = peer.unpin_and_reload_session(session, true).await;
-        }
-        let Some(removed) = self.session_runs().delete_session(session).await? else {
-            return Ok(false);
-        };
-        self.forget_sessions(&removed);
-        Ok(true)
     }
 }
 

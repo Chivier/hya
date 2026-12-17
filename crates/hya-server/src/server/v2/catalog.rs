@@ -28,8 +28,8 @@ use crate::tool::SkillDiagnostic;
 use hya_session::store::ModelEffortPreference;
 
 use super::{
-    Json, QMap, V2Error, V2Res, catalog_scope, ep, paginate, parse_session, query_request,
-    request_scope, scope_session,
+    Json, QMap, V2Error, V2Res, ep, paginate, parse_session, query_request,
+    scope::{catalog_scope, request_scope, scope_session},
 };
 
 pub(crate) async fn agent_rows(
@@ -801,7 +801,7 @@ async fn model_binding(st: &ServerState, dir: &str, session: &str) -> Result<Tur
     st.require_session(s).await?;
     Ok(st
         .engine
-        .bind_session_runtime(s, &super::session_workdir(st, s).await?)
+        .bind_session_runtime(s, &super::scope::session_workdir(st, s).await?)
         .await?)
 }
 async fn parse_am_body(

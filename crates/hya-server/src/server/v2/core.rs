@@ -13,7 +13,7 @@ use hya_domain::domain::{ModelRef, ProjectId, SessionId};
 use serde_json::Value;
 
 use crate::app::commands::CatalogPlace;
-use crate::app::session_reader::{ScannedRow, SessionOwner, SessionStatus};
+use crate::app::session_reader::{ScannedRow, SessionOwner, SessionReader, SessionStatus};
 use crate::app::vcs::Change;
 use crate::engine::{CatalogScope, context_file_entries};
 use crate::server::watchers::Wait;
@@ -23,9 +23,9 @@ use hya_app::app::projects::canonical_workdir;
 use hya_session::store::{Project, normalize_project_path};
 
 use super::{
-    Json, QMap, V2Error, V2Res, body_or_default, catalog, catalog_scope, convert, drain, ep, extra,
-    paginate, parse_project, parse_session, query_request, query_request_pairs, request_scope,
-    scope_directory,
+    Json, QMap, V2Error, V2Res, body_or_default, catalog, convert, drain, ep, extra, paginate,
+    parse_project, parse_session, query_request, query_request_pairs,
+    scope::{catalog_scope, request_scope, scope_directory},
 };
 
 // --- Process: Health, Location, Config, Bootstrap, HydrateTui, Logs ---
@@ -252,6 +252,12 @@ fn prepend_session(sessions: &mut Vec<pb::SessionInfo>, info: &pb::SessionInfo) 
         sessions.insert(0, info.clone());
     }
 }
+impl ServerState {
+    fn reader(&self) -> SessionReader<'_> {
+        SessionReader::new(&self.sessions(), &self.session_index).with_owner(self)
+    }
+}
+
 #[async_trait::async_trait]
 impl SessionOwner for ServerState {
     async fn reconcile(&self, session: SessionId, info: &mut SessionStatus) {

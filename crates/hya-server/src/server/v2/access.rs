@@ -5,9 +5,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{Extensions, HeaderMap};
 use hya_api::error::Code;
 
-use crate::server::Origin;
-
-use super::V2Error;
+use crate::server::{ApiError, Origin};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GrpcPeer(pub(crate) SocketAddr);
@@ -29,11 +27,11 @@ pub(super) fn check_loopback(
         Ok(())
     }
 }
-pub(super) fn require_local_owner(ext: &Extensions, h: &HeaderMap) -> Result<(), V2Error> {
+pub(super) fn require_local_owner(ext: &Extensions, h: &HeaderMap) -> Result<(), ApiError> {
     let peer = ext
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0)
         .or_else(|| ext.get::<GrpcPeer>().map(|p| p.0));
     check_loopback(Origin::of(ext) == Origin::Relay, peer, Some(h))
-        .map_err(|m| V2Error::new(Code::PermissionDenied, m))
+        .map_err(|m| ApiError::new(Code::PermissionDenied, m))
 }

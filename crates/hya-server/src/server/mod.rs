@@ -24,7 +24,6 @@ mod v2;
 
 pub use crate::app::bundle_control::{BundleControlError, BundleListing};
 pub use crate::app::bundle_runtime::commands_from_bundles;
-pub(crate) use crate::app::control::EmptyMcpControl;
 pub use crate::app::control::{McpControl, PermissionsControl, ProjectTrustView, StoredRuleView};
 pub use admission::Origin;
 pub use authority::HostPolicy;
@@ -33,7 +32,7 @@ pub use lifecycle::{ServerReloadControl, ShutdownReason, StreamShutdown};
 #[cfg(feature = "relay")]
 pub use relay_host::{RelayHost, RelayHostConfig, RelaySettings};
 use runtime::SharedState;
-pub use runtime::{AppState, AppStateBuilder, ServerState};
+pub use runtime::{AppState, ServerState, builder::AppStateBuilder};
 pub use v2::core::{
     ACP_SESSION_DEFAULTS_PATH, AcpSessionDefaultsRequest, AcpSessionDefaultsResponse,
 };

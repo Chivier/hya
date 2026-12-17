@@ -26,25 +26,10 @@ use hya_domain::domain::{
     SessionKind, title::is_default_or_fallback_title,
 };
 use hya_session::store::Project;
-use std::{
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::{path::Path, sync::Arc};
 
-/// The host may change this between creation of two sessions.
-#[derive(Default, Clone)]
-pub struct DefaultAgent(Arc<Mutex<Option<String>>>);
-impl DefaultAgent {
-    pub fn new(agent: Option<String>) -> Self {
-        Self(Arc::new(Mutex::new(agent)))
-    }
-    pub fn current(&self) -> Option<String> {
-        super::lock_unpoison(&self.0).clone()
-    }
-    pub fn set(&self, agent: Option<String>) {
-        *super::lock_unpoison(&self.0) = agent;
-    }
-}
+mod preference;
+pub use preference::DefaultAgent;
 
 pub struct SessionDefaults<'a> {
     pub fallback: &'a AgentSpec,

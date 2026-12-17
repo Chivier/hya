@@ -125,7 +125,7 @@ impl Scope {
         let agents = if loc.directory.is_empty() {
             vec![]
         } else {
-            let place = v2::catalog_scope(st, &loc.directory)
+            let place = v2::scope::catalog_scope(st, &loc.directory)
                 .await?
                 .with_trust(st.command_catalog())
                 .await?;
@@ -278,7 +278,7 @@ pub(super) async fn dispatch(
                 r.session
             };
             scope.check(st, &id).await?;
-            let wd = v2::session_workdir(st, parse_session(&id)?).await?;
+            let wd = v2::scope::session_workdir(st, parse_session(&id)?).await?;
             if !matches!(r.shell.as_str(), "" | "bash" | "/bin/bash")
                 || !r.env.is_empty()
                 || [&r.directory, &r.cwd]
@@ -457,7 +457,7 @@ pub(super) async fn dispatch(
                 _ => return Err(denied()),
             }
             turn.session = id.to_owned();
-            let wd = v2::session_workdir(st, sid).await?;
+            let wd = v2::scope::session_workdir(st, sid).await?;
             let tools = v2::visitor_sandbox::tools(
                 wd,
                 p.cancellation(),
