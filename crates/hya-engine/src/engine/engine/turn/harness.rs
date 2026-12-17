@@ -1359,6 +1359,16 @@ impl Harness for EngineHarness<'_> {
                     }
                 }
                 self.s.retries += 1;
+                // Retries can wait minutes in total. Record each one so
+                // clients show why the turn has not moved.
+                let notice = kernel::round_retry::RoundRetry::new(
+                    self.message,
+                    u32::try_from(self.s.retries).unwrap_or(u32::MAX),
+                    u32::try_from(self.engine.round_retry_waits.len()).unwrap_or(u32::MAX),
+                    wait,
+                    &failure.error.to_string(),
+                );
+                self.emit_batch(vec![notice.event(self.session)]).await?;
                 tracing::warn!(name: "round_retry", session = %self.session, retry = self.s.retries, error = %failure.error, "provider round failed; waiting {wait:?} before retry");
                 tokio::select! {
                     biased;

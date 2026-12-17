@@ -239,6 +239,18 @@ reports counts for that turn, not the whole conversation: `inputTokens`,
 `totalTokens` is `inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens`.
 Unstable ACP interfaces may change upstream.
 
+### Provider errors and retries
+
+When the model provider rejects a request (for example HTTP 400 for
+insufficient credits), the prompt ends with JSON-RPC error `-32011` and
+`data.code` `provider_error`; the message carries the provider's error text.
+Transient failures, such as a refused connection or a 5xx response, are retried
+for up to about six minutes. If your client advertises
+`sessionCapabilities.notices`, each retry sends a `notice` session update with
+severity `warning`, a title such as `Model request failed; retrying in 10s
+(attempt 2 of 8)`, and the provider error as its description. Cancel the prompt
+to stop retrying.
+
 ### Background work and the end of a prompt
 
 If a turn is already running when you submit a prompt, ACP retries while it
