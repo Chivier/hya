@@ -1,26 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use std::sync::Arc;
-
-use super::SessionEngine;
-use crate::engine::EventBus;
-use crate::tool::{PermissionPlane, PermissionPolicy};
-
-pub(crate) async fn engine() -> SessionEngine {
-    engine_with_store().await.0
-}
-
-pub(super) async fn engine_with_store() -> (SessionEngine, crate::store::SessionStore) {
-    let store = crate::store::SessionStore::connect_memory().await.unwrap();
-    let engine = SessionEngine::new(
-        store.clone(),
-        Arc::new(crate::provider::ProviderRouter::new()),
-        crate::engine::test_support::runtime(crate::engine::test_support::stand_in_registry()),
-        PermissionPlane::new(PermissionPolicy::default()).0,
-        EventBus::default(),
-    );
-    (engine, store)
-}
+use super::fixture::{engine, engine_with_store};
 
 #[tokio::test]
 async fn undo_preserves_editor_saves_after_preflight() {

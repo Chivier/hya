@@ -246,7 +246,7 @@ async fn staged_results_publish_between_artifact_and_receipt_then_unlock() {
     use tokio::sync::Mutex;
 
     for valid in [false, true] {
-        let engine = super::read_in_code_tests::engine().await;
+        let engine = crate::engine::engine::fixture::engine().await;
         let session = SessionId::new();
         let other = SessionId::new();
         let completion = Arc::new(Mutex::new(()));

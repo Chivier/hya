@@ -922,7 +922,7 @@ mod tests {
     #[tokio::test]
     async fn charged_grant_dispatches_even_if_the_generation_moves_after_the_charge() {
         let (engine, session) = (
-            super::super::read_in_code_tests::engine().await,
+            crate::engine::engine::fixture::engine().await,
             SessionId::new(),
         );
         let dir = tempfile::tempdir().unwrap();

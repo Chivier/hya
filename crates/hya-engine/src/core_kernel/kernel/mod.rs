@@ -4,6 +4,8 @@ mod file_stamp;
 pub mod prompt;
 mod recovery;
 pub mod request;
+#[cfg(test)]
+pub(crate) use rewrite::fixture as rewrite_fixture;
 mod rewrite;
 pub mod round;
 pub mod tools;

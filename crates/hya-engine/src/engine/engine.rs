@@ -3,6 +3,8 @@ mod additional_roots_tests;
 mod admission;
 pub(crate) mod bundle_sessions;
 mod events;
+#[cfg(test)]
+pub(crate) mod fixture;
 mod handle;
 mod hook_captures;
 mod host_runtime;
@@ -13,9 +15,11 @@ mod permission_state;
 mod permissions;
 mod pinned;
 #[cfg(test)]
-pub(crate) mod read_in_code_tests;
+mod read_in_code_tests;
 mod recorded_modes;
 mod restore;
+#[cfg(test)]
+mod rewrite_tests;
 mod roots;
 #[cfg(test)]
 mod round_rebind_tests;

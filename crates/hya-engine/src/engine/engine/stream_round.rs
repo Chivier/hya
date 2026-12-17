@@ -64,3 +64,59 @@ impl Emit for TurnEmit<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::super::{fixture::engine, hook_captures::SessionHookMap};
+    use super::*;
+    use crate::engine::hooks::HookChain;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn publish_reads_current_captures_while_scope_refresh_prepares_replacement() {
+        let (engine, session, current) = (
+            engine().await,
+            SessionId::new(),
+            Arc::new(HookChain::default()),
+        );
+        let ((editing, ready), (resume, waiting), captures) = (
+            tokio::sync::oneshot::channel(),
+            std::sync::mpsc::sync_channel(1),
+            Arc::clone(&engine.session_bundle_hooks),
+        );
+        let initial = Arc::clone(&current);
+        let refresh = tokio::task::spawn_blocking(move || {
+            captures.refresh_fixture(session, initial, || {
+                editing.send(()).unwrap();
+                waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+        });
+        ready.await.unwrap();
+        let (mut bus, event, emit) = (
+            engine.bus().subscribe(),
+            Event::SessionTitled {
+                session,
+                title: "during refresh".into(),
+            },
+            TurnEmit::new(&engine, None, session),
+        );
+        emit.live(event.clone());
+        assert_eq!(bus.try_recv().unwrap().event, event);
+        let warmed = SessionHookMap::capture_lock_count();
+        emit.live(event.clone());
+        assert_eq!(SessionHookMap::capture_lock_count(), warmed);
+        assert!(Arc::ptr_eq(
+            &engine.captured_session_hooks(session).unwrap().0,
+            &current
+        ));
+        resume.send(()).unwrap();
+        refresh.await.unwrap();
+        let warmed = SessionHookMap::capture_lock_count();
+        emit.live(event.clone());
+        assert_eq!(SessionHookMap::capture_lock_count(), warmed + 1);
+        emit.live(event);
+        assert_eq!(SessionHookMap::capture_lock_count(), warmed + 1);
+        assert!(engine.captured_session_hooks(session).is_none());
+    }
+}

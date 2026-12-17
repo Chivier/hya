@@ -57,7 +57,7 @@ impl RuntimeCatalogRefresh for Trust {
 
 #[tokio::test]
 async fn additional_roots_validate_before_writing_and_replay_clears() {
-    let (engine, store) = super::read_in_code_tests::engine_with_store().await;
+    let (engine, store) = crate::engine::engine::fixture::engine_with_store().await;
     let engine = engine.with_catalog_refresh(Arc::new(Trust));
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("cwd");
@@ -243,7 +243,7 @@ async fn additional_roots_keep_grants_local_and_inherit_to_children() {
     use crate::tool::{GrantScope, Invocation, Mode, Resource, ToolPermission};
     use hya_domain::domain::ToolCallId;
 
-    let (engine, store) = super::read_in_code_tests::engine_with_store().await;
+    let (engine, store) = crate::engine::engine::fixture::engine_with_store().await;
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
     let cwd = base.join("cwd");
@@ -468,7 +468,7 @@ async fn children_keep_inherited_grants_when_the_root_session_gains_a_root() {
     use crate::tool::{Invocation, Mode, Resource, ToolPermission};
     use hya_domain::domain::ToolCallId;
 
-    let (engine, store) = super::read_in_code_tests::engine_with_store().await;
+    let (engine, store) = crate::engine::engine::fixture::engine_with_store().await;
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path().canonicalize().unwrap();
     let (cwd, more) = (dir.join("cwd"), dir.join("more"));

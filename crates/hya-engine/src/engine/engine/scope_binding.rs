@@ -719,7 +719,7 @@ impl SessionEngine {
 #[tokio::test]
 #[allow(clippy::unwrap_used)]
 async fn service_scope_waiter_releases_storage_before_service_completion() {
-    let engine = super::read_in_code_tests::engine().await;
+    let engine = crate::engine::engine::fixture::engine().await;
     let store = Arc::downgrade(&engine.store);
     let work = engine.service_work();
     let session = Sid::new();

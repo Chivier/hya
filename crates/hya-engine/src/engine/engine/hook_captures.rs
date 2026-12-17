@@ -206,26 +206,24 @@ impl SessionHookMap {
 thread_local! { static CAPTURE_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used)]
-    use super::*;
-    use crate::core_kernel::kernel::Emit;
-    use crate::engine::engine::{read_in_code_tests::engine, stream_round::TurnEmit};
-    use hya_domain::domain::Event;
-    use std::time::Duration;
+#[allow(clippy::unwrap_used)]
+impl SessionHookMap {
+    pub(super) fn capture_lock_count() -> usize {
+        CAPTURE_LOCKS.get()
+    }
 
-    #[tokio::test]
-    async fn publish_reads_current_captures_while_scope_refresh_prepares_replacement() {
-        let (engine, session, current) = (
-            engine().await,
-            SessionId::new(),
-            Arc::new(HookChain::default()),
-        );
-        engine.session_bundle_hooks.publish(|c| {
+    /// Prepare a replacement and let the caller observe the map before publication.
+    pub(super) fn refresh_fixture(
+        &self,
+        session: SessionId,
+        initial: Arc<HookChain>,
+        before_publish: impl FnOnce(),
+    ) {
+        self.publish(|c| {
             c.insert(
                 session,
                 Captured {
-                    chain: Some(Arc::clone(&current)),
+                    chain: Some(initial),
                     members: Arc::from([]),
                     agent: "test".into(),
                     scope: ScopeKey::Global,
@@ -233,45 +231,11 @@ mod tests {
                 },
             );
         });
-        let ((editing, ready), (resume, waiting), captures) = (
-            tokio::sync::oneshot::channel(),
-            std::sync::mpsc::sync_channel(1),
-            Arc::clone(&engine.session_bundle_hooks),
-        );
-        let refresh = tokio::task::spawn_blocking(move || {
-            let edit = captures.edits.lock().unwrap();
-            let mut replacement = captures.read().entries.get(&session).unwrap().clone();
-            replacement.chain = None;
-            editing.send(()).unwrap();
-            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
-            let retired = captures.publish(|map| map.insert(session, replacement));
-            drop((edit, retired));
-        });
-        ready.await.unwrap();
-        let (mut bus, event, emit) = (
-            engine.bus().subscribe(),
-            Event::SessionTitled {
-                session,
-                title: "during refresh".into(),
-            },
-            TurnEmit::new(&engine, None, session),
-        );
-        emit.live(event.clone());
-        assert_eq!(bus.try_recv().unwrap().event, event);
-        let warmed = CAPTURE_LOCKS.get();
-        emit.live(event.clone());
-        assert_eq!(CAPTURE_LOCKS.get(), warmed);
-        assert!(Arc::ptr_eq(
-            &engine.captured_session_hooks(session).unwrap().0,
-            &current
-        ));
-        resume.send(()).unwrap();
-        refresh.await.unwrap();
-        let warmed = CAPTURE_LOCKS.get();
-        emit.live(event.clone());
-        assert_eq!(CAPTURE_LOCKS.get(), warmed + 1);
-        emit.live(event);
-        assert_eq!(CAPTURE_LOCKS.get(), warmed + 1);
-        assert!(engine.captured_session_hooks(session).is_none());
+        let edit = self.edits.lock().unwrap();
+        let mut replacement = self.read().entries.get(&session).unwrap().clone();
+        replacement.chain = None;
+        before_publish();
+        let retired = self.publish(|map| map.insert(session, replacement));
+        drop((edit, retired));
     }
 }

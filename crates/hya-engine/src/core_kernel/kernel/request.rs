@@ -1073,6 +1073,80 @@ mod tests {
     }
 
     #[test]
+    fn only_the_current_provider_view_can_quote_a_short_visible_request() {
+        use super::super::recovery::{
+            fixtures::{error, project},
+            notice,
+        };
+        const RECALL: &str = " Recheck the original command contract.";
+        use super::super::round::system_message_events;
+        use hya_domain::domain::{Message, Part as P, PartProjection as Part};
+        let session = SessionId::new();
+        let (mut p, m) = project(vec![vec![error()]]);
+        let mut user = p.session.messages[0].clone();
+        user.id = MessageId::new();
+        user.role = Role::User;
+        user.step_starts.clear();
+        user.parts = vec![Part::Text {
+            id: PartId::new(),
+            text: "Use python3 service.py get EXAMPLE".into(),
+        }];
+        p.session.messages.insert(0, user);
+        let hint = notice(&p, m, &[]).unwrap();
+        assert!(hint.ends_with(RECALL));
+        assert!(!hint.contains("EXAMPLE"));
+        for event in system_message_events(session, MessageId::new(), hint) {
+            p.apply(&crate::events::envelope(EventSeq(p.last_seq + 1), 2, event));
+        }
+        let args = (
+            &"build".into(),
+            &"test/model".into(),
+            &AttachmentData::new(),
+        );
+        let quoted = |view: Vec<Message>| {
+            matches!(view.last(),Some(Message::User { parts, .. }) if matches!(
+                parts.as_slice(), [P::Text { text, .. }] if text.contains("EXAMPLE") && text.starts_with(TOOL_RECOVERY_NOTICE_PREFIX)
+            ))
+        };
+        assert!(quoted(projection_to_messages(args.0, &p, args.1, args.2)));
+        assert!(!quoted(projection_to_transcript(
+            args.0, &p, args.1, args.2
+        )));
+        for finish in [
+            hya_domain::domain::FinishReason::Refusal,
+            hya_domain::domain::FinishReason::Stop,
+        ] {
+            let mut closed = p.clone();
+            closed.session.messages[1].finish = Some(finish);
+            let view = projection_to_messages(args.0, &closed, args.1, args.2);
+            assert!(
+                view.iter()
+                    .all(|row| !matches!(row, Message::User { parts, .. }
+                if matches!(parts.as_slice(), [P::Text { text, .. }]
+                    if text.starts_with(TOOL_RECOVERY_NOTICE_PREFIX))))
+            );
+        }
+        let mut redirected = p.clone();
+        let mut next = redirected.session.messages[0].clone();
+        next.id = MessageId::new();
+        redirected.session.messages.insert(2, next);
+        assert!(notice(&redirected, m, &[]).is_none());
+        assert!(!quoted(projection_to_messages(
+            args.0,
+            &redirected,
+            args.1,
+            args.2
+        )));
+        p.session.messages[1].parts.push(error());
+        assert_eq!(projection_to_messages(args.0, &p, args.1, args.2).len(), 2);
+        p.session.messages[0].parts = vec![Part::Text {
+            id: PartId::new(),
+            text: format!("python3 service.py {}", "x".repeat(4096)),
+        }];
+        assert!(!notice(&p, m, &[]).unwrap().ends_with(RECALL));
+    }
+
+    #[test]
     fn optional_advice_preserves_window_signed_turns_and_real_user_messages() {
         let session = SessionId::new();
         let id = MessageId::new();

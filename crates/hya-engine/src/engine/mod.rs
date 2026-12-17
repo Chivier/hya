@@ -23,7 +23,7 @@ pub mod skill_catalog;
 mod storage_tests;
 pub(crate) mod store_bridge;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 
 pub(crate) use effort::{agent_effort, resolve_effort};
 pub use {
