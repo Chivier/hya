@@ -64,14 +64,16 @@ async fn failed_undo_write_leaves_destination_and_directory_unchanged() {
     const CHILD: &str = "HYA_TEST_UNDO_FILE_LIMIT";
     if std::env::var_os(CHILD).is_none() {
         // Apply the file-size limit in a child so parallel tests are unaffected.
+        // libtest names start at the first module below the crate root.
+        let (_, module) = module_path!().split_once("::").unwrap();
         let output = std::process::Command::new("sh")
             .args(["-c", "trap '' XFSZ && ulimit -f 1 && exec \"$@\"", "sh"])
             .arg(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "engine::engine::read_in_code_tests::failed_undo_write_leaves_destination_and_directory_unchanged",
-                "--nocapture",
-            ])
+            .arg("--exact")
+            .arg(format!(
+                "{module}::failed_undo_write_leaves_destination_and_directory_unchanged"
+            ))
+            .arg("--nocapture")
             .env(CHILD, "1")
             .output()
             .unwrap();
