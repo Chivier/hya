@@ -7,8 +7,8 @@ mod layers;
 mod model_file;
 mod profiles;
 mod toml_input;
-pub(crate) use toml_input::format_toml_error;
 pub(super) use toml_input::parse_toml_err;
+pub(crate) use toml_input::{format_toml_error, resolve_secret};
 mod permission_policy;
 pub mod permissions_file;
 #[cfg(test)]
@@ -40,8 +40,8 @@ pub use provider::{
 };
 pub(crate) use provider::{
     discover_raw, merged_provider_accounts, models_path, parse_at, rebuild_providers_at,
-    require_endpoint, resolve_probe_target, resolve_secret,
-    unavailable_bundles as unavailable_provider_bundles, update_pending, validated_proxy,
+    require_endpoint, resolve_probe_target, unavailable_bundles as unavailable_provider_bundles,
+    update_pending, validated_proxy,
 };
 pub use schema::validate_tui_file;
 pub use toml_input::read_opt;

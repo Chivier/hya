@@ -22,8 +22,9 @@ use crate::engine::SessionEngine;
 
 type ApiRes<T> = Result<T, ApiError>;
 
-#[derive(Clone, PartialEq, Eq)]
-struct ModelsRev(PathBuf, Option<String>);
+mod state;
+pub use state::ProviderManager;
+use state::{ModelsRev, ProviderState};
 
 impl ModelsRev {
     fn read(config_file: &Path) -> anyhow::Result<Self> {
@@ -53,19 +54,6 @@ pub struct ProviderChange {
     pub configured: bool,
     pub discovery: Option<pb::DiscoveryOutcome>,
 }
-#[derive(Clone)]
-pub struct ProviderManager {
-    state: Arc<ProviderState>,
-}
-
-struct ProviderState {
-    engine: Arc<SessionEngine>,
-    config_file: PathBuf,
-    kinds: Arc<ArcSwap<ProviderKinds>>,
-    lock: tokio::sync::Mutex<Option<ModelsRev>>,
-    logins: crate::app::provider_login::ProviderLogins,
-}
-
 pub(crate) struct PreparedProviderPublication<'a> {
     manager: &'a ProviderManager,
     _guard: tokio::sync::MutexGuard<'a, Option<ModelsRev>>,

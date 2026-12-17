@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::{Context as _, ensure};
 use serde::Deserialize;
 
+use super::toml_input::resolve_secret;
 use super::{
     ConfigEditError, EffectiveConfigReport, EngineSettings, FileConfig, PermissionsStore,
     ProviderRetryFile, active_config_path, getters, parse_toml_err, read_opt, resolve_mcp,
@@ -46,7 +47,6 @@ pub enum SavedProviderKey<'a> {
 
 pub(super) const DEFAULT_MODELS_TOML: &str =
     "#:schema https://hya.ed-aisys.com/schema/v3/models.json\nschema_version = 1\n";
-const MAX_SECRET_BYTES: u64 = 64 * 1024;
 
 toml_structs! {
     pub(super) struct ModelsFile {
@@ -445,41 +445,6 @@ fn resolve_retry(
         env("HYA_PROVIDER_RETRY_BACKOFF_MAX_MS"),
     );
     r.normalized()
-}
-
-pub(crate) fn resolve_secret(raw: &str) -> anyhow::Result<String> {
-    if let Some(v) = raw.strip_prefix("{env:").and_then(|s| s.strip_suffix('}')) {
-        std::env::var(v).with_context(|| format!("config env var {v} is not set"))
-    } else if let Some(path) = raw.strip_prefix("{file:").and_then(|s| s.strip_suffix('}')) {
-        use std::io::Read as _;
-        let f =
-            std::fs::File::open(path).with_context(|| format!("read config value from {path}"))?;
-        let meta = f
-            .metadata()
-            .with_context(|| format!("stat config value file {path}"))?;
-        ensure!(
-            meta.is_file(),
-            "config value file {path} must be a regular file"
-        );
-        ensure!(
-            meta.len() <= MAX_SECRET_BYTES,
-            "config value file {path} exceeds {MAX_SECRET_BYTES} bytes"
-        );
-        let mut buf = Vec::new();
-        f.take(MAX_SECRET_BYTES + 1)
-            .read_to_end(&mut buf)
-            .with_context(|| format!("read config value from {path}"))?;
-        ensure!(
-            buf.len() as u64 <= MAX_SECRET_BYTES,
-            "config value file {path} exceeds {MAX_SECRET_BYTES} bytes"
-        );
-        Ok(String::from_utf8(buf)
-            .with_context(|| format!("config value file {path} is not valid UTF-8"))?
-            .trim()
-            .into())
-    } else {
-        Ok(raw.into())
-    }
 }
 
 /// Checks that a provider has a base URL unless it handles its own connection.

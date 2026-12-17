@@ -19,46 +19,8 @@ use super::{
 use crate::app::RunFlags;
 use crate::app::files::lock_for;
 
-/// One of the user configuration files.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UserFile {
-    /// `config.toml`.
-    Config,
-    /// `permissions.toml`.
-    Permissions,
-}
-
-/// A user file as stored.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FileSnapshot {
-    pub path: PathBuf,
-    pub exists: bool,
-    /// The file's keys as JSON, secrets masked; empty when `error` is set.
-    pub values: J,
-    pub error: Option<String>,
-}
-
-/// A `config.toml` key set by a layer above the base file.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Override {
-    pub path: Vec<String>,
-    pub source: String,
-    pub value: J,
-}
-
-/// One key to set (`Some`) or remove (`None`).
-pub type Edit = (Vec<String>, Option<J>);
-
-/// The process keeps using these settings until restart, even when a PATCH
-/// changes the profile or redirects the next launch to another permissions file.
-pub struct SettingsContext {
-    pub profile: String,
-    pub overrides: Vec<Override>,
-    config: PathBuf,
-    permissions: PathBuf,
-    preset: Option<String>,
-    live: Option<Arc<PermissionsStore>>,
-}
+mod context;
+pub use context::{Edit, FileSnapshot, Override, SettingsContext, UserFile};
 
 impl SettingsContext {
     pub fn capture(store: Option<&Arc<PermissionsStore>>, flags: &RunFlags) -> Self {
