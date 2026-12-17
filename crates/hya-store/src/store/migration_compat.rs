@@ -20,8 +20,7 @@ use hya_sqlite_migrations::EmbeddedMigrations;
 /// Prefix for per-migration compatibility rows stored in `schema_meta`.
 pub(crate) const MIGRATION_COMPAT_META_PREFIX: &str = "migration_compat.";
 
-/// Current domain `Event` JSON codec version understood by the session log.
-pub const EVENT_CODEC_VERSION: u32 = 1;
+pub use hya_version::handoff::EVENT_CODEC_VERSION;
 
 pub use hya_session::store::MigrationCompat;
 
@@ -85,10 +84,30 @@ pub(crate) const STORE_MIGRATION_COMPAT: &[(i64, MigrationCompat)] = &[
     (8, MigrationCompat::OnlineAdditive),
 ];
 
-const _: () = assert!(
-    STORE_MIGRATIONS.len() == STORE_MIGRATION_COMPAT.len(),
-    "STORE_MIGRATION_COMPAT must classify every migration in STORE_MIGRATIONS",
-);
+// Release staging can compile with the version contract alone. Check the
+// published limits here, where both the SQL and the classifications exist.
+const _: () = {
+    use hya_version::handoff::{MIN_ONLINE_HANDOFF_FROM_VERSION, STORE_SCHEMA_VERSION};
+    assert!(
+        STORE_MIGRATIONS.len() == STORE_MIGRATION_COMPAT.len(),
+        "STORE_MIGRATION_COMPAT must classify every migration in STORE_MIGRATIONS",
+    );
+    let mut i = 0;
+    while i < STORE_MIGRATIONS.len() {
+        assert!(STORE_MIGRATIONS[i].0 == STORE_MIGRATION_COMPAT[i].0);
+        assert!(i == 0 || STORE_MIGRATIONS[i - 1].0 < STORE_MIGRATIONS[i].0);
+        i += 1;
+    }
+    assert!(
+        STORE_MIGRATIONS[STORE_MIGRATIONS.len() - 1].0 == STORE_SCHEMA_VERSION,
+        "published schema version must match the embedded migrations",
+    );
+    assert!(
+        min_online_handoff_from_version_for(STORE_MIGRATION_COMPAT)
+            == MIN_ONLINE_HANDOFF_FROM_VERSION,
+        "published handoff floor must match the last migration requiring a drain",
+    );
+};
 
 /// Compute the strictest [`MigrationCompat`] required to advance from
 /// `disk_schema` across `compat`.
@@ -108,14 +127,17 @@ pub(crate) fn pending_migration_compat_for(
 /// Lowest `disk_schema` from which all pending migrations in `compat` are
 /// [`MigrationCompat::OnlineAdditive`].
 #[must_use]
-pub(crate) fn min_online_handoff_from_version_for(compat: &[(i64, MigrationCompat)]) -> i64 {
-    compat
-        .iter()
-        .filter_map(|&(version, level)| {
-            (level == MigrationCompat::BreakingRequiresDrain).then_some(version)
-        })
-        .max()
-        .unwrap_or(0)
+pub(crate) const fn min_online_handoff_from_version_for(compat: &[(i64, MigrationCompat)]) -> i64 {
+    let mut latest = 0;
+    let mut i = 0;
+    while i < compat.len() {
+        let (version, level) = compat[i];
+        if matches!(level, MigrationCompat::BreakingRequiresDrain) && version > latest {
+            latest = version;
+        }
+        i += 1;
+    }
+    latest
 }
 
 /// Persist the compatibility class of each migration in `compat` into

@@ -6188,6 +6188,7 @@ dependencies = [
  "heck",
  "hya-native-v3-wire",
  "hya-proto-build",
+ "hya-version",
  "indexmap 2.14.2",
  "log",
  "memchr",

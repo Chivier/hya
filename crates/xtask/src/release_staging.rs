@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context as _, Result, bail, ensure};
+use hya_version::handoff::{
+    EVENT_CODEC_VERSION, MIN_ONLINE_HANDOFF_FROM_VERSION, STORE_SCHEMA_VERSION,
+};
 
 const BUN_VERSION: &str = "1.4.2";
 const PKG_LOCK: &[&str] = &["package.json", "bun.lock"];
@@ -793,13 +796,6 @@ fn parse_pin_var(pins: &str, name: &str) -> String {
         .to_owned()
 }
 
-/// Must match `hya_store::store::migration_compat::EVENT_CODEC_VERSION` (verified by unit test).
-const RELEASE_EVENT_CODEC_VERSION: u32 = 1;
-/// Must match highest migration version in `hya_store::store::migration_compat::STORE_MIGRATION_COMPAT`.
-const RELEASE_STORE_SCHEMA_VERSION: i64 = 8;
-/// Must match `SessionStore::min_online_handoff_from_version()` (highest `BreakingRequiresDrain` migration).
-const RELEASE_MIN_ONLINE_HANDOFF_FROM_VERSION: i64 = 4;
-
 fn emit_release_manifest(root: &Path, pkg: &Path, target: &str) -> Result<()> {
     let (version, minimum_backend_version, abi_version) = parse_versions_toml(root)?;
     let abi_major = abi_version
@@ -846,13 +842,13 @@ fn emit_release_manifest(root: &Path, pkg: &Path, target: &str) -> Result<()> {
         "handoff": {
             "min_protocol_version": 1,
             "max_protocol_version": 2,
-            "event_codec_version": RELEASE_EVENT_CODEC_VERSION,
+            "event_codec_version": EVENT_CODEC_VERSION,
             "capabilities": ["update_freeze", "rehome_peers", "tui_web_build_id"]
         },
         "store_schema": {
-            "version": RELEASE_STORE_SCHEMA_VERSION,
-            "min_online_handoff_from_version": RELEASE_MIN_ONLINE_HANDOFF_FROM_VERSION,
-            "migration_class": "online_additive"
+            "version": STORE_SCHEMA_VERSION,
+            "min_online_handoff_from_version": MIN_ONLINE_HANDOFF_FROM_VERSION,
+            "migration_class": hya_version::handoff::STORE_MIGRATION_CLASS
         },
         "frontend": {
             "tui_build_id": tui_build_id,
@@ -1468,64 +1464,6 @@ esac
             .unwrap()
             .parent()
             .unwrap();
-        let compat_src = fs::read_to_string(
-            workspace_root.join("crates/hya-store/src/store/migration_compat.rs"),
-        )
-        .unwrap();
-
-        let store_codec: u32 = compat_src
-            .lines()
-            .find_map(|line| {
-                let rest = line
-                    .trim()
-                    .strip_prefix("pub const EVENT_CODEC_VERSION: u32 = ")?;
-                rest.strip_suffix(';')?.trim().parse().ok()
-            })
-            .unwrap();
-        assert_eq!(
-            RELEASE_EVENT_CODEC_VERSION, store_codec,
-            "release_staging event_codec_version drifted from hya-store EVENT_CODEC_VERSION"
-        );
-
-        let table_src = compat_src
-            .split("const STORE_MIGRATION_COMPAT:")
-            .nth(1)
-            .unwrap()
-            .split("];")
-            .next()
-            .unwrap();
-
-        let mut max_schema: i64 = 0;
-        let mut max_breaking: i64 = 0;
-        for line in table_src.lines() {
-            let trimmed = line.trim();
-            if !trimmed.starts_with('(') {
-                continue;
-            }
-            let inner = trimmed.trim_start_matches('(');
-            let Some((ver_str, rest)) = inner.split_once(',') else {
-                continue;
-            };
-            let ver: i64 = ver_str.trim().parse().unwrap();
-            max_schema = max_schema.max(ver);
-            if rest.contains("MigrationCompat::BreakingRequiresDrain") {
-                max_breaking = max_breaking.max(ver);
-            }
-        }
-        assert!(
-            max_schema > 0,
-            "parsed no migrations from STORE_MIGRATION_COMPAT"
-        );
-        assert_eq!(
-            RELEASE_STORE_SCHEMA_VERSION, max_schema,
-            "release_staging store_schema.version drifted from STORE_MIGRATION_COMPAT"
-        );
-        assert_eq!(
-            RELEASE_MIN_ONLINE_HANDOFF_FROM_VERSION, max_breaking,
-            "release_staging min_online_handoff_from_version drifted from STORE_MIGRATION_COMPAT"
-        );
-
-        // Also verify emitted manifest JSON carries the exact lockstep values.
         let dir = tempfile::tempdir().unwrap();
         let pkg = dir.path();
         crate::workspace::write_file(
@@ -1541,11 +1479,18 @@ esac
         emit_release_manifest(workspace_root, pkg, "x86_64-unknown-linux-gnu").unwrap();
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(pkg.join("release-manifest.json")).unwrap()).unwrap();
-        assert_eq!(manifest["handoff"]["event_codec_version"], store_codec);
-        assert_eq!(manifest["store_schema"]["version"], max_schema);
+        assert_eq!(
+            manifest["handoff"]["event_codec_version"],
+            EVENT_CODEC_VERSION
+        );
+        assert_eq!(manifest["store_schema"]["version"], STORE_SCHEMA_VERSION);
         assert_eq!(
             manifest["store_schema"]["min_online_handoff_from_version"],
-            max_breaking
+            MIN_ONLINE_HANDOFF_FROM_VERSION
+        );
+        assert_eq!(
+            manifest["store_schema"]["migration_class"],
+            hya_version::handoff::STORE_MIGRATION_CLASS
         );
     }
 }

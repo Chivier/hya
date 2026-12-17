@@ -7,6 +7,8 @@ pub const ABI_VERSION: &str = env!("HYA_ABI_VERSION");
 pub const RUSTC: &str = env!("HYA_RUSTC");
 pub const TARGET: &str = env!("HYA_TARGET_TRIPLE");
 
+pub mod handoff;
+
 pub mod paths {
     use std::{env::var_os, ffi::OsStr, path::PathBuf};
 

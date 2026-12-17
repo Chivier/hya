@@ -6,10 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context as _, Result, bail, ensure};
+use hya_version::{ABI_VERSION, TARGET};
 use toml::{Table, Value};
 
-const ABI_VERSION: &str = env!("HYA_ABI_VERSION");
-const TARGET: &str = env!("HYA_TARGET_TRIPLE");
 const V3_CRATES: &[&str] = &[
     "hya-bundle-sdk",
     "hya-native-v3-wire",

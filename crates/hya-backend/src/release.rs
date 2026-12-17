@@ -12,8 +12,8 @@ use crate::install_layout;
 pub(crate) fn evaluate_manifest_handoff_compat(
     manifest: &install_layout::ReleaseManifest,
 ) -> (bool, String) {
-    let current_schema = crate::store::SessionStore::compiled_schema_version();
-    let current_codec = crate::store::SessionStore::EVENT_CODEC_VERSION;
+    let current_schema = hya_version::handoff::STORE_SCHEMA_VERSION;
+    let current_codec = hya_version::handoff::EVENT_CODEC_VERSION;
     if manifest.store_schema.version > 0 && manifest.store_schema.version < current_schema {
         return (
             false,
@@ -81,4 +81,30 @@ pub(crate) fn previous_release(prefix: &Path) -> Option<(PathBuf, Option<String>
         .map(|m| m.version)
         .filter(|v| !v.is_empty());
     Some((dir, version))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::evaluate_manifest_handoff_compat;
+    use crate::install_layout::ReleaseManifest;
+    use hya_version::handoff::{EVENT_CODEC_VERSION, STORE_SCHEMA_VERSION};
+
+    #[test]
+    fn handoff_uses_the_published_limits_without_opening_a_store() {
+        let mut target = ReleaseManifest::default();
+        // Old manifests can omit the version fields.
+        assert!(evaluate_manifest_handoff_compat(&target).0);
+        target.handoff.event_codec_version = EVENT_CODEC_VERSION;
+        target.store_schema.version = STORE_SCHEMA_VERSION - 1;
+        let (ok, reason) = evaluate_manifest_handoff_compat(&target);
+        assert!(!ok && reason.contains("older than running schema"));
+        target.store_schema.migration_class = "breaking_requires_drain".into();
+        target.store_schema.version = STORE_SCHEMA_VERSION;
+        assert!(evaluate_manifest_handoff_compat(&target).0);
+        target.store_schema.version += 1;
+        let (ok, reason) = evaluate_manifest_handoff_compat(&target);
+        assert!(!ok && reason.contains("drain"));
+        target.store_schema.migration_class = "online_additive".into();
+        assert!(evaluate_manifest_handoff_compat(&target).0);
+    }
 }

@@ -40,7 +40,7 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 | `crates/hya-plugin-bun` | Sidecar (`r1`) | Bun JS extension stdio JSON-RPC adapter (`crates/hya-plugin-bun/adapter`). |
 | `crates/hya-plugin-claude` | Sidecar (`r1`) | Claude Code plugin importer and hook adapter (`crates/hya-plugin-claude/adapter`). |
 | `crates/hya-api` | Contract (`r2`) | Generated `proto/hya/v2` types, error table, `tonic` gRPC stubs, and the `hya_api::sdk` Rust HTTP/SSE client + `SessionMirror`. |
-| `crates/hya-version` | Host (`base`) | Build metadata, release constants and per-user paths. |
+| `crates/hya-version` | Host (`base`) | Build metadata, session handoff versions, release constants and per-user paths. |
 | `crates/hya-model` | Host (`base`) | Model requests, provider interfaces, routing and shared catalog values. |
 | `crates/hya-session` | Host (`base`) | Session log, projection, replay, host and application storage contracts. |
 | `crates/hya-bundle-catalog` | Host (`contracts`) | Prepared manifests, runtime decoding, bundle selection and verified profile snapshots. |
@@ -117,6 +117,13 @@ use `tests/fixtures/memory_journal.rs`. Run `cargo test -p hya-engine -p hya-app
 to exercise replacement, failed writes, replay and shutdown. Inspect the production
 closure separately with `cargo tree -p hya-app -e normal,build`. Test fixtures can
 also use the SQLite adapters.
+
+Release staging and version checks use the public limits in
+`hya_version::handoff`. A session migration must classify the change in
+`hya-store` and update the advertised schema version. Update the minimum
+online handoff version only for a migration that requires draining.
+The store checks both numbers against the migration table at compile time.
+Packaging and update inspection can use these limits without opening SQLite.
 
 ### Selecting optional execution adapters
 

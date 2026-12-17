@@ -17,6 +17,27 @@ fn migration_compat_table_matches_store_migrations_one_to_one() {
 }
 
 #[test]
+fn published_handoff_limits_match_the_open_store_api() {
+    use hya_version::handoff;
+    assert_eq!(
+        SessionStore::EVENT_CODEC_VERSION,
+        handoff::EVENT_CODEC_VERSION
+    );
+    assert_eq!(
+        SessionStore::compiled_schema_version(),
+        handoff::STORE_SCHEMA_VERSION
+    );
+    assert_eq!(
+        SessionStore::pending_migration_compat(handoff::STORE_SCHEMA_VERSION - 1).as_str(),
+        handoff::STORE_MIGRATION_CLASS
+    );
+    assert_eq!(
+        SessionStore::min_online_handoff_from_version(),
+        handoff::MIN_ONLINE_HANDOFF_FROM_VERSION
+    );
+}
+
+#[test]
 fn pending_migration_compat_classifies_ranges() {
     assert_eq!(
         SessionStore::pending_migration_compat(0),
