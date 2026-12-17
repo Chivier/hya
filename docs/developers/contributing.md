@@ -99,10 +99,11 @@ also use the SQLite adapters.
 
 ### Selecting optional execution adapters
 
-Both `hya-app` and `hya-server` enable `native-v3` and `code-mode` by default. An embedding
-application that only needs core tools, process plugins or offline turns can
-disable the default features on **both** dependencies. The CLI enables both explicitly. Cargo unifies features in a build, so verify the
-dependency tree with the embedding application as the root.
+Both `hya-app` and `hya-server` enable `builtins`, `native-v3` and
+`code-mode` by default. The CLI selects all three. To start with an
+empty base registry and no native or script adapter, disable the defaults
+on **both** dependencies. The host can still configure process plugins and
+MCP sources. Cargo unifies features, so verify each host as a separate root.
 
 ```toml
 [dependencies]
@@ -110,8 +111,14 @@ hya-app = { path = "../hya/crates/hya-app", default-features = false }
 hya-server = { path = "../hya/crates/hya-server", default-features = false }
 ```
 
-Enable just one adapter by adding `features = ["native-v3"]` or
-`features = ["code-mode"]` to a dependency with `default-features = false`.
+Add `features = ["builtins"]` to either entry to include the standard tool
+executors without enabling native bundles or scripts. Combine any subset of the
+three features. To replace the base tool set on one application, set
+`runtime.settings = runtime.settings.with_base_tools(registry)` before
+`PreparedServer::build`. Supply a `hya_tool_runtime::tool::ToolRegistry`,
+including an empty one if needed. Refresh keeps this choice. Additional sources
+are independent. An empty base registry alone does not isolate the process.
+
 Omitting `code-mode` drops QuickJS and Oxc. In a non-pure host, asking for
 `tools.code.mode = "with_tools"` or `"only"` then fails before the application
 claims session ownership. Pure mode always excludes the code tool.

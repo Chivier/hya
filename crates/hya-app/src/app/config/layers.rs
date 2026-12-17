@@ -51,8 +51,17 @@ pub(crate) struct AgentFileSettings {
     pub reasoning: Option<String>,
 }
 
+struct HostTools(crate::tool::ToolRegistry);
+
+impl std::fmt::Debug for HostTools {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostTools").finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct EngineSettings {
+    base_tools: Option<HostTools>,
     pub(crate) installed_source: crate::app::InstalledSource,
     pub(crate) startup_provider_kinds: Option<Arc<ProviderKinds>>,
     pub(crate) file: FileConfig,
@@ -261,6 +270,18 @@ impl EngineSettings {
             permissions_store,
             ..Default::default()
         }
+    }
+
+    /// Replace the host's base registry, even when the supplied registry is empty.
+    /// Additional runtime sources, such as process plugins, are configured separately.
+    #[must_use]
+    pub fn with_base_tools(mut self, tools: crate::tool::ToolRegistry) -> Self {
+        self.base_tools = Some(HostTools(tools));
+        self
+    }
+
+    pub(crate) fn take_base_tools(&mut self) -> Option<crate::tool::ToolRegistry> {
+        self.base_tools.take().map(|t| t.0)
     }
 
     #[must_use]

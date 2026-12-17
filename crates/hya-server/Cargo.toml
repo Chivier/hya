@@ -13,7 +13,8 @@ version-reference = "hya"
 workspace = true
 
 [features]
-default = ["native-v3", "code-mode"]
+default = ["builtins", "native-v3", "code-mode"]
+builtins = ["hya-app/builtins"]
 code-mode = ["hya-app/code-mode"]
 native-v3 = ["hya-app/native-v3"]
 

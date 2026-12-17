@@ -25,7 +25,8 @@ required-features = ["native-v3"]
 workspace = true
 
 [features]
-default = ["native-v3", "code-mode"]
+default = ["builtins", "native-v3", "code-mode"]
+builtins = ["dep:hya-builtins"]
 code-mode = ["dep:hya-code-mode"]
 native-v3 = ["dep:hya-native-v3-loader", "dep:hya-native-v3-wire"]
 
@@ -41,7 +42,7 @@ futures = { workspace = true }
 hex = "0.4"
 hya-bundle-package.workspace = true
 hya-domain.workspace = true
-hya-builtins.workspace = true
+hya-builtins = { workspace = true, optional = true }
 hya-engine = { workspace = true }
 hya-native-v3-loader = { workspace = true, optional = true }
 hya-session.workspace = true

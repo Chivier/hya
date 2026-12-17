@@ -219,7 +219,7 @@ impl Fixture {
         );
         host.declare_native_v3_hook_points(&[format!("{ID}:probe")]);
         let catalog = BundleCatalog::from_verified_catalogs(&[prepared()]).unwrap();
-        let registry = hya_builtins::tools::standard_registry();
+        let registry = crate::app::bare_tool_registry();
         for (tool, permission) in tools {
             registry.register_with_permission(tool, permission).unwrap();
         }

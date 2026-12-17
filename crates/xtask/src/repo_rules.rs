@@ -114,6 +114,73 @@ fn normal_dependencies(package: &str) -> BTreeSet<String> {
         .collect()
 }
 
+// Cargo permits some dev-dependency cycles. Check all declared local edges
+// together, including renamed, optional, build and target-specific ones.
+#[test]
+fn declared_workspace_dependencies_are_acyclic() {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    #[derive(serde::Deserialize)]
+    struct Workspace {
+        packages: Vec<Package>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Package {
+        manifest_path: PathBuf,
+        name: String,
+        dependencies: Vec<Dependency>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Dependency {
+        path: Option<PathBuf>,
+    }
+
+    let output = Command::new(env!("CARGO"))
+        .args(["metadata", "--no-deps", "--locked", "--format-version", "1"])
+        .current_dir(crate::root())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let workspace: Workspace = serde_json::from_slice(&output.stdout).unwrap();
+    let members: BTreeMap<_, _> = workspace
+        .packages
+        .iter()
+        .map(|p| (p.manifest_path.parent().unwrap(), p.name.as_str()))
+        .collect();
+    let graph: BTreeMap<_, BTreeSet<_>> = workspace
+        .packages
+        .iter()
+        .map(|p| {
+            let edges = p
+                .dependencies
+                .iter()
+                .filter_map(|d| members.get(d.path.as_deref()?).copied())
+                .collect();
+            (p.name.as_str(), edges)
+        })
+        .collect();
+    for &root in graph.keys() {
+        let mut pending = vec![(root, vec![root])];
+        let mut seen = BTreeSet::new();
+        while let Some((node, path)) = pending.pop() {
+            if !seen.insert(node) {
+                continue;
+            }
+            for &dependency in &graph[node] {
+                let mut next = path.clone();
+                next.push(dependency);
+                assert_ne!(dependency, root, "workspace cycle: {}", next.join(" -> "));
+                pending.push((dependency, next));
+            }
+        }
+    }
+}
+
 #[test]
 fn domain_is_independent_of_host_and_transport() {
     for name in normal_dependencies("hya-domain") {
@@ -382,8 +449,14 @@ fn release_layout_is_independent_of_daemon_and_database() {
 fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
     for (package, allowed) in [
         ("hya-bundle-catalog", &["tool-descriptors"][..]),
-        ("hya-app", &["default", "code-mode", "native-v3"][..]),
-        ("hya-server", &["default", "code-mode", "native-v3"][..]),
+        (
+            "hya-app",
+            &["default", "builtins", "code-mode", "native-v3"][..],
+        ),
+        (
+            "hya-server",
+            &["default", "builtins", "code-mode", "native-v3"][..],
+        ),
     ] {
         let manifest = toml_file(&format!("crates/{package}/Cargo.toml"));
         let names: BTreeSet<_> = manifest["features"]
@@ -413,6 +486,37 @@ fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
             default.lines().any(|r| r.starts_with("hya-code-mode ")),
             "{package} lost code mode by default"
         );
+        assert!(
+            default.lines().any(|r| r.starts_with("hya-builtins ")),
+            "{package} lost built-in tools by default"
+        );
+        for feature in ["builtins", "code-mode", "native-v3"] {
+            let selected = dependency_tree(
+                package,
+                &[
+                    "--no-default-features",
+                    "--features",
+                    feature,
+                    "--edges",
+                    "normal",
+                ],
+            );
+            for (name, adapter) in [
+                ("builtins", "hya-builtins"),
+                ("code-mode", "hya-code-mode"),
+                ("native-v3", "hya-native-v3-loader"),
+                ("native-v3", "hya-native-v3-wire"),
+            ] {
+                let included = selected
+                    .lines()
+                    .any(|line| line.split_whitespace().next() == Some(adapter));
+                assert_eq!(
+                    included,
+                    name == feature,
+                    "{package} with only {feature}: {adapter}"
+                );
+            }
+        }
         // Test fixtures and build scripts must also work without the adapters.
         let portable = dependency_tree(
             package,
@@ -427,6 +531,7 @@ fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
                         | "hya-native-v3-wire"
                         | "hya-abi-v3-conformance"
                         | "hya-code-mode"
+                        | "hya-builtins"
                         | "rquickjs"
                         | "rquickjs-sys"
                 ) && !name.starts_with("oxc_"),

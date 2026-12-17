@@ -35,7 +35,6 @@ use crate::engine::{
 };
 use crate::plugin::{config::PluginSpec, mcp::McpServerConfig};
 use crate::provider::{DevProvider, ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
-use hya_builtins::tools::standard_registry;
 // Preserve the app::runtime path for callers of the server adapter.
 pub use super::host_info;
 use crate::tool::host_runtime::{HostProcessKind, HostRuntime, HostRuntimeContext, NativeDriver};
@@ -70,8 +69,16 @@ pub async fn installed_agent_catalog(
     catalog_from_prepared(&active.installed.iter().collect::<Vec<_>>())
 }
 
+/// Default tools for this build, before adding any runtime sources.
 pub fn bare_tool_registry() -> crate::tool::ToolRegistry {
-    standard_registry()
+    #[cfg(feature = "builtins")]
+    {
+        hya_builtins::tools::standard_registry()
+    }
+    #[cfg(not(feature = "builtins"))]
+    {
+        crate::tool::ToolRegistry::default()
+    }
 }
 
 pub fn offline_router(model_override: Option<String>) -> (ProviderRouter, String) {
@@ -781,7 +788,10 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         )
     };
     let defer_mcp = options.defer_mcp && !mcp.is_empty();
-    let rt_reg = RuntimeRegistry::new(standard_registry(), catalog_from_prepared(&[])?)
+    let tools = settings
+        .take_base_tools()
+        .unwrap_or_else(bare_tool_registry);
+    let rt_reg = RuntimeRegistry::new(tools, catalog_from_prepared(&[])?)
         .with_skill_discovery(skill_catalog::discover, Vec::new);
     #[cfg(feature = "code-mode")]
     let rt_reg = if code_tool.is_some() {

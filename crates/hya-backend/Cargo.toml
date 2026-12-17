@@ -29,7 +29,7 @@ flate2 = "1"
 futures = { workspace = true }
 hex = "0.4"
 http-body-util = { workspace = true }
-hya-app = { workspace = true, features = ["native-v3", "code-mode"] }
+hya-app = { workspace = true, features = ["builtins", "native-v3", "code-mode"] }
 hya-api = { workspace = true, features = ["client", "server"] }
 hya-bundle-package.workspace = true
 hya-bundle-registry.workspace = true

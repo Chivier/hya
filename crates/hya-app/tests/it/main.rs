@@ -881,3 +881,53 @@ async fn retention_respects_busy_runs_dropped_claims_and_late_writes() -> anyhow
     app.built.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn base_tools_are_selected_per_application_and_survive_catalog_refresh() -> anyhow::Result<()>
+{
+    use hya_tool_runtime::tool::{Tool, ToolCtx, ToolError, ToolRegistry};
+
+    struct Custom;
+    impl Tool for Custom {
+        fn name(&self) -> &str {
+            "custom"
+        }
+        fn schema(&self) -> hya_domain::domain::ToolSchema {
+            fixtures::object_tool(self.name(), "host-specific")
+        }
+        fn execute<'a>(
+            &'a self,
+            _: &'a ToolCtx,
+            input: serde_json::Value,
+        ) -> futures::future::BoxFuture<'a, Result<serde_json::Value, ToolError>> {
+            Box::pin(async move { Ok(input) })
+        }
+    }
+
+    let tools = ToolRegistry::default();
+    tools.register(Arc::new(Custom))?;
+    let mut custom = runtime();
+    custom.settings = custom.settings.with_base_tools(tools);
+    let mut empty = runtime();
+    empty.settings = empty.settings.with_base_tools(ToolRegistry::default());
+    let mut installed = PreparedServer::build(Journal::default(), custom).await?;
+    let mut minimal = PreparedServer::build(Journal::default(), empty).await?;
+    let mut default = PreparedServer::build(Journal::default(), runtime()).await?;
+    for (host, custom, read) in [
+        (&installed, true, false),
+        (&minimal, false, false),
+        (&default, false, cfg!(feature = "builtins")),
+    ] {
+        let engine = host.built.engine();
+        for _ in 0..2 {
+            let g = engine.current_generation();
+            assert_eq!(g.tools().resolve("custom").is_some(), custom);
+            assert_eq!(g.tools().resolve("read").is_some(), read);
+            engine.refresh_runtime(|_| Ok(()))?;
+        }
+    }
+    installed.built.shutdown().await?;
+    minimal.built.shutdown().await?;
+    default.built.shutdown().await?;
+    Ok(())
+}
