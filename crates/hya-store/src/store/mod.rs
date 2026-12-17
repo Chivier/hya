@@ -28,22 +28,36 @@ mod file_blob;
 mod handle;
 mod handoff;
 mod materialize;
+#[cfg(test)]
+mod materialize_tests;
 mod migration_compat;
+#[cfg(test)]
+mod migration_compat_tests;
 pub mod paths;
 mod permission;
 mod ports;
 mod preferences;
 mod project;
 mod projection_cache;
+#[cfg(test)]
+mod projection_cache_tests;
 mod projection_size;
+#[cfg(test)]
+mod read_in_code_tests;
 mod recovery;
 mod reducer_pins;
 mod runtime_owner;
 mod session_index;
 mod session_placement;
+#[cfg(test)]
+mod session_placement_tests;
 mod successor;
+#[cfg(test)]
+mod test_metrics;
 mod wal;
 mod write_queue;
+#[cfg(test)]
+mod write_queue_tests;
 mod write_routing;
 mod writer_handoff;
 
@@ -54,6 +68,8 @@ use std::time::Duration;
 use hya_domain::domain::{Envelope, Event, EventSeq, ProjectId, Projection, SessionId};
 use projection_cache::ProjectionCache;
 mod stateful_reducer;
+#[cfg(test)]
+mod stateful_reducer_tests;
 pub use hya_sqlite_migrations::{EmbeddedMigrations, embedded_migrator};
 use io::run_on_detached_thread;
 use preference_cache::PreferenceCache;

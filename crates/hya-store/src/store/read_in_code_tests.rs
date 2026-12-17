@@ -1,80 +1,24 @@
 #![allow(clippy::unwrap_used)]
 use crate::store::error::sqlite;
 
-use super::*;
+use super::{
+    StoreError, StoreHealth, durable_write::DurableWrite, projection_cache::ProjectionCache,
+};
 use crate::store::SessionStore;
 use crate::test_alloc::ALLOCATED;
 use crate::test_store::TestLog as _;
+use hya_domain::domain::{Envelope, Event, EventSeq, Projection, SessionId};
 use hya_domain::domain::{MessageId, PartId, ProjectId, Role, SessionKind, ToolCallId};
-use std::cell::RefCell;
 use std::hint::black_box;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::AtomicBool};
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 const SAMPLES: usize = 5;
 
-// Track Rust allocation requests on the current-thread test runtime. SQLite
-// and SQLx worker threads use a separate workload and are outside this count.
-thread_local! {
-    static COMMITS: RefCell<Option<Vec<Commit>>> = const { RefCell::new(None) };
-}
-
-pub(super) fn count_allocations(run: impl FnOnce()) -> u64 {
-    ALLOCATED.set(Some((0, 0)));
-    run();
-    ALLOCATED.replace(None).unwrap().1
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Commit {
-    seconds: f64,
-    writer_seconds: f64,
-    wal_pages: i32,
-    checkpoint: bool,
-}
-
-static WAL_PAGES: AtomicI32 = AtomicI32::new(0);
-static CHECKPOINT_NS: AtomicU64 = AtomicU64::new(0);
-static CHECKPOINT_LIMIT: AtomicI32 = AtomicI32::new(0);
-
-unsafe extern "C" fn wal_probe(
-    _: *mut std::ffi::c_void,
-    db: *mut libsqlite3_sys::sqlite3,
-    name: *const std::ffi::c_char,
-    pages: i32,
-) -> i32 {
-    WAL_PAGES.store(pages, Ordering::Relaxed);
-    let limit = CHECKPOINT_LIMIT.load(Ordering::Relaxed);
-    if limit > 0 && pages >= limit {
-        let start = Instant::now();
-        // SQLite's default autocheckpoint uses PASSIVE on the committing database.
-        unsafe {
-            libsqlite3_sys::sqlite3_wal_checkpoint_v2(
-                db,
-                name,
-                libsqlite3_sys::SQLITE_CHECKPOINT_PASSIVE,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            );
-        }
-        CHECKPOINT_NS.store(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    }
-    libsqlite3_sys::SQLITE_OK
-}
-
-pub(super) fn record_commit(writer: Instant, commit: Instant) {
-    let end = Instant::now();
-    COMMITS.with_borrow_mut(|rows| {
-        if let Some(rows) = rows {
-            rows.push(Commit {
-                seconds: (end - commit).as_secs_f64(),
-                writer_seconds: (end - writer).as_secs_f64(),
-                wal_pages: WAL_PAGES.swap(0, Ordering::Relaxed),
-                checkpoint: CHECKPOINT_NS.swap(0, Ordering::Relaxed) != 0,
-            });
-        }
-    });
-}
+use super::test_metrics::{CHECKPOINT_LIMIT, COMMITS, wal_probe};
 
 struct Db(std::path::PathBuf);
 impl Db {
@@ -150,7 +94,7 @@ async fn read_in_code_wal_tail() {
                 .await;
             // This historical experiment compares the old autocheckpoint modes
             // in isolation from the production background worker.
-            store.write_queue.as_ref().unwrap().0.0.wal.stop();
+            store.write_queue.as_ref().unwrap().checkpointer().stop();
             let mut conn = store.writer_pool.acquire().await.unwrap();
             sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
                 .execute(&mut *conn)
@@ -1062,7 +1006,7 @@ async fn read_in_code_degraded_memory() {
                     .unwrap();
                 black_box(&mut tx);
                 if !waiting {
-                    queue.0.0.state().degraded = Some("baseline stall".to_owned());
+                    queue.stall_for_baseline();
                 }
                 let session = SessionId::new();
                 let event = delta(session, MessageId::new(), PartId::new(), 128);
@@ -1079,21 +1023,11 @@ async fn read_in_code_degraded_memory() {
                         store.append_event(session, &event).await.unwrap();
                     }
                 }
-                while queue.0.0.state().queue.len() < count {
+                while queue.queued_count() < count {
                     tokio::task::yield_now().await;
                 }
                 let net = ALLOCATED.take().unwrap().0;
-                {
-                    let mut state = queue.0.0.state();
-                    assert_eq!(state.queue.len(), count);
-                    assert!(
-                        state
-                            .queue
-                            .iter()
-                            .all(|entry| entry.waiter.is_some() == waiting)
-                    );
-                    state.queue.clear();
-                }
+                queue.finish_baseline(count, waiting);
                 println!(
                     "memory sample={sample} ops={count} waiting={waiting} allocated_bytes_per_op={:.3}",
                     net as f64 / count as f64

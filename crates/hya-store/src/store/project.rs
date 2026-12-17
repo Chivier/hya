@@ -282,18 +282,14 @@ impl SessionStore {
         Ok(deleted.rows_affected() > 0)
     }
 
-    /// `EnsureProjectForPath`: the non-archived Project whose root contains
-    /// `path` (longest root wins, ties by most recently updated —
-    /// [`SessionStore::resolve_project_by_path`]'s rule, evaluated inside this
-    /// call's transaction), else a newly created Project named after `path`'s
-    /// last path component (`path` itself when it has none, e.g. `/`) with
-    /// `path` as its only root. Returns the Project and whether it was
-    /// created.
+    /// Find the active project with the deepest root containing `path`.
+    /// Break ties by the latest update time, then by project ID.
+    /// If no project matches, create one with `path` as its only root.
+    /// Its name is the final path component, or the path itself for a root.
+    /// Return the project and whether this call created it.
     ///
-    /// One `BEGIN IMMEDIATE` transaction: the lookup and the create-if-missing
-    /// insert are atomic, so concurrent callers for the same (or a containing)
-    /// path always converge on exactly one Project rather than racing to
-    /// create duplicates.
+    /// Lookup and insertion run in one `BEGIN IMMEDIATE` transaction so
+    /// concurrent calls for the same path cannot create duplicates.
     ///
     /// # Errors
     /// [`StoreError::ProjectRootNotAbsolute`] / [`StoreError::ProjectRootInvalid`]
@@ -338,9 +334,8 @@ impl SessionStore {
     }
 }
 
-/// [`SessionStore::resolve_project_by_path`], evaluated against an open
-/// transaction so [`SessionStore::ensure_project_for_path`] sees a consistent
-/// snapshot alongside its create-if-missing insert.
+/// Use the caller's transaction to keep the lookup and any subsequent
+/// insert in [`SessionStore::ensure_project_for_path`] on one snapshot.
 async fn resolve_project_by_path_in_tx(
     tx: &mut crate::store::StoreTransaction<'_>,
     path: &str,

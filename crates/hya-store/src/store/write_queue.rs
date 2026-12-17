@@ -3119,7 +3119,7 @@ async fn execute_mixed_batch(
             return Ok(BatchOutcome::MixedCommitFailed(error));
         }
         #[cfg(test)]
-        read_in_code_tests::record_commit(writer_start, commit_start);
+        test_metrics::record_commit(writer_start, commit_start);
         let mut st = inner.state();
         st.metrics.writer_time += acquired.elapsed();
         st.metrics.auxiliary_time += work.auxiliary_time;
@@ -3464,7 +3464,7 @@ async fn execute_batch_on_disk(
                 return Err(sqlite(error));
             }
             #[cfg(test)]
-            read_in_code_tests::record_commit(writer_start, commit_start);
+            test_metrics::record_commit(writer_start, commit_start);
             inner.state().metrics.writer_time += acquired.elapsed();
             return Ok(BatchCompletion {
                 results: results
@@ -3771,10 +3771,24 @@ async fn read_disk_high_water(conn: &mut sqlx::SqliteConnection) -> Result<u64, 
 use super::io::run_with_timeout;
 
 #[cfg(test)]
-#[path = "read_in_code_tests.rs"]
-mod read_in_code_tests;
+use super::test_metrics;
+#[cfg(test)]
+mod probe;
 
 #[cfg(test)]
-#[path = "write_queue_tests.rs"]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests;
+mod tests {
+    use super::*;
+    #[test]
+    fn stale_snapshot_completion_leaves_the_current_slot_owned() {
+        let session = SessionId::new();
+        let current = (session, 2, 0);
+        let mut state = QueueState {
+            snapshot_in_flight: Some(current),
+            ..QueueState::default()
+        };
+        state.clear_snapshot((session, 1, 0));
+        assert_eq!(state.snapshot_in_flight, Some(current));
+        state.clear_snapshot(current);
+        assert!(state.snapshot_in_flight.is_none());
+    }
+}
