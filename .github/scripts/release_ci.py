@@ -47,7 +47,7 @@ FULCIO_OID_PREFIX = (1, 3, 6, 1, 4, 1, 57264, 1)
 FULCIO_ISSUER_EXPECTED = "https://token.actions.githubusercontent.com"
 FULCIO_RUNNER_EXPECTED = "github-hosted"
 OFFICIAL_REPO = "chrono-foundry/hya"
-OFFICIAL_OWNER_ID = "338064108"  # Matches OfficialPolicy in crates/hya-store/src/bundle_trust/mod.rs
+OFFICIAL_OWNER_ID = "338064108"  # Matches OfficialPolicy in crates/hya-bundle-trust/src/bundle_trust/mod.rs
 DETERMINISTIC_MTIME = 315532800  # 1980-01-01T00:00:00Z
 
 

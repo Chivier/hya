@@ -5,6 +5,12 @@ extern crate self as hya_backend;
 
 pub mod app;
 pub mod bundle_tooling;
+#[cfg(test)]
+#[path = "../../../tests/fixtures/offline_catalogs.rs"]
+mod offline_catalogs;
+#[cfg(test)]
+#[path = "../../../tests/fixtures/native_package.rs"]
+mod package_fixture;
 pub use hya_daemon::install_layout;
 #[cfg(test)]
 #[path = "../../../tests/fixtures/engine.rs"]
@@ -15,16 +21,22 @@ pub mod migrate;
 pub(crate) mod provider_test_support;
 pub mod server;
 #[cfg(test)]
-#[path = "../tests/fixtures/sigstore.rs"]
+#[path = "../../../tests/fixtures/sigstore.rs"]
 #[allow(clippy::unwrap_used)]
 mod sigstore_fixture;
 
+pub use hya_bundle_package::bundle;
+pub use hya_bundle_trust::bundle_trust;
+pub use hya_code_mode::code_mode;
 pub use hya_engine::{core_kernel, engine};
-pub use hya_native_v3_loader::tool_loader;
+pub use hya_plugin_host::plugin;
+pub use hya_providers::provider;
 pub use hya_relay_net::relay_net;
-pub use hya_store::{bundle, bundle_trust, store};
-pub use hya_tools::{code_mode, plugin, provider, tool};
+pub use hya_store::store;
+pub use hya_tool_runtime::tool;
 pub use hya_version as version;
+
+pub use hya_native_v3_host::tool_loader;
 
 mod acp;
 mod admin;
@@ -36,7 +48,6 @@ use hya_daemon::handoff as daemon_handoff;
 mod discovery;
 mod frontend;
 mod headless;
-mod private_store;
 mod relay;
 mod release;
 mod remote;
@@ -210,8 +221,6 @@ async fn run_bundle_command(
     validate_flag_caps(&cli, label, route.flag_caps())?;
     if matches!(&route, bundle_cli::Route::Api { bundle, .. } if bundle == "hya/workflow") {
         headless::preflight_project_trust(&cli)?;
-    } else {
-        headless::apply_trust_override(&cli);
     }
     let flags = cli.run_flags()?;
     if let bundle_cli::Route::Api {
@@ -234,9 +243,8 @@ async fn run_bundle_command(
                 &api,
                 body,
                 cwd,
-                rt.bare,
-                rt.bundles.as_deref(),
-                rt.pure,
+                rt,
+                &app::bundle_registry::installed(),
             )
             .await?
             {
@@ -305,6 +313,7 @@ fn run(mut cli: Cli, rt: Option<tokio::runtime::Runtime>) -> Result<()> {
 
 async fn run_async(mut cli: Cli) -> Result<()> {
     let rt_flags = || app::RuntimeFlags {
+        trust: None,
         bare: cli.bare,
         bundles: cli.bundles.clone(),
         pure: cli.pure,
@@ -537,7 +546,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
         Some(Command::Agent { command }) => admin::cmd_agent(command, &rt_flags()).await,
         Some(Command::Bundle { command }) => {
             let sel = app::builtin_selection_for(cli.bare, cli.bundles.as_deref())?;
-            bundle_tooling::cli::run_with_selection(
+            bundle_tooling::cli::dispatch::run_with_selection(
                 command,
                 db()?,
                 &bundle_tooling::cli::find_backend,

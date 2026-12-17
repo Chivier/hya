@@ -1,4 +1,4 @@
-import type { KeyLike } from "../keys"
+import type { KeyLike } from "../keyBindings"
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" })
 

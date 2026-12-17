@@ -5,6 +5,7 @@
 //! single `AtomicBool::load(Ordering::Relaxed)` and returns `None` with zero lock or
 //! allocation overhead.
 
+mod ports;
 mod protocol;
 mod transport;
 
@@ -17,9 +18,9 @@ use anyhow::{Result, bail};
 use arc_swap::ArcSwap;
 use futures::future::BoxFuture;
 use hya_domain::domain::{Envelope, Event, FinishCause, SessionId};
-use hya_store::store::{
+use hya_session::store::{
     BundleClaim, BundleStateEntry, DelegatedWriteTransport, GuardedAppend, SavedPermission,
-    SessionStore, StoreError,
+    StoreError, SuccessorWriter,
 };
 use tokio::io::AsyncReadExt as _;
 use tokio::net::UnixStream;
@@ -33,9 +34,7 @@ const LOG_TARGET: &str = "hya_backend::daemon_handoff";
 
 // --- DrainingPeers Registry (on $G_{new}$) ---
 
-/// Callback executed on $G_{new}$ whenever $G_{old}$ commits delegated events so $G_{new}$'s
-/// `EventBus` and SSE/gRPC subscribers receive live updates seamlessly.
-pub type EnvelopePublisher = Arc<dyn Fn(&[Envelope]) + Send + Sync>;
+pub use hya_session::handoff::EnvelopePublisher;
 
 /// Handle to one live draining predecessor server process ($G_{old}$) connected to $G_{new}$.
 pub struct DrainingPeerHandle {
@@ -322,7 +321,7 @@ impl DrainingPeers {
     pub fn attach_inherited(
         self: &Arc<Self>,
         peers: SuspendedPeers,
-        store: &SessionStore,
+        store: &(impl SuccessorWriter + Clone + 'static),
         publish: &EnvelopePublisher,
     ) {
         for (meta, stream) in peers {
@@ -370,7 +369,7 @@ impl DrainingPeers {
         drain_url: String,
         initial_sessions: Vec<SessionId>,
         initial_ptys: Vec<String>,
-        store: SessionStore,
+        store: impl SuccessorWriter + 'static,
         publish_envelopes: EnvelopePublisher,
     ) -> Arc<DrainingPeerHandle> {
         let (mut reader, mut writer) = stream.into_split();
@@ -467,7 +466,7 @@ impl DrainingPeers {
             drop(rx);
             drop(writer);
             if clean_complete {
-                store.try_checkpoint_wal().await;
+                store.predecessor_disconnected().await;
                 schedule_post_drain_release_gc();
             }
             let orphaned: Vec<_> = registry
@@ -488,7 +487,7 @@ impl DrainingPeers {
                         .close_open_turns(
                             sid,
                             FinishCause::Interrupted,
-                            "draining predecessor server exited unexpectedly",
+                            "draining predecessor server exited unexpectedly".into(),
                         )
                         .await
                     {
@@ -549,7 +548,7 @@ fn schedule_post_drain_release_gc() {
 async fn dispatch_old_to_new(
     registry: &DrainingPeers,
     peer: &Arc<DrainingPeerHandle>,
-    store: &SessionStore,
+    store: &dyn DelegatedWriteTransport,
     publish_envelopes: &EnvelopePublisher,
     req: OldToNewReq,
 ) -> Result<OldToNewResp, StoreError> {
@@ -559,14 +558,7 @@ async fn dispatch_old_to_new(
             events,
             interactive,
         } => {
-            let envelopes = if interactive && blobs.is_empty() && events.len() == 1 {
-                match events.into_iter().next() {
-                    Some((sid, event)) => store.append_interactive_event(sid, event).await?,
-                    None => Vec::new(),
-                }
-            } else {
-                store.append_batch_with_blobs(blobs, events).await?
-            };
+            let envelopes = store.append_events(blobs, events, interactive).await?;
             publish_envelopes(&envelopes);
             OldToNewResp::Envelopes(envelopes)
         }
@@ -583,14 +575,12 @@ async fn dispatch_old_to_new(
             expected_version,
         } => OldToNewResp::BundleState(
             store
-                .put_scoped_bundle_state(&bundle, &scope, &key, &value, expected_version)
+                .put_scoped_bundle_state(bundle, scope, key, value, expected_version)
                 .await?,
         ),
-        OldToNewReq::DeleteBundleState { bundle, scope, key } => OldToNewResp::Deleted(
-            store
-                .delete_scoped_bundle_state(&bundle, &scope, &key)
-                .await?,
-        ),
+        OldToNewReq::DeleteBundleState { bundle, scope, key } => {
+            OldToNewResp::Deleted(store.delete_scoped_bundle_state(bundle, scope, key).await?)
+        }
         OldToNewReq::AcquireBundleClaim {
             bundle,
             claim_key,
@@ -600,14 +590,7 @@ async fn dispatch_old_to_new(
             now_ms,
         } => OldToNewResp::BundleClaim(
             store
-                .acquire_bundle_claim_at(
-                    &bundle,
-                    &claim_key,
-                    &owner,
-                    ttl_ms,
-                    metadata.as_ref(),
-                    now_ms,
-                )
+                .acquire_bundle_claim_at(bundle, claim_key, owner, ttl_ms, metadata, now_ms)
                 .await?,
         ),
         OldToNewReq::RenewBundleClaim {
@@ -617,19 +600,19 @@ async fn dispatch_old_to_new(
             now_ms,
         } => OldToNewResp::BundleClaim(
             store
-                .renew_bundle_claim_at(&claim, ttl_ms, metadata.as_ref(), now_ms)
+                .renew_bundle_claim_at(claim, ttl_ms, metadata, now_ms)
                 .await?,
         ),
         OldToNewReq::ReleaseBundleClaim { claim, now_ms } => {
-            store.release_bundle_claim_at(&claim, now_ms).await?;
+            store.release_bundle_claim_at(claim, now_ms).await?;
             OldToNewResp::Unit
         }
         OldToNewReq::SavePermission { entry } => {
-            store.save_permission(&entry).await?;
+            store.save_permission(entry).await?;
             OldToNewResp::Unit
         }
         OldToNewReq::RemoveSavedPermission { id } => {
-            store.remove_saved_permission(&id).await?;
+            store.remove_saved_permission(id).await?;
             OldToNewResp::Unit
         }
         OldToNewReq::CloseOpenTurns {
@@ -637,7 +620,7 @@ async fn dispatch_old_to_new(
             cause,
             reason,
         } => {
-            let envelopes = store.close_open_turns(session, cause, &reason).await?;
+            let envelopes = store.close_open_turns(session, cause, reason).await?;
             publish_envelopes(&envelopes);
             OldToNewResp::Envelopes(envelopes)
         }

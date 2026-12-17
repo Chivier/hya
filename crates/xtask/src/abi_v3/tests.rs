@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
+use crate::native_policy::LEDGER_PATH;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -13,7 +14,7 @@ const PROVIDER: &str = "proto/hya/native/v3/provider.proto";
 struct Fixture(tempfile::TempDir);
 impl Fixture {
     fn new() -> Self {
-        let root = crate::gen_api::workspace_root().unwrap();
+        let root = crate::workspace::root();
         let f = Self(tempfile::tempdir().unwrap());
         let protos = fs::read_dir(root.join("proto/hya/native/v3"))
             .unwrap()

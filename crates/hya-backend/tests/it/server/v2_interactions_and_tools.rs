@@ -744,15 +744,20 @@ async fn bypass_rechecks_pending_and_late_asks_against_explicit_denies() {
             })
             .unwrap(),
         );
+    let store = SessionStore::connect_memory().await.unwrap();
     let engine = Arc::new(SessionEngine::new(
-        SessionStore::connect_memory().await.unwrap(),
+        store.clone(),
         Arc::new(ProviderRouter::new()),
         support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default())),
         plane,
         EventBus::default(),
     ));
     let (tx, rx) = mpsc::unbounded_channel();
-    let app = router(state_of(engine, &dir).with_permission_requests(rx).build());
+    let app = router(
+        state_of(store.clone(), engine, &dir)
+            .with_permission_requests(rx)
+            .build(),
+    );
     let session = create_session(&app, &dir).await;
     let send = |command| {
         let (ask, reply) = bash_ask(
@@ -849,13 +854,13 @@ async fn saved_rules_report_allow_time_reload_and_revoke() {
     }
     let (plane, mut asks) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(SessionEngine::new(
-        store,
+        store.clone(),
         FakeProvider::scripted(vec![]).router(),
         support::test_runtime(support::hashline_tools()),
         plane.clone(),
         EventBus::default(),
     ));
-    let state = state_of(engine, std::env::temp_dir()).build();
+    let state = state_of(store.clone(), engine, std::env::temp_dir()).build();
     assert_eq!(state.restore_saved_permissions().await.unwrap(), 2);
     assert!(authorized_without_ask(&plane, &mut asks).await);
 
@@ -1682,14 +1687,15 @@ async fn nested_tool_results_do_not_stream_phantom_tool_parts() {
     ]);
     let tools = support::hashline_tools();
     tools.register(Arc::new(NestedRead)).unwrap();
+    let store = SessionStore::connect_memory().await.unwrap();
     let engine = Arc::new(SessionEngine::new(
-        SessionStore::connect_memory().await.unwrap(),
+        store.clone(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
         support::test_runtime(tools),
         PermissionPlane::new(crate::common::policy(&["Read", "Tool(nested_read)"], &[])).0,
         EventBus::default(),
     ));
-    let app = router(state_of(engine, dir.clone()).build());
+    let app = router(state_of(store.clone(), engine, dir.clone()).build());
     let session = create_session(&app, &dir).await;
     let saw_result = Arc::new(AtomicBool::new(false));
     let collector = collect_sse(

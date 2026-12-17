@@ -4,7 +4,7 @@ use std::io::Write as _;
 use std::time::Duration;
 
 use anyhow::Result;
-use hya_native_v3_wire::domain::FinishCause;
+use hya_domain::domain::FinishCause;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::plugin::child_io::exit_with_child_cleanup;

@@ -7,7 +7,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::admission::text_message_events;
-use super::tool_completion::lock;
+use super::locks::lock;
 use super::turn::{TurnActivation, TurnRequestContext, UserCall};
 use super::{AgentSpec, SessionEngine, TurnLease};
 use crate::core_kernel::CoreError;

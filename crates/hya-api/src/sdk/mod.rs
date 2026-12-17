@@ -319,7 +319,12 @@ impl Client {
 }
 
 mod remote;
-pub use remote::RemoteTarget;
+/// Endpoint returned by a supervised `hya remote bridge --json` child.
+/// This type intentionally has no debug or serialization implementation.
+pub struct RemoteTarget {
+    base: String,
+    http: Http,
+}
 
 pub struct Sdk(String, Tx);
 

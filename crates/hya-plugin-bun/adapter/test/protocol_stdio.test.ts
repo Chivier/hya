@@ -1,14 +1,12 @@
-import { afterEach, expect, test } from "bun:test"
-import { writeFile } from "node:fs/promises"
+import { expect, test } from "bun:test"
 import path from "node:path"
 import { Writable } from "node:stream"
 import { runAdapter } from "../src/main"
 import { ERROR_CODES, errorResponse, okResponse, parseJsonRpcRequest } from "../src/protocol"
 import { MAX_IN_FLIGHT, MAX_LINE_BYTES, readLines, runStdio, writeWithDrain } from "../src/stdio"
 import { HOOK_NAMES, isHookParams, isWireCompletionRequest } from "../src/wire.gen"
-import { cleanupTempDirs, initializeRequest, makeTempDir, shutdownRequest } from "./helpers"
-
-afterEach(cleanupTempDirs)
+import { initializeRequest, shutdownRequest } from "./helpers"
+import { holdNextCall } from "./pending"
 
 function deferred() {
   let resolve!: () => void
@@ -51,7 +49,7 @@ test("parseJsonRpcRequest and response serialization cover requests, notificatio
 })
 
 test("wire guards accept Rust golden payloads, explicit nulls, and reject invalid nested fields", async () => {
-  const fixtures = await Bun.file(new URL("../../../hya-backend/tests/fixtures/plugin/hook-wire.json", import.meta.url)).json()
+  const fixtures = await Bun.file(new URL("../../../../tests/fixtures/hook-wire.json", import.meta.url)).json()
   expect(Object.keys(fixtures).sort()).toEqual([...HOOK_NAMES].sort())
   for (const name of HOOK_NAMES) {
     for (const params of [fixtures[name].params, ...(fixtures[name].other_params ?? [])]) {
@@ -128,23 +126,39 @@ test("handler rejection isolates errors and concurrent tool calls complete out o
   expect(f.responses.find((r) => r.id === 1)?.error?.code).toBe(-32603)
   expect(f.responses.find((r) => r.id === 2)?.result).toEqual({})
 
-  const root = await makeTempDir(), ext = path.join(root, "pending.ts"), held = deferred(), second = deferred()
-  await writeFile(ext, `export default { id: "pending", server: async () => ({ tool: { held: { description: "held", execute: () => globalThis[${JSON.stringify(root)}] }, quick: { description: "quick", execute: () => "quick" } } }) }`)
-  Object.assign(globalThis, { [root]: held.promise })
+  const entered = deferred(), held = deferred(), second = deferred()
+  const ext = path.join(import.meta.dir, "pending.ts")
+  holdNextCall(() => { entered.resolve(); return held.promise })
   let ctrl!: ReadableStreamDefaultController<Uint8Array>
   const input = new ReadableStream<Uint8Array>({ start(c) { ctrl = c } }), enc = new TextEncoder(), ids: number[] = []
   const send = (r: unknown) => ctrl.enqueue(enc.encode(JSON.stringify(r) + "\n"))
-  const run2 = runAdapter({ input, version: "test", extensions: [ext], stderr: { write: () => {} }, stdout: { write: (l) => { const id = JSON.parse(l).id; ids.push(id); if (id === 3) second.resolve() } } })
-  send(initializeRequest(1))
-  send({ jsonrpc: "2.0", id: 2, method: "tool/call", params: { session: "s", call: "held", tool: "held", input: {} } })
-  send({ jsonrpc: "2.0", id: 3, method: "tool/call", params: { session: "s", call: "quick", tool: "quick", input: {} } })
+  let quick: unknown
+  const run2 = runAdapter({
+    input, version: "test", extensions: [ext], stderr: { write: () => {} },
+    stdout: { write: (line) => {
+      const { id, result } = JSON.parse(line)
+      ids.push(id)
+      if (id === 3) { quick = result; second.resolve() }
+    } },
+  })
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
+    send(initializeRequest(1))
+    send({ jsonrpc: "2.0", id: 2, method: "tool/call", params: { session: "s", call: "held", tool: "held", input: {} } })
+    // Time only dispatch while the first handler is active, not extension loading.
+    await entered.promise
+    send({ jsonrpc: "2.0", id: 3, method: "tool/call", params: { session: "s", call: "quick", tool: "quick", input: {} } })
     await Promise.race([second.promise, new Promise((_, rej) => { timer = setTimeout(() => rej(new Error("second call blocked")), 1000) })])
     expect(ids).toEqual([1, 3])
+    expect(quick).toMatchObject({ ok: true, output: { output: "quick" } })
   } finally {
-    clearTimeout(timer); held.resolve(); send(shutdownRequest(4)); ctrl.close(); await run2; Reflect.deleteProperty(globalThis, root)
+    clearTimeout(timer)
+    held.resolve()
+    send(shutdownRequest(4))
+    ctrl.close()
+    await run2
   }
+  expect(ids).toEqual([1, 3, 2, 4])
 })
 
 test("sustained input admits calls in wire order up to MAX_IN_FLIGHT and stops pulling", async () => {

@@ -18,30 +18,32 @@ base64 = { workspace = true }
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 futures = { workspace = true }
-gif = { version = "0.14", default-features = false, features = ["std"] }
 hashlink = "0.10"
 hya-domain.workspace = true
-hya-store = { workspace = true }
-hya-tools = { workspace = true }
+hya-bundle-catalog.workspace = true
+hya-runtime-catalog.workspace = true
+hya-session.workspace = true
+hya-model.workspace = true
+hya-tool-runtime.workspace = true
 hya-version = { workspace = true }
-image-webp = "0.2"
 libc = { workspace = true }
-memchr = { workspace = true }
-png = "0.18"
-regex = { workspace = true }
-regex-syntax = "0.8"
 rustix = { version = "1", features = ["fs"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_norway = { workspace = true }
 sha2 = { workspace = true }
-tempfile = "3"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["process"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
-zune-jpeg = "0.5"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tempfile = "3"
 
 [dev-dependencies]
+tempfile = "3"
+hya-builtins.workspace = true
+hya-store.workspace = true
+hya-bundle-package.workspace = true
 async-trait = { workspace = true }

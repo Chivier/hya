@@ -48,7 +48,12 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
     let isolated_bin_dir = scratch.0.join("isolated-prefix/bin");
     std::fs::create_dir_all(&isolated_bin_dir).unwrap();
     let isolated_hya = isolated_bin_dir.join("hya");
-    std::fs::copy(default_backend_bin(), &isolated_hya).unwrap();
+    // Only the installation prefix changes. A symlink would resolve back to
+    // the original prefix. Reuse the same executable when the volume permits.
+    let binary = default_backend_bin().canonicalize().unwrap();
+    if std::fs::hard_link(&binary, &isolated_hya).is_err() {
+        std::fs::copy(&binary, &isolated_hya).unwrap();
+    }
     assert!(
         !scratch.0.join("isolated-prefix/bundles").exists(),
         "isolated bare prefix must have zero bundles/"

@@ -1,25 +1,28 @@
+mod emit;
 pub mod file_snapshot;
+mod file_stamp;
 pub mod prompt;
 mod recovery;
 pub mod request;
+#[cfg(test)]
+pub(crate) use rewrite::fixture as rewrite_fixture;
 mod rewrite;
 pub mod round;
 pub mod tools;
+mod transcript;
 mod workspace;
 
 use crate::{
     core_kernel::error::CoreError,
-    provider::{
-        CompletionRequest, ProviderRouter, invalid_tool_arguments, router::BatchEventStream,
-    },
-    store::SessionStore,
+    provider::{CompletionRequest, ModelRouting, invalid_tool_arguments, router::BatchEventStream},
+    storage::WorkspaceStorage,
     tool::{ToolError, rewrite::SessionLog},
 };
 use futures::future::BoxFuture;
 use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
 use hya_domain::domain::{
-    Event as E, EventSeq, FinishReason as FR, Message, MessageId, ModelRef, PartProjection,
-    Projection, SessionId, TokenUsage, ToolCallId,
+    Event as E, FinishReason as FR, Message, MessageId, ModelRef, PartProjection, Projection,
+    SessionId, TokenUsage, ToolCallId,
     context::{
         REASONING_DEADLINE_NOTICE_PREFIX, ReasoningReplayPolicy, ToolImageReplay,
         current_turn_start, render_todos,
@@ -33,15 +36,15 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
+pub use transcript::{
+    AGENT, COMPLETION_CHECK, EMPTY_TURN_NOTICES, View, is_completion_check, is_empty_turn_notice,
+};
+pub(crate) use transcript::{empty_turn_notice, format_reasoning_excerpt};
 pub use {
     rewrite::{before_round, before_round_cached, rewrite_now},
     round::{CompleteText, DeadlineCut, Failure, Round, ToolCall},
     workspace::{ToolFileCheckpoint, WorkspaceWatches},
 };
-pub const AGENT: &str = "kernel";
-pub const EMPTY_TURN_NOTICES: usize = 2;
-pub const COMPLETION_CHECK: &str = "[hya] Completion check, sent once before this run ends. Compare the result with the request itself, not with your memory of it.\n1. Re-read the request for deliverables, constraints, and exact requirements (paths, interfaces, strings, formats, commands, values, edge cases).\n2. Check final files on disk and real command output against each requirement. Reuse prior checks only if nothing changed since; otherwise inspect or test directly against expectations from the request or task materials, independent of your code. Compare required exact text or format character for character; for variable inputs, test beyond sample values.\n3. Review workspace status and diff: delete temporary files you created, and undo only your changes to existing behavior, interfaces, or defaults not required by the request or a reproduced failure (keep fixes for reproduced failures despite contrary comments).\n4. Fix and re-verify mismatches; leave satisfied results alone. Never repeat or reverse a completed external action—report doubts instead. Answer in the requested format, noting anything unverified only where that format allows.";
-pub(crate) const EMPTY_TURN: &str = "[hya] Your last turn ended with thinking only: no answer or tool call was received (after {n} output tokens). Continue from any useful conclusion below with the next tool call or your final answer. Record results you need later in brief visible text or the todo list rather than holding them only in thought.";
 const REASONING_DROPPED_NOTICE: &str = "[hya] Reasoning replay notice: earlier private reasoning may not be carried into later steps. Keep key conclusions, decisions, and evidence needed to resume in brief visible text alongside your tool calls or in the todo list.";
 const fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
@@ -50,42 +53,6 @@ const MIN: Duration = secs(60);
 pub const ROUND_RETRY_WAITS: [Duration; 8] =
     [secs(5), secs(10), secs(20), secs(40), MIN, MIN, MIN, MIN];
 type Res<'a, T = ()> = BoxFuture<'a, Result<T, CoreError>>;
-pub struct View<'a> {
-    pub projection: &'a Projection,
-}
-impl View<'_> {
-    #[must_use]
-    pub fn cut(&self) -> EventSeq {
-        EventSeq(self.projection.last_seq)
-    }
-}
-pub fn is_completion_check(text: &str) -> bool {
-    text.lines().next() == COMPLETION_CHECK.lines().next()
-}
-pub fn is_empty_turn_notice(text: &str) -> bool {
-    text.split(':').next() == EMPTY_TURN.split(':').next()
-}
-pub(crate) fn empty_turn_notice(tokens: Option<u64>) -> String {
-    match tokens {
-        Some(n) => EMPTY_TURN.replace("{n}", &n.to_string()),
-        None => EMPTY_TURN.replace(" (after {n} output tokens)", ""),
-    }
-}
-pub(super) fn trunc_window(s: &str, head: usize, tail: usize) -> String {
-    let (max, n) = (head + tail, s.chars().count());
-    if n <= max {
-        return s.to_owned();
-    }
-    format!(
-        "{}\n… [{} chars omitted] …\n{}",
-        s.chars().take(head).collect::<String>(),
-        n - max,
-        s.chars().skip(n - tail).collect::<String>()
-    )
-}
-pub(crate) fn format_reasoning_excerpt(s: &str) -> String {
-    trunc_window(s, 2_400, 4_000)
-}
 pub fn empty_turn_events(
     session: SessionId,
     parts: &[PartProjection],
@@ -143,19 +110,7 @@ impl PrevRound {
         .then_some((p, c))
     }
 }
-pub trait Emit: Send + Sync {
-    fn emit<'a>(&'a self, session: SessionId, events: Vec<E>) -> Res<'a>;
-    /// Durably commit `events` before the round's tool calls run. `cancel` is
-    /// the turn's token; a commit waiting out a transient storage stall stops
-    /// when it fires.
-    fn emit_before_tools<'a>(
-        &'a self,
-        session: SessionId,
-        events: Vec<E>,
-        cancel: &'a CancellationToken,
-    ) -> Res<'a>;
-    fn live(&self, event: E);
-}
+pub use emit::Emit;
 pub trait ToolGate: Send {
     fn begin_step(&mut self, _step: u32, _mixed_order: Option<Vec<ToolCallId>>) {}
     fn halt_step(&self) -> bool {
@@ -196,10 +151,10 @@ pub trait Harness: ToolGate {
 }
 pub struct Scope<'a> {
     pub watches: &'a WorkspaceWatches,
-    pub store: &'a SessionStore,
+    pub store: &'a dyn WorkspaceStorage,
     pub emit: &'a dyn Emit,
     pub complete: Option<&'a dyn CompleteText>,
-    pub provider: &'a ProviderRouter,
+    pub provider: &'a dyn ModelRouting,
     pub session: SessionId,
     pub message: MessageId,
 }
@@ -367,7 +322,7 @@ pub async fn drive(
             .changes(store, session, proj.clone(), Default::default(), true)
             .await;
         let files = std::mem::take(&mut batch.files);
-        if let Some(ev) = file_snapshot::observation(session, true, files) {
+        if let Some(ev) = file_stamp::observation(session, true, files) {
             emit.emit(session, vec![ev]).await?;
             proj = store.read_projection_shared(session).await?;
         }

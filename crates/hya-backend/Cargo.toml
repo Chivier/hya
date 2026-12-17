@@ -14,67 +14,55 @@ name = "hya"
 path = "src/main.rs"
 test = false
 
-[[example]]
-name = "test_v3_host_peer"
-path = "tests/fixtures/test_v3_host_peer.rs"
-crate-type = ["cdylib"]
-
-[[example]]
-name = "test_v3_provider_peer"
-path = "tests/fixtures/test_v3_provider_peer.rs"
-crate-type = ["cdylib"]
-
 [lints]
 workspace = true
 
 [dependencies]
+async-trait = { workspace = true }
 agent-client-protocol = { version = "=5.8.0", features = ["stdio", "unstable_session_fork", "unstable_session_archive", "unstable_session_status", "unstable_session_options", "unstable_end_turn_token_usage"] }
 anyhow = { workspace = true }
-arc-swap = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
-bytes = "1"
-chacha20poly1305 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { workspace = true }
-ed25519-dalek = { workspace = true }
 flate2 = "1"
 futures = { workspace = true }
-hashlink = "0.10"
 hex = "0.4"
 http-body-util = { workspace = true }
+hya-app = { workspace = true, features = ["builtins", "native-v3", "code-mode"] }
 hya-api = { workspace = true, features = ["client", "server"] }
+hya-bundle-package.workspace = true
+hya-bundle-registry.workspace = true
+hya-bundle-trust.workspace = true
 hya-daemon = { workspace = true }
-hya-domain.workspace = true
+hya-builtins.workspace = true
 hya-engine = { workspace = true }
-hya-native-v3-loader.workspace = true
+hya-native-v3-host.workspace = true
+hya-abi-v3-conformance.workspace = true
+hya-domain.workspace = true
 hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"] }
+hya-relay-host.workspace = true
 hya-relay-net = { workspace = true }
+hya-server.workspace = true
 hya-store = { workspace = true }
-hya-tools = { workspace = true }
+hya-code-mode.workspace = true
+hya-plugin-host.workspace = true
+hya-providers.workspace = true
+hya-tool-runtime.workspace = true
 hya-version = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 libc = { workspace = true }
-libsqlite3-sys = { version = "=0.30.1", default-features = false }
 # Unifies `log/release_max_level_warn` across transitive crates (`h2`, `hyper`, `sqlx`, etc.).
 log = { workspace = true }
-notify = "8.2"
-prost = { workspace = true }
 qrcode = { version = "0.14", default-features = false }
-rand_core = { workspace = true }
 reqwest = { workspace = true }
-rustix = { version = "1", features = ["fs"] }
-secrecy = { workspace = true }
 semver = "1"
-ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_norway = { workspace = true }
-sevenz-rust2 = { workspace = true }
 sha2 = { workspace = true }
 sigstore-types = { version = "0.17", default-features = false }
-sqlx = { workspace = true }
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 thiserror = { workspace = true }
@@ -84,16 +72,22 @@ tokio-util = { workspace = true }
 toml = { workspace = true }
 toml_edit = { workspace = true }
 tonic = { workspace = true }
-tower = { workspace = true }
 tracing = { workspace = true }
 url = "2"
 uuid = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
-async-trait = { workspace = true }
+hya-session.workspace = true
+ed25519-dalek = { workspace = true }
+prost = { workspace = true }
+tower = { workspace = true }
+sqlx = { workspace = true }
+ring = { workspace = true }
+libsqlite3-sys = { version = "=0.30.1", default-features = false }
+sevenz-rust2 = { workspace = true }
+hya-model.workspace = true
 hya-cli-driver-example = { path = "tests/fixtures/cli-driver-example/native" }
-png = "0.18"
 rcgen = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }

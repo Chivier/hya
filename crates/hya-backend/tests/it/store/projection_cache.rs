@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::test_store::TestLog as _;
-#[path = "../../../../hya-native-v3-wire/tests/it/support/event_script.rs"]
+#[path = "../../../../../tests/fixtures/event_script.rs"]
 mod event_script;
 
 use hya_backend::store::SessionStore;

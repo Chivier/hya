@@ -53,8 +53,11 @@ cp sdk/Cargo.lock.abi sdk/Cargo.lock
 
 Keep the unpacked workspace together. In `abi-manifest.json`, an absent `sdk_layout`
 or a value of `1` denotes the two original crates. Layout `2` includes `hya-domain`
-as a sibling of `hya-native-v3-wire`. The host checks the target, ABI major,
-workspace members, lock entries and resolved crate paths before building a bundle.
+as a sibling of `hya-native-v3-wire`. Layout `3` also includes `hya-protojson`
+as a runtime dependency of the wire crate and `hya-proto-build` as its build
+dependency. Use a host that supports the archive's layout. The ABI major stays
+at 3. The host checks the target, ABI major, workspace members, lock entries
+and resolved runtime and build dependencies before building a bundle.
 Bundle source can continue to import `hya_bundle_sdk` and its existing domain paths.
 Both paths refer to the same Rust types. The host and SDK use
 `hya_native_v3_wire::codec` with their respective `CodecAttachment` implementations.

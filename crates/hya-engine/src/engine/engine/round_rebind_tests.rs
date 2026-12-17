@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use crate::fixtures::TestTurn as _;
+use super::fixture::TestTurn as _;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
@@ -129,9 +129,9 @@ async fn a_round_rebind_keeps_the_scope_pin_on_the_activation_chain() {
         .set(engine.runtime_registry())
         .ok()
         .unwrap();
-    let agent = crate::fixtures::agent("hya-main", "fake", std::env::temp_dir());
+    let agent = super::fixture::agent("hya-main", "fake", std::env::temp_dir());
     let session = engine
-        .create(crate::fixtures::project(
+        .create(super::fixture::project(
             None,
             agent.name.clone(),
             agent.model.clone(),

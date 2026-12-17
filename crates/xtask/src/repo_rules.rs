@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 fn read(path: &str) -> String {
-    std::fs::read_to_string(crate::root().join(path)).unwrap()
+    std::fs::read_to_string(crate::workspace::root().join(path)).unwrap()
 }
 fn toml_file(path: &str) -> toml::Table {
     toml::from_str(&read(path)).unwrap()
@@ -16,7 +16,7 @@ fn toml_file(path: &str) -> toml::Table {
 fn tracked_files() -> &'static [String] {
     static FILES: OnceLock<Vec<String>> = OnceLock::new();
     FILES.get_or_init(|| {
-        let root = crate::root();
+        let root = crate::workspace::root();
         let out = Command::new("git")
             .args(["ls-files", "--cached", "--others", "--exclude-standard"])
             .current_dir(&root)
@@ -50,10 +50,24 @@ fn foundation_crates_have_no_feature_splits() {
         "hya-daemon",
         "hya-domain",
         "hya-engine",
-        "hya-native-v3-loader",
+        "hya-install-layout",
+        "hya-native-v3-host",
+        "hya-native-v3-transport",
+        "hya-relay-host",
         "hya-relay-net",
+        "hya-session",
+        "hya-sqlite-migrations",
         "hya-store",
-        "hya-tools",
+        "hya-bundle-package",
+        "hya-builtins",
+        "hya-model",
+        "hya-tool-runtime",
+        "hya-bundle-registry",
+        "hya-bundle-trust",
+        "hya-code-mode",
+        "hya-plugin-host",
+        "hya-plugin-wire",
+        "hya-providers",
         "hya-version",
     ] {
         let m = toml_file(&format!("crates/{crate_name}/Cargo.toml"));
@@ -69,12 +83,16 @@ fn foundation_crates_have_no_feature_splits() {
 // Inspect each root separately. A workspace build would unify host features
 // into the SDK, and direct edges alone would miss a transitive dependency.
 fn normal_tree(package: &str) -> String {
+    dependency_tree(package, &["--edges", "normal"])
+}
+
+fn dependency_tree(package: &str, options: &[&str]) -> String {
     let out = Command::new(env!("CARGO"))
         .args([
-            "tree", "--locked", "-p", package, "--edges", "normal", "--prefix", "none", "--format",
-            "{p} {f}",
+            "tree", "--locked", "-p", package, "--prefix", "none", "--format", "{p} {f}",
         ])
-        .current_dir(crate::root())
+        .args(options)
+        .current_dir(crate::workspace::root())
         .output()
         .unwrap();
     assert!(
@@ -95,6 +113,35 @@ fn normal_dependencies(package: &str) -> BTreeSet<String> {
         .collect()
 }
 
+// Cargo permits some dev-dependency cycles. Check all declared local edges
+// together, including renamed, optional, build and target-specific ones.
+#[test]
+fn declared_workspace_dependencies_are_acyclic() {
+    use std::collections::BTreeMap;
+
+    let workspace = crate::metadata::workspace();
+    let members: BTreeMap<_, _> = workspace
+        .packages
+        .iter()
+        .map(|p| (p.manifest_path.parent().unwrap(), p.name.as_str()))
+        .collect();
+    let graph: BTreeMap<_, BTreeSet<_>> = workspace
+        .packages
+        .iter()
+        .map(|p| {
+            let edges = p
+                .dependencies
+                .iter()
+                .filter_map(|d| members.get(d.path.as_deref()?).copied())
+                .collect();
+            (p.name.as_str(), edges)
+        })
+        .collect();
+    if let Some(path) = crate::module_boundary::cycle(&graph) {
+        panic!("workspace cycle: {path}");
+    }
+}
+
 #[test]
 fn domain_is_independent_of_host_and_transport() {
     for name in normal_dependencies("hya-domain") {
@@ -110,13 +157,40 @@ fn domain_is_independent_of_host_and_transport() {
     assert!(wire.contains("hya-domain"));
     assert!(
         wire.iter()
-            .all(|p| !p.starts_with("hya-") || p == "hya-domain")
+            .all(|p| !p.starts_with("hya-") || matches!(p.as_str(), "hya-domain" | "hya-protojson"))
     );
 }
 
 #[test]
+fn protocol_helpers_are_independent() {
+    for package in ["hya-protojson", "hya-api", "hya-proto-build"] {
+        for dep in normal_dependencies(package) {
+            assert!(
+                !dep.starts_with("hya-") || (package == "hya-api" && dep == "hya-protojson"),
+                "{package} pulled in {dep}"
+            );
+        }
+    }
+}
+
+#[test]
 fn core_crates_do_not_build_the_native_transport() {
-    for package in ["hya-store", "hya-tools", "hya-daemon", "hya-engine"] {
+    for package in [
+        "hya-session",
+        "hya-store",
+        "hya-bundle-catalog",
+        "hya-bundle-package",
+        "hya-builtins",
+        "hya-model",
+        "hya-tool-runtime",
+        "hya-code-mode",
+        "hya-plugin-host",
+        "hya-plugin-wire",
+        "hya-providers",
+        "hya-daemon",
+        "hya-engine",
+        "hya-runtime-catalog",
+    ] {
         let dependencies = normal_dependencies(package);
         assert!(
             dependencies.contains("hya-domain"),
@@ -128,7 +202,8 @@ fn core_crates_do_not_build_the_native_transport() {
                     && !matches!(
                         name.as_str(),
                         "hya-native-v3-wire"
-                            | "hya-native-v3-loader"
+                            | "hya-native-v3-host"
+                            | "hya-native-v3-transport"
                             | "hya-abi-v3-conformance"
                             | "hya-bundle-sdk"
                             | "hya-backend"
@@ -140,7 +215,133 @@ fn core_crates_do_not_build_the_native_transport() {
 }
 
 #[test]
-fn native_codec_is_a_crate_api() {
+fn engines_and_contracts_do_not_build_provider_or_plugin_adapters() {
+    for package in [
+        "hya-model",
+        "hya-tool-runtime",
+        "hya-engine",
+        "hya-runtime-catalog",
+        "hya-native-v3-host",
+        "hya-native-v3-transport",
+    ] {
+        for dependency in normal_dependencies(package) {
+            assert!(
+                !matches!(
+                    dependency.as_str(),
+                    "hya-builtins"
+                        | "png"
+                        | "gif"
+                        | "image-webp"
+                        | "zune-jpeg"
+                        | "hya-plugin-host"
+                        | "hya-plugin-wire"
+                        | "hya-code-mode"
+                        | "hya-providers"
+                        | "reqwest"
+                        | "rquickjs"
+                        | "oxc_parser"
+                ),
+                "{package} pulled in implementation {dependency}"
+            );
+        }
+    }
+}
+
+#[test]
+fn catalog_binding_has_no_turn_or_session_dependencies() {
+    for dependency in normal_dependencies("hya-runtime-catalog") {
+        assert!(
+            !matches!(
+                dependency.as_str(),
+                "hya-session" | "hya-engine" | "hya-app" | "hya-backend"
+            ),
+            "hya-runtime-catalog pulled in {dependency}"
+        );
+    }
+}
+
+#[test]
+fn session_contracts_and_runtime_build_without_sqlite() {
+    for package in [
+        "hya-install-layout",
+        "hya-engine",
+        "hya-runtime-catalog",
+        "hya-session",
+        "hya-native-v3-host",
+        "hya-native-v3-transport",
+        "hya-daemon",
+    ] {
+        for dep in normal_dependencies(package) {
+            assert!(
+                !dep.starts_with("sqlx") && !matches!(dep.as_str(), "libsqlite3-sys" | "hya-store"),
+                "{package} pulled in {dep}"
+            );
+        }
+    }
+}
+
+#[test]
+fn packages_and_catalogs_are_separate_from_the_database() {
+    for package in [
+        "hya-bundle-package",
+        "hya-bundle-catalog",
+        "hya-bundle-trust",
+    ] {
+        for dep in normal_dependencies(package) {
+            assert!(
+                !dep.starts_with("sqlx") && dep != "hya-store",
+                "{package} pulled in {dep}"
+            );
+        }
+    }
+    for package in [
+        "hya-store",
+        "hya-engine",
+        "hya-runtime-catalog",
+        "hya-native-v3-host",
+        "hya-native-v3-transport",
+        "hya-bundle-catalog",
+    ] {
+        for dep in normal_dependencies(package) {
+            assert!(
+                !matches!(
+                    dep.as_str(),
+                    "sevenz-rust2" | "hya-bundle-trust" | "hya-bundle-package" | "sigstore-verify"
+                ),
+                "{package} pulled in {dep}"
+            );
+        }
+    }
+}
+
+#[test]
+fn adapters_build_without_their_siblings() {
+    let implementations = [
+        "hya-native-v3-host",
+        "hya-builtins",
+        "hya-plugin-host",
+        "hya-providers",
+        "hya-code-mode",
+    ];
+    for package in implementations {
+        for dependency in normal_dependencies(package) {
+            assert!(
+                !implementations.contains(&dependency.as_str()),
+                "{package} depends on {dependency}"
+            );
+        }
+    }
+    for dep in normal_dependencies("hya-plugin-wire") {
+        assert!(
+            !matches!(dep.as_str(), "tokio" | "reqwest")
+                && (!dep.starts_with("hya-") || matches!(dep.as_str(), "hya-model" | "hya-domain")),
+            "plugin messages depend on {dep}"
+        );
+    }
+}
+
+#[test]
+fn implementations_are_imported_via_cargo() {
     for path in tracked_files()
         .iter()
         .filter(|p| p.starts_with("crates/") && p.ends_with(".rs"))
@@ -148,21 +349,301 @@ fn native_codec_is_a_crate_api() {
         if path.ends_with("/xtask/src/repo_rules.rs") {
             continue;
         }
+        let source = read(path);
+        for line in source.lines().map(str::trim_start) {
+            if line.starts_with("#[path") || line.starts_with("include!(") {
+                let target = line.split('"').nth(1).unwrap_or_default();
+                assert!(
+                    !target.contains("../hya-") && !target.contains("/crates/"),
+                    "{path} compiles a different package's sources: {line}"
+                );
+            }
+        }
         assert!(
-            !read(path).contains("hya-native-v3-wire/src/codec.rs"),
+            !source.contains("hya-native-v3-wire/src/codec"),
             "{path} must use the wire crate, not compile a private copy of its codec"
         );
     }
 }
 
 #[test]
-fn native_loader_is_assembled_outside_the_engine() {
+fn package_registry_does_not_load_packages_or_open_a_session_store() {
+    for dep in normal_dependencies("hya-bundle-registry") {
+        assert!(
+            !matches!(
+                dep.as_str(),
+                "hya-app"
+                    | "hya-backend"
+                    | "hya-daemon"
+                    | "hya-engine"
+                    | "hya-runtime-catalog"
+                    | "hya-native-v3-host"
+                    | "hya-native-v3-transport"
+                    | "hya-session"
+                    | "hya-store"
+                    | "hya-tool-runtime"
+                    | "hya-model"
+                    | "hya-providers"
+                    | "hya-plugin-host"
+                    | "hya-builtins"
+            ),
+            "package registry pulled in {dep}"
+        );
+    }
+}
+
+#[test]
+fn migration_helper_is_independent_of_application_schemas() {
+    for dep in normal_dependencies("hya-sqlite-migrations") {
+        assert!(!dep.starts_with("hya-"), "migration helper pulled in {dep}");
+    }
+}
+
+#[test]
+fn release_layout_is_independent_of_daemon_and_database() {
+    for dep in normal_dependencies("hya-install-layout") {
+        assert!(
+            !dep.starts_with("hya-") && !dep.starts_with("sqlx") && dep != "tokio",
+            "release layout pulled in {dep}"
+        );
+    }
+}
+
+#[test]
+fn adapter_features_do_not_leak_into_portable_hosts_or_the_engine() {
+    for (package, allowed) in [
+        ("hya-bundle-catalog", &["tool-descriptors"][..]),
+        (
+            "hya-app",
+            &["default", "builtins", "code-mode", "native-v3"][..],
+        ),
+        (
+            "hya-server",
+            &["default", "builtins", "code-mode", "native-v3", "relay"][..],
+        ),
+    ] {
+        let manifest = toml_file(&format!("crates/{package}/Cargo.toml"));
+        let names: BTreeSet<_> = manifest["features"]
+            .as_table()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(names, allowed.iter().copied().collect(), "{package}");
+    }
+
+    let tree = normal_tree("hya-engine");
+    assert!(
+        !tree
+            .lines()
+            .any(|r| r.starts_with("hya-bundle-catalog ") && r.contains("tool-descriptors"))
+    );
+    for package in ["hya-app", "hya-server"] {
+        let default = normal_tree(package);
+        assert!(
+            default
+                .lines()
+                .any(|r| r.starts_with("hya-native-v3-host ")),
+            "{package} lost native support by default"
+        );
+        assert!(
+            default.lines().any(|r| r.starts_with("hya-code-mode ")),
+            "{package} lost code mode by default"
+        );
+        assert!(
+            default.lines().any(|r| r.starts_with("hya-builtins ")),
+            "{package} lost built-in tools by default"
+        );
+        assert_eq!(
+            default.lines().any(|r| r.starts_with("hya-relay-host ")),
+            package == "hya-server",
+            "only the server attaches the relay by default",
+        );
+        let selections = ["builtins", "code-mode", "native-v3"]
+            .into_iter()
+            .chain((package == "hya-server").then_some("relay"));
+        for feature in selections {
+            let selected = dependency_tree(
+                package,
+                &[
+                    "--no-default-features",
+                    "--features",
+                    feature,
+                    "--edges",
+                    "normal",
+                ],
+            );
+            for (name, adapter) in [
+                ("builtins", "hya-builtins"),
+                ("code-mode", "hya-code-mode"),
+                ("native-v3", "hya-native-v3-host"),
+                ("native-v3", "hya-native-v3-transport"),
+                ("native-v3", "hya-native-v3-wire"),
+                ("relay", "hya-relay-host"),
+                ("relay", "hya-relay-net"),
+            ] {
+                let included = selected
+                    .lines()
+                    .any(|line| line.split_whitespace().next() == Some(adapter));
+                assert_eq!(
+                    included,
+                    name == feature,
+                    "{package} with only {feature}: {adapter}"
+                );
+            }
+        }
+        // Test fixtures and build scripts must also work without the adapters.
+        let portable = dependency_tree(
+            package,
+            &["--no-default-features", "--edges", "normal,build,dev"],
+        );
+        for line in portable.lines() {
+            let name = line.split_whitespace().next().unwrap();
+            assert!(
+                !matches!(
+                    name,
+                    "hya-native-v3-host"
+                        | "hya-native-v3-transport"
+                        | "hya-native-v3-wire"
+                        | "hya-abi-v3-conformance"
+                        | "hya-code-mode"
+                        | "hya-builtins"
+                        | "hya-relay-host"
+                        | "hya-relay-net"
+                        | "rquickjs"
+                        | "rquickjs-sys"
+                ) && !name.starts_with("oxc_"),
+                "{package} without default features still builds {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn session_and_handoff_contracts_need_only_domain_values() {
+    for name in normal_dependencies("hya-session") {
+        assert!(
+            !name.starts_with("hya-") || name == "hya-domain",
+            "unexpected session dependency {name}"
+        );
+    }
+}
+
+#[test]
+fn relay_host_accepts_streams_without_application_or_server() {
+    let tree = normal_tree("hya-relay-host");
+    for row in tree.lines() {
+        let name = row.split_whitespace().next().unwrap();
+        if name == "hya-api" {
+            assert!(
+                !row.split([',', ' '])
+                    .any(|s| matches!(s, "client" | "server")),
+                "relay host must only need API messages"
+            );
+        }
+        if name.starts_with("hya-") {
+            assert!(
+                matches!(
+                    name,
+                    "hya-api"
+                        | "hya-domain"
+                        | "hya-session"
+                        | "hya-protojson"
+                        | "hya-relay-host"
+                        | "hya-relay-net"
+                ),
+                "relay host pulled in {name}"
+            );
+        }
+    }
+    let packages = &crate::metadata::workspace().packages;
+    let server = packages.iter().find(|p| p.name == "hya-server").unwrap();
+    for pkg in packages.iter().filter(|p| p.name == "hya-relay-net") {
+        assert!(
+            !server
+                .dependencies
+                .iter()
+                .any(|d| d.path.as_deref() == pkg.manifest_path.parent()),
+            "server must use hya-relay-host instead of {}",
+            pkg.name
+        );
+    }
+}
+
+#[test]
+fn server_is_independent_of_the_executable_daemon_and_sqlite() {
+    let tree = normal_tree("hya-server");
+    for row in tree.lines() {
+        let name = row.split_whitespace().next().unwrap();
+        assert!(
+            !matches!(
+                name,
+                "hya-backend"
+                    | "hya-daemon"
+                    | "hya-store"
+                    | "hya-bundle-registry"
+                    | "hya-sqlite-migrations"
+                    | "libsqlite3-sys"
+                    | "rusqlite"
+            ) && !name.starts_with("sqlx"),
+            "server transport must not require {name}"
+        );
+    }
+}
+
+#[test]
+fn application_bootstrap_is_independent_of_transport_daemon_and_databases() {
+    let tree = normal_tree("hya-app");
+    for row in tree.lines() {
+        let name = row.split_whitespace().next().unwrap();
+        assert!(
+            !matches!(
+                name,
+                "hya-backend"
+                    | "hya-relay-host"
+                    | "hya-relay-net"
+                    | "axum"
+                    | "hya-store"
+                    | "hya-daemon"
+                    | "hya-bundle-registry"
+                    | "hya-sqlite-migrations"
+                    | "libsqlite3-sys"
+                    | "rusqlite"
+            ) && !name.starts_with("sqlx"),
+            "application bootstrap must not require {name}"
+        );
+        if name == "hya-api" {
+            assert!(
+                !row.split([',', ' '])
+                    .any(|f| matches!(f, "client" | "server")),
+                "application bootstrap must use transport-independent API types: {row}"
+            );
+        }
+    }
+}
+
+#[test]
+fn native_host_and_conformance_are_assembled_outside_the_engine() {
+    for package in [
+        "hya-native-v3-host",
+        "hya-native-v3-transport",
+        "hya-abi-v3-conformance",
+    ] {
+        assert!(!normal_dependencies(package).contains("hya-engine"));
+    }
     for (name, imports) in [
         (
-            "hya-native-v3-loader",
-            &["hya-native-v3-wire", "hya-engine"][..],
+            "hya-native-v3-host",
+            &[
+                "hya-native-v3-wire",
+                "hya-native-v3-transport",
+                "hya-tool-runtime",
+            ][..],
         ),
-        ("hya-backend", &["hya-native-v3-loader"][..]),
+        (
+            "hya-backend",
+            &["hya-native-v3-host", "hya-abi-v3-conformance"][..],
+        ),
     ] {
         let manifest = toml_file(&format!("crates/{name}/Cargo.toml"));
         for import in imports {
@@ -171,6 +652,41 @@ fn native_loader_is_assembled_outside_the_engine() {
                 "{name} must depend on {import}"
             );
         }
+    }
+}
+
+#[test]
+fn native_transport_is_shared_without_building_the_other_consumer() {
+    for root in [
+        "hya-native-v3-host",
+        "hya-app",
+        "hya-server",
+        "hya-abi-v3-conformance",
+    ] {
+        let deps = normal_dependencies(root);
+        assert!(
+            deps.contains("hya-native-v3-transport"),
+            "{root} missing shared transport"
+        );
+        let forbidden = if root == "hya-abi-v3-conformance" {
+            "hya-native-v3-host"
+        } else {
+            "hya-abi-v3-conformance"
+        };
+        assert!(!deps.contains(forbidden), "{root} pulled in {forbidden}");
+    }
+    for dep in normal_dependencies("hya-native-v3-transport") {
+        assert!(
+            !dep.starts_with("hya-")
+                || matches!(
+                    dep.as_str(),
+                    "hya-native-v3-transport"
+                        | "hya-native-v3-wire"
+                        | "hya-domain"
+                        | "hya-protojson"
+                ),
+            "native transport pulled in {dep}"
+        );
     }
 }
 

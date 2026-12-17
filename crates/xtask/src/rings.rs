@@ -1,4 +1,4 @@
-//! Core rings (ADR-0040): R0 <- R1 <- R2 dependency direction guard.
+//! Core rings (ADR-0040) and the dependency directions within the host.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -13,30 +13,91 @@ pub struct Rings {
     r1: Vec<String>,
     r2: Vec<String>,
     entry: Vec<String>,
+    #[serde(default)]
+    host: BTreeMap<Host, Vec<String>>,
     clients: Vec<String>,
     bundle_sdk: Vec<String>,
     repo_tooling: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Host {
+    Base,
+    Contracts,
+    Package,
+    Catalog,
+    Engine,
+    Adapters,
+    Support,
+    Services,
+    Handoff,
+    Relay,
+    Transport,
+    Application,
+}
+
+impl Host {
+    /// Only direct dependencies between different roles are permitted.
+    fn may_depend_on(self, dependency: Self) -> bool {
+        use Host::*;
+        match self {
+            Base | Support => false,
+            Contracts => dependency == Base,
+            Package | Catalog | Adapters => matches!(dependency, Base | Contracts),
+            Engine => matches!(dependency, Base | Contracts | Catalog),
+            Handoff | Relay => matches!(dependency, Base | Support),
+            Transport => matches!(
+                dependency,
+                Base | Contracts | Engine | Support | Relay | Application
+            ),
+            Services => matches!(dependency, Base | Support | Package),
+            Application => matches!(dependency, Base | Contracts | Package | Engine | Adapters),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Place {
     Ring(u8),
+    Host(Host),
     Entry,
     Client,
     BundleSdk,
     Domain,
+    Protocol,
     NativeWire,
+    Conformance,
     RepoTooling,
 }
 
 impl Place {
     fn may_depend_on(self, dep: Place) -> bool {
         match (self, dep) {
-            (Place::Domain, _) => false,
-            (Place::NativeWire, Place::Domain) => true,
-            (Place::BundleSdk, Place::NativeWire) | (Place::RepoTooling | Place::Entry, _) => true,
+            (Place::Domain | Place::Protocol, _) => false,
+            (Place::NativeWire, Place::Domain | Place::Protocol) => true,
+            (Place::BundleSdk, Place::NativeWire) | (Place::RepoTooling, _) => true,
+            (
+                Place::Entry,
+                Place::Host(_)
+                | Place::Ring(_)
+                | Place::NativeWire
+                | Place::Conformance
+                | Place::Domain
+                | Place::Protocol,
+            ) => true,
+            (Place::Entry, _) => false,
+            (Place::Host(a), Place::Host(b)) => a.may_depend_on(b),
+            (Place::Host(_), Place::Domain) => true,
+            (Place::Host(Host::Support), Place::Protocol) => true,
+            (Place::Host(Host::Adapters), Place::NativeWire | Place::Ring(1)) => true,
+            (Place::Conformance, Place::NativeWire | Place::Ring(1)) => true,
+            (Place::Conformance, _) | (_, Place::Conformance) => false,
+            (Place::Host(Host::Relay | Host::Transport), Place::Ring(2)) => true,
+            (Place::Host(Host::Application), Place::NativeWire | Place::Ring(2)) => true,
+            (Place::Host(_), _) => false,
             (Place::BundleSdk | Place::NativeWire, _) | (_, Place::BundleSdk) => false,
-            (_, Place::NativeWire) => true,
+            (_, Place::NativeWire | Place::Protocol) => true,
             (Place::Ring(own), Place::Ring(other)) => other <= own,
             (Place::Ring(_), _) => false,
             (Place::Client, Place::Ring(_) | Place::Client) => true,
@@ -46,7 +107,7 @@ impl Place {
 }
 
 impl Rings {
-    fn places(&self) -> BTreeMap<&str, Place> {
+    fn groups(&self) -> impl Iterator<Item = (&Vec<String>, Place)> {
         [
             (&self.r0, Place::Ring(0)),
             (&self.r1, Place::Ring(1)),
@@ -57,21 +118,37 @@ impl Rings {
             (&self.repo_tooling, Place::RepoTooling),
         ]
         .into_iter()
-        .flat_map(|(dirs, place)| {
-            dirs.iter().map(move |d| {
-                (
-                    d.as_str(),
-                    if d == "crates/hya-domain" {
-                        Place::Domain
-                    } else if d == "crates/hya-native-v3-wire" {
-                        Place::NativeWire
-                    } else {
-                        place
-                    },
-                )
+        .chain(
+            self.host
+                .iter()
+                .map(|(&role, dirs)| (dirs, Place::Host(role))),
+        )
+    }
+
+    fn places(&self) -> BTreeMap<&str, Place> {
+        self.groups()
+            .flat_map(|(dirs, place)| {
+                dirs.iter().map(move |d| {
+                    (
+                        d.as_str(),
+                        if d == "crates/hya-domain" {
+                            Place::Domain
+                        } else if matches!(
+                            d.as_str(),
+                            "crates/hya-proto-build" | "crates/hya-protojson"
+                        ) {
+                            Place::Protocol
+                        } else if d == "crates/hya-native-v3-wire" {
+                            Place::NativeWire
+                        } else if d == "crates/hya-abi-v3-conformance" {
+                            Place::Conformance
+                        } else {
+                            place
+                        },
+                    )
+                })
             })
-        })
-        .collect()
+            .collect()
     }
 }
 
@@ -80,18 +157,7 @@ pub fn violations(
     rings: &Rings,
 ) -> anyhow::Result<BTreeMap<String, BTreeSet<String>>> {
     let places = rings.places();
-    let mapped: usize = [
-        &rings.r0,
-        &rings.r1,
-        &rings.r2,
-        &rings.entry,
-        &rings.clients,
-        &rings.bundle_sdk,
-        &rings.repo_tooling,
-    ]
-    .iter()
-    .map(|d| d.len())
-    .sum();
+    let mapped: usize = rings.groups().map(|(dirs, _)| dirs.len()).sum();
     if mapped != places.len() {
         bail!("a directory is mapped to more than one ring in [rings]");
     }
@@ -142,6 +208,18 @@ pub fn violations(
         }
         manifests.push((dir.clone(), v));
     }
+    let workspace = root.join("Cargo.toml");
+    let inherited = if workspace.is_file() {
+        let manifest: toml::Value = toml::from_str(&std::fs::read_to_string(&workspace)?)?;
+        manifest
+            .get("workspace")
+            .and_then(|w| w.get("dependencies"))
+            .and_then(toml::Value::as_table)
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        toml::Table::new()
+    };
     let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (dir, v) in manifests {
         let own = places[dir.as_str()];
@@ -166,6 +244,11 @@ pub fn violations(
         let mut bad = BTreeSet::new();
         for table in tables {
             for (k, spec) in table {
+                let spec = if spec.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+                    inherited.get(k).unwrap_or(spec)
+                } else {
+                    spec
+                };
                 let name = spec
                     .get("package")
                     .and_then(toml::Value::as_str)
@@ -233,6 +316,109 @@ pub fn violations(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn host_rejects_peers_and_inherited_or_target_specific_back_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let manifest = |name: &str, deps: &str| {
+            let folder = root.join("crates").join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(
+                folder.join("Cargo.toml"),
+                format!("[package]\nname='{name}'\n{deps}"),
+            )
+            .unwrap();
+            format!("crates/{name}")
+        };
+        std::fs::write(
+            root.join("Cargo.toml"),
+            r#"
+            [workspace.dependencies]
+            log_driver = {package="sqlite", path="crates/sqlite"}
+        "#,
+        )
+        .unwrap();
+        let rings = Rings {
+            host: BTreeMap::from([
+                (Host::Base, vec![manifest("domain_values", "")]),
+                (
+                    Host::Engine,
+                    vec![manifest(
+                        "turns",
+                        r#"
+                    [dependencies]
+                    domain_values="1"
+                    [target.'cfg(windows)'.build-dependencies]
+                    log_driver.workspace=true
+                "#,
+                    )],
+                ),
+                (
+                    Host::Adapters,
+                    vec![
+                        manifest(
+                            "network",
+                            r#"
+                    [dependencies]
+                    sibling={package="native",path="../native"}
+                "#,
+                        ),
+                        manifest("native", ""),
+                    ],
+                ),
+                (Host::Services, vec![manifest("sqlite", "")]),
+                (Host::Package, vec![manifest("archive", "")]),
+                (
+                    Host::Transport,
+                    vec![manifest(
+                        "http",
+                        r#"
+                    [dependencies]
+                    app="1"
+                    backend_adapter={package="network",path="../network"}
+                    [build-dependencies]
+                    archive="1"
+                    [dev-dependencies]
+                    native="1"
+                "#,
+                    )],
+                ),
+                (
+                    Host::Application,
+                    vec![manifest(
+                        "app",
+                        r#"
+                    [dependencies]
+                    turns="1"
+                    network="1"
+                    [dev-dependencies]
+                    log_driver.workspace=true
+                "#,
+                    )],
+                ),
+            ]),
+            entry: vec![manifest(
+                "cli",
+                "[dependencies]\napp='1'\nsqlite='1'\nxtask='1'",
+            )],
+            repo_tooling: vec![manifest("xtask", "")],
+            ..Rings::default()
+        };
+        let found = violations(root, &rings).unwrap();
+        assert_eq!(
+            found,
+            BTreeMap::from([
+                (
+                    "crates/http".into(),
+                    BTreeSet::from(["archive".into(), "network".into()])
+                ),
+                ("crates/turns".into(), BTreeSet::from(["sqlite".into()])),
+                ("crates/network".into(), BTreeSet::from(["native".into()])),
+                ("crates/cli".into(), BTreeSet::from(["xtask".into()])),
+            ])
+        );
+    }
 
     #[test]
     fn ring_rules_and_violation_detection() {

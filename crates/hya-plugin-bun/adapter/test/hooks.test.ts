@@ -91,7 +91,7 @@ test("tool.execute.after folds ok results, preserves err results, handles null m
 
   const spec = new URL("./fixtures/invalid-returns.ts", import.meta.url).pathname
   const loaded = await loadExtensionContributions([spec], {})
-  const fixtures = await Bun.file(new URL("../../../hya-backend/tests/fixtures/plugin/hook-wire.json", import.meta.url)).json()
+  const fixtures = await Bun.file(new URL("../../../../tests/fixtures/hook-wire.json", import.meta.url)).json()
   const spy = spyOn(console, "error").mockImplementation(() => {})
   try {
     await runChatParamsHooks(loaded.hooks, fixtures["chat.params"].params)

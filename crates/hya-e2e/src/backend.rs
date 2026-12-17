@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, atomic::AtomicU64, atomic::Ordering, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::E2eError;
+use crate::error::E2eError;
 
 type Spawned = (String, Child, Arc<Mutex<Vec<String>>>, [JoinHandle<()>; 2]);
 

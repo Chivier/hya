@@ -1,6 +1,10 @@
 //! Server-initiated bundle management and registry queries.
+use crate::app::bundle_control::{BundleControl, RegistryControl};
 use crate::app::bundle_registry::NamespaceInstallPolicy;
 use crate::bundle::BuiltinBundleSelection;
+use hya_api::v2::{
+    self as pb, BundleRegistryInfo as RegistryView, SearchRegistryBundlesResponse as RegistrySearch,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -11,9 +15,7 @@ use super::admin::{
 };
 use super::cli::{find_backend, install::install_registry, refresh_other_profiles};
 use super::project_install::install_project_bundle;
-use crate::bundle_tooling::registry::{
-    BundleSpec, RegistryConfig, RegistryEntry, RegistryError, RegistryIndexEntry,
-};
+use crate::bundle_tooling::registry::{BundleSpec, RegistryConfig, RegistryEntry, RegistryError};
 
 fn parse_spec(spec: &str) -> Result<BundleSpec, BundleControlError> {
     let spec = spec.trim();
@@ -48,21 +50,39 @@ impl BundleManager {
             db,
         }
     }
+    /// Fails with `BUNDLE_NOT_FOUND` when `registry` names no configured
+    /// registry, which the install would otherwise report deep inside as a
+    /// bare "unknown registry".
+    ///
+    /// * `registry` - registry name, or `None` for every registry.
+    async fn check_registry_known(&self, registry: Option<&str>) -> Result<(), BundleControlError> {
+        if let Some(name) = registry
+            && !blocking(RegistryConfig::load)
+                .await?
+                .entries()
+                .iter()
+                .any(|r| r.name == name)
+        {
+            return Err(unknown_registry(name));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl BundleControl for BundleManager {
     /// After a user-scope install or uninstall, refresh the other profiles' running servers in
     /// the background, as the CLI does; this server refreshes itself in the request.
-    pub(crate) fn refresh_other_profiles(&self) {
+    fn refresh_other_profiles(&self) {
         let db = self.db.clone();
         tokio::spawn(async move {
             refresh_other_profiles(&db, &find_backend).await;
         });
     }
-    pub(crate) async fn list(
-        &self,
-        dir: Option<&Path>,
-    ) -> Result<Vec<BundleListing>, BundleControlError> {
+    async fn list(&self, dir: Option<&Path>) -> Result<Vec<BundleListing>, BundleControlError> {
         listings(&self.profile, dir, Some(&self.builtin_selection)).await
     }
-    pub(crate) async fn install(
+    async fn install(
         &self,
         pkg: &Path,
         dir: Option<&Path>,
@@ -94,14 +114,10 @@ impl BundleManager {
         }
         Ok(id)
     }
-    pub(crate) async fn uninstall(
-        &self,
-        id: &str,
-        dir: Option<&Path>,
-    ) -> Result<(), BundleControlError> {
+    async fn uninstall(&self, id: &str, dir: Option<&Path>) -> Result<(), BundleControlError> {
         remove(id, dir).await.map(|_| ())
     }
-    pub(crate) async fn set_enabled(&self, id: &str, en: bool) -> Result<(), BundleControlError> {
+    async fn set_enabled(&self, id: &str, en: bool) -> Result<(), BundleControlError> {
         set_enabled(&self.profile, id, en).await
     }
 
@@ -112,7 +128,7 @@ impl BundleManager {
     /// * `overwrite` - replace installed bundles that claim its namespace.
     ///
     /// Returns the installed bundle's id.
-    pub(crate) async fn install_from_registry(
+    async fn install_from_registry(
         &self,
         spec: &str,
         registry: Option<&str>,
@@ -135,7 +151,7 @@ impl BundleManager {
     /// * `registry` - registry name; `None` tries every registry in order.
     ///
     /// Returns the bundles' ids in `specs` order.
-    pub(crate) async fn update_from_registry(
+    async fn update_from_registry(
         &self,
         specs: &[String],
         registry: Option<&str>,
@@ -160,27 +176,12 @@ impl BundleManager {
             .map_err(registry_install_error)?;
         Ok(ids)
     }
+}
 
-    /// Fails with `BUNDLE_NOT_FOUND` when `registry` names no configured
-    /// registry, which the install would otherwise report deep inside as a
-    /// bare "unknown registry".
-    ///
-    /// * `registry` - registry name, or `None` for every registry.
-    async fn check_registry_known(&self, registry: Option<&str>) -> Result<(), BundleControlError> {
-        if let Some(name) = registry
-            && !blocking(RegistryConfig::load)
-                .await?
-                .entries()
-                .iter()
-                .any(|r| r.name == name)
-        {
-            return Err(unknown_registry(name));
-        }
-        Ok(())
-    }
-
+#[async_trait::async_trait]
+impl RegistryControl for BundleManager {
     /// Returns the bundle registries in the order installs try them.
-    pub(crate) async fn registries(&self) -> Result<Vec<RegistryView>, BundleControlError> {
+    async fn registries(&self) -> Result<Vec<RegistryView>, BundleControlError> {
         let cfg = blocking(RegistryConfig::load).await?;
         Ok(cfg.entries().into_iter().map(RegistryView::from).collect())
     }
@@ -191,7 +192,7 @@ impl BundleManager {
     /// * `url` - registry root URL.
     ///
     /// Returns the saved entry.
-    pub(crate) async fn add_registry(
+    async fn add_registry(
         &self,
         name: String,
         url: String,
@@ -215,10 +216,7 @@ impl BundleManager {
     /// * `name` - registry name; `official` turns hya's registry off.
     ///
     /// Returns the registries left.
-    pub(crate) async fn remove_registry(
-        &self,
-        name: String,
-    ) -> Result<Vec<RegistryView>, BundleControlError> {
+    async fn remove_registry(&self, name: String) -> Result<Vec<RegistryView>, BundleControlError> {
         let key = name.clone();
         let entries = blocking(move || RegistryConfig::remove(&key))
             .await?
@@ -234,7 +232,7 @@ impl BundleManager {
     ///
     /// Returns the offers in registry order, then by id, and the registries
     /// that could not be read with why.
-    pub(crate) async fn search_registries(
+    async fn search_registries(
         &self,
         query: &str,
         registry: Option<&str>,
@@ -261,8 +259,10 @@ impl BundleManager {
             let mut entries = match index {
                 Ok(i) => i.bundles,
                 Err(e) => {
-                    out.errors
-                        .push((client.name().to_owned(), format!("{e:#}")));
+                    out.errors.push(pb::BundleRegistryError {
+                        registry: client.name().to_owned(),
+                        message: format!("{e:#}"),
+                    });
                     continue;
                 }
             };
@@ -275,24 +275,22 @@ impl BundleManager {
                         .any(|v| v.to_lowercase().contains(&needle))
             });
             entries.sort_by(|a, b| a.id.cmp(&b.id));
-            out.offers
-                .extend(entries.into_iter().map(|entry| RegistryOffer {
+            out.bundles
+                .extend(entries.into_iter().map(|entry| pb::RegistryBundle {
                     registry: client.name().to_owned(),
-                    installed_version: installed.get(&entry.id).cloned(),
-                    entry,
+                    installed_version: installed.get(&entry.id).cloned().unwrap_or_default(),
+                    id: entry.id,
+                    summary: entry.summary,
+                    latest_version: entry.latest_version,
+                    runtime_kind: entry.runtime_kind,
+                    trust_tier: entry.trust_tier,
+                    capabilities: entry.capabilities,
+                    tags: entry.tags,
+                    supported_targets: entry.supported_targets,
                 }));
         }
         Ok(out)
     }
-}
-
-/// A bundle registry as installs see it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RegistryView {
-    pub name: String,
-    pub url: String,
-    /// hya's own registry, whose artifacts must be signed.
-    pub official: bool,
 }
 
 impl From<RegistryEntry> for RegistryView {
@@ -303,24 +301,6 @@ impl From<RegistryEntry> for RegistryView {
             url: e.url,
         }
     }
-}
-
-/// One bundle a registry's index lists.
-#[derive(Clone, Debug)]
-pub(crate) struct RegistryOffer {
-    /// Name of the registry that lists it.
-    pub registry: String,
-    pub entry: RegistryIndexEntry,
-    /// Version in the user registry, if installed there.
-    pub installed_version: Option<String>,
-}
-
-/// What [`BundleManager::search_registries`] found.
-#[derive(Debug, Default)]
-pub(crate) struct RegistrySearch {
-    pub offers: Vec<RegistryOffer>,
-    /// Registries that could not be read, with why.
-    pub errors: Vec<(String, String)>,
 }
 
 /// Runs a registry config file operation off the async workers.

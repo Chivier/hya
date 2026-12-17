@@ -1,4 +1,5 @@
-use super::ToolFileCheckpoint;
+pub use super::file_stamp::observation;
+use super::{file_stamp::stamp, workspace::ToolFileCheckpoint};
 use crate::tool::{
     effects::{ResourceKey, ToolCallEffects},
     path::resolve_file,
@@ -6,7 +7,8 @@ use crate::tool::{
 };
 use crate::{
     core_kernel::error::CoreError,
-    store::{FileBlob, SessionStore},
+    storage::SnapshotStorage,
+    store::{FileBlob, ports::BlobInventory},
 };
 use hya_domain::domain::{
     Event, FileChange, FileState, MessageId, SessionId, ToolCallId, event::FileStamp,
@@ -16,7 +18,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::SystemTime,
 };
 
 pub type CapturedFiles = (Vec<FileBlob>, Option<Event>, Vec<FileStamp>);
@@ -170,7 +172,7 @@ impl FileCapture {
 
     pub async fn finish(
         self,
-        store: &SessionStore,
+        store: &dyn SnapshotStorage,
         session: SessionId,
         message: MessageId,
         call: ToolCallId,
@@ -193,7 +195,7 @@ impl FileCapture {
     #[allow(clippy::too_many_arguments)]
     pub async fn finish_in_wave(
         self,
-        store: &SessionStore,
+        store: &dyn SnapshotStorage,
         session: SessionId,
         message: MessageId,
         call: Option<ToolCallId>,
@@ -267,20 +269,18 @@ impl FileCapture {
                 // Older sessions may already have an undo chain under a link name.
                 let legacy = if alias && target.to_str().is_some() {
                     store
-                        .with_projection(session, |pr| {
-                            pr.session
-                                .messages
-                                .iter()
-                                .flat_map(|m| &m.file_changes)
-                                .rev()
-                                .find(|f| {
-                                    Path::new(&f.path) != target
-                                        && names.contains(Path::new(&f.path))
-                                })
-                                .filter(|f| !f.pinned && f.before.restorable())
-                                .map(|f| PathBuf::from(&f.path))
-                        })
+                        .read_projection_shared(session)
                         .await?
+                        .session
+                        .messages
+                        .iter()
+                        .flat_map(|m| &m.file_changes)
+                        .rev()
+                        .find(|f| {
+                            Path::new(&f.path) != target && names.contains(Path::new(&f.path))
+                        })
+                        .filter(|f| !f.pinned && f.before.restorable())
+                        .map(|f| PathBuf::from(&f.path))
                 } else {
                     None
                 };
@@ -331,61 +331,6 @@ impl FileCapture {
 }
 fn txt<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
-}
-async fn stamp(p: &Path) -> Option<FileStamp> {
-    let abs = std::path::absolute(p).ok()?;
-    stamp_metadata(&abs, tokio::fs::metadata(&abs).await)
-}
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn stamp_sync(p: &Path) -> Option<FileStamp> {
-    stamp_metadata(p, std::fs::metadata(p))
-}
-pub(super) fn stamp_metadata(
-    p: &Path,
-    meta: std::io::Result<std::fs::Metadata>,
-) -> Option<FileStamp> {
-    let (mtime_ns, size) = match meta {
-        Ok(m) if m.is_file() => {
-            let ns = match m.modified().ok()?.duration_since(UNIX_EPOCH) {
-                Ok(d) => d.as_nanos() as i128,
-                Err(e) => -(e.duration().as_nanos() as i128),
-            };
-            (Some(i64::try_from(ns).ok()?), Some(m.len()))
-        }
-        Ok(_) => (None, None),
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            (None, None)
-        }
-        Err(_) => return None,
-    };
-    Some(FileStamp {
-        path: p.to_string_lossy().into_owned(),
-        mtime_ns,
-        size,
-    })
-}
-pub(super) async fn external_changes(known: &BTreeMap<String, FileStamp>) -> Vec<FileStamp> {
-    let mut out = vec![];
-    for (p, b) in known {
-        if let Some(a) = stamp(Path::new(p)).await
-            && a != *b
-        {
-            out.push(a);
-        }
-    }
-    out
-}
-pub fn observation(session: SessionId, external: bool, files: Vec<FileStamp>) -> Option<Event> {
-    (!files.is_empty()).then_some(Event::FilesObserved {
-        session,
-        external,
-        files,
-    })
 }
 async fn read_prior(p: &Path, limit: u64) -> Prior {
     let m = match tokio::fs::metadata(p).await {
@@ -454,7 +399,7 @@ enum BudgetState {
 #[derive(Default)]
 pub struct BatchBlobBudget(BudgetState);
 impl BatchBlobBudget {
-    pub async fn load(store: &SessionStore, session: SessionId) -> Result<Self, CoreError> {
+    pub async fn load(store: &dyn BlobInventory, session: SessionId) -> Result<Self, CoreError> {
         let inv = store.file_blob_inventory(session).await?;
         Ok(Self(BudgetState::Loaded(
             inv.values().sum(),
@@ -463,7 +408,7 @@ impl BatchBlobBudget {
     }
     pub async fn snapshot_path(
         &mut self,
-        store: &SessionStore,
+        store: &dyn BlobInventory,
         session: SessionId,
         path: &Path,
     ) -> Result<FileState, CoreError> {
@@ -477,7 +422,7 @@ impl BatchBlobBudget {
     }
     async fn keep_prior(
         &mut self,
-        store: &SessionStore,
+        store: &dyn BlobInventory,
         session: SessionId,
         prior: Prior,
         blobs: &mut Vec<FileBlob>,
@@ -581,7 +526,7 @@ mod tests {
         // A static write selector can add a cache alongside queried read targets.
         cap.add_paths([dir.path().join("cache")]).await;
         std::fs::write(dir.path().join("cache"), "result").unwrap();
-        let store = SessionStore::connect_memory().await.unwrap();
+        let store = crate::store::SessionStore::connect_memory().await.unwrap();
         let watches = super::super::WorkspaceWatches::default();
         let (_, event, stamps) = cap
             .finish(
@@ -620,7 +565,7 @@ mod tests {
         std::os::unix::fs::symlink("b", &link).unwrap();
         std::fs::write(&link, "new").unwrap();
 
-        let store = SessionStore::connect_memory().await.unwrap();
+        let store = crate::store::SessionStore::connect_memory().await.unwrap();
         let watches = super::super::WorkspaceWatches::default();
         let (_, event, stamps) = cap
             .finish(
@@ -665,7 +610,7 @@ mod tests {
         )
         .await;
         std::fs::write(root.join("a"), "changed").unwrap();
-        let store = SessionStore::connect_memory().await.unwrap();
+        let store = crate::store::SessionStore::connect_memory().await.unwrap();
         let watches = super::super::WorkspaceWatches::default();
         let (_, event, stamps) = cap
             .finish(
@@ -679,7 +624,10 @@ mod tests {
             .await
             .unwrap();
         known.extend(stamps.into_iter().map(|s| (s.path.clone(), s)));
-        assert_eq!(external_changes(&known).await, vec![]);
+        assert_eq!(
+            crate::core_kernel::kernel::file_stamp::external_changes(&known).await,
+            vec![]
+        );
         let Some(Event::FilesChanged { files, .. }) = event else {
             panic!()
         };
@@ -695,7 +643,7 @@ mod tests {
         let link = dir.path().join("link.txt");
         let file = dir.path().join("target.txt");
         std::os::unix::fs::symlink("target.txt", &link).unwrap();
-        let store = SessionStore::connect_memory().await.unwrap();
+        let store = crate::store::SessionStore::connect_memory().await.unwrap();
         let watches = super::super::WorkspaceWatches::default();
         let session = SessionId::new();
         let mixed = ReportedEffects {
@@ -733,7 +681,10 @@ mod tests {
                 .await
                 .unwrap();
             known.extend(stamps.into_iter().map(|s| (s.path.clone(), s)));
-            assert_eq!(external_changes(&known).await, vec![]);
+            assert_eq!(
+                crate::core_kernel::kernel::file_stamp::external_changes(&known).await,
+                vec![]
+            );
             let Some(Event::FilesChanged { files, .. }) = event else {
                 panic!()
             };
@@ -747,7 +698,7 @@ mod tests {
     #[tokio::test]
     async fn capture_write_edit_read_and_blob_dedup_workflow() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::connect_memory().await.unwrap();
+        let store = crate::store::SessionStore::connect_memory().await.unwrap();
         let (session, msg, watches) = (
             SessionId::new(),
             MessageId::new(),
@@ -810,7 +761,7 @@ mod tests {
         let cap =
             FileCapture::before("bash", &json!({"command": "echo fresh > new.txt"}), root).await;
         std::fs::write(root.join("new.txt"), "fresh").unwrap();
-        let store = SessionStore::connect_memory().await.unwrap();
+        let store = crate::store::SessionStore::connect_memory().await.unwrap();
         let watches = super::super::WorkspaceWatches::default();
         let (blobs, changes, stamps) = cap
             .finish(

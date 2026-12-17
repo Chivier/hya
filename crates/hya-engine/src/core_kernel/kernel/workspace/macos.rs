@@ -2,12 +2,20 @@
 //! flushes. EVFILT_VNODE queues changes synchronously, including same-stamp
 //! edits. Directory notes identify only the parent, so diff just its immediate
 //! entries and attach new subtrees before advancing the reader's cut.
-use super::*;
+use super::tracking::{MAX_ENTRIES, Reader, allowed, opt, remap};
+use crate::core_kernel::kernel::file_stamp;
+use hashlink::LinkedHashMap;
+use hya_domain::domain::{SessionId, event::FileStamp};
 use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsString,
+    fs, io,
+    os::fd::{AsRawFd as _, FromRawFd as _},
     os::unix::fs::{DirEntryExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
     ptr,
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 const REPLACED: u32 = libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE;
@@ -26,6 +34,12 @@ const EMPTY: libc::kevent = libc::kevent {
 fn revision() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Default)]
+pub(super) struct Registry {
+    pub(super) sessions: HashMap<(PathBuf, SessionId), Reader>,
+    pub(super) roots: HashMap<PathBuf, Watch>,
 }
 
 type Children = HashMap<OsString, u64>;
@@ -102,7 +116,7 @@ impl Watch {
             let meta = meta?;
             if meta.is_file()
                 && p.to_str().is_some()
-                && let Some(s) = file_snapshot::stamp_metadata(&remap(p, root, dir), Ok(meta))
+                && let Some(s) = file_stamp::stamp_metadata(&remap(p, root, dir), Ok(meta))
             {
                 files.push(s);
             }

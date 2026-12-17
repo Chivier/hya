@@ -1,8 +1,12 @@
 use crate::core_kernel::CoreError;
-use crate::store::{BundleClaim, FileBlob, GuardedAppend, SessionStore, StoreError};
+use crate::store::{
+    BundleClaim, FileBlob, GuardedAppend, StoreError,
+    ports::{ClaimFence, EventWriter},
+};
 use hya_domain::domain::{ActorClaim, Envelope, Event, SessionId};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 pub(crate) fn claim_to_bundle(c: &ActorClaim) -> BundleClaim {
     BundleClaim {
@@ -31,7 +35,7 @@ pub trait SessionStoreExt {
         results: Vec<ToolResultBatch>,
     ) -> Result<Vec<Envelope>, CoreError>;
     async fn commit_tool_results_then<F: Future<Output = ()> + Send + 'static>(
-        &self,
+        self: &Arc<Self>,
         claim: Option<&ActorClaim>,
         s: SessionId,
         results: Vec<ToolResultBatch>,
@@ -45,7 +49,7 @@ pub trait SessionStoreExt {
     ) -> Result<Vec<Envelope>, CoreError>;
     /// Commit a round's events before its tool calls run. Without a claim this
     /// is a plain durability barrier that waits out a transient storage stall
-    /// (see [`SessionStore::append_durable_barrier`]); a fenced commit still
+    /// (see [`EventWriter::append_durable_barrier`]); a fenced commit still
     /// fails closed while the store is degraded.
     async fn commit_before_tools(
         &self,
@@ -64,7 +68,7 @@ pub trait SessionStoreExt {
     ) -> Result<Vec<Envelope>, CoreError>;
 }
 
-impl SessionStoreExt for SessionStore {
+impl<S: EventWriter + ClaimFence + ?Sized + 'static> SessionStoreExt for S {
     async fn commit_tool_results(
         &self,
         claim: Option<&ActorClaim>,
@@ -99,13 +103,13 @@ impl SessionStoreExt for SessionStore {
         }
     }
     async fn commit_tool_results_then<F: Future<Output = ()> + Send + 'static>(
-        &self,
+        self: &Arc<Self>,
         claim: Option<&ActorClaim>,
         s: SessionId,
         results: Vec<ToolResultBatch>,
         publish: impl FnOnce(Vec<Envelope>) -> F + Send + 'static,
     ) -> Result<(), CoreError> {
-        let (store, claim) = (self.clone(), claim.copied());
+        let (store, claim) = (Arc::clone(self), claim.copied());
         tokio::spawn(async move {
             let envs = store
                 .commit_tool_results(claim.as_ref(), s, results)
@@ -226,7 +230,7 @@ fn tool_result_events(
 }
 
 pub(crate) async fn commit_permission_change<T: Send + 'static>(
-    store: &SessionStore,
+    store: &Arc<impl EventWriter + ?Sized + 'static>,
     claim: Option<&ActorClaim>,
     s: SessionId,
     events: Vec<Event>,
@@ -248,7 +252,7 @@ pub(crate) async fn commit_permission_change<T: Send + 'static>(
     let (store, claim) = (store.clone(), claim.copied());
     let act = crate::engine::hooks::activation_hook_for(s);
     tokio::spawn(async move {
-        let envs = append_durably(&store, claim.as_ref(), s, Vec::new(), events).await?;
+        let envs = append_durably(store.as_ref(), claim.as_ref(), s, Vec::new(), events).await?;
         Ok(crate::engine::hooks::scope_optional_activation_hooks(
             s,
             act,
@@ -263,7 +267,7 @@ pub(crate) async fn commit_permission_change<T: Send + 'static>(
 }
 
 pub(crate) async fn commit_staged_tool_results<F: Future<Output = ()> + Send + 'static>(
-    store: &SessionStore,
+    store: &Arc<impl EventWriter + ?Sized + 'static>,
     claim: Option<&ActorClaim>,
     s: SessionId,
     results: Vec<ToolResultBatch>,
@@ -272,7 +276,7 @@ pub(crate) async fn commit_staged_tool_results<F: Future<Output = ()> + Send + '
     let (blobs, events) = tool_result_events(claim, s, results)?;
     let (store, claim) = (store.clone(), claim.copied());
     tokio::spawn(async move {
-        let envs = append_durably(&store, claim.as_ref(), s, blobs, events).await?;
+        let envs = append_durably(store.as_ref(), claim.as_ref(), s, blobs, events).await?;
         on_commit(envs).await;
         Ok(())
     })
@@ -304,7 +308,7 @@ fn validate_fenced_events(
 }
 
 async fn append_durably(
-    store: &SessionStore,
+    store: &(impl EventWriter + ?Sized),
     claim: Option<&ActorClaim>,
     s: SessionId,
     blobs: Vec<FileBlob>,
@@ -326,7 +330,7 @@ async fn append_durably(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::store::{ExitDrainReport, StoreHealth, WriteQueueConfig};
+    use crate::store::{ExitDrainReport, SessionStore, StoreHealth, WriteQueueConfig};
     use hya_domain::domain::{
         FileChange, FileState, MessageId, OwnerRunId, ToolCallId, event::FileStamp,
     };
@@ -452,9 +456,11 @@ mod tests {
         };
 
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::connect(dir.path().join("permission.db").to_str().unwrap())
-            .await
-            .unwrap();
+        let store = Arc::new(
+            SessionStore::connect(dir.path().join("permission.db").to_str().unwrap())
+                .await
+                .unwrap(),
+        );
         let (session, parent) = (SessionId::new(), SessionId::new());
         let owner = OwnerRunId::new();
         let lease = store

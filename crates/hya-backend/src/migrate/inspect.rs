@@ -7,10 +7,20 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::{Map, Value};
 
 use super::plan::{
-    ActionScope, InteroperableNote, MigratedMcpServer, MigrationAction, SourceDiscovery,
-    SourceKind, UnsupportedItem, is_allowed_literal_header_name, is_hya_secret_ref,
-    is_safe_relative_path, normalize_env_placeholder, sanitize_mcp_name, validate_migration_url,
+    ActionScope, InteroperableNote, MigratedMcpServer, MigrationAction, MigrationContext, Scope,
+    SourceDiscovery, SourceKind, UnsupportedItem, is_allowed_literal_header_name,
+    is_hya_secret_ref, is_safe_relative_path, normalize_env_placeholder, sanitize_mcp_name,
+    validate_migration_url,
 };
+
+/// Each source owns its file formats. The driver visits home before project
+/// so that notes and conflicting actions retain their original order.
+pub(super) trait Builtin: Send + Sync {
+    const SOURCE: SourceKind;
+    fn files(ctx: &MigrationContext) -> Vec<PathBuf>;
+    fn inspect_home(ctx: &MigrationContext, scope: Scope, out: &mut Inspection);
+    fn inspect_project(ctx: &MigrationContext, proj: &Path, out: &mut Inspection);
+}
 
 /// Read the common subset of our JSON and TOML settings without converting
 /// one format into the other. Trim nonblank text fields, but preserve

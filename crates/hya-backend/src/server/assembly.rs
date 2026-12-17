@@ -1,100 +1,45 @@
-//! Connect the application engine to HTTP and gRPC and coordinate shutdown.
-use super::{AppState, AppStateBuilder, ShutdownReason};
-use crate::app::{
-    BuiltSessionEngine, PermissionsManager, ProjectScopeRefresh, ProviderManager, ServerEngine,
-    config,
-};
-use crate::core_kernel::CoreError;
-use anyhow::Context;
-use hya_native_v3_wire::domain::{FinishCause, OwnerRunId, SessionId};
-use std::sync::Arc;
+//! The CLI supplies its SQLite store and installed update command.
+use super::AppStateBuilder;
+use crate::store::SessionStore;
+use hya_app::app::PreparedServer;
+use hya_app::app::RuntimeConfig;
+use hya_domain::domain::SessionId;
+use std::{collections::HashSet, sync::Arc};
 
+pub type ServerRuntime = hya_server::server::ServerRuntime<SessionStore>;
+
+/// Transport adapter for a fully prepared application.
 #[must_use]
-pub struct ServerRuntime {
-    built: BuiltSessionEngine,
-    state: AppState,
-    pending_discovery: Vec<config::PendingCatalogDiscovery>,
-}
-
-config::getters!(ServerRuntime {
-    pub(crate) owner_run_id -> Option<OwnerRunId>: |s| s.built.owner_run_id();
-    pub(crate) catalog_refresh -> Arc<ProjectScopeRefresh>: |s| s.built.catalog_refresh();
-    pub(crate) provider_manager -> Arc<ProviderManager>: |s| s.built.provider_manager();
-});
-
+pub struct ServerEngine(PreparedServer<SessionStore>);
 impl ServerEngine {
+    pub async fn build(store: SessionStore, runtime: RuntimeConfig) -> anyhow::Result<Self> {
+        PreparedServer::build(store, runtime).await.map(Self)
+    }
+
+    pub(crate) async fn build_with_handoff(
+        store: SessionStore,
+        runtime: RuntimeConfig,
+        exclude_recovery: &HashSet<SessionId>,
+    ) -> anyhow::Result<Self> {
+        PreparedServer::build_with_handoff(store, runtime, exclude_recovery)
+            .await
+            .map(Self)
+    }
+
     pub fn assemble(
-        mut self,
+        self,
         configure: impl FnOnce(AppStateBuilder) -> AppStateBuilder,
     ) -> anyhow::Result<ServerRuntime> {
-        let asks = self.built.take_asks().context("asks receiver missing")?;
-        let questions = self
+        let database = self
+            .0
             .built
-            .take_questions()
-            .context("questions receiver missing")?;
-        let engine = self.built.engine();
-        let perms = PermissionsManager::new(engine.clone(), self.built.catalog_refresh());
-        let state = configure(
-            AppState::builder(engine, self.agent)
-                .with_permissions_control(Arc::new(perms))
-                .with_provider_control(self.built.provider_manager())
-                .with_question_requests(questions)
-                .with_mcp_control(self.built.mcp_control())
-                .with_agent_model_control(self.built.agent_model_control())
-                .with_default_agent(self.default_agent)
-                .with_pure_guidance(self.pure)
-                .with_permission_requests(asks),
-        )
-        .build();
-        self.built
-            .app_host_runtime
-            .attach_interactions(&state.controls, &state.handlers);
-        Ok(ServerRuntime {
-            built: self.built,
-            state,
-            pending_discovery: self.pending_discovery,
+            .store()
+            .paths()
+            .map(|paths| paths.database.clone());
+        ServerRuntime::assemble(self.0, |builder| {
+            configure(builder.with_update_control(Arc::new(
+                crate::release::commands::CommandUpdates::new(database),
+            )))
         })
-    }
-}
-
-impl ServerRuntime {
-    pub fn app_state(&self) -> &AppState {
-        &self.state
-    }
-
-    pub fn spawn_provider_catalog_refresh(
-        &mut self,
-        report_error: impl FnOnce(anyhow::Error) + Send + 'static,
-    ) {
-        let pending = std::mem::take(&mut self.pending_discovery);
-        if pending.is_empty() {
-            return;
-        }
-        let (mgr, state) = (self.provider_manager(), self.state.clone());
-        tokio::spawn(async move {
-            match mgr.refresh_pending(pending).await {
-                Ok(true) => state.notify_catalog_updated(),
-                Ok(false) => {}
-                Err(e) => report_error(e),
-            }
-        });
-    }
-
-    pub(crate) async fn resume_interrupted(&self) -> Result<Vec<SessionId>, CoreError> {
-        let sessions = self.state.resume_interrupted_turns().await;
-        self.built.notify_runtime_restored().await?;
-        Ok(sessions)
-    }
-
-    pub async fn drain(&self, reason: ShutdownReason, on_fenced: impl FnOnce()) {
-        self.state.streams().close(reason);
-        self.state.begin_shutdown();
-        on_fenced();
-        self.built.drain(FinishCause::Shutdown).await;
-        self.state.shutdown().await;
-    }
-
-    pub async fn finish_shutdown(&mut self) -> Result<(), CoreError> {
-        self.built.finish_shutdown().await
     }
 }

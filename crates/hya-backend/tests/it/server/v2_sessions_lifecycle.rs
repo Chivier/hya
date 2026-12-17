@@ -86,7 +86,7 @@ async fn duplicate_session_created_keeps_child_in_parent_listing() {
     let store = SessionStore::connect_memory().await.unwrap();
     let dir = std::env::temp_dir();
     let (engine, _asks) = engine_on(store.clone(), TextProvider, PermissionPolicy::default());
-    let app = router(state_of(engine.clone(), &dir).build());
+    let app = router(state_of(store.clone(), engine.clone(), &dir).build());
     let root = create_session(&app, &dir).await;
     let child = create_session_id(
         &app,
@@ -330,12 +330,10 @@ async fn session_archive_filters_inflight_unarchive_and_grpc_parity() {
 /// With no bundle claiming the `!` command, a shell turn is refused with the
 /// bundle to enable and admits nothing.
 async fn shell_turn_without_a_bang_runner_names_direct_shell() {
-    let base = state_with_provider(FakeProvider::scripted(vec![]))
-        .await
-        .build();
+    let (base, store) = super::harness::engine_and_store(FakeProvider::scripted(vec![])).await;
     let dir = std::env::temp_dir();
-    let engine = Arc::new((*base.engine).clone().with_hook_list(Vec::new()));
-    let state = state_of(engine, &dir).build();
+    let engine = Arc::new((*base).clone().with_hook_list(Vec::new()));
+    let state = state_of(store.clone(), engine, &dir).build();
     let app = router(state.clone());
     let session = create_session(&app, &dir).await;
     let id: SessionId = session.parse().unwrap();
@@ -360,12 +358,10 @@ async fn shell_turn_without_a_bang_runner_names_direct_shell() {
 }
 
 async fn shell_turn_without_bang_runner_leaves_archived_and_model_untouched() {
-    let base = state_with_provider(FakeProvider::scripted(vec![]))
-        .await
-        .build();
+    let (base, store) = super::harness::engine_and_store(FakeProvider::scripted(vec![])).await;
     let dir = std::env::temp_dir();
-    let engine = Arc::new((*base.engine).clone().with_hook_list(Vec::new()));
-    let state = state_of(engine, &dir).build();
+    let engine = Arc::new((*base).clone().with_hook_list(Vec::new()));
+    let state = state_of(store.clone(), engine, &dir).build();
     let app = router(state.clone());
     let session = create_session(&app, &dir).await;
     let id: SessionId = session.parse().unwrap();
@@ -441,11 +437,8 @@ async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact
 
     let dir = support::tempdir("shell-fidelity");
     let rules = crate::common::policy(&["Bash"], &["Bash(denied-cmd*)"]);
-    let (base_engine, _asks) = engine_on(
-        SessionStore::connect_memory().await.unwrap(),
-        FakeProvider::scripted(vec![]),
-        rules,
-    );
+    let store = SessionStore::connect_memory().await.unwrap();
+    let (base_engine, _asks) = engine_on(store.clone(), FakeProvider::scripted(vec![]), rules);
     let engine = Arc::new((*base_engine).clone().with_hooks(Arc::new(VetoHook {
         veto_prefix: "veto-me",
     })));
@@ -456,7 +449,7 @@ async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact
             "task".to_owned(),
             "archive".to_owned(),
         ]));
-    let state = state_of(Arc::clone(&engine), &dir).build();
+    let state = state_of(store.clone(), Arc::clone(&engine), &dir).build();
     let app = router(state.clone());
     let session = create_session(&app, &dir).await;
     let sid: SessionId = session.parse().unwrap();
@@ -752,7 +745,7 @@ async fn delete_session_finishes_when_the_stored_parent_points_to_itself() {
     assert_eq!(store.list_child_sessions(session).await.unwrap(), [session]);
 
     let (engine, _) = engine_on(store.clone(), TextProvider, PermissionPolicy::default());
-    let app = router(state_of(engine, workdir).build());
+    let app = router(state_of(store.clone(), engine, workdir).build());
     let response = tokio::time::timeout(
         Duration::from_secs(5),
         app.oneshot(
@@ -772,8 +765,8 @@ async fn delete_session_finishes_when_the_stored_parent_points_to_itself() {
 // ---- Ephemeral Sessions ----
 
 fn ephemeral_state(store: SessionStore, grace: EphemeralGrace) -> AppStateBuilder {
-    let (engine, _) = engine_on(store, TextProvider, PermissionPolicy::default());
-    state_of(engine, std::env::temp_dir()).with_ephemeral_grace(grace)
+    let (engine, _) = engine_on(store.clone(), TextProvider, PermissionPolicy::default());
+    state_of(store.clone(), engine, std::env::temp_dir()).with_ephemeral_grace(grace)
 }
 
 async fn watch_session(app: &axum::Router, session: &str) -> Body {
@@ -1052,8 +1045,9 @@ async fn temp_chat_watches_are_excluded_during_reaping() {
         deleting: Notify::new(),
         finish: Notify::new(),
     });
-    let (engine, _) = engine_on(store, TextProvider, PermissionPolicy::default());
+    let (engine, _) = engine_on(store.clone(), TextProvider, PermissionPolicy::default());
     let state = state_of(
+        store.clone(),
         Arc::new((*engine).clone().with_hooks(hook.clone())),
         std::env::temp_dir(),
     )
@@ -1066,6 +1060,13 @@ async fn temp_chat_watches_are_excluded_during_reaping() {
     let app = router(state.clone());
     let mut grpc = pb::events_client::EventsClient::new(grpc_channel(state).await);
     let workdir = std::env::temp_dir();
+    // Keep the unclaimed grace period from elapsing during initial subscription.
+    // A blocking task prevents paused Tokio time from jumping while SQLite runs.
+    tokio::time::pause();
+    let (hold_clock, release) = tokio::sync::oneshot::channel::<()>();
+    let clock = tokio::task::spawn_blocking(move || {
+        let _ = release.blocking_recv();
+    });
     let id = create_session_id(
         &app,
         json!({"workdir": workdir, "tempChat": true, "ephemeral": true}),
@@ -1074,6 +1075,9 @@ async fn temp_chat_watches_are_excluded_during_reaping() {
     assert_eq!(*hook.initial.lock().unwrap(), Some((true, true)));
 
     let watcher = watch_session(&app, &id).await;
+    tokio::time::resume();
+    drop(hold_clock);
+    clock.await.unwrap();
     let control = create_session_id(&app, json!({"workdir": workdir, "ephemeral": true})).await;
     assert!(gone_within(&app, &control, Duration::from_secs(2)).await);
     assert!(
@@ -1178,7 +1182,7 @@ async fn opening_an_empty_mcp_lease_clears_the_previous_editors_tools() {
             session: session.clone(),
             peers: vec![pb::SessionMcpPeer {
                 name: "peerA".into(),
-                url,
+                url: url.clone(),
                 ..Default::default()
             }],
             ..Default::default()
@@ -1201,6 +1205,51 @@ async fn opening_an_empty_mcp_lease_clears_the_previous_editors_tools() {
     assert!(!has_peer_tool().await, "the first stream is still open");
     drop(first);
     drop(empty);
+
+    // Release the current lease by closing its stream, without a replacement.
+    let mut current = mcp
+        .open_mcp_session(pb::OpenMcpSessionRequest {
+            session: session.clone(),
+            peers: vec![pb::SessionMcpPeer {
+                name: "peerA".into(),
+                url: url.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(current.message().await.unwrap().unwrap().session, session);
+    assert!(has_peer_tool().await);
+    drop(current);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while has_peer_tool().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("stream closure must release session tools");
+
+    // Admission with only a directory creates a new, independently scoped session.
+    let mut created = mcp
+        .open_mcp_session(pb::OpenMcpSessionRequest {
+            workdir: workdir.to_string_lossy().into_owned(),
+            peers: vec![pb::SessionMcpPeer {
+                name: "peerA".into(),
+                url,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let other = created.message().await.unwrap().unwrap().session;
+    assert_ne!(other, session);
+    assert!(session_exists(&app, &other).await);
+    assert!(!has_peer_tool().await);
+    drop(created);
 
     for (request, expected) in [
         (
@@ -1655,6 +1704,7 @@ async fn restart_prestart_cancel_failure_and_chained_restore() {
     let (store, provider, engine, agent, session) = fixture().await;
     let sidecar = Arc::new(GatedSidecar::default());
     let state = AppState::builder(
+        store.clone(),
         Arc::new(
             next_engine(&store, provider.clone(), engine.runtime_owner())
                 .with_sidecar_environment(sidecar.clone()),
@@ -1686,6 +1736,7 @@ async fn restart_prestart_cancel_failure_and_chained_restore() {
     );
     let sidecar2 = Arc::new(GatedSidecar::default());
     let second = AppState::builder(
+        store.clone(),
         Arc::new(
             next_engine(&store, provider.clone(), engine.runtime_owner())
                 .with_sidecar_environment(sidecar2.clone()),
@@ -1706,6 +1757,7 @@ async fn restart_prestart_cancel_failure_and_chained_restore() {
     // 2. User cancel via HTTP before restored assistant starts clears pending resume.
     let sidecar3 = Arc::new(GatedSidecar::default());
     let third = AppState::builder(
+        store.clone(),
         Arc::new(
             next_engine(&store, provider.clone(), engine.runtime_owner())
                 .with_sidecar_environment(sidecar3.clone()),
@@ -1748,6 +1800,7 @@ async fn restart_prestart_cancel_failure_and_chained_restore() {
     let (store, provider, engine, agent, session) = fixture().await;
     seed_interruption(&store, session).await;
     let state = AppState::builder(
+        store.clone(),
         Arc::new(
             next_engine(&store, provider.clone(), engine.runtime_owner())
                 .with_sidecar_environment(Arc::new(FailingSidecar)),
@@ -1794,9 +1847,10 @@ async fn undo_after_interruption_drops_pending_restore() {
                     .is_some()
             );
         }
-        let app = router(AppState::builder(engine.clone(), agent.clone()).build());
+        let app = router(AppState::builder(store.clone(), engine.clone(), agent.clone()).build());
         let _ = ok_post(&app, &format!("/v2/sessions/{session}/revert"), json!({})).await;
         let next = AppState::builder(
+            store.clone(),
             Arc::new(next_engine(
                 &store,
                 provider.clone(),
@@ -1827,6 +1881,44 @@ async fn v2_sessions_lifecycle_suite_1() {
     shell_turn_without_a_bang_runner_names_direct_shell().await;
     shell_turn_without_bang_runner_leaves_archived_and_model_untouched().await;
     shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact_message_id().await;
+}
+
+#[tokio::test]
+async fn reaping_a_stale_candidate_preserves_live_session_state() {
+    let store = SessionStore::connect_memory().await.unwrap();
+    let (engine, _asks) = engine_on(store.clone(), TextProvider, PermissionPolicy::default());
+    let create = || {
+        crate::fixtures::project(
+            None,
+            "build",
+            "fake",
+            std::env::temp_dir().to_string_lossy().into_owned(),
+        )
+    };
+    let s = engine.create(create()).await.unwrap();
+    assert!(engine.prepare_ephemeral_reap(s).await.unwrap().is_none());
+    engine.set_session_ephemeral(s, true).await.unwrap();
+    let candidate = engine.prepare_ephemeral_reap(s).await.unwrap().unwrap();
+    engine.set_title(s, "used".into()).await.unwrap();
+    assert!(!candidate.commit().await.unwrap());
+    assert_eq!(
+        engine
+            .read_projection(s)
+            .await
+            .unwrap()
+            .session
+            .title
+            .as_deref(),
+        Some("used")
+    );
+    assert!(engine.prepare_ephemeral_reap(s).await.unwrap().is_none());
+
+    let leaf = engine.create(create()).await.unwrap();
+    engine.set_session_ephemeral(leaf, true).await.unwrap();
+    let candidate = engine.prepare_ephemeral_reap(leaf).await.unwrap().unwrap();
+    assert!(candidate.commit().await.unwrap());
+    assert!(!store.session_exists(leaf).await.unwrap());
+    assert!(store.session_exists(s).await.unwrap());
 }
 
 #[tokio::test]

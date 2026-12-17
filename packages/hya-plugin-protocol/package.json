@@ -1,0 +1,7 @@
+{
+  "name": "@hya/plugin-protocol",
+  "version": "0.0.0",
+  "private": true,
+  "hya": { "version-reference": "hya" },
+  "type": "module"
+}

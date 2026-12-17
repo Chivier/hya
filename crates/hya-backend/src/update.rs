@@ -32,8 +32,8 @@ use crate::app::bundle_registry::{
 use crate::bundle::{PreparedRuntimeKind, TrustTier};
 use crate::bundle_tooling::admin;
 use crate::bundle_tooling::registry::{
-    ArtifactTarget, RegistryConfig, SelectedBundle, find_bundle, select as select_bundle,
-    source_build::BuildOptions, stage_native_replacement,
+    ArtifactTarget, RegistryConfig, SelectedBundle, find_bundle, install::stage_native_replacement,
+    select as select_bundle, source_build::BuildOptions,
 };
 use crate::bundle_trust::{BundleVerifier, OfficialPolicy};
 use crate::cli_args::{
@@ -1618,8 +1618,14 @@ async fn preflight_plan(
             .collect();
         for (i, l) in incompatible_native.into_iter().enumerate() {
             let out_path = staging_dir.join(format!("native-{i}.hyabundle"));
-            match stage_native_replacement(&clients, &l.record, &opts, args.from_source, &out_path)
-                .await
+            match stage_native_replacement(
+                &clients,
+                (&l.record).into(),
+                &opts,
+                args.from_source,
+                &out_path,
+            )
+            .await
             {
                 Ok((_, prov)) => {
                     planned_ids.insert(l.record.bundle_id.clone());
@@ -1972,7 +1978,7 @@ async fn prepare_native_legacy(
     for (i, l) in native.into_iter().enumerate() {
         match stage_native_replacement(
             &clients,
-            &l.record,
+            (&l.record).into(),
             &opts,
             args.from_source,
             &staging.path().join(format!("{i}.hyabundle")),

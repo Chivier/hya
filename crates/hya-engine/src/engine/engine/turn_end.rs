@@ -7,12 +7,11 @@ use hya_domain::domain::{
     TokenUsage, ToolPartState,
 };
 
-use super::{SessionEngine, tool_completion::lock};
+use super::{SessionEngine, locks::lock};
 use crate::core_kernel::CoreError;
 use crate::engine::hooks::{HeadlessRunPhase, NativeHeadlessRunInput, NativeTurnStopInput};
 
 pub const DRAIN_DEADLINE: Duration = Duration::from_secs(5);
-const MAX_ERROR_TEXT: usize = 2_000;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TurnDrainReport {
@@ -20,40 +19,7 @@ pub struct TurnDrainReport {
     pub stragglers: Vec<SessionId>,
 }
 
-pub(crate) fn error_cause(e: &CoreError) -> Option<FinishCause> {
-    matches!(e, CoreError::Provider(_)).then_some(FinishCause::ProviderError)
-}
-
-pub(crate) fn error_code(e: &CoreError) -> &'static str {
-    use crate::engine::ModelFailureClass as C;
-    match e {
-        CoreError::ProjectUntrusted(_) => "project_untrusted",
-        CoreError::Provider(p) if C::of(p) == C::Auth => "provider_auth",
-        CoreError::Provider(_) => "provider_error",
-        CoreError::Tool(t) if matches!(&**t, crate::tool::ToolError::Overloaded(_)) => "overloaded",
-        CoreError::Tool(_) => "tool_error",
-        CoreError::Store(_) => "store_error",
-        CoreError::Bundle(_) => "bundle_error",
-        CoreError::RuntimeRefresh(_) => "runtime_refresh_error",
-        CoreError::Cancelled => "cancelled",
-        CoreError::AgentDefinitionMissing { .. } => "agent_definition_missing",
-        CoreError::Invalid(_) | CoreError::BundleRefresh(_) => "invalid",
-        CoreError::TurnAlreadyActive { .. } => "turn_already_active",
-        CoreError::BundleRuntime { source, .. } => error_code(source),
-    }
-}
-
-pub(crate) fn error_text(e: &CoreError) -> String {
-    let t = e.to_string();
-    if t.len() <= MAX_ERROR_TEXT {
-        return t;
-    }
-    let end = (0..=MAX_ERROR_TEXT)
-        .rev()
-        .find(|&i| t.is_char_boundary(i))
-        .unwrap_or(0);
-    format!("{}…", &t[..end])
-}
+pub(crate) use super::turn_failure::{error_cause, error_code, error_text};
 
 pub(crate) fn unstarted_answer(
     session: SessionId,
@@ -245,6 +211,9 @@ impl SessionEngine {
         self.turn_gate.begin_drain(c)
     }
 
+    pub async fn stop_for_restart(&self, deadline: Duration) -> Result<TurnDrainReport, CoreError> {
+        Ok(self.drain_turns(FinishCause::Shutdown, deadline).await)
+    }
     pub async fn drain_turns(&self, cause: FinishCause, deadline: Duration) -> TurnDrainReport {
         let cancelled = self.turn_gate.begin_drain(cause);
         let dl = tokio::time::Instant::now() + deadline;

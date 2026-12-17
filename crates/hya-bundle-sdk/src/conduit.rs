@@ -1,14 +1,23 @@
 //! Credited, batched ABI conduits with host-owned slab transfers.
-use std::mem::{MaybeUninit, size_of};
-use std::ptr;
-use std::sync::Weak;
+use std::{
+    collections::{HashMap, VecDeque},
+    mem::{MaybeUninit, size_of},
+    ptr,
+    sync::{Arc, Mutex, Weak},
+};
 
-use crate::*;
+use crate::support::{FutureReply, Res, lock, ok, pub_struct};
 use ffi::*;
 pub use ffi::{
     BUNDLE_TO_HOST, CONDUIT_RECORD_DATA, ConduitPushBatchResult, DELIVERY_CONFLATABLE,
     DELIVERY_DROPPABLE, DELIVERY_LOSSLESS_ORDERED, HOST_TO_BUNDLE,
 };
+use ffi::{
+    STATUS_INVALID_ARGUMENT as INVALID, STATUS_OK as OK, STATUS_TRY_AGAIN as TRY_AGAIN,
+    STATUS_UNIMPLEMENTED as UNIMPL,
+};
+use hya_native_v3_wire::ffi;
+use tokio::sync::Notify;
 
 pub_struct! {
     ConduitConfig {
@@ -24,11 +33,24 @@ pub_struct! {
 
 /// Ordered records. A push removes the consumed prefix.
 pub type ConduitBatch = VecDeque<ConduitRecord>;
+
+/// The bundle side of a local conduit. Direction is fixed by the endpoint,
+/// so callers cannot use it to act as the host.
+pub(crate) trait LocalEndpoint: Send + Sync {
+    fn push<'a>(
+        &'a self,
+        id: u64,
+        batch: &'a mut ConduitBatch,
+    ) -> FutureReply<'a, ConduitPushBatchResult>;
+    fn read(&self, id: u64, session: u64, cap: usize) -> FutureReply<'_, ConduitBatch>;
+    fn close(&self, id: u64) -> Res<u64>;
+}
+
 /// A generation-bound endpoint. The owning protocol decides when to close it.
 pub struct Conduit<'a>(u64, Endpoint<'a>);
 enum Endpoint<'a> {
     Native(&'a Conduits, Arc<Notify>),
-    Memory(&'a crate::test_host::TestHost),
+    Memory(&'a dyn LocalEndpoint),
 }
 
 macro_rules! ffi_ok {
@@ -45,7 +67,7 @@ macro_rules! map_fields {
 }
 
 impl<'a> Conduit<'a> {
-    pub(crate) fn memory(id: u64, host: &'a crate::test_host::TestHost) -> Self {
+    pub(crate) fn memory(id: u64, host: &'a dyn LocalEndpoint) -> Self {
         Self(id, Endpoint::Memory(host))
     }
     /// Wire identity to send to the other peer.
@@ -56,7 +78,7 @@ impl<'a> Conduit<'a> {
     pub async fn push(&self, batch: &mut ConduitBatch) -> Res<ConduitPushBatchResult> {
         let (h, changed) = match &self.1 {
             Endpoint::Native(h, c) => (*h, c),
-            Endpoint::Memory(h) => return h.push_dir(self.0, batch, BUNDLE_TO_HOST).await,
+            Endpoint::Memory(h) => return h.push(self.0, batch).await,
         };
         let push = h.0.conduit_push_batch.ok_or(UNIMPL)?;
         let mut slabs = VecDeque::with_capacity(batch.len());
@@ -97,7 +119,7 @@ impl<'a> Conduit<'a> {
         ok(cap != 0, INVALID)?;
         let (h, changed) = match &self.1 {
             Endpoint::Native(h, c) => (*h, c),
-            Endpoint::Memory(h) => return h.read_dir(self.0, sid, cap, HOST_TO_BUNDLE).await,
+            Endpoint::Memory(h) => return h.read(self.0, sid, cap).await,
         };
         loop {
             let ready = changed.notified();
@@ -121,7 +143,7 @@ impl<'a> Conduit<'a> {
                 ffi_ok!(h, conduit_close(self.0, r.as_mut_ptr()));
                 Ok(unsafe { r.assume_init() }.undelivered_lossless)
             }
-            Endpoint::Memory(h) => h.close_conduit(self.0),
+            Endpoint::Memory(h) => h.close(self.0),
         }
     }
 }

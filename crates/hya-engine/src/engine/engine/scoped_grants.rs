@@ -1,4 +1,10 @@
-use super::permissions::LiveParentRoots;
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct LiveParentRoots {
+    pub(super) project: Option<ProjectId>,
+    pub(super) roots: Vec<PathBuf>,
+    pub(super) workdir: Option<PathBuf>,
+}
+
 use crate::tool::ProjectScope;
 use crate::tool::permission_batch::{
     ApprovalGroupKey, ApprovalScope, CallApproval, GrantId, ScopedGrant,
@@ -134,7 +140,7 @@ impl State {
 
 impl ScopedGrants {
     pub(super) fn mutation_for(&self, session: SessionId) -> Arc<AsyncMutex<()>> {
-        let mut locks = super::tool_completion::lock(&self.mutations);
+        let mut locks = super::locks::lock(&self.mutations);
         if let Some(lock) = locks.get(&session).and_then(Weak::upgrade) {
             return lock;
         }
@@ -599,7 +605,7 @@ mod tests {
         let held = grants.mutation_for(live);
         drop(grants.mutation_for(dead));
         let _next = grants.mutation_for(next);
-        let table = super::super::tool_completion::lock(&grants.mutations);
+        let table = super::super::locks::lock(&grants.mutations);
         assert_eq!(table.len(), 2);
         assert!(!table.contains_key(&dead));
         assert!(Arc::ptr_eq(&held, &table[&live].upgrade().unwrap()));

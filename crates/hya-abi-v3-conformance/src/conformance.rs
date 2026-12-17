@@ -13,15 +13,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use hya_native_v3_transport::conduit::{ConduitItem, Conduits, raw};
+use hya_native_v3_transport::executor;
+use hya_native_v3_transport::negotiate::negotiate;
+use hya_native_v3_transport::payload::{self, Slab, Slabs, bytes};
 use hya_native_v3_wire::rpc::{Packet, WireMessage};
 use hya_native_v3_wire::{dispatch::*, ffi::*, wire};
 use prost::Message;
 use serde_json::{Value, json};
-
-use crate::conduit::{ConduitItem, Conduits, raw};
-use crate::executor;
-use crate::negotiate::negotiate;
-use crate::payload::{self, Slab, Slabs, bytes};
 
 const RAW_JSON: &[u8] =
     " { \"unsigned\": 18446744073709551615, \"signed\": -9223372036854775808, \"text\": \"λ\" } "
@@ -927,8 +926,10 @@ fn exercise(host: &'static Host, profile: HostProfile) -> Result<(), String> {
         let writer = host.conduits.take(in_ref.id).unwrap();
         let mut backing = vec![0];
         backing.extend(CONDUIT_BYTES);
-        let mut s = Slab::new(MEDIA_OPAQUE, backing.into_boxed_slice());
-        s.range.start = 1;
+        let end = backing.len();
+        let s = Slab::new(MEDIA_OPAQUE, backing.into_boxed_slice())
+            .into_range(1..end)
+            .ok_or("conformance slab has no leading byte")?;
         host.drain_ptr
             .store(s.bytes().as_ptr() as u64, Ordering::Relaxed);
         let mut pend = VecDeque::from([

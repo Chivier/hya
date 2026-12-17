@@ -1,8 +1,10 @@
 import { readdir, readFile, stat } from "node:fs/promises"
 import { join } from "node:path"
 import { buildBundleApiUrlPath } from "./extensions/wire"
-import type { PermissionModeInfo, RespondBody } from "./state/store"
 
+export interface PermissionModeInfo { id: string; title?: string; description?: string; source?: string }
+export type GroupResponse = { decision: "PERMISSION_GROUP_DECISION_ALLOW"; scope: ApprovalScope } | { decision: "PERMISSION_GROUP_DECISION_DENY_GROUP" } | { decision: "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" }
+export type RespondBody = { permissionGroup: GroupResponse } | { permission: { allowed: boolean; persist: boolean } } | { question: { answer: string } | { rejected: true; unsupportedReason?: string } } | { questionBatch: { answers: { labels: string[] }[] } }
 export type SessionKind = "SESSION_KIND_PROJECT" | "SESSION_KIND_TEMPORARY"
 export type ProjectTrust = "none" | "limited" | "all"
 export type ApprovalScope = "APPROVAL_SCOPE_CALL" | "APPROVAL_SCOPE_STEP" | "APPROVAL_SCOPE_TURN" | "APPROVAL_SCOPE_SESSION" | "APPROVAL_SCOPE_ALWAYS"

@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used)]
 
-use super::{CreateSession, SessionEngine};
+use super::fixture::TestTurn as _;
 use crate::core_kernel::CoreError;
+use crate::engine::{CreateSession, SessionEngine};
 use crate::engine::{EventBus, RuntimeCatalogRefresh, RuntimeRegistry};
-use crate::fixtures::TestTurn as _;
 use crate::provider::ProviderRouter;
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::tool::{Action, Decision, PermissionPlane, PermissionPolicy};
@@ -57,9 +57,8 @@ impl RuntimeCatalogRefresh for Trust {
 
 #[tokio::test]
 async fn additional_roots_validate_before_writing_and_replay_clears() {
-    let engine = super::read_in_code_tests::engine()
-        .await
-        .with_catalog_refresh(Arc::new(Trust));
+    let (engine, store) = crate::engine::engine::fixture::engine_with_store().await;
+    let engine = engine.with_catalog_refresh(Arc::new(Trust));
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("cwd");
     let more = dir.path().join("more");
@@ -69,8 +68,7 @@ async fn additional_roots_validate_before_writing_and_replay_clears() {
     }
     let alias = dir.path().join("alias");
     std::os::unix::fs::symlink(&more, &alias).unwrap();
-    let project = engine
-        .store
+    let project = store
         .create_project("sample", &[path(&cwd)])
         .await
         .unwrap()
@@ -181,15 +179,15 @@ async fn additional_roots_allow_file_tools_without_external_approval() {
         vec![FakeStep::Finish(FinishReason::Stop)],
     ]);
     let (plane, mut asks) = PermissionPlane::new(PermissionPolicy::default());
+    let store = crate::store::SessionStore::connect_memory().await.unwrap();
     let engine = SessionEngine::new(
-        crate::store::SessionStore::connect_memory().await.unwrap(),
+        store.clone(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
         crate::engine::test_support::runtime(crate::engine::test_support::stand_in_registry()),
         plane,
         EventBus::default(),
     );
-    let project = engine
-        .store
+    let project = store
         .create_project("sample", &[path(&cwd)])
         .await
         .unwrap()
@@ -202,7 +200,7 @@ async fn additional_roots_allow_file_tools_without_external_approval() {
         .create(spec(&cwd, Some(project), vec![]))
         .await
         .unwrap();
-    let agent = crate::fixtures::agent("hya-main", "fake", cwd);
+    let agent = super::fixture::agent("hya-main", "fake", cwd);
     engine
         .set_permission_mode(root, "acceptEdits")
         .await
@@ -245,7 +243,7 @@ async fn additional_roots_keep_grants_local_and_inherit_to_children() {
     use crate::tool::{GrantScope, Invocation, Mode, Resource, ToolPermission};
     use hya_domain::domain::ToolCallId;
 
-    let engine = super::read_in_code_tests::engine().await;
+    let (engine, store) = crate::engine::engine::fixture::engine_with_store().await;
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
     let cwd = base.join("cwd");
@@ -253,8 +251,7 @@ async fn additional_roots_keep_grants_local_and_inherit_to_children() {
     for p in [&cwd, &more] {
         std::fs::create_dir(p).unwrap();
     }
-    let project = engine
-        .store
+    let project = store
         .create_project("sample", &[path(&cwd)])
         .await
         .unwrap()
@@ -402,13 +399,9 @@ async fn session_roots_replaced_by_symlinks_leave_the_scope() {
     let read = || FakeStep::tool_round("read", json!({"path": secret}));
     let stop = || vec![FakeStep::Finish(FinishReason::Stop)];
     let provider = FakeProvider::scripted_turns(vec![read(), stop(), read(), stop()]);
-    let (engine, mut asks) = engine_on(
-        crate::store::SessionStore::connect_memory().await.unwrap(),
-        provider,
-    )
-    .await;
-    let project = engine
-        .store
+    let store = crate::store::SessionStore::connect_memory().await.unwrap();
+    let (engine, mut asks) = engine_on(store.clone(), provider).await;
+    let project = store
         .create_project("sample", &[path(&cwd)])
         .await
         .unwrap()
@@ -439,7 +432,7 @@ async fn session_roots_replaced_by_symlinks_leave_the_scope() {
         std::fs::remove_dir(root).unwrap();
         std::os::unix::fs::symlink(&private, root).unwrap();
     }
-    let agent = crate::fixtures::agent("hya-main", "fake", cwd.clone());
+    let agent = super::fixture::agent("hya-main", "fake", cwd.clone());
     for session in [nested, single] {
         engine.admit_ok(session, "read the file".into()).await;
         let result = engine.run_turn(session, &agent, CancellationToken::new());
@@ -475,15 +468,14 @@ async fn children_keep_inherited_grants_when_the_root_session_gains_a_root() {
     use crate::tool::{Invocation, Mode, Resource, ToolPermission};
     use hya_domain::domain::ToolCallId;
 
-    let engine = super::read_in_code_tests::engine().await;
+    let (engine, store) = crate::engine::engine::fixture::engine_with_store().await;
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path().canonicalize().unwrap();
     let (cwd, more) = (dir.join("cwd"), dir.join("more"));
     for p in [&cwd, &more] {
         std::fs::create_dir(p).unwrap();
     }
-    let project = engine
-        .store
+    let project = store
         .create_project("sample", &[path(&cwd)])
         .await
         .unwrap()

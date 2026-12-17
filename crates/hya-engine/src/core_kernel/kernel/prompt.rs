@@ -1,4 +1,4 @@
-use super::tools::{REWRITE, TODO};
+use crate::tool::standard::{JOB, REWRITE, TODO};
 use std::path::Path;
 const INTRO: &str = "You are a coding assistant running inside hya, a coding agent harness. Help users inspect files, run commands, and modify code.";
 const TOOLS: [(&str, &str); 8] = [
@@ -8,7 +8,7 @@ const TOOLS: [(&str, &str); 8] = [
     ("bash", "run a shell command"),
     ("grep", "search file contents by literal text or regex"),
     (
-        super::tools::JOB,
+        JOB,
         "list, wait for, stop, or type into background jobs started with `bash` `background: true`",
     ),
     (

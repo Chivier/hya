@@ -1,6 +1,7 @@
 //! Process-level E2E harness: real `hya` binary + scripted local `FakeLlm`.
 
 mod backend;
+mod error;
 mod fake_llm;
 
 // Feature-unification pins shared with `hya-backend` so `hya-e2e` does not
@@ -15,18 +16,8 @@ pub use backend::{
     BackendProcess, BackendSpec, default_backend_bin, parse_listen_url, test_command,
     unique_temp_dir,
 };
+pub use error::E2eError;
 pub use fake_llm::{FakeLlm, FakeState, Route, ScriptStep};
-
-/// Harness error.
-#[derive(Debug, thiserror::Error)]
-pub enum E2eError {
-    /// I/O error.
-    #[error("io: {0}")]
-    Io(#[from] std::io::Error),
-    /// Backend or harness error message.
-    #[error("{0}")]
-    Msg(String),
-}
 
 /// Live `FakeLlm` paired with an isolated [`BackendProcess`] and HTTP/SDK clients.
 pub struct E2eEnv {

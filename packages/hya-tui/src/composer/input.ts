@@ -3,7 +3,7 @@ import { chmodSync, closeSync, constants as fsConstants, fchmodSync, fstatSync, 
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { historyEntry } from "../cli"
-import type { KeyLike } from "../keys"
+import type { KeyLike } from "../keyBindings"
 import { graphemeSteps, moveGraphemes } from "./text"
 
 export const maxAttachmentBytes = 10 * 1024 * 1024, maxTurnAttachmentBytes = 20 * 1024 * 1024, maxAttachmentRows = 4, quitWindowMs = 2_000

@@ -122,14 +122,15 @@ async fn bundle_api_state() -> AppState {
         })
         .unwrap();
     let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
+    let store = SessionStore::connect_memory().await.unwrap();
     let engine = Arc::new(SessionEngine::new(
-        SessionStore::connect_memory().await.unwrap(),
+        store.clone(),
         FakeProvider::scripted_turns(Vec::new()).router(),
         runtime,
         perm,
         EventBus::default(),
     ));
-    state_of(engine, std::env::temp_dir()).build()
+    state_of(store.clone(), engine, std::env::temp_dir()).build()
 }
 
 struct RawReply {
@@ -501,14 +502,15 @@ async fn bundle_apis_dispatch_uniformly_over_http_and_grpc() {
     runtime.refresh(|c| c.upsert_sources(vec![source])).unwrap();
 
     let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
+    let store = SessionStore::connect_memory().await.unwrap();
     let engine = Arc::new(SessionEngine::new(
-        SessionStore::connect_memory().await.unwrap(),
+        store.clone(),
         Arc::new(ProviderRouter::new().with(Arc::new(TextProvider))),
         runtime,
         perm,
         EventBus::default(),
     ));
-    let state = state_of(engine, std::env::temp_dir()).build();
+    let state = state_of(store.clone(), engine, std::env::temp_dir()).build();
     let app = router(state.clone());
     let mut grpc = BundleApiClient::new(V2Grpc::new(state));
 
@@ -563,8 +565,9 @@ async fn skill_app() -> axum::Router {
     let mut agents = support::test_agents();
     agents.push(AgentFixture::main("helper").bundle_skill("helper-guide"));
     let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
+    let store = SessionStore::connect_memory().await.unwrap();
     let engine = Arc::new(SessionEngine::new(
-        SessionStore::connect_memory().await.unwrap(),
+        store.clone(),
         Arc::new(ProviderRouter::new().with(Arc::new(TextProvider))),
         support::runtime_with_catalog(
             Arc::new(hya_backend::tool::ToolRegistry::default()),
@@ -573,7 +576,7 @@ async fn skill_app() -> axum::Router {
         perm,
         EventBus::default(),
     ));
-    router(state_of(engine, std::env::temp_dir()).build())
+    router(state_of(store.clone(), engine, std::env::temp_dir()).build())
 }
 
 fn named<'a>(rows: &'a Value, field: &str, name: &str) -> Option<&'a Value> {

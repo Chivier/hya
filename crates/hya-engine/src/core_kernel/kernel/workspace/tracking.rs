@@ -1,0 +1,75 @@
+//! Reader cursors, tracked paths and file system filters shared by local watchers.
+use hya_domain::domain::event::FileStamp;
+#[cfg(target_os = "macos")]
+use std::collections::BTreeSet;
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    io,
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
+    time::Instant,
+};
+
+pub(super) fn remap<'a>(p: &'a Path, from: &Path, to: &Path) -> Cow<'a, Path> {
+    if from != to
+        && let Ok(rel) = p.strip_prefix(from)
+    {
+        return Cow::Owned(to.join(rel));
+    }
+    Cow::Borrowed(p)
+}
+pub(super) const MAX_ENTRIES: usize = 65_536;
+pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+pub(super) fn opt<T>(r: io::Result<T>) -> io::Result<Option<T>> {
+    match r {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        r => r.map(Some),
+    }
+}
+pub(super) struct Reader {
+    pub last: Instant,
+    pub cut: Option<u64>,
+    pub own: HashMap<String, (u64, FileStamp)>,
+    #[cfg(target_os = "macos")]
+    pub poll: BTreeSet<String>,
+    #[cfg(target_os = "macos")]
+    pub workdir: PathBuf,
+}
+impl Default for Reader {
+    fn default() -> Self {
+        Self {
+            last: Instant::now(),
+            cut: None,
+            own: HashMap::new(),
+            #[cfg(target_os = "macos")]
+            poll: BTreeSet::new(),
+            #[cfg(target_os = "macos")]
+            workdir: PathBuf::new(),
+        }
+    }
+}
+pub(super) fn allowed(root: &Path, path: &Path, ex: &[PathBuf]) -> bool {
+    let ok = path.strip_prefix(root).is_ok_and(|rel| {
+        let skip = |c: std::path::Component<'_>| {
+            matches!(
+                c.as_os_str().to_str(),
+                Some(".git" | "target" | "node_modules" | ".venv" | ".dev")
+            )
+        };
+        !rel.components().any(skip)
+            && !rel.starts_with(".hya/tool-output")
+            && !rel.starts_with(".hya/local")
+            && !rel.starts_with(".hya/jobs")
+    });
+    ok && !ex.iter().any(|e| e == path)
+}

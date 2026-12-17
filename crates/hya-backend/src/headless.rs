@@ -7,9 +7,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail, ensure};
 use hya_api::sdk::{Sdk, SdkError};
 use hya_api::v2 as pb;
-use hya_native_v3_wire::domain::{
-    Envelope, Event, FinishCause, FinishReason, Projection, SessionId,
-};
+use hya_domain::domain::{Envelope, Event, FinishCause, FinishReason, Projection, SessionId};
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -65,7 +63,7 @@ impl HeadlessRt {
                 (rt, flags.yolo, true)
             };
             if matches!(launch, Launch::FreshRun) {
-                rt.settings.permission_mode = crate::app::config::RuntimePermissionMode::Headless;
+                rt.settings.set_headless();
             }
             let rt = rt.with_yolo(yolo);
             let agent = crate::app::agent_for_runtime(&rt, None)?;
@@ -129,7 +127,7 @@ impl HeadlessRt {
             let a = &mut self.agent;
             a.workdir = crate::engine::catalog_scope::canonical_project_path(&a.workdir)?;
             eng.validate_scope_trust(&a.workdir, &[])?;
-            let st = eng.store();
+            let st = self.built.store();
             let proj = match crate::engine::catalog_scope::resolve_project(st, &a.workdir).await? {
                 Some(p) => p,
                 None => {
@@ -158,7 +156,7 @@ impl HeadlessRt {
                 model,
                 workdir: a.workdir.to_string_lossy().into_owned(),
                 project: Some(proj.id),
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
+                kind: hya_domain::domain::SessionKind::Project,
                 additional_roots: Vec::new(),
             })
             .await?
@@ -182,9 +180,9 @@ impl HeadlessRt {
         eprintln!("hya: stopping — draining in-flight turns (Ctrl-C again to exit now)");
         self.built.engine().begin_drain(stop.cause());
         cancel.cancel();
-        let st = self.built.engine().store().clone();
+        let st = self.built.store();
         let (out, _, ()) = sigs
-            .guard_turns(&st, || async {
+            .guard_turns(st, || async {
                 tokio::join!(
                     &mut work,
                     self.built.drain_turns(stop.cause()),
@@ -210,16 +208,8 @@ impl HeadlessRt {
     }
 }
 
-pub(crate) fn apply_trust_override(cli: &Cli) -> crate::app::config::ProjectTrustStatus {
-    let t = cli
-        .trust
-        .as_deref()
-        .and_then(crate::app::config::ProjectTrust::parse);
-    crate::app::config::set_cli_trust_override(t);
-    t
-}
 pub(crate) fn preflight_project_trust(cli: &Cli) -> Result<()> {
-    crate::app::config::preflight_trust(&std::env::current_dir()?, apply_trust_override(cli))
+    crate::app::config::preflight_trust(&std::env::current_dir()?, cli.trust_override())
 }
 
 struct JsonStream<W: Write> {
@@ -765,16 +755,18 @@ pub(crate) async fn exec_entry(run: ExecRun, db: &str, flags: RunFlags) -> Resul
             } else {
                 None
             };
-            cmd_exec(
-                run.prompt,
-                store,
-                flags,
-                run.output,
-                run.time_budget,
-                existing,
-                run.actions,
-            )
-            .await
+            let context =
+                crate::tool::deadline::RunContext::new(run.time_budget.map(Duration::from_secs));
+            context
+                .scope(cmd_exec(
+                    run.prompt,
+                    store,
+                    flags,
+                    run.output,
+                    existing,
+                    run.actions,
+                ))
+                .await
         }
     }
 }
@@ -784,14 +776,10 @@ async fn cmd_exec(
     store: SessionStore,
     flags: RunFlags,
     output: ExecOutput,
-    budget: Option<u64>,
     existing: Option<SessionId>,
     actions: Option<crate::cli_args::ActionOutput>,
 ) -> Result<()> {
     let mut sigs = Signals::install()?;
-    if let Some(secs) = budget {
-        crate::tool::deadline::install(Duration::from_secs(secs));
-    }
     let es = store.clone();
     let launch = if existing.is_some() {
         Launch::Configured
@@ -819,11 +807,11 @@ async fn cmd_exec(
             actions.map(|mode| engine.for_actions(mode == crate::cli_args::ActionOutput::Tables));
         let eng = focused.as_ref().unwrap_or(&engine);
         let mut jp = (output != ExecOutput::Transcript).then(|| {
-            let ts = (output == ExecOutput::TreeJson).then(|| eng.store().clone());
+            let ts = (output == ExecOutput::TreeJson).then(|| rt.built.store().clone());
             let (tx, rx) = oneshot::channel();
             let js = JsonStream::new(std::io::stdout(), session, ts);
             (
-                tokio::spawn(js.run_bus(eng.bus().subscribe(), rx, eng.store().clone())),
+                tokio::spawn(js.run_bus(eng.bus().subscribe(), rx, rt.built.store().clone())),
                 tx,
             )
         });
@@ -846,7 +834,7 @@ async fn cmd_exec(
                 .await;
         }
         if let Some((task, tx)) = jp.take() {
-            let st = eng.store().clone();
+            let st = rt.built.store().clone();
             sigs.guard_drain(&es, stopped, || async move {
                 let _ = tx.send(());
                 task.await
@@ -951,9 +939,8 @@ pub(crate) async fn cmd_database_api(
             body,
             cwd.clone(),
             roots,
-            r.bare,
-            r.bundles.as_deref(),
-            r.pure,
+            r,
+            &crate::app::bundle_registry::installed(),
         )
         .await?
         {
@@ -1148,7 +1135,7 @@ pub(crate) fn print_api_report(bundle: &str, api: &str, body: serde_json::Value)
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::EventSeq;
+    use hya_domain::domain::EventSeq;
 
     #[tokio::test]
     async fn second_interrupt_kills_stdio_process_group() {

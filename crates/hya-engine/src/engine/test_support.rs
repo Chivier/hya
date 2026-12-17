@@ -6,8 +6,11 @@ use crate::tool::ToolRegistry;
 use crate::engine::RuntimeRegistry;
 use crate::engine::agent_catalog::AgentCatalog;
 
+#[path = "../../../../tests/fixtures/engine_agents.rs"]
+mod agents;
+#[path = "../../../../tests/fixtures/stand_ins.rs"]
 mod stand_ins;
-pub(crate) use stand_ins::{stand_in_registry, standard_with_stand_ins};
+pub(crate) use stand_ins::stand_in_registry;
 
 pub(crate) fn runtime(tools: ToolRegistry) -> Arc<RuntimeRegistry> {
     // `hya-main`, `hya-title`, and the multi-agent workers come from their
@@ -16,11 +19,11 @@ pub(crate) fn runtime(tools: ToolRegistry) -> Arc<RuntimeRegistry> {
     let bundles = ["resident", "reviewer"]
         .into_iter()
         .map(|stable_id| {
-            crate::fixtures::agent_bundle(
+            agents::agent_bundle(
                 format!("hya/core-unit-tests-{stable_id}"),
                 "0.0.0",
                 format!("test-only-{stable_id}"),
-                crate::fixtures::prepared_agent(stable_id, AgentRole::Main),
+                agents::prepared_agent(stable_id, AgentRole::Main),
             )
         })
         .collect::<Vec<_>>();
@@ -48,23 +51,4 @@ pub(crate) fn first_party(ids: &[&str]) -> Vec<Bundle> {
 /// The prepared catalog of the first-party package `id`.
 pub(crate) fn first_party_catalog(id: &str) -> &'static crate::bundle::PreparedCatalog {
     stand_ins::fixture_catalog(id)
-}
-
-/// Tool ids every first-party manifest declares, as `hya-backend` hands them to
-/// [`RuntimeRegistry::set_known_bundle_tools`].
-pub(crate) fn first_party_declared_tools() -> std::collections::BTreeSet<String> {
-    [
-        "hya/hashline",
-        "hya/coding-extras",
-        "hya/multi-agent",
-        "hya/agent-channels",
-        "hya/network",
-        "hya/plan",
-        "hya/workflow",
-    ]
-    .iter()
-    .flat_map(|id| first_party_catalog(id).bundles())
-    .flat_map(Bundle::tools)
-    .map(|tool| tool.local_id.clone())
-    .collect()
 }

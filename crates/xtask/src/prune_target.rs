@@ -176,7 +176,7 @@ impl WorkspaceMetadata {
             "--manifest-path",
         ])
         .arg(workspace_root.join("Cargo.toml"));
-        let stdout = crate::run_cmd(&mut cmd, "cargo metadata")?;
+        let stdout = crate::workspace::run_cmd(&mut cmd, "cargo metadata")?;
         Self::from_metadata_json(&stdout)
     }
 
@@ -420,7 +420,7 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     };
-    let meta = WorkspaceMetadata::load(&crate::root())?;
+    let meta = WorkspaceMetadata::load(&crate::workspace::root())?;
     let report = prune_target(&meta, &opts)?;
     print_report(&report);
     Ok(())
@@ -686,7 +686,7 @@ fn discover_profiles(
         if debug_dir.is_dir() {
             profiles.push(debug_dir);
         }
-        for entry in crate::sorted_entries(target_dir)? {
+        for entry in crate::workspace::sorted_entries(target_dir)? {
             let Ok(meta) = fs::symlink_metadata(&entry) else {
                 continue;
             };
@@ -719,7 +719,7 @@ fn discover_profiles(
         return Ok((profiles, flychecks, non_dev));
     }
 
-    for entry in crate::sorted_entries(target_dir)? {
+    for entry in crate::workspace::sorted_entries(target_dir)? {
         let Ok(meta) = fs::symlink_metadata(&entry) else {
             continue;
         };
@@ -742,7 +742,7 @@ fn discover_profiles(
         }
         // Check for target-triple directories like `target/x86_64-unknown-linux-gnu/<profile>/`.
         let mut sub_profiles = Vec::new();
-        for sub in crate::sorted_entries(&entry)? {
+        for sub in crate::workspace::sorted_entries(&entry)? {
             if fs::symlink_metadata(&sub).is_ok_and(|m| m.is_dir()) && is_profile_dir(&sub) {
                 sub_profiles.push(sub);
             }
@@ -754,7 +754,7 @@ fn discover_profiles(
 }
 
 fn has_profile_subdirs(dir: &Path) -> Result<bool> {
-    for sub in crate::sorted_entries(dir)? {
+    for sub in crate::workspace::sorted_entries(dir)? {
         if fs::symlink_metadata(&sub).is_ok_and(|m| m.is_dir()) && is_profile_dir(&sub) {
             return Ok(true);
         }
@@ -925,7 +925,7 @@ fn prune_build_dir(
     let mut units: Vec<RecordedUnit> = Vec::new();
     let mut fp_hash_to_units: HashMap<String, Vec<usize>> = HashMap::new();
 
-    for pkg_dir in crate::sorted_entries(&build_dir)? {
+    for pkg_dir in crate::workspace::sorted_entries(&build_dir)? {
         let Ok(pkg_meta) = fs::symlink_metadata(&pkg_dir) else {
             continue;
         };
@@ -949,7 +949,7 @@ fn prune_build_dir(
         }
         let is_workspace = meta.workspace_packages.contains_key(&pkg_name);
 
-        for hash_dir in crate::sorted_entries(&pkg_dir)? {
+        for hash_dir in crate::workspace::sorted_entries(&pkg_dir)? {
             let Ok(h_meta) = fs::symlink_metadata(&hash_dir) else {
                 continue;
             };
@@ -1329,7 +1329,7 @@ fn classify_hash_dir(hash_dir: &Path) -> Result<HashClassification> {
         return Ok(HashClassification::Unknown);
     }
 
-    let jsons = crate::files_with_ext(&fp_dir, "json")?;
+    let jsons = crate::workspace::files_with_ext(&fp_dir, "json")?;
     if jsons.is_empty() {
         return Ok(HashClassification::Aborted);
     }
@@ -1524,7 +1524,7 @@ fn prune_incremental_dir(
     // and `--drop-test-bins` drop check-only and `--test` harness incremental caches cleanly.
     let mut kept_by_crate: BTreeMap<(String, IncrementalKind), Vec<HashDirEntry>> = BTreeMap::new();
 
-    for entry in crate::sorted_entries(&inc_dir)? {
+    for entry in crate::workspace::sorted_entries(&inc_dir)? {
         let Ok(e_meta) = fs::symlink_metadata(&entry) else {
             continue;
         };
@@ -1702,7 +1702,7 @@ fn prune_legacy_dirs(
 
         let mut kept_any = false;
         let mut removed_any = false;
-        for entry in crate::sorted_entries(&dir)? {
+        for entry in crate::workspace::sorted_entries(&dir)? {
             let mtime = newest_mtime(&entry)?;
             if mtime < cutoff_time {
                 let bytes = remove_path(&entry, opts.dry_run, tracker)?;
@@ -1802,7 +1802,7 @@ fn prune_artifact_dir(
     tracker: &mut InodeTracker,
     report: &mut PruneReport,
 ) -> Result<()> {
-    let entries = crate::sorted_entries(dir)?;
+    let entries = crate::workspace::sorted_entries(dir)?;
     let mut depinfo_stems = BTreeSet::new();
     for path in &entries {
         if fs::symlink_metadata(path).is_ok_and(|m| m.is_file())

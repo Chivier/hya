@@ -323,12 +323,7 @@ pub(crate) fn parse_core(argv: &[OsString]) -> Result<Result<Cli, Pending>> {
         .and_then(|mut m| Cli::from_arg_matches_mut(&mut m))
     {
         Ok(mut cli) => {
-            if let Some(p) = &cli.config {
-                crate::app::config::set_cli_config_path(std::path::absolute(p)?);
-            }
-            if let Some(p) = scan.profile {
-                crate::app::config::set_cli_profile(p);
-            }
+            crate::app::config::select_cli_config(cli.config.as_deref(), scan.profile)?;
             own_profile(&mut cli, scan.local_profile);
             Ok(Ok(cli))
         }
@@ -341,12 +336,7 @@ pub(crate) async fn parse_bundled(
     argv: Vec<OsString>,
     Pending(init, core): Pending,
 ) -> Result<Parsed> {
-    if let Some(path) = &init.config {
-        crate::app::config::set_cli_config_path(std::path::absolute(path)?);
-    }
-    if let Some(profile) = &init.profile {
-        crate::app::config::set_cli_profile(profile.clone());
-    }
+    crate::app::config::select_cli_config(init.config.as_deref(), init.profile.clone())?;
     let load = async |choice: &FlagScan| {
         let result =
             crate::app::cli_resolution_for(choice.bare, choice.bundles.as_deref(), choice.pure)
@@ -399,6 +389,7 @@ pub(crate) async fn parse_bundled(
             choice.bare,
             choice.bundles.as_deref(),
             choice.pure,
+            &crate::app::bundle_registry::installed(),
         )
         .await
         {

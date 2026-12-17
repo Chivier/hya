@@ -172,7 +172,7 @@ async fn wait_until_exited(pid: u32) -> bool {
 
 #[tokio::test]
 async fn project_scope_isolation_precedence_first_root_and_static_plugin() {
-    let _env = crate::app::support::env_read_lock().await;
+    let _env = crate::environment::env_read_lock().await;
     let state = temp_path("iso-state");
     let root_a = temp_path("iso-a");
     let root_b = temp_path("iso-b");
@@ -270,7 +270,7 @@ async fn project_scope_isolation_precedence_first_root_and_static_plugin() {
 
 #[tokio::test]
 async fn editing_evicting_and_zero_read_caching_stay_scoped() {
-    let _env = crate::app::support::env_read_lock().await;
+    let _env = crate::environment::env_read_lock().await;
     let state = temp_path("cache-state");
     let root_a = temp_path("cache-a");
     let root_b = temp_path("cache-b");
@@ -360,7 +360,7 @@ async fn editing_evicting_and_zero_read_caching_stay_scoped() {
 
 #[tokio::test]
 async fn project_bundle_process_drop_share_and_disable_lifecycle() {
-    let _env = crate::app::support::env_read_lock().await;
+    let _env = crate::environment::env_read_lock().await;
     let state = temp_path("proc-state");
     let root_a = temp_path("proc-a");
     let root_b = temp_path("proc-b");
@@ -470,7 +470,7 @@ async fn project_bundle_process_drop_share_and_disable_lifecycle() {
 
 #[tokio::test]
 async fn shadowed_project_bundle_processes_never_start_and_release_when_shadowed() {
-    let _env = crate::app::support::env_read_lock().await;
+    let _env = crate::environment::env_read_lock().await;
     let state = temp_path("shadow-state");
     let first = temp_path("shadow-first");
     let second = temp_path("shadow-second");
@@ -524,7 +524,7 @@ async fn shadowed_project_bundle_processes_never_start_and_release_when_shadowed
 
 #[tokio::test]
 async fn hot_reload_fault_isolation_for_registry_manifest_config_and_root() {
-    let _env = crate::app::support::env_read_lock().await;
+    let _env = crate::environment::env_read_lock().await;
     let state = temp_path("fault-state");
     let bad = temp_path("fault-bad");
     let good = temp_path("fault-good");
@@ -622,7 +622,7 @@ async fn hot_reload_fault_isolation_for_registry_manifest_config_and_root() {
 
 #[tokio::test]
 async fn hot_reload_failed_bundle_process_keeps_source_and_explicit_refresh_retries() {
-    let _env = crate::app::support::env_read_lock().await;
+    let _env = crate::environment::env_read_lock().await;
     let state = temp_path("fail-proc-state");
     let root = temp_path("fail-proc-root");
     write_project_process(&root, "proc", "acme/proj-proc");
@@ -676,7 +676,7 @@ async fn hot_reload_failed_bundle_process_keeps_source_and_explicit_refresh_retr
 
 #[tokio::test]
 async fn agent_model_config_applies_to_bundle_agents_across_projects() {
-    let _env = crate::app::support::env_read_lock().await;
+    let _env = crate::environment::env_read_lock().await;
     struct Recording(std::sync::Mutex<Vec<CompletionRequest>>);
     #[async_trait::async_trait]
     impl Provider for Recording {

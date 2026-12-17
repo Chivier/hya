@@ -13,6 +13,19 @@ use hya_bundle_sdk::wire::{self as w, bundle as b, host as h};
 use hya_bundle_sdk::{CallError, Envelope, Event, EventSeq, Packet, SessionId};
 use serde_json::{Value, json as value};
 
+#[test]
+fn revert_module_and_root_share_one_projection_type() {
+    let message = hya_bundle_sdk::MessageId::new();
+    let state: hya_bundle_sdk::RevertProjection = hya_bundle_sdk::revert::RevertProjection {
+        message,
+        hidden: Vec::new(),
+        files: Vec::new(),
+    };
+    let json = serde_json::to_value(&state).unwrap();
+    let restored: hya_bundle_sdk::revert::RevertProjection = serde_json::from_value(json).unwrap();
+    assert_eq!(restored, state);
+}
+
 fn event(session: SessionId, bundle: &str, amount: u64) -> Event {
     Event::Extension {
         session,

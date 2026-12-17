@@ -1,11 +1,9 @@
-use super::SessionEngine;
-use crate::core_kernel::CoreError;
-use crate::engine::generation::{RuntimeGeneration, publish_generation};
+use crate::engine::generation::RuntimeGeneration;
 use crate::engine::runtime_registry::BundleSelection;
 use hya_domain::domain::SessionId;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub(crate) const DEFAULT_IDLE_SECS: u64 = 3600;
 type RotatedGeneration = (Arc<RuntimeGeneration>, Vec<SessionId>);
@@ -261,25 +259,5 @@ impl Drop for BundleWork {
                 e.quiescent_since = Instant::now();
             }
         }
-    }
-}
-
-impl SessionEngine {
-    pub(super) async fn bundle_root(&self, s: SessionId) -> Result<SessionId, CoreError> {
-        if let Some(r) = self.turn_gate.bundle_sessions.known_root(s) {
-            return Ok(r);
-        }
-        let (r, _) = self.session_lineage(s).await?;
-        self.turn_gate.bundle_sessions.register(s, r);
-        Ok(r)
-    }
-
-    pub fn bundle_session_idle_secs(&self) -> u64 {
-        self.current_generation().bundle_session_idle().as_secs()
-    }
-
-    pub fn with_bundle_session_idle(self, idle: Duration) -> Self {
-        publish_generation!(self.generation, bundle_session_idle: Some(&idle));
-        self
     }
 }

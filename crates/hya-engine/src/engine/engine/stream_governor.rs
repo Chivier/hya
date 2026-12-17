@@ -8,11 +8,11 @@ use tokio::sync::Notify;
 use tokio::time::Instant as Deadline;
 use tokio_util::sync::CancellationToken;
 
-use super::{SessionEngine, tool_completion::lock};
+use super::locks::lock;
 use crate::core_kernel::CoreError;
-use crate::tool::{ResolvedTool, ToolError, ToolPermission};
+use crate::tool::{ResolvedTool, ToolError};
 
-const DEPTH_COUNT: usize = 3;
+pub(super) const DEPTH_COUNT: usize = 3;
 const HASHLINE_READERS: u32 = 32;
 const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -242,12 +242,6 @@ impl StreamGovernor {
         (if hr { c.min(HASHLINE_READERS) } else { c }) as usize
     }
 
-    pub(super) fn orchestrates(t: &ResolvedTool) -> bool {
-        !t.is_hashline_reader()
-            && (t.permission == ToolPermission::Task
-                || matches!(t.tool.name(), "wait" | "workflow" | "code-mode__run"))
-    }
-
     pub(super) fn leaf(
         self: &Arc<Self>,
         tool: &ResolvedTool,
@@ -255,7 +249,7 @@ impl StreamGovernor {
         d: u32,
         take: bool,
     ) -> Result<Option<Permit>, ToolError> {
-        if Self::orchestrates(tool) {
+        if tool.orchestrates() {
             return Ok(None);
         }
         let (key, hr) = (pool_key(Resource::Tool, d)?, tool.is_hashline_reader());
@@ -296,7 +290,7 @@ impl StreamGovernor {
         d: u32,
         cancel: &CancellationToken,
     ) -> Result<Option<Permit>, ToolError> {
-        if Self::orchestrates(tool) {
+        if tool.orchestrates() {
             return Ok(None);
         }
         if cancel.is_cancelled() {
@@ -496,42 +490,33 @@ impl Drop for Waiter {
     }
 }
 
-impl SessionEngine {
-    pub async fn admit_unbound_stream(
-        &self,
+impl StreamGovernor {
+    pub(super) async fn admit_unbound(
+        self: &Arc<Self>,
+        d: u32,
         c: &CancellationToken,
-    ) -> Result<impl Drop + Send + use<>, ToolError> {
-        let d = match super::turn_gate::held_session() {
-            Some(s) => {
-                self.session_lineage(s)
-                    .await
-                    .map_err(|e| ToolError::Other(e.to_string()))?
-                    .1
-            }
-            None => 0,
-        };
+    ) -> Result<Permit, ToolError> {
         if d == 0 {
             // Unbound calls use the depth-1 stream pool without inheriting descendant waits.
-            let gov = &self.stream_governor;
+            let gov = self;
             if c.is_cancelled() {
                 return Err(ToolError::Cancelled);
             }
             let dl = lock(&gov.0).policy.deadline(0);
             return gov.redeem(gov.enter((1, Resource::Stream))?, dl, c).await;
         }
-        self.stream_governor.acquire(Resource::Stream, d, c).await
+        self.acquire(Resource::Stream, d, c).await
     }
 
-    pub async fn reserve_turn_step(&self, s: SessionId) -> Result<StepReservation, CoreError> {
-        let d = self.session_lineage(s).await?.1;
-        let dl = lock(&self.stream_governor.0).policy.deadline(d);
+    pub(super) fn reserve_step(self: &Arc<Self>, d: u32) -> Result<StepReservation, CoreError> {
+        let dl = lock(&self.0).policy.deadline(d);
         Ok(StepReservation {
-            entry: self.stream_governor.enter(pool_key(Resource::Step, d)?)?,
+            entry: self.enter(pool_key(Resource::Step, d)?)?,
             deadline: dl,
         })
     }
 
-    pub fn configure_stream_governor(&self, policy: StreamGovernorPolicy) -> Result<(), CoreError> {
+    pub(super) fn configure(&self, policy: StreamGovernorPolicy) -> Result<(), CoreError> {
         if policy
             .depths
             .iter()
@@ -545,7 +530,7 @@ impl SessionEngine {
             ));
         }
         {
-            let mut st = lock(&self.stream_governor.0);
+            let mut st = lock(&self.0);
             st.policy = policy;
             for p in st.pools.iter().flatten() {
                 if let Some(w) = p.waiting.front() {
@@ -553,12 +538,12 @@ impl SessionEngine {
                 }
             }
         }
-        self.stream_governor.1.notify_waiters();
+        self.1.notify_waiters();
         Ok(())
     }
 
-    pub fn stream_governor_metrics(&self) -> [DepthAdmissionMetrics; DEPTH_COUNT] {
-        lock(&self.stream_governor.0).pools.each_ref().map(|p| {
+    pub(super) fn metrics(&self) -> [DepthAdmissionMetrics; DEPTH_COUNT] {
+        lock(&self.0).pools.each_ref().map(|p| {
             let r = |x: Resource| AdmissionMetrics {
                 queue_depth: p[x as usize].waiting.len() + p[x as usize].leaf_waiters,
                 ..p[x as usize].metrics
@@ -576,7 +561,8 @@ impl SessionEngine {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::core_kernel::kernel::tools::bash_tool;
+    use crate::tool::{NamedTool, ToolPermission};
+    use hya_builtins::tools::bash_tool;
 
     #[tokio::test]
     async fn defaults_admit_200_depth_one_streams_and_steps() {
@@ -635,6 +621,45 @@ mod tests {
             let pool = state.pool((1, resource));
             assert!(pool.waiting.is_empty());
             assert_eq!(pool.metrics.timed_out, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_coordinators_can_wait_for_children_without_a_leaf_permit() {
+        let gov = Arc::new(StreamGovernor::default());
+        lock(&gov.0).policy.depths[1].tools = 1;
+        let session = SessionId::new();
+        let cancel = CancellationToken::new();
+        let first = ResolvedTool::new(bash_tool(), ToolPermission::Command);
+        let _active = gov.leaf(&first, session, 1, true).unwrap().unwrap();
+        for name in ["wait", "workflow", "code-mode__run"] {
+            let named = Arc::new(NamedTool::new(name, bash_tool()));
+            let ordinary = ResolvedTool::new(named, ToolPermission::Tool);
+            assert!(matches!(
+                gov.leaf(&ordinary, session, 1, true),
+                Err(ToolError::Overloaded(_))
+            ));
+            let mut queued = std::pin::pin!(gov.acquire_leaf(&ordinary, session, 1, &cancel));
+            assert!(futures::poll!(&mut queued).is_pending());
+        }
+        for coordinator in [
+            first.with_nested_execution(),
+            ResolvedTool::new(bash_tool(), ToolPermission::Task),
+        ] {
+            assert!(gov.leaf(&coordinator, session, 1, true).unwrap().is_none());
+            let mut nested = std::pin::pin!(gov.acquire_leaf(&coordinator, session, 1, &cancel));
+            assert!(matches!(
+                futures::poll!(&mut nested),
+                std::task::Poll::Ready(Ok(None))
+            ));
+            let reader = coordinator
+                .clone()
+                .with_hashline_reader()
+                .with_nested_execution();
+            assert!(matches!(
+                gov.leaf(&reader, session, 1, true),
+                Err(ToolError::Overloaded(_))
+            ));
         }
     }
 

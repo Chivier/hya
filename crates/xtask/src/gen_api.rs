@@ -8,27 +8,21 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde_json::{Map, Value, json};
 
-#[path = "../../../proto/hya/v2_contract.rs"]
-mod contract;
+use hya_proto_build::v2_contract as contract;
 
 use contract::{Contract, Field, expand, grpc_routes, parse_contract};
-
-#[cfg(test)]
-pub(crate) fn workspace_root() -> Result<PathBuf> {
-    Ok(crate::root())
-}
 
 fn descriptor(root: &Path, source: &str, name: &str) -> Result<Vec<PathBuf>> {
     let out = root.join("target/xtask");
     fs::create_dir_all(&out)?;
-    crate::codegen::compile(root, source, &out.join(name), false)
+    hya_proto_build::codegen::compile(root, source, &out.join(name), true)
 }
 
 pub fn run(_args: Vec<String>) -> Result<()> {
-    let root = crate::root();
+    let root = crate::workspace::root();
     let protos = descriptor(&root, "proto/hya/v2", "hya-v2-descriptor.bin")?;
     let c = parse_contract(&protos)?;
-    crate::write_file(
+    crate::workspace::write_file(
         &root.join("target/xtask/grpc_generated.rs"),
         grpc_routes(&c)?,
     )?;
@@ -47,7 +41,7 @@ pub fn run(_args: Vec<String>) -> Result<()> {
 
 pub fn run_relay(_args: Vec<String>) -> Result<()> {
     descriptor(
-        &crate::root(),
+        &crate::workspace::root(),
         "proto/hya/relay/v1",
         "hya-relay-v1-descriptor.bin",
     )?;
@@ -140,7 +134,7 @@ fn write_api_reference(path: &Path, c: &Contract) -> Result<()> {
         }
         out.push('\n');
     }
-    crate::write_file(path, out)
+    crate::workspace::write_file(path, out)
 }
 
 fn write_openapi_and_tui_ops(openapi: &Path, tui_ops: &Path, c: &Contract) -> Result<()> {
@@ -201,14 +195,14 @@ fn write_openapi_and_tui_ops(openapi: &Path, tui_ops: &Path, c: &Contract) -> Re
         "paths": Value::Object(paths.into_iter().map(|(k, v)| (k, Value::Object(v))).collect()),
         "components": {"schemas": Value::Object(schemas)},
     });
-    crate::write_file(openapi, serde_json::to_string_pretty(&doc)?)?;
+    crate::workspace::write_file(openapi, serde_json::to_string_pretty(&doc)?)?;
     ops.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     let body = ops
         .into_iter()
         .map(|(_, _, v)| Ok(format!("  {}", serde_json::to_string(&v)?)))
         .collect::<Result<Vec<_>>>()?
         .join(",\n");
-    crate::write_file(tui_ops, format!("[\n{body}\n]\n"))
+    crate::workspace::write_file(tui_ops, format!("[\n{body}\n]\n"))
 }
 
 fn json_schema_type(f: &Field) -> Value {

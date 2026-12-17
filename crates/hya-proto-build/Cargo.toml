@@ -1,0 +1,28 @@
+[package]
+name = "hya-proto-build"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[package.metadata.hya]
+version-reference = "hya"
+
+[lints]
+workspace = true
+
+[features]
+# Precompiled descriptors let the standalone native SDK skip protoc.
+schema = ["dep:protoc-bin-vendored"]
+v2 = ["schema", "dep:heck"]
+native = ["dep:heck"]
+protojson = ["dep:heck", "dep:prost-build"]
+
+[dependencies]
+anyhow.workspace = true
+heck = { version = "0.5", optional = true }
+prost.workspace = true
+prost-build = { workspace = true, optional = true }
+prost-types.workspace = true
+protoc-bin-vendored = { workspace = true, optional = true }

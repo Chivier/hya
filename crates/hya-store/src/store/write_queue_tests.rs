@@ -1,8 +1,18 @@
-use super::*;
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+use super::projection_cache::{encode_snapshot_bounded, is_snapshot_too_large};
+use super::{StoreError, wal, write_queue::*};
 use crate::store::SessionStore;
+use crate::store::error::sqlite;
 use crate::test_store::TestLog as _;
 use futures::poll;
+use hya_domain::domain::{Envelope, Event, EventSeq, Projection, SessionId};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use sqlx::{Connection as _, Sqlite, Transaction};
+use std::num::{NonZeroU16, NonZeroU32};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError, atomic::Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, oneshot};
 
 struct Db(
     PathBuf,
@@ -138,12 +148,12 @@ async fn cancellation_and_interactive_priority_preserve_budget_and_sequence() {
     let (_db, store, mut external) = Db::open(WRITE_TIMEOUT).await;
     lock(&mut external).await;
     let session = SessionId::new();
-    let inner = &store.write_queue.as_ref().unwrap().0.0;
+    let queue = store.write_queue.as_ref().unwrap();
 
     let mut head = Box::pin(store.append_events(session, title(session, "x".repeat(600))));
     assert!(poll!(&mut head).is_pending());
     tokio::time::timeout(WRITE_TIMEOUT, async {
-        while inner.state().queue.is_empty() {
+        while queue.queued_count() == 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -154,9 +164,9 @@ async fn cancellation_and_interactive_priority_preserve_budget_and_sequence() {
     let mut byte_waiter = Box::pin(store.append_events(session, title(session, "y".repeat(600))));
     assert!(poll!(&mut byte_waiter).is_pending());
     assert_eq!(store.write_queue_metrics().unwrap().depth, 1);
-    assert_eq!(inner.bulk_budget.ops.available_permits(), 0);
+    assert_eq!(queue.free_bulk().0, 0);
     drop(byte_waiter);
-    assert_eq!(inner.bulk_budget.ops.available_permits(), 1);
+    assert_eq!(queue.free_bulk().0, 1);
 
     let mut bulk = Box::pin(store.append_events(session, title(session, "bulk".into())));
     assert!(poll!(&mut bulk).is_pending());
@@ -167,7 +177,7 @@ async fn cancellation_and_interactive_priority_preserve_budget_and_sequence() {
     let mut raw = Box::pin(store.begin_transaction());
     assert!(poll!(&mut raw).is_pending());
 
-    let mut interactive: Vec<_> = (0..INTERACTIVE_OPS)
+    let mut interactive: Vec<_> = (0..WriteQueue::INTERACTIVE_SLOTS)
         .map(|_| {
             Box::pin(store.append_interactive_event(
                 session,
@@ -182,7 +192,7 @@ async fn cancellation_and_interactive_priority_preserve_budget_and_sequence() {
         assert!(poll!(request).is_pending());
     }
     let metrics = store.write_queue_metrics().unwrap();
-    assert_eq!(metrics.depth, 2 + INTERACTIVE_OPS);
+    assert_eq!(metrics.depth, 2 + WriteQueue::INTERACTIVE_SLOTS);
     assert_eq!(metrics.charged_bytes, metrics.queued_bytes);
     assert!(!metrics.degraded);
     assert!(store.replay(session).await.unwrap().is_empty());
@@ -207,16 +217,10 @@ async fn cancellation_and_interactive_priority_preserve_budget_and_sequence() {
         replay.iter().map(|env| env.seq.0).collect::<Vec<_>>(),
         (1..=6).collect::<Vec<_>>()
     );
-    assert_eq!(inner.bulk_budget.ops.available_permits(), 2);
-    assert_eq!(inner.bulk_budget.bytes.available_permits(), 1024);
-    assert_eq!(
-        inner.interactive_budget.ops.available_permits(),
-        INTERACTIVE_OPS
-    );
-    assert_eq!(
-        inner.interactive_budget.bytes.available_permits(),
-        INTERACTIVE_BYTES as usize
-    );
+    assert_eq!(queue.free_bulk().0, 2);
+    assert_eq!(queue.free_bulk().1, 1024);
+    assert_eq!(queue.free_interactive().0, WriteQueue::INTERACTIVE_SLOTS);
+    assert_eq!(queue.free_interactive().1, WriteQueue::INTERACTIVE_CAPACITY);
     assert_eq!(
         store.drain_for_exit(Duration::ZERO).await,
         ExitDrainReport::Clean
@@ -464,7 +468,7 @@ async fn permanent_halt_releases_raw_and_both_lanes_admission_waiters() {
     for request in &mut bulk {
         assert!(poll!(request).is_pending());
     }
-    let mut interactive: Vec<_> = (0..=INTERACTIVE_OPS)
+    let mut interactive: Vec<_> = (0..=WriteQueue::INTERACTIVE_SLOTS)
         .map(|_| {
             Box::pin(store.append_interactive_event(
                 session,
@@ -478,7 +482,10 @@ async fn permanent_halt_releases_raw_and_both_lanes_admission_waiters() {
     for request in &mut interactive {
         assert!(poll!(request).is_pending());
     }
-    assert_eq!(store.write_queue_metrics().unwrap().depth, INTERACTIVE_OPS);
+    assert_eq!(
+        store.write_queue_metrics().unwrap().depth,
+        WriteQueue::INTERACTIVE_SLOTS
+    );
     std::fs::rename(db.0.join("test.db"), db.0.join("moved.db")).unwrap();
     let queue = store.write_queue.as_ref().unwrap();
     assert!(queue.check_disk_readable().is_err());
@@ -742,7 +749,7 @@ async fn ignore_and_rollback_triggers_reject_only_the_submission_and_its_depende
         let error = rejected.unwrap_err();
         if action == "IGNORE" {
             assert!(
-                matches!(error, StoreError::Sqlite(ref err) if matches!(**err, sqlx::Error::RowNotFound))
+                matches!(error, StoreError::Sqlite(ref err) if matches!(err.source.downcast_ref::<sqlx::Error>(),Some(sqlx::Error::RowNotFound)))
             );
         } else {
             assert!(
@@ -1181,24 +1188,10 @@ async fn unrestorable_reducer_snapshot_refolds_the_whole_log() {
     assert!(projection.extensions.contains_key("test/broken"));
 }
 
-#[test]
-fn stale_snapshot_completion_leaves_the_current_slot_owned() {
-    let session = SessionId::new();
-    let current = (session, 2, 0);
-    let mut state = QueueState {
-        snapshot_in_flight: Some(current),
-        ..QueueState::default()
-    };
-    state.clear_snapshot((session, 1, 0));
-    assert_eq!(state.snapshot_in_flight, Some(current));
-    state.clear_snapshot(current);
-    assert!(state.snapshot_in_flight.is_none());
-}
-
 #[tokio::test]
 async fn causal_rejection_ends_at_the_group_cap() {
     let (_db, store, mut external) =
-        Db::open_with_ops(WRITE_TIMEOUT, (MAX_GROUP_OPS + 1) as u16).await;
+        Db::open_with_ops(WRITE_TIMEOUT, (WriteQueue::GROUP_LIMIT + 1) as u16).await;
     sqlx::query(
         "CREATE TRIGGER reject_title BEFORE INSERT ON event_log
          WHEN NEW.payload LIKE '%reject-me%'
@@ -1209,9 +1202,11 @@ async fn causal_rejection_ends_at_the_group_cap() {
     .unwrap();
     let session = SessionId::new();
     let unrelated = SessionId::new();
-    let submissions = (0..=MAX_GROUP_OPS).map(|i| match i {
+    let submissions = (0..=WriteQueue::GROUP_LIMIT).map(|i| match i {
         0 => store.append_events(session, title(session, "reject-me".into())),
-        1 | MAX_GROUP_OPS => store.append_events(session, title(session, "dependent".into())),
+        1 | WriteQueue::GROUP_LIMIT => {
+            store.append_events(session, title(session, "dependent".into()))
+        }
         _ => store.append_events(unrelated, title(unrelated, "independent".into())),
     });
     let mut results = tokio::task::unconstrained(futures::future::join_all(submissions))
@@ -1223,7 +1218,10 @@ async fn causal_rejection_ends_at_the_group_cap() {
         Err(StoreError::InvalidEvent(_))
     ));
     let later_group = results.last().unwrap().unwrap();
-    assert_eq!(later_group[0].seq, EventSeq(MAX_GROUP_OPS as u64 + 1));
+    assert_eq!(
+        later_group[0].seq,
+        EventSeq(WriteQueue::GROUP_LIMIT as u64 + 1)
+    );
     assert_eq!(store.replay(session).await.unwrap(), later_group);
 }
 
@@ -1241,8 +1239,8 @@ async fn sustained_wal_ceiling_with_overlapping_read_pools() {
 
 async fn exercise_wal_ceiling(rounds: impl Iterator) {
     let (_db, store, reader) = open_with_small_wal().await;
-    let inner = &store.write_queue.as_ref().unwrap().0.0;
-    let wal_path = inner.db_path.with_extension("db-wal");
+    let queue = store.write_queue.as_ref().unwrap();
+    let wal_path = queue.database().with_extension("db-wal");
     let wal_bytes = || std::fs::metadata(&wal_path).unwrap().len();
     let session = SessionId::new();
 
@@ -1262,7 +1260,7 @@ async fn exercise_wal_ceiling(rounds: impl Iterator) {
             .unwrap();
 
         let mut writes = 0;
-        while !inner.wal.needs_truncate() {
+        while !queue.wal_needs_truncate() {
             let (append, fold, replay) = tokio::join!(
                 store.append_events(session, title(session, "x".repeat(16 * 1024))),
                 reader.read_projection(session),
@@ -1297,7 +1295,7 @@ async fn exercise_wal_ceiling(rounds: impl Iterator) {
         local.rollback().await.unwrap();
         remote.rollback().await.unwrap();
         let _writer = store.writer_pool.acquire().await.unwrap();
-        inner.wal.prepare_write(true).await.unwrap();
+        queue.checkpointer().prepare_write(true).await.unwrap();
         assert!(wal_bytes() < wal::TEST_CEILING / 4);
         assert_eq!(store.health(), StoreHealth::Healthy);
     }
@@ -1313,8 +1311,8 @@ async fn raw_wal_ceiling_recovers_after_reader_releases_snapshot() {
             .put_file_blob(session, "seed", &[1; 280 * 1024])
             .await
             .unwrap();
-        let inner = &store.write_queue.as_ref().unwrap().0.0;
-        assert!(!inner.wal.needs_truncate());
+        let queue = store.write_queue.as_ref().unwrap();
+        assert!(!queue.wal_needs_truncate());
 
         let put = || {
             sqlx::query(
@@ -1338,7 +1336,7 @@ async fn raw_wal_ceiling_recovers_after_reader_releases_snapshot() {
             Err(error) => {
                 assert!(spill, "expected to reach COMMIT before hitting the ceiling");
                 drop(tx);
-                error.into()
+                sqlite(error)
             }
         };
         assert!(wal::hit_ceiling(&error), "{error:?}");
@@ -1381,7 +1379,7 @@ async fn split_group_seqs(kinds: &str) -> Vec<u64> {
     let (_db, store, _reader) = open_with_small_wal().await;
     let queue = store.write_queue.as_ref().unwrap();
     let mut external =
-        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&queue.0.0.db_path))
+        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(queue.database()))
             .await
             .unwrap();
     let session = SessionId::new();
@@ -1392,7 +1390,7 @@ async fn split_group_seqs(kinds: &str) -> Vec<u64> {
     let mut head = Box::pin(store.append_events(other, title(other, "head".into())));
     assert!(poll!(&mut head).is_pending());
     tokio::time::timeout(WRITE_TIMEOUT, async {
-        while queue.0.0.state().queue.is_empty() {
+        while queue.queued_count() == 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -1417,7 +1415,7 @@ async fn split_group_seqs(kinds: &str) -> Vec<u64> {
         }
     })));
     tokio::time::timeout(WRITE_TIMEOUT, async {
-        while queue.0.0.state().bulk.len() < kinds.len() {
+        while queue.waiting_bulk() < kinds.len() {
             assert!(poll!(&mut group).is_pending());
         }
     })
@@ -1449,8 +1447,8 @@ async fn pinned_reader_does_not_ram_ack_oversized_or_many_blob_writes() {
             .put_file_blob(session, "seed", &[1; 400 * 1024])
             .await
             .unwrap();
-        let inner = &store.write_queue.as_ref().unwrap().0.0;
-        assert!(inner.wal.needs_truncate());
+        let queue = store.write_queue.as_ref().unwrap();
+        assert!(queue.wal_needs_truncate());
 
         let oversized = vec![1; wal::TEST_CEILING as usize];
         let error = tokio::time::timeout(
@@ -1480,7 +1478,7 @@ async fn pinned_reader_does_not_ram_ack_oversized_or_many_blob_writes() {
         assert!(
             matches!(error, StoreError::WalPayloadTooLarge { ceiling } if ceiling == wal::TEST_CEILING)
         );
-        assert!(!inner.state().acknowledge_in_ram);
+        assert!(!queue.accepts_in_memory());
         assert_eq!(store.health(), StoreHealth::Healthy);
         store.put_file_blob(session, "small", b"ok").await.unwrap();
         assert!(matches!(
@@ -1504,8 +1502,8 @@ async fn pinned_reader_does_not_ram_ack_oversized_or_many_blob_writes() {
             .put_file_blob(session, "seed", &[1; 400 * 1024])
             .await
             .unwrap();
-        let inner = &store.write_queue.as_ref().unwrap().0.0;
-        assert!(inner.wal.needs_truncate());
+        let queue = store.write_queue.as_ref().unwrap();
+        assert!(queue.wal_needs_truncate());
 
         let blobs: Vec<(String, Vec<u8>)> = (0u64..205)
             .map(|i| {
@@ -1530,9 +1528,16 @@ async fn pinned_reader_does_not_ram_ack_oversized_or_many_blob_writes() {
             matches!(error, StoreError::WalPayloadTooLarge { ceiling } if ceiling == wal::TEST_CEILING),
             "expected WalPayloadTooLarge, got {error:?}"
         );
-        assert!(!inner.state().acknowledge_in_ram);
+        assert!(!queue.accepts_in_memory());
         assert_eq!(store.health(), StoreHealth::Healthy);
         store.put_file_blob(session, "after", b"ok").await.unwrap();
+        // A later small write may be acknowledged in memory on a slow disk.
+        // Check the independent reader only after the queue has drained.
+        assert!(matches!(
+            store.drain_for_exit(READ_TIMEOUT).await,
+            ExitDrainReport::Recovered { .. }
+        ));
+        assert_eq!(store.write_queue_metrics().unwrap().depth, 0);
         assert_eq!(
             reader.file_blob(session, "after").await.unwrap().as_deref(),
             Some(b"ok".as_slice())
@@ -1550,9 +1555,7 @@ async fn pin_wal_snapshot(
         .write_queue
         .as_ref()
         .unwrap()
-        .0
-        .0
-        .wal
+        .checkpointer()
         .prepare_write(true)
         .await
         .unwrap();
@@ -1574,14 +1577,14 @@ async fn healthy_read_deadline_interrupts_sqlite_and_releases_snapshot() {
         .await;
     let result = store
         .run_read_bounded("long_select", async |conn| {
-            let mut tx = conn.begin().await?;
+            let mut tx = conn.begin().await.map_err(sqlite)?;
             sqlx::query(
             "WITH RECURSIVE n(i) AS (VALUES (0) UNION ALL SELECT i+1 FROM n WHERE i < 1000000000)
              SELECT sum(i) FROM n CROSS JOIN event_log",
         )
         .fetch_one(&mut *tx)
-        .await?;
-            tx.commit().await?;
+        .await.map_err(sqlite)?;
+            tx.commit().await.map_err(sqlite)?;
             Ok(())
         })
         .await;
@@ -1589,21 +1592,21 @@ async fn healthy_read_deadline_interrupts_sqlite_and_releases_snapshot() {
         matches!(result, Err(StoreError::StorageTimeout { operation: "long_select", timeout })
         if timeout == store.read_timeout())
     );
-    let inner = &store.write_queue.as_ref().unwrap().0.0;
+    let queue = store.write_queue.as_ref().unwrap();
     store
         .append_batch_ok(session, title(session, "after".into()))
         .await;
     let _writer = store.writer_pool.acquire().await.unwrap();
-    inner.wal.prepare_write(true).await.unwrap();
+    queue.checkpointer().prepare_write(true).await.unwrap();
     assert_eq!(store.health(), StoreHealth::Healthy);
 }
 
 #[tokio::test]
 async fn off_path_checkpoint_and_clean_shutdown() {
     let (_db, store, reader) = open_with_small_wal().await;
-    let inner = &store.write_queue.as_ref().unwrap().0.0;
-    let checkpointer = Arc::downgrade(&inner.wal);
-    let db_path = inner.db_path.clone();
+    let queue = store.write_queue.as_ref().unwrap();
+    let checkpointer = Arc::downgrade(queue.checkpointer());
+    let db_path = queue.database().to_owned();
     let mut writer = store.writer_pool.acquire().await.unwrap();
     assert_eq!(
         sqlx::query_scalar::<_, i64>("PRAGMA wal_autocheckpoint")
@@ -1619,7 +1622,7 @@ async fn off_path_checkpoint_and_clean_shutdown() {
             .unwrap(),
         (wal::TEST_CEILING / 4) as i64
     );
-    inner.wal.prepare_write(true).await.unwrap();
+    queue.checkpointer().prepare_write(true).await.unwrap();
     let initial = std::fs::metadata(&db_path).unwrap().len();
     drop(writer);
 
@@ -1732,7 +1735,7 @@ async fn durable_guards_isolate_conflicts_without_a_raw_barrier_or_sequence_gaps
     let mut head = Box::pin(store.append_events(other, title(other, "head".into())));
     assert!(poll!(&mut head).is_pending());
     tokio::time::timeout(WRITE_TIMEOUT, async {
-        while queue.0.0.state().queue.is_empty() {
+        while queue.queued_count() == 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -1858,7 +1861,7 @@ async fn durable_guards_isolate_conflicts_without_a_raw_barrier_or_sequence_gaps
         let mut head = Box::pin(store.append_events(other, title(other, "head".into())));
         assert!(poll!(&mut head).is_pending());
         tokio::time::timeout(WRITE_TIMEOUT, async {
-            while queue.0.0.state().queue.is_empty() {
+            while queue.queued_count() == 0 {
                 tokio::task::yield_now().await;
             }
         })
@@ -1921,14 +1924,14 @@ async fn bulk_submission_times_out_at_a_held_raw_barrier() {
     let mut append = Box::pin(store.append_events(session, title(session, "blocked".into())));
     tokio::time::pause();
     assert!(poll!(&mut append).is_pending());
-    tokio::time::advance(RAW_BARRIER_TIMEOUT).await;
+    tokio::time::advance(WriteQueue::RAW_TIMEOUT).await;
     let result = append.await;
     tokio::time::resume();
     assert!(matches!(
         result,
         Err(StoreError::StorageTimeout {
             operation: "write_queue_raw_barrier",
-            timeout: RAW_BARRIER_TIMEOUT
+            timeout: WriteQueue::RAW_TIMEOUT
         })
     ));
     assert_eq!(store.health(), StoreHealth::Healthy);
@@ -2148,7 +2151,6 @@ mod projection_contention {
     async fn projection_mutation_allocations() {
         use hya_domain::domain::{MessageId, PartId, Role};
         let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
-        let queue = store.write_queue.as_ref().unwrap();
         for messages in [16, 256] {
             let session = SessionId::new();
             let message = MessageId::new();
@@ -2188,8 +2190,8 @@ mod projection_contention {
                 ts_millis: 1,
                 event: crate::events::text_delta(session, message, part, "delta".into()),
             };
-            let cache = &queue.0.0.projections;
-            let bytes = super::read_in_code_tests::count_allocations(|| {
+            let cache = &store.projections;
+            let bytes = crate::test_alloc::count_allocations(|| {
                 cache.apply_envelope(session, &env, true);
             });
             let extension = Envelope {
@@ -2202,7 +2204,7 @@ mod projection_contention {
                     payload: serde_json::Value::String("small".into()),
                 },
             };
-            let extension_bytes = super::read_in_code_tests::count_allocations(|| {
+            let extension_bytes = crate::test_alloc::count_allocations(|| {
                 cache.apply_envelope(session, &extension, true);
             });
             eprintln!(
@@ -2219,7 +2221,7 @@ mod projection_contention {
             let mut delta = env;
             for seq in extension.seq.0 + 1..=extension.seq.0 + 2 {
                 delta.seq = EventSeq(seq);
-                let bytes = super::read_in_code_tests::count_allocations(|| {
+                let bytes = crate::test_alloc::count_allocations(|| {
                     cache.apply_envelope(session, &delta, true);
                 });
                 assert!(
@@ -2316,7 +2318,7 @@ mod projection_contention {
                 .await
                 .0;
             let raw = store.begin_transaction().await.unwrap();
-            let before = queue.0.0.snapshot_encodes.load(Ordering::Relaxed);
+            let before = queue.snapshot_encodes();
             let projection = store.read_projection_shared(session).await.unwrap();
             assert_eq!(projection.last_seq, seq.0);
             for _ in 0..3 {
@@ -2329,7 +2331,7 @@ mod projection_contention {
                     seq.0
                 );
             }
-            let busy_encodes = queue.0.0.snapshot_encodes.load(Ordering::Relaxed) - before;
+            let busy_encodes = queue.snapshot_encodes() - before;
             raw.commit().await.unwrap();
             tokio::time::timeout(WRITE_TIMEOUT, async {
                 loop {
@@ -2346,7 +2348,7 @@ mod projection_contention {
             })
             .await
             .unwrap();
-            let total_encodes = queue.0.0.snapshot_encodes.load(Ordering::Relaxed) - before;
+            let total_encodes = queue.snapshot_encodes() - before;
             assert_eq!((busy_encodes, total_encodes), (0, 1));
         }
 
@@ -2364,14 +2366,14 @@ mod projection_contention {
             let raw = store.begin_transaction().await.unwrap();
             store.projections.set_budget(1);
             store.read_projection_shared(sessions[0]).await.unwrap();
-            assert!(queue.0.0.state().pending_snapshots.is_empty());
+            assert!(queue.pending_snapshot_count() == 0);
             store
                 .projections
                 .set_budget(crate::store::projection_cache::DEFAULT_PROJECTION_CACHE_BYTES);
             for session in sessions {
                 store.read_projection_shared(session).await.unwrap();
             }
-            assert_eq!(queue.0.0.state().pending_snapshots.len(), 2);
+            assert_eq!(queue.pending_snapshot_count(), 2);
             assert!(matches!(
                 store.drain_for_exit(Duration::ZERO).await,
                 ExitDrainReport::Unpersisted { .. }
@@ -2395,7 +2397,6 @@ mod projection_contention {
         {
             let (_db, store, mut observer) = Db::open(WRITE_TIMEOUT).await;
             let queue = store.write_queue.as_ref().unwrap();
-            let inner = &queue.0.0;
             let session = SessionId::new();
             store
                 .append_batch_ok(session, title(session, "checkpoint".into()))
@@ -2403,28 +2404,24 @@ mod projection_contention {
             let projection = store.read_projection_shared(session).await.unwrap();
             store.projections.set_snapshot_interval(1);
             let epoch = store.projections.reducers_epoch();
-            let charge = inner.bulk_budget.max_bytes;
-            let occupied = inner
-                .reserve_admission(&inner.bulk_budget.bytes, charge)
-                .await
-                .unwrap();
+            let occupied = queue.occupy_bulk().await.unwrap();
             let mut snapshot = Box::pin(queue.request_snapshot(session, &projection, epoch));
             assert!(poll!(&mut snapshot).is_pending());
             tokio::time::timeout(WRITE_TIMEOUT, async {
-                while inner.state().snapshot_ready.is_none() {
+                while !queue.snapshot_ready() {
                     tokio::task::yield_now().await;
                 }
             })
             .await
             .unwrap();
-            assert_eq!(inner.snapshot_encodes.load(Ordering::Relaxed), 1);
-            assert!(!inner.state().is_drained());
+            assert_eq!(queue.snapshot_encodes(), 1);
+            assert!(!queue.drained());
             drop(occupied);
             tokio::time::timeout(WRITE_TIMEOUT, snapshot)
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(inner.snapshot_encodes.load(Ordering::Relaxed), 1);
+            assert_eq!(queue.snapshot_encodes(), 1);
             let disk = crate::store::projection_cache::load_snapshot(&mut observer, session, "")
                 .await
                 .unwrap()
@@ -2436,9 +2433,8 @@ mod projection_contention {
         {
             let (_db, store, mut observer) = Db::open(WRITE_TIMEOUT).await;
             let queue = store.write_queue.as_ref().unwrap();
-            let inner = &queue.0.0;
             let session = SessionId::new();
-            let limit = inner.bulk_budget.max_bytes as usize;
+            let limit = queue.bulk_limit();
             store
                 .append_batch_ok(
                     session,
@@ -2458,7 +2454,7 @@ mod projection_contention {
                 .request_snapshot(session, &view, store.projections.reducers_epoch())
                 .await
                 .unwrap();
-            assert_eq!(inner.snapshot_encodes.load(Ordering::Relaxed), 1);
+            assert_eq!(queue.snapshot_encodes(), 1);
 
             store
                 .append_batch_ok(session, title(session, "after rejection".into()))
@@ -2467,7 +2463,7 @@ mod projection_contention {
                 store.drain_for_exit(WRITE_TIMEOUT).await,
                 ExitDrainReport::Clean
             ));
-            assert_eq!(inner.snapshot_encodes.load(Ordering::Relaxed), 1);
+            assert_eq!(queue.snapshot_encodes(), 1);
             assert!(
                 crate::store::projection_cache::load_snapshot(&mut observer, session, "")
                     .await
@@ -2854,9 +2850,9 @@ async fn durable_barrier_bound_and_cancel_hold_while_admission_is_full() {
         .unwrap()
         .unwrap();
     }
-    let inner = &store.write_queue.as_ref().unwrap().0.0;
+    let queue = store.write_queue.as_ref().unwrap();
     assert!(store.write_queue_metrics().unwrap().degraded);
-    assert_eq!(inner.bulk_budget.ops.available_permits(), 0);
+    assert_eq!(queue.free_bulk().0, 0);
 
     let cancel = tokio_util::sync::CancellationToken::new();
     check_durable_barrier_deadlines(&store, session, timeout, &cancel, timeout / 2, 3 * timeout)

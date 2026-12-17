@@ -75,6 +75,67 @@ async fn listed_session_ids(app: &axum::Router, query: &str) -> Vec<String> {
         })
 }
 
+#[tokio::test]
+async fn project_commands_use_the_supplied_catalog_and_only_invalidate_changed_roots() {
+    use hya_app::app::service_storage::ServiceStorage;
+    use hya_backend::engine::ScopeKey;
+    use hya_engine::storage::StoragePorts;
+    let log = Arc::new(SessionStore::connect_memory().await.unwrap());
+    let projects = Arc::new(SessionStore::connect_memory().await.unwrap());
+    let (perm, _asks) = PermissionPlane::new(PermissionPolicy::default());
+    let engine = Arc::new(SessionEngine::new(
+        StoragePorts {
+            log: log.clone(),
+            projects: projects.clone(),
+            preferences: log.clone(),
+        },
+        Arc::new(ProviderRouter::new()),
+        support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default())),
+        perm,
+        EventBus::default(),
+    ));
+    let mut changes = engine.subscribe_catalog_scope_invalidations();
+    let storage = ServiceStorage::new(log.clone(), projects.clone(), log.clone(), log.clone());
+    let app = router(
+        AppState::builder(
+            storage,
+            engine.clone(),
+            crate::server::harness::default_agent(std::env::temp_dir()),
+        )
+        .build(),
+    );
+    let created = create_project(&app, "independent", &["/work/first"]).await;
+    let id = id_str(&created["id"]).parse().unwrap();
+    let path = format!("/v2/projects/{id}");
+    assert!(log.get_project(id).await.unwrap().is_none());
+    assert_eq!(
+        engine
+            .project_catalog()
+            .get_project(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .name,
+        "independent"
+    );
+    ok_patch(
+        &app,
+        &path,
+        json!({"name":"renamed", "roots":["/work/first/"]}),
+    )
+    .await;
+    assert!(changes.try_recv().is_err());
+    let (status, _) = patch(&app, &path, json!({"roots":["relative"]})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(changes.try_recv().is_err());
+    ok_patch(&app, &path, json!({"roots":["/work/second"]})).await;
+    assert_eq!(changes.try_recv().unwrap(), ScopeKey::Project(id));
+    assert_eq!(ok_get(&app, &path).await["roots"], json!(["/work/second"]));
+    let _ = ok_del(&app, &path).await;
+    assert_eq!(changes.try_recv().unwrap(), ScopeKey::Project(id));
+    assert!(projects.get_project(id).await.unwrap().is_none());
+}
+
 async fn project_crud_and_error_codes_over_http_and_grpc() {
     let state = project_state(Arc::new(Semaphore::new(0))).await.build();
     let app = router(state.clone());
@@ -590,12 +651,14 @@ async fn project_session_placement_inheritance_filtering_and_validation() {
 
 async fn nonexistent_cwd_state() -> AppState {
     let provider = FakeProvider::scripted_turns(vec![FakeStep::text_round("ok")]);
-    let (engine, _) = engine_on(
-        SessionStore::connect_memory().await.unwrap(),
-        provider,
-        PermissionPolicy::default(),
-    );
-    state_of(engine, "/nonexistent/hya-process-agent-workdir").build()
+    let store = SessionStore::connect_memory().await.unwrap();
+    let (engine, _) = engine_on(store.clone(), provider, PermissionPolicy::default());
+    state_of(
+        store.clone(),
+        engine,
+        "/nonexistent/hya-process-agent-workdir",
+    )
+    .build()
 }
 
 async fn send_scoped(
@@ -1230,9 +1293,10 @@ impl RuntimeCatalogRefresh for ProjectBundleRefresh {
 async fn catalog_state() -> AppState {
     let provider = FakeProvider::scripted_turns(vec![FakeStep::text_round("ok")]);
     let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
+    let store = SessionStore::connect_memory().await.unwrap();
     let engine = Arc::new(
         SessionEngine::new(
-            SessionStore::connect_memory().await.unwrap(),
+            store.clone(),
             Arc::new(ProviderRouter::new().with(Arc::new(provider))),
             support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default())),
             perm,
@@ -1240,7 +1304,12 @@ async fn catalog_state() -> AppState {
         )
         .with_catalog_refresh(Arc::new(ProjectBundleRefresh)),
     );
-    state_of(engine, "/nonexistent/hya-process-agent-workdir").build()
+    state_of(
+        store.clone(),
+        engine,
+        "/nonexistent/hya-process-agent-workdir",
+    )
+    .build()
 }
 
 struct CatalogFixture {

@@ -4,8 +4,8 @@
 //! bounded groups of submissions in `BEGIN IMMEDIATE` transactions, with event
 //! sequence numbers assigned in writer order.
 
+use crate::store::error::sqlite;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::future::Future;
 use std::io;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
@@ -19,7 +19,6 @@ use sqlx::{Connection as _, Row as _, Sqlite, SqlitePool, Transaction};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::store::StoreError;
-use crate::store::bundle_claim::BundleClaim;
 use crate::store::durable_write::{DurableWrite, MutationKind, WriteResult, insert_blobs};
 use crate::store::projection_cache::{
     Folded, PreparedFold, ProjectionCache, STATEFUL_PUBLICATION_LIMIT, encode_snapshot_bounded,
@@ -28,6 +27,7 @@ use crate::store::projection_cache::{
 use crate::store::session_index::SessionSummaryIndex;
 use crate::store::session_placement::PlacementFeed;
 use crate::store::wal::{self, WalCheckpointer};
+use hya_session::store::BundleClaim;
 
 /// Maximum wait for opening and migrating a file-backed store before falling back to memory.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -147,17 +147,7 @@ impl ExitDrainReport {
     }
 }
 
-/// Current durability health of a [`crate::store::SessionStore`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum StoreHealth {
-    /// Reads and appends commit synchronously to the backing database.
-    Healthy,
-    /// Storage is stalled, or writes acknowledged from memory are still uncommitted.
-    Degraded {
-        /// First fault or timeout reason that triggered degradation.
-        reason: String,
-    },
-}
+pub use hya_session::store::StoreHealth;
 
 /// Admission limits for ordinary file-backed appends. The interactive reserve is separate.
 #[derive(Clone, Copy, Debug)]
@@ -318,7 +308,7 @@ struct FileIdentity {
 
 impl FileIdentity {
     fn read(path: &Path) -> Result<Self, StoreError> {
-        let meta = std::fs::metadata(path).map_err(|err| StoreError::from(sqlx::Error::Io(err)))?;
+        let meta = std::fs::metadata(path).map_err(|err| sqlite(sqlx::Error::Io(err)))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
@@ -518,7 +508,7 @@ impl Inner {
                 .map_err(|_| {
                     self.state()
                         .halt_error()
-                        .unwrap_or_else(|| sqlx::Error::WorkerCrashed.into())
+                        .unwrap_or_else(|| sqlite(sqlx::Error::WorkerCrashed))
                 })?,
         );
         Ok(admission)
@@ -736,13 +726,17 @@ impl RawTxGuard {
                     sqlx::query("SELECT session_id, payload, ts FROM event_log WHERE seq = ?")
                         .bind(last.seq.0 as i64)
                         .fetch_optional(&self.inner.writer_pool)
-                        .await?;
+                        .await
+                        .map_err(sqlite)?;
                 let Some(row) = row else {
                     return Ok(false);
                 };
-                let matches = row.try_get::<Vec<u8>, _>(0)? == session.storage_key()
-                    && row.try_get::<i64, _>(2)? == last.ts_millis
-                    && serde_json::from_str::<Event>(&row.try_get::<String, _>(1)?)? == last.event;
+                let matches = row.try_get::<Vec<u8>, _>(0).map_err(sqlite)?
+                    == session.storage_key()
+                    && row.try_get::<i64, _>(2).map_err(sqlite)? == last.ts_millis
+                    && serde_json::from_str::<Event>(
+                        &row.try_get::<String, _>(1).map_err(sqlite)?,
+                    )? == last.event;
                 if matches {
                     Ok(true)
                 } else {
@@ -786,7 +780,8 @@ impl RawTxGuard {
                         .bind(key.as_slice())
                         .bind(key.as_slice())
                         .fetch_one(&self.inner.writer_pool)
-                        .await?;
+                        .await
+                        .map_err(sqlite)?;
                         if exists != 0 {
                             return Ok(true);
                         }
@@ -917,13 +912,14 @@ impl WriteQueue {
             let bytes = match std::fs::metadata(wal_path) {
                 Ok(metadata) => metadata.len(),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-                Err(error) => return Err(sqlx::Error::Io(error).into()),
+                Err(error) => return Err(sqlite(sqlx::Error::Io(error))),
             };
             Ok((identity, bytes))
         })
         .await?;
         wal.initialize(wal_bytes).await?;
-        let next_seq = read_disk_high_water(&mut *writer_pool.acquire().await?).await?;
+        let next_seq =
+            read_disk_high_water(&mut *writer_pool.acquire().await.map_err(sqlite)?).await?;
         let inner = Arc::new(Inner {
             db_path,
             db_identity,
@@ -1292,11 +1288,11 @@ impl WriteQueue {
         let inner = &self.0.0;
         let guard = self.acquire_raw_barrier().await?;
         let tx = run_with_timeout("begin_transaction", inner.write_timeout, async {
-            let conn = inner.writer_pool.acquire().await?;
+            let conn = inner.writer_pool.acquire().await.map_err(sqlite)?;
             inner.wal.prepare_write(false).await?;
             Transaction::begin(conn, Some("BEGIN IMMEDIATE".into()))
                 .await
-                .map_err(StoreError::from)
+                .map_err(sqlite)
         })
         .await?;
         if let Some(error) = inner.state().halt_error() {
@@ -1530,8 +1526,7 @@ impl WriteQueue {
         }
         inner.wake.notify_one();
         if let Some(rx) = receiver {
-            rx.await
-                .map_err(|_| StoreError::from(sqlx::Error::WorkerCrashed))??;
+            rx.await.map_err(|_| sqlite(sqlx::Error::WorkerCrashed))??;
         }
         Ok(())
     }
@@ -1546,8 +1541,7 @@ impl WriteQueue {
         let inner = &self.0.0;
         let epoch = inner.projections.reducers_epoch();
         if let Some(Some(rx)) = enqueue_snapshot(inner, session, seq, epoch, payload) {
-            rx.await
-                .map_err(|_| StoreError::from(sqlx::Error::WorkerCrashed))??;
+            rx.await.map_err(|_| sqlite(sqlx::Error::WorkerCrashed))??;
         }
         Ok(())
     }
@@ -1716,8 +1710,7 @@ impl WriteQueue {
         if interactive || bulk_hit_batch_target {
             inner.urgent_wake.notify_one();
         }
-        rx.await
-            .map_err(|_| StoreError::from(sqlx::Error::WorkerCrashed))?
+        rx.await.map_err(|_| sqlite(sqlx::Error::WorkerCrashed))?
     }
 }
 
@@ -2208,7 +2201,7 @@ async fn encode_snapshot_background(
             inner.state().clear_snapshot((session, seq, epoch));
             inner.queue_progress.notify_waiters();
             if let Some(waiter) = waiter {
-                let _ = waiter.send(Err(StoreError::from(sqlx::Error::WorkerCrashed)));
+                let _ = waiter.send(Err(sqlite(sqlx::Error::WorkerCrashed)));
             }
             inner.wake.notify_one();
             return;
@@ -2779,7 +2772,7 @@ fn is_event_log_pk_conflict(error: &StoreError) -> bool {
     let StoreError::Sqlite(sqlx_err) = error else {
         return false;
     };
-    let sqlx::Error::Database(db) = sqlx_err.as_ref() else {
+    let Some(sqlx::Error::Database(db)) = sqlx_err.source.downcast_ref::<sqlx::Error>() else {
         return false;
     };
     db.message().contains("event_log.seq")
@@ -2802,14 +2795,14 @@ async fn verify_events_already_landed(
     let mut first_match = None;
     let mut missing = false;
     for (session, envelope, payload) in &op.events {
-        let seq = i64::try_from(envelope.seq.0).map_err(|_| {
-            StoreError::from(sqlx::Error::Protocol("sequence exceeds i64 range".into()))
-        })?;
+        let seq = i64::try_from(envelope.seq.0)
+            .map_err(|_| sqlite(sqlx::Error::Protocol("sequence exceeds i64 range".into())))?;
         let row: Option<(Vec<u8>, String, i64)> =
             sqlx::query_as("SELECT session_id, payload, ts FROM event_log WHERE seq = ?")
                 .bind(seq)
                 .fetch_optional(&mut **tx)
-                .await?;
+                .await
+                .map_err(sqlite)?;
         match row {
             Some((disk_session, disk_payload, disk_ts))
                 if disk_session == session.storage_key()
@@ -2917,11 +2910,11 @@ async fn execute_mixed_batch(
         Some(_) => false,
     });
     'retry: loop {
-        let mut conn = inner.writer_pool.acquire().await?;
+        let mut conn = inner.writer_pool.acquire().await.map_err(sqlite)?;
         inner.wal.prepare_write(force).await?;
         #[cfg(test)]
         let writer_start = Instant::now();
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(sqlite)?;
         let acquired = Instant::now();
         let mut work = WriteQueueMetrics::default();
 
@@ -2974,7 +2967,10 @@ async fn execute_mixed_batch(
                     continue;
                 }
                 let started = Instant::now();
-                sqlx::query("SAVEPOINT append_op").execute(&mut *tx).await?;
+                sqlx::query("SAVEPOINT append_op")
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(sqlite)?;
                 let mut event_time = Duration::ZERO;
                 let mut blob_time = Duration::ZERO;
                 let result = match kind {
@@ -3015,7 +3011,8 @@ async fn execute_mixed_batch(
                     Ok(result) => {
                         sqlx::query("RELEASE SAVEPOINT append_op")
                             .execute(&mut *tx)
-                            .await?;
+                            .await
+                            .map_err(sqlite)?;
                         if let Some(env) = result.envelopes.last() {
                             next_seq = env.seq.0;
                         }
@@ -3038,11 +3035,12 @@ async fn execute_mixed_batch(
                                 conn.close_on_drop();
                                 continue 'retry;
                             }
-                            return Err(rollback.into());
+                            return Err(sqlite(rollback));
                         }
                         sqlx::query("RELEASE SAVEPOINT append_op")
                             .execute(&mut *tx)
-                            .await?;
+                            .await
+                            .map_err(sqlite)?;
                     }
                 }
                 let elapsed = started.elapsed();
@@ -3114,14 +3112,14 @@ async fn execute_mixed_batch(
         let commit_start = Instant::now();
         if let Err(error) = tx.commit().await {
             conn.close_on_drop();
-            let error: StoreError = error.into();
+            let error: StoreError = sqlite(error);
             if wal::hit_ceiling(&error) {
                 return Err(error);
             }
             return Ok(BatchOutcome::MixedCommitFailed(error));
         }
         #[cfg(test)]
-        read_in_code_tests::record_commit(writer_start, commit_start);
+        test_metrics::record_commit(writer_start, commit_start);
         let mut st = inner.state();
         st.metrics.writer_time += acquired.elapsed();
         st.metrics.auxiliary_time += work.auxiliary_time;
@@ -3173,7 +3171,7 @@ async fn try_fast_fenced_mixed_batch(
     let started = Instant::now();
     let now = now_millis();
     for claim in &unique_claims {
-        match crate::store::SessionStore::fence_bundle_claim_on(&mut *tx, claim, now).await {
+        match crate::store::claim_sql::fence_bundle_claim_on(&mut *tx, claim, now).await {
             Ok(()) => {}
             Err(err) if err.is_storage_fault() || wal::hit_ceiling(&err) => return Err(err),
             Err(_) => return Ok(FastFencedOutcome::Fallback),
@@ -3183,7 +3181,8 @@ async fn try_fast_fenced_mixed_batch(
 
     sqlx::query("SAVEPOINT fast_fenced")
         .execute(&mut **tx)
-        .await?;
+        .await
+        .map_err(sqlite)?;
     let mut blob_time = Duration::ZERO;
     let write_res = write_fast_fenced_ops(
         tx,
@@ -3198,7 +3197,8 @@ async fn try_fast_fenced_mixed_batch(
         Ok(results) => {
             sqlx::query("RELEASE SAVEPOINT fast_fenced")
                 .execute(&mut **tx)
-                .await?;
+                .await
+                .map_err(sqlite)?;
             let total_elapsed = started.elapsed();
             work.fence_time += fence_elapsed;
             work.guarded_blob_time += blob_time;
@@ -3221,11 +3221,12 @@ async fn try_fast_fenced_mixed_batch(
                 if sqlite_autocommit(tx).await? {
                     return Ok(FastFencedOutcome::AutocommitAborted);
                 }
-                return Err(rollback.into());
+                return Err(sqlite(rollback));
             }
             sqlx::query("RELEASE SAVEPOINT fast_fenced")
                 .execute(&mut **tx)
-                .await?;
+                .await
+                .map_err(sqlite)?;
             Ok(FastFencedOutcome::Fallback)
         }
     }
@@ -3400,7 +3401,7 @@ async fn execute_batch_on_disk(
 ) -> Result<BatchCompletion, StoreError> {
     let pool = &inner.writer_pool;
     let wal = &inner.wal;
-    let mut conn = pool.acquire().await?;
+    let mut conn = pool.acquire().await.map_err(sqlite)?;
     wal.prepare_write(force).await?;
     let mut verify = false;
     let mut optimistic = ops.len() > 1 || ops.first().is_some_and(|op| op.events.len() > 1);
@@ -3408,7 +3409,7 @@ async fn execute_batch_on_disk(
     loop {
         #[cfg(test)]
         let writer_start = Instant::now();
-        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.map_err(sqlite)?;
         let acquired = Instant::now();
 
         let attempt = if optimistic {
@@ -3460,10 +3461,10 @@ async fn execute_batch_on_disk(
             let commit_start = Instant::now();
             if let Err(error) = tx.commit().await {
                 conn.close_on_drop();
-                return Err(error.into());
+                return Err(sqlite(error));
             }
             #[cfg(test)]
-            read_in_code_tests::record_commit(writer_start, commit_start);
+            test_metrics::record_commit(writer_start, commit_start);
             inner.state().metrics.writer_time += acquired.elapsed();
             return Ok(BatchCompletion {
                 results: results
@@ -3485,22 +3486,22 @@ async fn execute_batch_on_disk(
         }
         match attempt? {
             BatchAttempt::Rejected(error) => {
-                rollback?;
+                rollback.map_err(sqlite)?;
                 return Ok(BatchCompletion {
                     results: vec![Err(error)],
                     halt: None,
                 });
             }
             BatchAttempt::Isolate => {
-                rollback?;
+                rollback.map_err(sqlite)?;
                 optimistic = false;
             }
             BatchAttempt::Aborted { index, error } => {
-                rollback?;
+                rollback.map_err(sqlite)?;
                 aborted.insert(index, error);
             }
             BatchAttempt::Verify => {
-                rollback?;
+                rollback.map_err(sqlite)?;
                 optimistic = false;
                 verify = true;
             }
@@ -3514,13 +3515,13 @@ async fn execute_batch_on_disk(
         }
         if retire {
             drop(conn);
-            conn = pool.acquire().await?;
+            conn = pool.acquire().await.map_err(sqlite)?;
         }
     }
 }
 
 async fn sqlite_autocommit(conn: &mut sqlx::SqliteConnection) -> Result<bool, StoreError> {
-    let mut handle = conn.lock_handle().await?;
+    let mut handle = conn.lock_handle().await.map_err(sqlite)?;
     // The locked handle grants exclusive access to the live connection.
     Ok(unsafe { libsqlite3_sys::sqlite3_get_autocommit(handle.as_raw_handle().as_ptr()) != 0 })
 }
@@ -3622,11 +3623,12 @@ async fn write_batch(
                             // rejecting the submission that ended this one.
                             return Ok(BatchAttempt::Aborted { index: i, error });
                         }
-                        return Err(rollback.into());
+                        return Err(sqlite(rollback));
                     }
                     sqlx::query("RELEASE SAVEPOINT append_op")
                         .execute(&mut **tx)
-                        .await?;
+                        .await
+                        .map_err(sqlite)?;
                     Err(error)
                 }
                 Ok(()) => Ok(()),
@@ -3678,8 +3680,14 @@ async fn append_run(
                 i = 0;
             }
         }
-        if query.execute(&mut **tx).await?.rows_affected() != count as u64 {
-            return Err(sqlx::Error::RowNotFound.into());
+        if query
+            .execute(&mut **tx)
+            .await
+            .map_err(sqlite)?
+            .rows_affected()
+            != count as u64
+        {
+            return Err(sqlite(sqlx::Error::RowNotFound));
         }
         remaining -= count;
     }
@@ -3725,7 +3733,8 @@ async fn write_submission(
     if savepoint {
         sqlx::query("SAVEPOINT append_op")
             .execute(&mut **tx)
-            .await?;
+            .await
+            .map_err(sqlite)?;
     }
     insert_blobs(tx, &op.blobs).await?;
     for (session, envelope, payload) in &op.events {
@@ -3742,7 +3751,8 @@ async fn write_submission(
     if savepoint {
         sqlx::query("RELEASE SAVEPOINT append_op")
             .execute(&mut **tx)
-            .await?;
+            .await
+            .map_err(sqlite)?;
     }
     Ok(())
 }
@@ -3753,28 +3763,32 @@ async fn read_disk_high_water(conn: &mut sqlx::SqliteConnection) -> Result<u64, 
          COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'event_log'), 0))",
     )
     .fetch_one(conn)
-    .await?;
+    .await
+    .map_err(sqlite)?;
     Ok(seq as u64)
 }
 
-pub(crate) async fn run_with_timeout<F, T>(
-    operation: &'static str,
-    timeout: Duration,
-    fut: F,
-) -> Result<T, StoreError>
-where
-    F: Future<Output = Result<T, StoreError>>,
-{
-    tokio::time::timeout(timeout, fut)
-        .await
-        .map_err(|_| StoreError::StorageTimeout { operation, timeout })?
+use super::io::run_with_timeout;
+
+#[cfg(test)]
+use super::test_metrics;
+#[cfg(test)]
+mod probe;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stale_snapshot_completion_leaves_the_current_slot_owned() {
+        let session = SessionId::new();
+        let current = (session, 2, 0);
+        let mut state = QueueState {
+            snapshot_in_flight: Some(current),
+            ..QueueState::default()
+        };
+        state.clear_snapshot((session, 1, 0));
+        assert_eq!(state.snapshot_in_flight, Some(current));
+        state.clear_snapshot(current);
+        assert!(state.snapshot_in_flight.is_none());
+    }
 }
-
-#[cfg(test)]
-#[path = "read_in_code_tests.rs"]
-mod read_in_code_tests;
-
-#[cfg(test)]
-#[path = "write_queue_tests.rs"]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests;

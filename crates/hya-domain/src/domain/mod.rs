@@ -42,6 +42,7 @@ pub mod context_tokens;
 pub mod effects;
 /// Canonical streaming `Event` enum and ordered `Envelope`.
 pub mod event;
+mod file_state;
 /// Tool hook matchers and modes.
 pub mod hook_matcher;
 /// Strong id newtypes.
@@ -58,8 +59,11 @@ pub mod permission;
 pub mod project;
 /// Idempotent event-log reducer (`Projection`).
 pub mod projection;
-/// File snapshot and revert value types.
-pub mod revert;
+/// File snapshots and the state of a reverted session.
+pub mod revert {
+    pub use super::file_state::{FileChange, FileChangeRecord, FileRestore, FileState};
+    pub use super::projection::RevertProjection;
+}
 /// Default session titles.
 pub mod title;
 /// Session todo rows.
@@ -72,6 +76,7 @@ pub mod tool_error;
 pub mod usage;
 
 pub use event::{CompactionStrategy, Envelope, Event, SessionKind, StepCut};
+pub use file_state::{FileChange, FileChangeRecord, FileRestore, FileState};
 pub use ids::{
     ActorClaim, ActorEpoch, ConfigGeneration, EventSeq, MemberId, MessageId, OperationId,
     OwnerRunId, PartId, PermissionRequestId, ProjectId, QuestionRequestId, SESSION_FENCE_CLAIMS,
@@ -85,27 +90,14 @@ pub use model::{AgentName, ModelRef, ToolName, ToolSchema};
 pub use project::{ProjectChanges, ProjectFileChange, ProjectSessionChange};
 pub use projection::{
     MessageError, MessageProjection, PROJECTION_REDUCER_VERSION, PartProjection, Projection,
-    ProjectionReducer, ProjectionReducerRegistry, SessionArchiveError, SessionProjection,
-    session_archive_event,
+    ProjectionExtensionState, ProjectionReducer, ProjectionReducerRegistry, RevertProjection,
+    SessionArchiveError, SessionProjection, session_archive_event,
 };
-pub use revert::{FileChange, FileChangeRecord, FileRestore, FileState, RevertProjection};
 pub use todo::{TodoItem, TodoStatus};
 pub use tool_error::{Action, PermissionError, Resource, ToolError};
 pub use usage::{
     CostTotal, MessageUsage, OutputSplit, SessionUsage, UNATTRIBUTED_MODEL, UsageTotals,
 };
-
-/// Targeted state access for host projection reducers.
-pub trait ProjectionExtensionState {
-    /// Update one bundle's state.
-    fn update_bundle(
-        &mut self,
-        bundle: &str,
-        update: &mut dyn FnMut(std::collections::btree_map::Entry<'_, String, serde_json::Value>),
-    );
-    /// Replace tool eviction notices in newest-message order.
-    fn replace_tool_outputs(&mut self, outputs: Vec<(PartId, String)>);
-}
 
 /// Unix-epoch milliseconds for `Envelope.ts_millis` and DB timestamps.
 #[must_use]

@@ -3,20 +3,17 @@ import { useRenderer } from "@opentui/solid"
 import hljs from "highlight.js/lib/common"
 import type { Token, Tokens } from "marked"
 import { createEffect, createMemo, createSignal, For, Index, Match, on, onCleanup, Show, Switch, type JSX } from "solid-js"
-import { startupInput, useApp, type TranscriptScroller } from "../app/controller"
+import { useApp, type TranscriptScroller } from "../app/context"
+import { startupInput } from "../app/sessionActions"
 import { foldAttachments, foldedAttachments, formatBytes } from "../composer/input"
 import { extensionManager, type HookCard, type ToolCallInput } from "../extensions/manager"
 import { hooked } from "../extensions/renderTree"
 import { pageStep, parsedToolCardArgs, parseSkillBlock, reasoningExpanded, reasoningLabel, reasoningPreview, sameRun, ScrollFollow, speakerLabel, skillBlockLabel, toolExpanded, transcriptViews, type Block, type MessageView, type Tone, type ToolStatus, mainContent, startupLines, type LineTone } from "../state/store"
 import { colors, currentTheme, diffColors, syntaxColors, syntaxStylesFor, themeName, toolColors } from "../theme"
+import { useSpinner } from "./spinner"
 
-export const spinnerFrames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const
-const [spinnerFrame, setSpinnerFrame] = createSignal(0); let spinnerUsers = 0, spinnerTimer: ReturnType<typeof setInterval> | undefined
-export function useSpinner(): () => string {
-  if (spinnerUsers++ === 0) spinnerTimer = setInterval(() => setSpinnerFrame((v) => (v + 1) % spinnerFrames.length), 100)
-  onCleanup(() => { if (--spinnerUsers === 0 && spinnerTimer) { clearInterval(spinnerTimer); spinnerTimer = undefined } })
-  return () => spinnerFrames[spinnerFrame()]!
-}
+export { spinnerFrames, useSpinner } from "./spinner"
+
 const paintedNodes = new WeakMap<Renderable, string>()
 /** Mouse props acting on a left click released where it was pressed: a press anchors a text selection, so acting on it would move the layout under the anchor and the release would select text; a drag selects and does not act. */
 export function useClick(action: () => void) { const renderer = useRenderer(); let at: { x: number; y: number } | undefined; return { onMouseDown: (e: MouseEvent) => { at = e.button === 0 ? { x: e.x, y: e.y } : undefined }, onMouseUp: (e: MouseEvent) => { const p = at; at = undefined; if (!p || e.button !== 0 || e.x !== p.x || e.y !== p.y) return; renderer.clearSelection(); action() } } }

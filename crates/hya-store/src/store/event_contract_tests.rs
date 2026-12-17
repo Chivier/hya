@@ -1,4 +1,5 @@
 use crate::test_store::TestLog as _;
+use hya_domain::domain::now_millis;
 use std::path::Path;
 
 use super::*;
@@ -487,21 +488,22 @@ async fn writer_and_read_pools_are_strictly_separated() {
 
 #[test]
 fn is_open_storage_fault_classifies_migration_arms() {
-    let io_exec = StoreError::from(sqlx::migrate::MigrateError::Execute(sqlx::Error::Io(
-        std::io::Error::other("injected EIO"),
-    )));
-    let io_script = StoreError::from(sqlx::migrate::MigrateError::ExecuteMigration(
+    let io_exec = crate::store::error::migration(sqlx::migrate::MigrateError::Execute(
+        sqlx::Error::Io(std::io::Error::other("injected EIO")),
+    ));
+    let io_script = crate::store::error::migration(sqlx::migrate::MigrateError::ExecuteMigration(
         sqlx::Error::Io(std::io::Error::other("injected script EIO")),
         1,
     ));
-    let non_storage_exec = StoreError::from(sqlx::migrate::MigrateError::Execute(
+    let non_storage_exec = crate::store::error::migration(sqlx::migrate::MigrateError::Execute(
         sqlx::Error::Protocol("bad migration SQL".into()),
     ));
-    let non_storage_script = StoreError::from(sqlx::migrate::MigrateError::ExecuteMigration(
-        sqlx::Error::Protocol("bad script SQL".into()),
-        1,
-    ));
-    let missing = StoreError::from(sqlx::migrate::MigrateError::VersionMissing(1));
+    let non_storage_script =
+        crate::store::error::migration(sqlx::migrate::MigrateError::ExecuteMigration(
+            sqlx::Error::Protocol("bad script SQL".into()),
+            1,
+        ));
+    let missing = crate::store::error::migration(sqlx::migrate::MigrateError::VersionMissing(1));
 
     assert!(is_open_storage_fault(&io_exec), "{io_exec}");
     assert!(is_open_storage_fault(&io_script), "{io_script}");

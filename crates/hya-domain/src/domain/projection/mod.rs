@@ -7,14 +7,26 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::domain::event::{Envelope, Event, FileStamp, SessionKind};
+use crate::domain::file_state::{FileChangeRecord, FileRestore};
 use crate::domain::ids::{
     ConfigGeneration, EventSeq, MessageId, PartId, ProjectId, SessionId, ToolCallId,
 };
 use crate::domain::message::{FinishCause, FinishReason, Role, TokenUsage, ToolPartState};
 use crate::domain::model::{AgentName, ModelRef, ToolName};
 use crate::domain::permission::{PermissionGrant, PermissionGrantScope};
-use crate::domain::revert::{FileChangeRecord, FileRestore, RevertProjection};
 use crate::domain::usage::{CostTotal, MessageUsage, SessionUsage};
+
+/// Targeted state access for host projection reducers.
+pub trait ProjectionExtensionState {
+    /// Update one bundle's state.
+    fn update_bundle(
+        &mut self,
+        bundle: &str,
+        update: &mut dyn FnMut(std::collections::btree_map::Entry<'_, String, serde_json::Value>),
+    );
+    /// Replace tool eviction notices in newest-message order.
+    fn replace_tool_outputs(&mut self, outputs: Vec<(PartId, String)>);
+}
 
 /// Version of the shared reducer's fold semantics and durable snapshot encoding.
 pub const PROJECTION_REDUCER_VERSION: u32 = 26;
@@ -76,7 +88,7 @@ pub trait ProjectionReducer: Send + Sync {
     /// Apply the extension through targeted state access; return false when full projection is needed.
     fn fold_extension_sparse(
         &self,
-        _state: &mut dyn crate::domain::ProjectionExtensionState,
+        _state: &mut dyn ProjectionExtensionState,
         _event: &Envelope,
     ) -> bool {
         false
@@ -195,6 +207,11 @@ pub_struct! {
     };
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     MessageError { code: String, message: String };
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    RevertProjection {
+        message: MessageId, hidden: Vec<MessageProjection>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] files: Vec<FileRestore>,
+    };
 }
 
 /// Projected content part (wire tag `kind`).

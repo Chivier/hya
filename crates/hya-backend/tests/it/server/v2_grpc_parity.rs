@@ -504,24 +504,25 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
     use pb::pty_client::PtyClient;
     use pb::session_client::SessionClient;
 
+    let store = hya_backend::store::SessionStore::connect_memory()
+        .await
+        .unwrap();
     let (engine, _) = engine_on(
-        hya_backend::store::SessionStore::connect_memory()
-            .await
-            .unwrap(),
+        store.clone(),
         parity_provider(),
         hya_backend::tool::PermissionPolicy::default(),
     );
     let owner = hya_backend::store::OwnerRunId::new();
-    engine.store().claim_runtime_owner(owner).unwrap();
+    store.claim_runtime_owner(owner).unwrap();
     let agent_models = hya_backend::app::PersistentAgentModelControl::load(
-        engine.store().clone(),
+        store.clone(),
         owner,
         engine.runtime_registry(),
         engine.clone(),
     )
     .await
     .unwrap();
-    let state = state_of(engine, std::env::temp_dir())
+    let state = state_of(store.clone(), engine, std::env::temp_dir())
         .with_agent_model_control(agent_models)
         .build();
     let app = router(state.clone());
@@ -971,7 +972,7 @@ async fn http_message_cache_matches_grpc_and_cold_replay_after_same_ms_equal_len
         parity_provider(),
         hya_backend::tool::PermissionPolicy::default(),
     );
-    let state = state_of(engine, &dir).build();
+    let state = state_of(store.clone(), engine, &dir).build();
     let app = router(state.clone());
     let mut grpc = pb::messages_client::MessagesClient::new(grpc_channel(state.clone()).await);
 

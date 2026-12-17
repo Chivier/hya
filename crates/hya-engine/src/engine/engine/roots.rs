@@ -3,13 +3,7 @@ use crate::{core_kernel::CoreError, tool::GrantScope};
 use hya_domain::domain::{Projection, SessionId, SessionKind};
 use std::path::{Component, Path, PathBuf};
 
-#[derive(Clone)]
-pub(crate) struct SessionWorkspace {
-    pub(crate) roots: Vec<PathBuf>,
-    pub(crate) grant_scope: GrantScope,
-    pub(crate) grant_base: Vec<PathBuf>,
-    pub(crate) additional_roots: Vec<PathBuf>,
-}
+pub(crate) use super::permission_state::SessionWorkspace;
 
 impl SessionEngine {
     pub(crate) async fn session_workspace(
@@ -21,7 +15,7 @@ impl SessionEngine {
         let mut roots = vec![workdir.to_path_buf()];
         let mut grant_scope = GrantScope::Session(session);
         if let (SessionKind::Project, Some(project)) = (proj.session.kind, proj.session.project) {
-            match self.store.get_project(project).await {
+            match self.projects.get_project(project).await {
                 Ok(Some(found)) => {
                     extend_roots(&mut roots, &found.roots);
                     grant_scope = GrantScope::Project(project.to_string());
@@ -39,7 +33,7 @@ impl SessionEngine {
         let additional = if proj.session.parent.is_some() {
             let (root, _) = self.session_lineage(session).await?;
             parent = self.store.read_projection_core(root).await?;
-            if let Some(root_workdir) = super::session_state::projection_workdir(&parent) {
+            if let Some(root_workdir) = super::lineage::projection_workdir(&parent) {
                 grant_base[0] = root_workdir;
             }
             &parent.session.additional_roots

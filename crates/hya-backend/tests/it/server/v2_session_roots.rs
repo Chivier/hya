@@ -48,13 +48,13 @@ async fn session_roots_http_and_grpc_preserve_reject_and_clear() {
     for path in [&workdir, &root, &blocked] {
         std::fs::create_dir(path).unwrap();
     }
-    let base = state_with_provider(TextProvider).await.build();
+    let (base, store) = super::harness::engine_and_store(TextProvider).await;
     let engine = Arc::new(
-        (*base.engine)
+        (*base)
             .clone()
             .with_catalog_refresh(Arc::new(RejectRoot(blocked.clone()))),
     );
-    let state = state_of(Arc::clone(&engine), &workdir).build();
+    let state = state_of(store.clone(), Arc::clone(&engine), &workdir).build();
     let app = router(state.clone());
     let mut grpc = pb::session_client::SessionClient::new(grpc_channel(state).await);
 

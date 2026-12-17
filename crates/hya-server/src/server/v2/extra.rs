@@ -1,0 +1,797 @@
+//! `/v2` interactions, messages, bundle APIs, and PTY runtime+WS.
+
+use hya_session::store::application::with_interactive_reads;
+use std::collections::BTreeSet;
+use std::hash::{Hash as _, Hasher as _};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use crate::server::pty::{ConnectError, Owner, PtyEvent};
+use axum::body::{Body, Bytes};
+use axum::extract::ws::{
+    Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection,
+};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use futures::{SinkExt, StreamExt};
+use hya_api::error::Code;
+use hya_api::v2::{self as pb, pty_client_frame::Frame as CF, pty_server_frame::Frame as SF};
+use hya_domain::domain::{MessageId, MessageProjection, PartId, Role, SessionId};
+use serde_json::Value;
+use tokio::sync::broadcast;
+
+use crate::app::pending::PermissionReply;
+use crate::engine::{
+    ApiMethod, BundleApiCall, BundleApiError, CatalogScope, MAX_BUNDLE_API_BODY_BYTES,
+};
+use crate::server::message_cache::MessagesQueryKey;
+use crate::server::{ServerState, SharedState};
+use crate::tool::permission_batch::GrantId;
+
+use super::convert::{message as msg_info, session_grant, to_pb_value, todo_list};
+use super::{
+    Json, QMap, V2Error, V2Res, drain, ep, paginate, parse_session,
+    scope::{catalog_scope, scope_directory, scope_session},
+};
+
+// --- Interactions & Grants ---
+
+pub(crate) async fn all_interactions(st: &ServerState) -> Vec<pb::Interaction> {
+    let (p, q) = (
+        st.controls.permissions().list().await,
+        st.controls.questions().list().await,
+    );
+    let mut items: Vec<_> = p
+        .into_iter()
+        .map(pb::Interaction::from)
+        .chain(q.into_iter().map(pb::Interaction::from))
+        .collect();
+    items.extend(drain::pending_interactions(st, None).await);
+    items
+}
+ep!(list_interactions(st, query req: pb::ListInteractionsRequest) -> pb::ListInteractionsResponse {
+    let want_s = (!req.session.is_empty())
+        .then(|| parse_session(&req.session))
+        .transpose()?;
+    if let Some(peer) = want_s.and_then(|s| st.draining_peers.peer_for_session(s)) {
+        return drain::client(peer.drain_url())?
+            .list_interactions_request(&req)
+            .await
+            .map(Json)
+            .map_err(drain::error);
+    }
+    let want_t = pb::InteractionType::try_from(req.r#type)
+        .ok()
+        .filter(|k| *k != pb::InteractionType::Unspecified);
+    let mut items = Vec::new();
+    if want_t.is_none_or(|k| k == pb::InteractionType::Permission) {
+        items.extend(
+            st.controls
+                .permissions()
+                .list()
+                .await
+                .into_iter()
+                .filter(|v| want_s.is_none_or(|w| v.session == Some(w)))
+                .map(pb::Interaction::from),
+        );
+    }
+    if want_t.is_none_or(|k| k == pb::InteractionType::Question) {
+        items.extend(
+            st.controls
+                .questions()
+                .list()
+                .await
+                .into_iter()
+                .filter(|v| want_s.is_none_or(|w| v.session == w))
+                .map(pb::Interaction::from),
+        );
+    }
+    if want_s.is_none() {
+        items.extend(drain::pending_interactions(&st, want_t).await);
+    }
+    let (interactions, page) = paginate(items, &req.page)?;
+    pb::ListInteractionsResponse {
+        interactions,
+        page: Some(page),
+    }
+});
+pub(super) async fn respond_interaction(
+    State(st): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<pb::RespondInteractionRequest>,
+) -> V2Res<pb::RespondInteractionResponse> {
+    use pb::respond_interaction_request::Response as R;
+    let local = respond_local_interaction(&st, id.clone(), &req).await;
+    // A missing group produces applied=false, while single requests return
+    // not_found. Neither is a reason to drop an answer to a pinned request.
+    match &local {
+        Ok(Json(r)) if !r.applied && matches!(req.response, Some(R::PermissionGroup(_))) => {}
+        Err(e) if e.code == Code::NotFound => {}
+        _ => return local,
+    }
+    let Some((client, interaction)) = drain::interaction_owner(&st, &id).await? else {
+        return local;
+    };
+    match req.response {
+        Some(R::PermissionGroup(group)) => drain::respond_group(&client, &interaction, group).await,
+        _ => client.respond_interaction(&id, &req).await,
+    }
+    .map(Json)
+    .map_err(drain::error)
+}
+
+// Visitor answers must stay on the server that checked the session.
+// Never forward a disappearing question to a draining predecessor.
+pub(super) async fn respond_local_interaction(
+    st: &ServerState,
+    id: String,
+    req: &pb::RespondInteractionRequest,
+) -> V2Res<pb::RespondInteractionResponse> {
+    use pb::respond_interaction_request::Response as R;
+    let controls = &st.controls;
+    st.interactive(async {
+        let nf = || V2Error::not_found(format!("interaction not found: {id}"));
+        let (applied, notify) = match req.response.clone() {
+            Some(R::Permission(p)) => {
+                let s = controls
+                    .permissions()
+                    .session_for(&id)
+                    .await
+                    .ok_or_else(nf)?;
+                let r = match (p.allowed, p.persist) {
+                    (true, true) => PermissionReply::Always,
+                    (true, false) => PermissionReply::Once,
+                    (false, true) => PermissionReply::RejectGroup,
+                    (false, false) => PermissionReply::Reject,
+                };
+                (
+                    controls
+                        .permissions()
+                        .reply(s, &id, r, None, controls.rules())
+                        .await?,
+                    p.allowed && p.persist,
+                )
+            }
+            Some(R::PermissionGroup(g)) => {
+                let persists = g.scope == pb::ApprovalScope::Always as i32;
+                (
+                    controls
+                        .permissions()
+                        .reply_group(&st.engine, &id, g, controls.rules())
+                        .await?,
+                    persists,
+                )
+            }
+            Some(R::Question(q)) => {
+                let s = controls.questions().session_for(&id).await.ok_or_else(nf)?;
+                let ok = if q.rejected {
+                    if !q.answer.is_empty() {
+                        return Err(V2Error::invalid_argument(
+                            "cannot combine `rejected` with `answer`",
+                        ));
+                    }
+                    if q.unsupported_reason.is_empty() {
+                        controls.questions().reject(s, &id).await?
+                    } else {
+                        controls
+                            .questions()
+                            .fail_unsupported(s, &id, q.unsupported_reason)
+                            .await?
+                    }
+                } else {
+                    if !q.unsupported_reason.is_empty() {
+                        return Err(V2Error::invalid_argument(
+                            "`unsupportedReason` requires `rejected`",
+                        ));
+                    }
+                    controls
+                        .questions()
+                        .reply(s, &id, vec![vec![q.answer]])
+                        .await?
+                };
+                (ok, false)
+            }
+            Some(R::QuestionBatch(batch)) => {
+                let s = controls.questions().session_for(&id).await.ok_or_else(nf)?;
+                let answers = batch.answers.into_iter().map(|a| a.labels).collect();
+                (controls.questions().reply(s, &id, answers).await?, false)
+            }
+            None => return Err(V2Error::invalid_argument("missing interaction response")),
+        };
+        if applied && notify && controls.rules().is_some() {
+            st.notify_catalog_updated();
+        }
+        Ok(Json(pb::RespondInteractionResponse { applied }))
+    })
+    .await
+}
+
+ep!(list_interaction_members(st, path id as "request", query req: pb::ListInteractionMembersRequest) -> pb::ListInteractionMembersResponse {
+    match st.controls.permissions().list_members(&id, &req.page).await {
+        Err(e) if e.code() == Code::NotFound => {
+            let Some((client, _)) = drain::interaction_owner(&st, &id).await? else {
+                return Err(e.into());
+            };
+            client.list_interaction_members(&req).await.map_err(drain::error)?
+        }
+        other => other?,
+    }
+});
+ep!(list_session_grants(st, query req: pb::ListSessionGrantsRequest) -> pb::ListSessionGrantsResponse {
+    let s = parse_session(&req.session)?;
+    if let Some(peer) = st.draining_peers.peer_for_session(s) {
+        return drain::client(peer.drain_url())?
+            .list_session_grants_request(&req).await.map(Json).map_err(drain::error);
+    }
+    let (grants, page) = paginate(st.engine.list_session_grants(s).await?, &req.page)?;
+    pb::ListSessionGrantsResponse { grants: grants.into_iter().map(|(id, g)| session_grant(s, id, g)).collect(), page: Some(page) }
+});
+ep!(revoke_session_grant(st, path id as "grant", query req: pb::RevokeSessionGrantRequest) -> pb::RevokeSessionGrantResponse {
+    let s = parse_session(&req.session)?;
+    // Revocation must update the ledger that authorizes the next tool call.
+    if let Some(peer) = st.draining_peers.peer_for_session(s) {
+        return drain::client(peer.drain_url())?
+            .revoke_session_grant_request(&req).await.map(Json).map_err(drain::error);
+    }
+    let gid = id.parse().map_err(|_| V2Error::invalid_argument("invalid grant id"))?;
+    pb::RevokeSessionGrantResponse { revoked: st.engine.revoke_session_grant(s, GrantId(gid)).await? }
+});
+
+// --- Messages & Todos ---
+
+const MAX_CACHED_SINGLE_MESSAGE_BYTES: usize = 64 * 1024;
+
+fn with_sid(sid: &str, m: &MessageProjection) -> pb::MessageInfo {
+    let mut i = msg_info(m);
+    i.session = sid.to_owned();
+    i
+}
+pub(crate) fn tail_messages(
+    session: SessionId,
+    all: &[MessageProjection],
+    limit: u32,
+) -> (Vec<pb::MessageInfo>, bool, String) {
+    let lim = if limit == 0 {
+        50
+    } else {
+        limit.min(500) as usize
+    };
+    let (start, sid) = (all.len().saturating_sub(lim), session.to_string());
+    let msgs = all[start..].iter().map(|m| with_sid(&sid, m)).collect();
+    let cur = if start > 0 {
+        hya_api::cursor::encode_offset(start as u64)
+    } else {
+        String::new()
+    };
+    (msgs, start > 0, cur)
+}
+
+fn message_slice<'a>(
+    all: &'a [MessageProjection],
+    req: &pb::ListMessagesRequest,
+) -> Result<(&'a [MessageProjection], pb::PageInfo), V2Error> {
+    if !req.before.is_empty() || req.tail > 0 {
+        let total = all.len();
+        let end = if req.before.is_empty() {
+            total
+        } else {
+            let off = hya_api::cursor::decode_offset(&req.before)
+                .map_err(|_| V2Error::invalid_argument("invalid pagination cursor"))?;
+            usize::try_from(off).unwrap_or(usize::MAX).min(total)
+        };
+        let rl = if req.tail > 0 {
+            req.tail
+        } else {
+            req.page.as_ref().map_or(0, |pg| pg.limit)
+        };
+        let lim = if rl == 0 { 50 } else { rl.min(500) as usize };
+        let start = end.saturating_sub(lim);
+        let next_cursor = if start > 0 {
+            hya_api::cursor::encode_offset(start as u64)
+        } else {
+            String::new()
+        };
+        Ok((
+            &all[start..end],
+            pb::PageInfo {
+                next_cursor,
+                has_more: start > 0,
+            },
+        ))
+    } else {
+        let off =
+            hya_api::cursor::decode_offset(req.page.as_ref().map_or("", |p| p.cursor.as_str()))
+                .map_err(|_| V2Error::invalid_argument("invalid pagination cursor"))?;
+        let lim = req.page.as_ref().map_or(50, |p| {
+            if p.limit == 0 {
+                50
+            } else {
+                p.limit.min(500) as usize
+            }
+        });
+        let total = all.len();
+        let start = usize::try_from(off).unwrap_or(usize::MAX).min(total);
+        let end = start.saturating_add(lim).min(total);
+        let has_more = end < total;
+        let next_cursor = if has_more {
+            hya_api::cursor::encode_offset(end as u64)
+        } else {
+            String::new()
+        };
+        Ok((
+            &all[start..end],
+            pb::PageInfo {
+                next_cursor,
+                has_more,
+            },
+        ))
+    }
+}
+
+pub(crate) async fn list_messages_resp(
+    st: &ServerState,
+    req: pb::ListMessagesRequest,
+) -> Result<pb::ListMessagesResponse, V2Error> {
+    let s = parse_session(&req.session)?;
+    let p = with_interactive_reads(st.require_proj_core(s)).await?;
+    let sid = s.to_string();
+    let (slice, page) = message_slice(&p.session.messages, &req)?;
+    let messages = slice.iter().map(|m| with_sid(&sid, m)).collect();
+    Ok(pb::ListMessagesResponse {
+        messages,
+        page: Some(page),
+    })
+}
+
+pub(super) async fn list_messages(
+    State(st): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<QMap>,
+    headers: HeaderMap,
+) -> Result<Response, V2Error> {
+    let req: pb::ListMessagesRequest = super::query_request(&[("session", &id)], &q)?;
+    let s = parse_session(&req.session)?;
+    let p = with_interactive_reads(st.require_proj_core(s)).await?;
+    let key = MessagesQueryKey {
+        session: s,
+        tail: req.tail,
+        before: req.before.clone(),
+        cursor: req
+            .page
+            .as_ref()
+            .map_or_else(String::new, |pg| pg.cursor.clone()),
+        limit: req.page.as_ref().map_or(0, |pg| pg.limit),
+    };
+    if let Some((body, etag)) = st.message_cache.get_response(&key, &p) {
+        return Ok(super::json_etag_response(&headers, &etag, body));
+    }
+    let (slice, page) = message_slice(&p.session.messages, &req)?;
+
+    let mut new_messages = Vec::new();
+    let out = if slice.is_empty() {
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(b"{\"page\":");
+        serde_json::to_writer(&mut buf, &page)
+            .map_err(|e| V2Error::internal(format!("encode page: {e}")))?;
+        buf.push(b'}');
+        buf
+    } else {
+        let cacheable: Vec<bool> = slice
+            .iter()
+            .map(|m| m.finish.is_some() || m.role != Role::Assistant)
+            .collect();
+        let cached = st.message_cache.get_messages_batch(s, slice, &cacheable);
+        let mut cap = 64usize;
+        for hit in &cached {
+            cap = cap.saturating_add(match hit {
+                Some(b) => b.len() + 1,
+                None => 1024,
+            });
+        }
+        let sid = s.to_string();
+        let mut buf = Vec::with_capacity(cap);
+        buf.extend_from_slice(b"{\"messages\":[");
+        for (idx, ((m, &can_cache), hit)) in slice.iter().zip(&cacheable).zip(cached).enumerate() {
+            if idx > 0 {
+                buf.push(b',');
+            }
+            if let Some(bytes) = hit {
+                buf.extend_from_slice(&bytes);
+            } else if can_cache {
+                let info = with_sid(&sid, m);
+                let encoded = Bytes::from(
+                    serde_json::to_vec(&info)
+                        .map_err(|e| V2Error::internal(format!("encode message: {e}")))?,
+                );
+                buf.extend_from_slice(&encoded);
+                if encoded.len() <= MAX_CACHED_SINGLE_MESSAGE_BYTES {
+                    new_messages.push((m.id, m.clone(), encoded));
+                }
+            } else {
+                let info = with_sid(&sid, m);
+                serde_json::to_writer(&mut buf, &info)
+                    .map_err(|e| V2Error::internal(format!("encode message: {e}")))?;
+            }
+        }
+        buf.extend_from_slice(b"],\"page\":");
+        serde_json::to_writer(&mut buf, &page)
+            .map_err(|e| V2Error::internal(format!("encode page: {e}")))?;
+        buf.push(b'}');
+        buf
+    };
+    let mut etag_hasher = std::collections::hash_map::DefaultHasher::new();
+    p.last_seq.hash(&mut etag_hasher);
+    out.hash(&mut etag_hasher);
+    let etag = format!("\"m-{}-{:016x}\"", p.last_seq, etag_hasher.finish());
+    let body = Bytes::from(out);
+    st.message_cache.put_response_and_messages(
+        s,
+        new_messages,
+        key,
+        &p,
+        etag.clone(),
+        body.clone(),
+    );
+    Ok(super::json_etag_response(&headers, &etag, body))
+}
+pub(super) async fn get_message(
+    State(st): State<SharedState>,
+    AxumPath((id, msg)): AxumPath<(String, String)>,
+) -> V2Res<pb::MessageInfo> {
+    let s = parse_session(&id)?;
+    let p = st.proj_core(s).await?;
+    let row = p
+        .session
+        .messages
+        .iter()
+        .find(|m| m.id.to_string() == msg)
+        .ok_or_else(|| V2Error::not_found(format!("message not found: {msg}")))?;
+    Ok(Json(with_sid(&s.to_string(), row)))
+}
+pub(super) async fn delete_message_part(
+    State(st): State<SharedState>,
+    AxumPath((id, msg, part)): AxumPath<(String, String, String)>,
+) -> V2Res<pb::DeleteMessagePartResponse> {
+    let s = parse_session(&id)?;
+    let m = msg
+        .parse::<MessageId>()
+        .map_err(|_| V2Error::invalid_argument(format!("invalid message id: {msg}")))?;
+    let p = part
+        .parse::<PartId>()
+        .map_err(|_| V2Error::invalid_argument(format!("invalid part id: {part}")))?;
+    st.engine.delete_part(s, m, p).await?;
+    Ok(Json(pb::DeleteMessagePartResponse {}))
+}
+ep!(get_session_todo(st, path id) -> pb::TodoList {
+    let p = st.require_proj_core(parse_session(&id)?).await?;
+    todo_list(p.session.todos.as_deref().unwrap_or_default())
+});
+// --- Bundle API ---
+
+pub(super) fn decode_bundle_body(bytes: &[u8]) -> Result<Value, BundleApiError> {
+    if bytes.len() > MAX_BUNDLE_API_BODY_BYTES {
+        return Err(BundleApiError::BadRequest(format!(
+            "request body must be at most {MAX_BUNDLE_API_BODY_BYTES} bytes"
+        )));
+    }
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(bytes)
+        .map_err(|e| BundleApiError::BadRequest(format!("request body must be JSON: {e}")))
+}
+fn bundle_err_resp(e: BundleApiError) -> Response {
+    let allow = match &e {
+        BundleApiError::MethodNotAllowed { allow, .. } => Some(
+            allow
+                .iter()
+                .map(|m| m.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        _ => None,
+    };
+    let mut r = V2Error::from(e).into_response();
+    if let Some(v) = allow.and_then(|a| HeaderValue::from_str(&a).ok()) {
+        r.headers_mut().insert(header::ALLOW, v);
+    }
+    r
+}
+ep!(list_bundle_apis(st, query req: pb::ListBundleApisRequest) -> pb::ListBundleApisResponse {
+    let pub_apis = match scope_session(&st, &req.session).await? {
+        Some(s) => st.engine.session_bundle_apis(s).await?,
+        None => {
+            let p = catalog_scope(&st, &req.directory).await?;
+            if matches!(p.scope(), CatalogScope::Global) {
+                st.engine.bundle_apis().await
+            } else {
+                p.bind(st.command_catalog()).await?.published_bundle_apis()
+            }
+        }
+    };
+    let mut apis: Vec<_> = pub_apis
+        .into_iter()
+        .flat_map(|b| {
+            b.apis.into_iter().map(move |a| pb::BundleApiInfo {
+                bundle: b.bundle.clone(),
+                api: a.id,
+                method: a.method.as_str().into(),
+                scope: a.scope.as_str().into(),
+                path: a.path.as_str().into(),
+                description: a.description,
+                request_schema: a.request_schema.map(to_pb_value),
+                response_schema: a.response_schema.map(to_pb_value),
+            })
+        })
+        .collect();
+    apis.sort_unstable_by(|a, b| a.bundle.cmp(&b.bundle).then_with(|| a.api.cmp(&b.api)));
+    pb::ListBundleApisResponse { apis }
+});
+pub(super) async fn invoke_session_bundle(
+    State(st): State<SharedState>,
+    AxumPath((id, b, _)): AxumPath<(String, String, String)>,
+    m: Method,
+    u: Uri,
+    body: Body,
+) -> Response {
+    match parse_session(&id) {
+        Ok(s) => serve_bundle_http(&st, b, Some(s), m, &u, 6, body).await,
+        Err(e) => V2Error::from(e).into_response(),
+    }
+}
+pub(super) async fn invoke_global_bundle(
+    State(st): State<SharedState>,
+    AxumPath((b, _)): AxumPath<(String, String)>,
+    m: Method,
+    u: Uri,
+    body: Body,
+) -> Response {
+    serve_bundle_http(&st, b, None, m, &u, 5, body).await
+}
+async fn serve_bundle_http(
+    st: &ServerState,
+    bundle: String,
+    session: Option<SessionId>,
+    method: Method,
+    uri: &Uri,
+    tail_idx: usize,
+    body: Body,
+) -> Response {
+    let Some(method) = ApiMethod::parse(method.as_str()) else {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    };
+    let query = match Query::<QMap>::try_from_uri(uri) {
+        Ok(Query(q)) => q,
+        Err(e) => {
+            return bundle_err_resp(BundleApiError::BadRequest(format!(
+                "invalid query string: {e}"
+            )));
+        }
+    };
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_BUNDLE_API_BODY_BYTES).await else {
+        return bundle_err_resp(BundleApiError::BadRequest(format!(
+            "request body must be at most {MAX_BUNDLE_API_BODY_BYTES} bytes"
+        )));
+    };
+    let body = match decode_bundle_body(&bytes) {
+        Ok(b) => b,
+        Err(e) => return bundle_err_resp(e),
+    };
+    let tail = uri
+        .path()
+        .splitn(tail_idx + 1, '/')
+        .nth(tail_idx)
+        .unwrap_or_default();
+    match st
+        .engine
+        .invoke_bundle_api(BundleApiCall {
+            bundle,
+            method,
+            session,
+            path: format!("/{tail}"),
+            query,
+            body,
+        })
+        .await
+    {
+        Ok(out) => {
+            let status = StatusCode::from_u16(out.status).unwrap_or(StatusCode::BAD_GATEWAY);
+            if out.body.is_null() {
+                return status.into_response();
+            }
+            match serde_json::to_vec(&out.body) {
+                Ok(b) => (
+                    status,
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    )],
+                    b,
+                )
+                    .into_response(),
+                Err(e) => V2Error::internal(format!("encode bundle API body: {e}")).into_response(),
+            }
+        }
+        Err(e) => bundle_err_resp(e),
+    }
+}
+
+// --- PTY Runtime & Routes ---
+
+pub(super) async fn list_shells() -> V2Res<pb::ListShellsResponse> {
+    let mut cands: BTreeSet<String> = [
+        "/bin/bash",
+        "/usr/bin/bash",
+        "/bin/zsh",
+        "/usr/bin/zsh",
+        "/bin/sh",
+        "/usr/bin/sh",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    if let Some(s) = std::env::var_os("SHELL").and_then(|v| v.into_string().ok()) {
+        cands.insert(s);
+    }
+    let shells = cands
+        .into_iter()
+        .filter(|p| {
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .collect();
+    Ok(Json(pb::ListShellsResponse { shells }))
+}
+pub(super) async fn create_pty(
+    State(st): State<SharedState>,
+    Json(req): Json<pb::CreatePtyRequest>,
+) -> V2Res<pb::PtySession> {
+    let cwd = if req.cwd.trim().is_empty() {
+        scope_directory(&req.directory)?
+            .to_string_lossy()
+            .into_owned()
+    } else if Path::new(req.cwd.trim()).is_absolute() {
+        req.cwd.trim().to_owned()
+    } else {
+        return Err(V2Error::invalid_argument(format!(
+            "the pty cwd must be an absolute path, got `{}`",
+            req.cwd
+        )));
+    };
+    let command = if req.shell.is_empty() {
+        std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
+    } else {
+        req.shell
+    };
+    std::fs::create_dir_all(&cwd).map_err(|e| V2Error::internal(e.to_string()))?;
+    let child = crate::server::pty::spawn_local(&command, &cwd)
+        .map_err(|e| V2Error::internal(e.to_string()))?;
+    register_pty(st, command, cwd, child, Owner::Local, ()).await
+}
+pub(super) async fn register_pty(
+    st: SharedState,
+    command: String,
+    cwd: String,
+    child: tokio::process::Child,
+    owner: Owner,
+    workspace: impl Send + 'static,
+) -> V2Res<pb::PtySession> {
+    // Keep the private working copy alive through process exit. The drain
+    // client can change during handoff, so look it up only at exit.
+    let drain = st.drain.clone();
+    st.pty
+        .register(
+            child,
+            command,
+            cwd,
+            owner,
+            st.streams.closed(),
+            move |id| async move {
+                drop(workspace);
+                let dc = drain.client();
+                if let Some(dc) = dc {
+                    dc.unpin_pty(id).await;
+                }
+            },
+        )
+        .await
+        .map(Json)
+        .map_err(V2Error::internal)
+}
+fn pty_nf(id: &str) -> V2Error {
+    V2Error::not_found(format!("pty session not found: {id}"))
+}
+ep!(get_pty(st, path id) -> pb::PtySession {
+    st.pty.get(&id).await.ok_or_else(|| pty_nf(&id))?
+});
+pub(super) async fn update_pty(
+    st: State<SharedState>,
+    id: AxumPath<String>,
+    _: Json<pb::UpdatePtyRequest>,
+) -> V2Res<pb::PtySession> {
+    get_pty(st, id).await
+}
+ep!(delete_pty(st, path id) -> pb::DeletePtyResponse {
+    st.pty.delete(&id).await.ok_or_else(|| pty_nf(&id))?;
+    pb::DeletePtyResponse {}
+});
+ep!(pty_connect_token(st, path id) -> pb::CreateConnectTokenResponse {
+    let token = st.pty.issue_ticket(&id).await.ok_or_else(|| pty_nf(&id))?;
+    pb::CreateConnectTokenResponse { url: format!("/v2/pty/{id}/connect?ticket={token}"), token }
+});
+pub(super) async fn pty_handle_frame(st: &ServerState, id: &str, frame: CF) -> Option<SF> {
+    match frame {
+        CF::Input(b) => {
+            let _ = st.pty.write(id, &String::from_utf8_lossy(&b)).await;
+            None
+        }
+        CF::Upload(u) => Some(SF::UploadFailed(pb::PtyUploadFailed {
+            id: u.id,
+            reason: "uploads are not supported by hya server PTY sessions".into(),
+        })),
+        _ => None,
+    }
+}
+pub(super) async fn pty_connect_ws(
+    State(st): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<QMap>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    match st
+        .pty
+        .connect(&id, q.get("ticket").map(String::as_str))
+        .await
+    {
+        Ok(()) => {}
+        Err(ConnectError::Missing) => return pty_nf(&id).into_response(),
+        Err(ConnectError::Forbidden) => return StatusCode::FORBIDDEN.into_response(),
+    }
+    let Ok(ws) = ws else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let cursor = q.get("cursor").and_then(|v| v.parse::<i64>().ok());
+    ws.on_upgrade(move |sock| pty_ws_loop(st, id, cursor, sock))
+}
+async fn pty_ws_loop(st: SharedState, id: String, cursor: Option<i64>, sock: WebSocket) {
+    let Some((replay, mut evs)) = st.pty.attach(&id, cursor).await else {
+        return;
+    };
+    let (mut tx, mut rx) = sock.split();
+    let send = |f| {
+        Message::Text(
+            serde_json::to_string(&pb::PtyServerFrame { frame: Some(f) })
+                .unwrap_or_default()
+                .into(),
+        )
+    };
+    if tx
+        .send(send(SF::Output(replay.into_bytes())))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    loop {
+        tokio::select! {
+            m = rx.next() => match m {
+                Some(Ok(Message::Text(t))) => {
+                    if let Ok(pb::PtyClientFrame { frame: Some(f) }) =
+                        serde_json::from_slice::<pb::PtyClientFrame>(t.as_bytes())
+                        && let Some(reply) = pty_handle_frame(&st, &id, f).await
+                        && tx.send(send(reply)).await.is_err() { break; }
+                }
+                Some(Ok(Message::Binary(b))) => { let _ = st.pty.write(&id, &String::from_utf8_lossy(&b)).await; }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                _ => break,
+            },
+            ev = evs.recv() => match ev {
+                Ok(PtyEvent::Data(c)) => if tx.send(send(SF::Output(c.into_bytes()))).await.is_err() { break; },
+                Ok(PtyEvent::End) => { let _ = tx.send(send(SF::Exit(0))).await; break; }
+                Err(broadcast::error::RecvError::Closed) => break,
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+            }
+        }
+    }
+    let _ = tx.send(Message::Close(None)).await;
+}

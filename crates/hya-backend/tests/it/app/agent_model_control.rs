@@ -169,20 +169,15 @@ async fn control_accepts_models_of_routes_the_engine_published_after_startup() {
     let startup = Arc::new(ProviderRouter::new());
     let (permission, _asks) = PermissionPlane::new(PermissionPolicy::default());
     let engine = Arc::new(SessionEngine::new(
-        store,
+        store.clone(),
         startup,
         runtime.clone(),
         permission,
         EventBus::default(),
     ));
-    let control = PersistentAgentModelControl::load(
-        engine.store().clone(),
-        owner,
-        runtime.clone(),
-        engine.clone(),
-    )
-    .await
-    .unwrap();
+    let control = PersistentAgentModelControl::load(store, owner, runtime.clone(), engine.clone())
+        .await
+        .unwrap();
     let binding = runtime.bind_turn(std::path::Path::new(".")).unwrap();
     let offline = || Some(AgentModelIdentity::new("hya", "offline"));
 

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use crate::core_kernel::CoreError;
 use crate::engine::store_bridge::{SessionStoreExt as _, claim_to_bundle};
-use crate::store::{BundleClaim, ClaimRequest, GuardedAppend, SessionStore, StoreError};
+use crate::store::{BundleClaim, ClaimRequest, GuardedAppend, StoreError};
 use crate::tool::host_runtime::{
     AppendBatch, AppendedBatch, BundleClaimLease, BundleClaimRequest, BundleStateEntry, HostError,
     SessionSummaryMeta,
@@ -161,7 +161,7 @@ pub(super) fn sweep_staged(st: &StagedEvents, ss: &[SessionId]) {
 
 #[derive(Clone)]
 pub struct StoreHostAdapter {
-    store: SessionStore,
+    store: Arc<dyn crate::storage::HostStorage>,
     runtime_owner: OwnerRunId,
 }
 
@@ -175,9 +175,12 @@ macro_rules! store_delegate {
 }
 
 impl StoreHostAdapter {
-    pub fn new(store: SessionStore, runtime_owner: OwnerRunId) -> Self {
+    pub fn new(
+        store: impl crate::storage::HostStorage + 'static,
+        runtime_owner: OwnerRunId,
+    ) -> Self {
         Self {
-            store,
+            store: Arc::new(store),
             runtime_owner,
         }
     }

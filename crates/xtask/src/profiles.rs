@@ -65,7 +65,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
             description: desc.into(),
             bundles: bundles.iter().map(|&s| s.into()).collect(),
         };
-        crate::write_file(
+        crate::workspace::write_file(
             &out.join(format!("{name}.json")),
             serde_json::to_string_pretty(&p)? + "\n",
         )?;

@@ -6,6 +6,7 @@
 //! under theirs; events carry only the hash. Rows are scoped to the session
 //! and removed with it.
 
+use crate::store::error::sqlite;
 use std::collections::HashMap;
 
 use hya_domain::domain::{Envelope, Event, SessionId};
@@ -13,8 +14,7 @@ use sqlx::Row;
 
 use crate::store::{SessionStore, StoreError, StoreTransaction};
 
-/// A content-addressed file blob, as (hash, bytes).
-pub type FileBlob = (String, Vec<u8>);
+pub use hya_session::store::FileBlob;
 
 impl StoreTransaction<'_> {
     /// Store a blob in this transaction, alongside any events referencing it.
@@ -42,8 +42,19 @@ pub(crate) async fn insert_file_blob<'a>(
     .bind(i64::try_from(content.len()).unwrap_or(i64::MAX))
     .bind(content)
     .execute(executor)
-    .await?;
+    .await
+    .map_err(sqlite)?;
     Ok(())
+}
+
+impl SessionStore {
+    /// Append an owned cross-session batch in order. A storage stall can acknowledge it before commit.
+    pub async fn append_events_batch(
+        &self,
+        batch: Vec<(SessionId, Event)>,
+    ) -> Result<Vec<Envelope>, StoreError> {
+        self.append_batch_with_blobs(Vec::new(), batch).await
+    }
 }
 
 impl SessionStore {
@@ -166,7 +177,8 @@ impl SessionStore {
                     .bind(session.storage_key())
                     .bind(hash)
                     .fetch_optional(conn)
-                    .await?;
+                    .await
+                    .map_err(sqlite)?;
             Ok(row.map(|row| row.get::<Vec<u8>, _>(0)))
         })
         .await
@@ -188,7 +200,8 @@ impl SessionStore {
                 sqlx::query_as("SELECT hash, size FROM file_blob WHERE session_id = ?")
                     .bind(session.storage_key())
                     .fetch_all(conn)
-                    .await?;
+                    .await
+                    .map_err(sqlite)?;
             sizes.extend(rows.into_iter().map(|(hash, size)| (hash, size as u64)));
             Ok(sizes)
         })
@@ -217,16 +230,18 @@ impl SessionStore {
                 )
                 .bind(key)
                 .fetch_one(conn)
-                .await?;
+                .await
+                .map_err(sqlite)?;
                 return Ok(u64::try_from(total).unwrap_or(0));
             }
-            let mut tx = sqlx::Connection::begin(conn).await?;
+            let mut tx = sqlx::Connection::begin(conn).await.map_err(sqlite)?;
             let disk_total: i64 = sqlx::query_scalar(
                 "SELECT COALESCE(SUM(size), 0) FROM file_blob WHERE session_id = ?",
             )
             .bind(&key)
             .fetch_one(&mut *tx)
-            .await?;
+            .await
+            .map_err(sqlite)?;
             let mut on_disk = std::collections::HashSet::with_capacity(queued_sizes.len());
             let hashes: Vec<&str> = queued_sizes.keys().map(String::as_str).collect();
             for chunk in hashes.chunks(500) {
@@ -239,10 +254,14 @@ impl SessionStore {
                     sep.push_bind(*hash);
                 }
                 sep.push_unseparated(")");
-                let found: Vec<String> = qb.build_query_scalar().fetch_all(&mut *tx).await?;
+                let found: Vec<String> = qb
+                    .build_query_scalar()
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(sqlite)?;
                 on_disk.extend(found);
             }
-            tx.commit().await?;
+            tx.commit().await.map_err(sqlite)?;
             let queued_extra: u64 = queued_sizes
                 .iter()
                 .filter(|(hash, _)| !on_disk.contains(*hash))

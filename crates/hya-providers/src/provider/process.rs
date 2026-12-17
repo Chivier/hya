@@ -1,0 +1,1227 @@
+//! Multi-language process model providers over JSON-RPC 2.0 stdio.
+
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use futures::future::BoxFuture;
+use futures::{StreamExt as _, stream};
+use hya_domain::domain::{Event, MessageId, ModelRef, SessionId};
+use secrecy::ExposeSecret as _;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::TcpListener;
+use tokio::time::{sleep, timeout, timeout_at};
+use uuid::Uuid;
+
+use super::route::{Accounts, AuthDefaults, RouteModel, RouteModels};
+use crate::provider::authorization::{LoginPrompt, LoginWait};
+use crate::provider::route::{
+    AccountLister, AccountRefresher, AccountResolver, Attempts, AuthRefresher, CredentialResolver,
+    ModelLimitOverride, ModelMetadata, RetryConfig, merge_account_headers,
+};
+use crate::provider::router::BatchEventStream;
+use crate::provider::{
+    AuthPresence, Capabilities, CatalogFailure, CompletionRequest, Decoder, DiscoveredModel,
+    EventStream, ModelCatalogSource, ModelCompat, ModelCost, OAuthCredential, OAuthError,
+    OAuthHttpClient, OAuthLoginRequest, Protocol, Provider, ProviderAccountCandidate,
+    ProviderAuthFlow, ProviderDiscoveryOutcome, ProviderError, ProviderModel, ReasoningEffort,
+    ReasoningReplayPolicy, RouteCredential,
+};
+use hya_plugin_wire::messages::{
+    ProviderAuthWire, ProviderCatalogErrorKindWire, ProviderCredentialWire,
+    ProviderDiscoveredModelWire, ProviderKindInfo, ProviderModelsErrorWire, ProviderModelsParams,
+    ProviderModelsResult, ProviderOAuthErrorKindWire, ProviderOAuthErrorWire,
+    ProviderOAuthExchangeParams, ProviderOAuthInfo, ProviderOAuthRefreshParams,
+    ProviderOAuthResult, ProviderOAuthRevokeParams, ProviderOAuthStartParams,
+    ProviderStreamStartParams, ProviderWireError, ProviderWireErrorKind, ReasoningReplayWire,
+};
+use hya_plugin_wire::{PluginError, ProviderConnection, ProviderStream, ProviderStreamFrame};
+
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+const OAUTH_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_STREAM_START_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[must_use]
+pub fn replay_policy_from_wire(wire: ReasoningReplayWire) -> ReasoningReplayPolicy {
+    match wire {
+        ReasoningReplayWire::None => ReasoningReplayPolicy::None,
+        ReasoningReplayWire::ProviderData => ReasoningReplayPolicy::ProviderData,
+        ReasoningReplayWire::SignedCurrentTurn => ReasoningReplayPolicy::SignedCurrentTurn,
+        ReasoningReplayWire::ReasoningContent => ReasoningReplayPolicy::ReasoningContent,
+        ReasoningReplayWire::GoogleThought => ReasoningReplayPolicy::GoogleThought,
+    }
+}
+
+pub struct ProcessProviderKind {
+    conn: Arc<dyn ProviderConnection>,
+    _owner: Option<Arc<dyn Any + Send + Sync>>,
+    info: ProviderKindInfo,
+    replay: ReasoningReplayPolicy,
+}
+
+impl ProcessProviderKind {
+    #[must_use]
+    pub fn new(conn: Arc<dyn ProviderConnection>, info: ProviderKindInfo) -> Self {
+        let replay = replay_policy_from_wire(info.reasoning_replay);
+        Self {
+            conn,
+            _owner: None,
+            info,
+            replay,
+        }
+    }
+
+    #[must_use]
+    pub fn with_owner(mut self, owner: Arc<dyn Any + Send + Sync>) -> Self {
+        self._owner = Some(owner);
+        self
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> &str {
+        &self.info.kind
+    }
+
+    #[must_use]
+    pub fn aliases(&self) -> &[String] {
+        &self.info.aliases
+    }
+
+    #[must_use]
+    pub fn info(&self) -> &ProviderKindInfo {
+        &self.info
+    }
+
+    #[must_use]
+    pub fn reasoning_variant_labels(&self) -> &[String] {
+        &self.info.reasoning_variant_labels
+    }
+
+    #[must_use]
+    pub fn supports_subscription_auth(&self) -> bool {
+        self.info.supports_subscription_auth
+    }
+
+    #[must_use]
+    pub fn protocol_facts(self: &Arc<Self>) -> Arc<dyn Protocol> {
+        Arc::new(ProcessFacts(Arc::clone(self)))
+    }
+
+    #[must_use]
+    pub fn auth_flow(&self) -> Option<Arc<dyn ProviderAuthFlow>> {
+        self.info.oauth.clone().map(|info| {
+            Arc::new(ProcessProviderAuthFlow {
+                conn: Arc::clone(&self.conn),
+                _owner: self._owner.clone(),
+                info,
+            }) as Arc<dyn ProviderAuthFlow>
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_models(
+        &self,
+        provider_id: &str,
+        route_kind: Option<&str>,
+        base_url: &str,
+        credential: Option<RouteCredential>,
+        headers: &BTreeMap<String, String>,
+        proxy: Option<&str>,
+        timeout: Duration,
+    ) -> Result<ProviderModelsResult, CatalogFailure> {
+        let params = ProviderModelsParams {
+            kind: route_kind.unwrap_or(self.kind()).to_owned(),
+            provider_id: provider_id.to_owned(),
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            credential: credential.filter(|c| !c.token().is_empty()).map(|c| {
+                ProviderCredentialWire {
+                    token: c.token().to_owned(),
+                    account_id: c.account_id,
+                    oauth_type: c.oauth_type,
+                }
+            }),
+            headers: headers.clone(),
+            proxy: proxy.map(str::to_owned),
+        };
+        match self.conn.call_provider_models(params, timeout).await {
+            Ok(res) => Ok(res),
+            Err(PluginError::Timeout { .. }) => Err(CatalogFailure::Timeout),
+            Err(_) => Err(CatalogFailure::Transport),
+        }
+    }
+
+    pub async fn discover(
+        &self,
+        provider_id: &str,
+        route_kind: Option<&str>,
+        base_url: &str,
+        credential: Option<RouteCredential>,
+        headers: &BTreeMap<String, String>,
+        proxy: Option<&str>,
+    ) -> ProviderDiscoveryOutcome {
+        let res = match self
+            .call_models(
+                provider_id,
+                route_kind,
+                base_url,
+                credential,
+                headers,
+                proxy,
+                DISCOVERY_TIMEOUT,
+            )
+            .await
+        {
+            Ok(res) => res,
+            Err(error) => return ProviderDiscoveryOutcome::Failed { error },
+        };
+        classify_discovery_result(res)
+    }
+}
+
+struct ProcessProviderAuthFlow {
+    conn: Arc<dyn ProviderConnection>,
+    _owner: Option<Arc<dyn Any + Send + Sync>>,
+    info: ProviderOAuthInfo,
+}
+
+impl ProcessProviderAuthFlow {
+    fn map_plugin_err(err: PluginError) -> OAuthError {
+        match err {
+            PluginError::Timeout { .. } => OAuthError::Timeout(err.to_string()),
+            other => OAuthError::Protocol(other.to_string()),
+        }
+    }
+
+    fn map_oauth_result(&self, res: ProviderOAuthResult) -> Result<OAuthCredential, OAuthError> {
+        if let Some(err) = res.error {
+            return Err(self.map_wire_error(err));
+        }
+        let cred = res
+            .credential
+            .ok_or_else(|| OAuthError::Protocol("process OAuth returned no credential".into()))?;
+        if cred.oauth_type != self.info.oauth_type {
+            return Err(OAuthError::Protocol(format!(
+                "process OAuth returned unexpected oauth_type `{}` (expected `{}`)",
+                cred.oauth_type, self.info.oauth_type
+            )));
+        }
+        if cred.access_token.trim().is_empty() {
+            return Err(OAuthError::Protocol(
+                "process OAuth returned an empty access_token".into(),
+            ));
+        }
+        chrono::DateTime::parse_from_rfc3339(&cred.expires_at).map_err(|_| {
+            OAuthError::Protocol("process OAuth expires_at must be RFC 3339".into())
+        })?;
+        Ok(OAuthCredential {
+            oauth_type: cred.oauth_type,
+            client_id: cred.client_id,
+            access_token: cred.access_token,
+            refresh_token: cred.refresh_token,
+            expires_at: cred.expires_at,
+            account_id: cred.account_id,
+            id_token: cred.id_token,
+        })
+    }
+
+    fn map_wire_error(&self, err: ProviderOAuthErrorWire) -> OAuthError {
+        let msg = if err.message.trim().is_empty() {
+            "OAuth request failed".to_owned()
+        } else {
+            err.message
+        };
+        match err.kind {
+            ProviderOAuthErrorKindWire::NeedsLogin => {
+                OAuthError::needs_login("", &self.info.oauth_type, msg)
+            }
+            ProviderOAuthErrorKindWire::Entitlement => OAuthError::Entitlement {
+                provider: String::new(),
+                detail: msg,
+            },
+            ProviderOAuthErrorKindWire::Network => OAuthError::Network(msg),
+            ProviderOAuthErrorKindWire::Protocol => OAuthError::Protocol(msg),
+            ProviderOAuthErrorKindWire::Timeout => OAuthError::Timeout(msg),
+        }
+    }
+
+    fn validate_authorize_url(&self, raw: &str) -> Result<reqwest::Url, OAuthError> {
+        let url = reqwest::Url::parse(raw)
+            .map_err(|_| OAuthError::Protocol("invalid OAuth authorize URL".into()))?;
+        let origin = url.origin().ascii_serialization();
+        if url.scheme() != "https"
+            || !self.info.authorize_origins.contains(&origin)
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(OAuthError::Protocol("unsafe OAuth authorize URL".into()));
+        }
+        Ok(url)
+    }
+
+    async fn run_login(
+        &self,
+        req: OAuthLoginRequest,
+        proxy: Option<String>,
+        deadline: Instant,
+    ) -> Result<OAuthCredential, OAuthError> {
+        let use_loopback = if req.loopback {
+            true
+        } else if self.info.supports_loopback && self.info.supports_manual_code {
+            req.browser != Some(false)
+        } else {
+            self.info.supports_loopback
+        };
+
+        let loopback_path = self.info.loopback_path.as_deref().unwrap_or("/callback");
+        let (listener, redirect_uri) = if use_loopback {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let port = listener.local_addr()?.port();
+            (
+                Some(listener),
+                Some(format!("http://localhost:{port}{loopback_path}")),
+            )
+        } else {
+            (None, None)
+        };
+
+        let start = self
+            .conn
+            .call_provider_oauth_start(
+                ProviderOAuthStartParams {
+                    oauth_type: self.info.oauth_type.clone(),
+                    loopback: use_loopback,
+                    redirect_uri,
+                    client_id: req.client_id,
+                    login_hint: req.login_hint,
+                    proxy: proxy.clone(),
+                },
+                OAUTH_RPC_TIMEOUT,
+            )
+            .await
+            .map_err(Self::map_plugin_err)?;
+
+        if start.flow_id.trim().is_empty() || start.state.trim().is_empty() {
+            return Err(OAuthError::Protocol(
+                "process OAuth start returned empty flow_id or state".into(),
+            ));
+        }
+        let authorize_url = self.validate_authorize_url(&start.authorize_url)?;
+        let wait = if start.loopback {
+            LoginWait::Callback
+        } else {
+            LoginWait::Paste {
+                prompt: start.manual_code_prompt.clone(),
+            }
+        };
+        let pasted = req
+            .interaction
+            .prompt(
+                LoginPrompt {
+                    url: authorize_url.as_str().to_owned(),
+                    browser_url: None,
+                    verification_code: None,
+                    wait,
+                    open_browser: req.browser.unwrap_or(start.loopback),
+                },
+                deadline,
+            )
+            .await?;
+
+        let (code, state) = if start.loopback {
+            let l = listener
+                .ok_or_else(|| OAuthError::Protocol("unexpected OAuth loopback callback".into()))?;
+            accept_loopback_callback(l, loopback_path, &start.state).await?
+        } else {
+            let raw = pasted
+                .ok_or_else(|| OAuthError::Protocol("no authorization code was pasted".into()))?;
+            parse_manual_oauth_code(&raw, &start.state)?
+        };
+
+        let exchanged = self
+            .conn
+            .call_provider_oauth_exchange(
+                ProviderOAuthExchangeParams {
+                    oauth_type: self.info.oauth_type.clone(),
+                    flow_id: start.flow_id,
+                    code,
+                    state: Some(state),
+                    proxy,
+                },
+                OAUTH_RPC_TIMEOUT,
+            )
+            .await
+            .map_err(Self::map_plugin_err)?;
+        self.map_oauth_result(exchanged)
+    }
+}
+
+fn parse_callback_query(url: &reqwest::Url) -> Result<BTreeMap<String, String>, String> {
+    let mut params = BTreeMap::new();
+    for (key, value) in url.query_pairs().into_owned() {
+        if matches!(key.as_str(), "code" | "state") && params.contains_key(&key) {
+            return Err(format!("Duplicate OAuth callback `{key}` parameter."));
+        }
+        params.insert(key, value);
+    }
+    Ok(params)
+}
+
+async fn accept_loopback_callback(
+    listener: TcpListener,
+    expected_path: &str,
+    expected_state: &str,
+) -> Result<(String, String), OAuthError> {
+    loop {
+        let (mut stream, _) = listener.accept().await?;
+        let mut bytes = Vec::new();
+        let read = timeout(
+            Duration::from_secs(5),
+            BufReader::new(&mut stream)
+                .take(8192)
+                .read_until(b'\n', &mut bytes),
+        )
+        .await;
+        let line = std::str::from_utf8(&bytes)
+            .ok()
+            .filter(|_| matches!(read, Ok(Ok(_))) && bytes.ends_with(b"\n"));
+        let target = line
+            .and_then(|l| l.strip_prefix("GET "))
+            .and_then(|l| l.split_once(' '))
+            .map(|(t, _)| t);
+        let prefix = format!("{expected_path}?");
+        let url = target
+            .filter(|t| t.starts_with(&prefix))
+            .and_then(|t| reqwest::Url::parse(&format!("http://localhost{t}")).ok());
+        let (mut params, duplicate) = match url.as_ref().map(parse_callback_query).transpose() {
+            Ok(params) => (params.unwrap_or_default(), None),
+            Err(error) => (BTreeMap::new(), Some(error)),
+        };
+        let state = params.remove("state");
+        let valid_state = state.as_deref() == Some(expected_state);
+        if valid_state && let Some(err) = params.remove("error") {
+            let desc = params.remove("error_description");
+            let body = "Authorization was denied. You can close this tab and return to Hya.";
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            let detail = match desc {
+                Some(d) if !d.is_empty() => format!("{err}: {d}"),
+                _ => err,
+            };
+            return Err(OAuthError::Protocol(format!(
+                "OAuth authorization failed: {detail}"
+            )));
+        }
+        let code = if valid_state {
+            params.remove("code").filter(|c| !c.is_empty())
+        } else {
+            None
+        };
+        let (status, body) = if code.is_some() {
+            (
+                "200 OK",
+                "OAuth callback received. You can close this tab and return to Hya.",
+            )
+        } else {
+            (
+                "400 Bad Request",
+                duplicate.as_deref().unwrap_or("Invalid OAuth callback."),
+            )
+        };
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.shutdown().await;
+        if let Some(code) = code {
+            return Ok((code, expected_state.to_owned()));
+        }
+    }
+}
+
+fn parse_manual_oauth_code(
+    raw: &str,
+    expected_state: &str,
+) -> Result<(String, String), OAuthError> {
+    let invalid_response = || {
+        OAuthError::Protocol(
+            "OAuth response must include a code and matching state. Paste code#state or the full callback URL from this login.".into(),
+        )
+    };
+    let trimmed = raw.trim();
+    let (code, state) = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let url = reqwest::Url::parse(trimmed).map_err(|_| {
+            OAuthError::Protocol(
+                "invalid callback URL. Paste code#state or the full callback URL from this login."
+                    .into(),
+            )
+        })?;
+        let mut params = parse_callback_query(&url).map_err(OAuthError::Protocol)?;
+        if let Some(err) = params.remove("error") {
+            return Err(OAuthError::Protocol(format!(
+                "OAuth authorization failed: {err}"
+            )));
+        }
+        (
+            params.remove("code").ok_or_else(invalid_response)?,
+            params.remove("state").ok_or_else(invalid_response)?,
+        )
+    } else {
+        let (code, state) = trimmed.split_once('#').ok_or_else(invalid_response)?;
+        (code.trim().to_owned(), state.to_owned())
+    };
+    if code.is_empty() || state.is_empty() || state != expected_state {
+        return Err(invalid_response());
+    }
+    Ok((code, state))
+}
+
+impl ProviderAuthFlow for ProcessProviderAuthFlow {
+    fn oauth_type(&self) -> &str {
+        &self.info.oauth_type
+    }
+
+    fn default_base_url(&self) -> &str {
+        &self.info.default_base_url
+    }
+
+    fn default_model(&self) -> &str {
+        &self.info.default_model
+    }
+
+    fn supports_loopback(&self) -> bool {
+        self.info.supports_loopback
+    }
+
+    fn requires_loopback(&self) -> bool {
+        self.info.supports_loopback && !self.info.supports_manual_code
+    }
+
+    fn supports_revoke(&self) -> bool {
+        self.info.supports_revoke
+    }
+
+    fn revoke<'a>(
+        &'a self,
+        cred: &'a OAuthCredential,
+        http: Arc<dyn OAuthHttpClient>,
+    ) -> BoxFuture<'a, Result<(), OAuthError>> {
+        Box::pin(async move {
+            if !self.info.supports_revoke || cred.oauth_type != self.info.oauth_type {
+                return Err(OAuthError::Protocol(
+                    "OAuth revocation is unsupported".into(),
+                ));
+            }
+            let res = self
+                .conn
+                .call_provider_oauth_revoke(
+                    ProviderOAuthRevokeParams {
+                        oauth_type: self.info.oauth_type.clone(),
+                        refresh_token: cred.refresh_token.clone(),
+                        client_id: cred.client_id.clone(),
+                        proxy: http.proxy().map(str::to_owned),
+                    },
+                    OAUTH_RPC_TIMEOUT,
+                )
+                .await
+                .map_err(Self::map_plugin_err)?;
+            if let Some(err) = res.error {
+                return Err(self.map_wire_error(err));
+            }
+            if !res.ok {
+                return Err(OAuthError::Protocol("OAuth revocation failed".into()));
+            }
+            Ok(())
+        })
+    }
+
+    fn login<'a>(
+        &'a self,
+        request: OAuthLoginRequest,
+        http: Arc<dyn OAuthHttpClient>,
+    ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
+        Box::pin(async move {
+            let deadline = Instant::now() + request.timeout;
+            let proxy = http.proxy().map(str::to_owned);
+            timeout_at(deadline.into(), self.run_login(request, proxy, deadline))
+                .await
+                .map_err(|_| OAuthError::Timeout("process OAuth login".into()))?
+        })
+    }
+
+    fn refresh<'a>(
+        &'a self,
+        credential: &'a OAuthCredential,
+        http: Arc<dyn OAuthHttpClient>,
+    ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
+        Box::pin(async move {
+            if credential.oauth_type != self.info.oauth_type {
+                return Err(OAuthError::Protocol(
+                    "OAuth credential type does not match the flow".into(),
+                ));
+            }
+            let res = self
+                .conn
+                .call_provider_oauth_refresh(
+                    ProviderOAuthRefreshParams {
+                        oauth_type: self.info.oauth_type.clone(),
+                        refresh_token: credential.refresh_token.clone(),
+                        client_id: credential.client_id.clone(),
+                        proxy: http.proxy().map(str::to_owned),
+                    },
+                    OAUTH_RPC_TIMEOUT,
+                )
+                .await
+                .map_err(Self::map_plugin_err)?;
+            let mut refreshed = self.map_oauth_result(res)?;
+            if refreshed.refresh_token.is_empty() {
+                refreshed
+                    .refresh_token
+                    .clone_from(&credential.refresh_token);
+            }
+            if refreshed.account_id.is_none() {
+                refreshed.account_id.clone_from(&credential.account_id);
+            }
+            if refreshed.client_id.is_none() {
+                refreshed.client_id.clone_from(&credential.client_id);
+            }
+            if refreshed.id_token.is_none() {
+                refreshed.id_token.clone_from(&credential.id_token);
+            }
+            Ok(refreshed)
+        })
+    }
+}
+
+fn classify_discovery_result(res: ProviderModelsResult) -> ProviderDiscoveryOutcome {
+    if let Some(err) = res.error {
+        let is_auth_http_status = err.kind == ProviderCatalogErrorKindWire::HttpStatus
+            && matches!(err.status, Some(401 | 403));
+        if !is_auth_http_status {
+            return ProviderDiscoveryOutcome::Failed { error: err.into() };
+        }
+        return match res.auth {
+            ProviderAuthWire::AuthRequired => ProviderDiscoveryOutcome::AuthRequired,
+            ProviderAuthWire::AuthRejected => ProviderDiscoveryOutcome::AuthRejected,
+            ProviderAuthWire::Credentialed | ProviderAuthWire::Unauthenticated => {
+                ProviderDiscoveryOutcome::Failed { error: err.into() }
+            }
+        };
+    }
+    match res.auth {
+        ProviderAuthWire::AuthRequired => return ProviderDiscoveryOutcome::AuthRequired,
+        ProviderAuthWire::AuthRejected => return ProviderDiscoveryOutcome::AuthRejected,
+        ProviderAuthWire::Credentialed | ProviderAuthWire::Unauthenticated => {}
+    }
+    let auth = match res.auth {
+        ProviderAuthWire::Credentialed => AuthPresence::Credentialed,
+        ProviderAuthWire::Unauthenticated
+        | ProviderAuthWire::AuthRequired
+        | ProviderAuthWire::AuthRejected => AuthPresence::Unauthenticated,
+    };
+    let models: Vec<DiscoveredModel> = res
+        .models
+        .into_iter()
+        .filter(|m| !m.id.trim().is_empty())
+        .map(map_discovered_model)
+        .collect();
+    if models.is_empty() {
+        ProviderDiscoveryOutcome::Empty { auth }
+    } else {
+        ProviderDiscoveryOutcome::Discovered { models, auth }
+    }
+}
+
+struct ProcessFacts(Arc<ProcessProviderKind>);
+struct ProcessFactsOnlyDecoder;
+
+fn facts_only_err() -> ProviderError {
+    ProviderError::Decode("process provider requires ProcessProvider transport".into())
+}
+
+impl Protocol for ProcessFacts {
+    fn kind(&self) -> &str {
+        &self.0.info.kind
+    }
+    fn description(&self) -> &str {
+        &self.0.info.description
+    }
+    fn min_output_tokens(&self) -> u32 {
+        self.0.info.min_output_tokens.max(1)
+    }
+    fn supports_prompt_cache(&self) -> bool {
+        self.0.info.prompt_cache
+    }
+    fn supports_tool_images(&self) -> bool {
+        self.0.info.tool_images
+    }
+    fn reasoning_replay_policy(&self) -> ReasoningReplayPolicy {
+        self.0.replay
+    }
+    fn models_url(&self, _: &str) -> Result<String, CatalogFailure> {
+        Err(CatalogFailure::Schema)
+    }
+    fn encode(&self, _: &CompletionRequest) -> Result<serde_json::Value, ProviderError> {
+        Err(facts_only_err())
+    }
+    fn decoder(&self, _: SessionId, _: MessageId, _: Option<ReasoningEffort>) -> Box<dyn Decoder> {
+        Box::new(ProcessFactsOnlyDecoder)
+    }
+}
+
+impl Decoder for ProcessFactsOnlyDecoder {
+    fn push(&mut self, _: &str) -> Result<Vec<Event>, ProviderError> {
+        Err(facts_only_err())
+    }
+    fn finish(&mut self) -> Result<Vec<Event>, ProviderError> {
+        Err(facts_only_err())
+    }
+}
+
+pub struct ProcessProvider {
+    route: RouteModels,
+    kind: Arc<ProcessProviderKind>,
+    route_kind: String,
+    credential: Option<RouteCredential>,
+    accounts: Accounts,
+    response_header_timeout: Duration,
+    stream_idle_timeout: Duration,
+    retry: RetryConfig,
+    proxy: Option<String>,
+}
+
+impl ProcessProvider {
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        kind: Arc<ProcessProviderKind>,
+        route_kind: Option<&str>,
+        base_url: &str,
+        credential: Option<RouteCredential>,
+        models: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let prompt_caching = kind.info.prompt_cache;
+        Self {
+            route: RouteModels::new(id.into(), models, prompt_caching),
+            route_kind: route_kind.unwrap_or(kind.kind()).to_owned(),
+            kind,
+            credential: credential.filter(|c| !c.token().is_empty()),
+            accounts: Accounts::new(base_url),
+            response_header_timeout: DEFAULT_STREAM_START_TIMEOUT,
+            stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
+            retry: RetryConfig::default(),
+            proxy: None,
+        }
+    }
+
+    super::route::route_builders! {}
+
+    /// Tells the bundle process to send this route's requests through an
+    /// `http(s)://` proxy (the process does its own HTTP).
+    #[must_use]
+    pub fn with_proxy(mut self, proxy: Option<String>) -> Self {
+        self.proxy = proxy;
+        self
+    }
+
+    #[must_use]
+    pub fn with_prompt_cache(mut self, enabled: bool) -> Self {
+        self.route.prompt_caching = enabled && self.kind.info.prompt_cache;
+        self
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> &str {
+        self.kind.kind()
+    }
+
+    fn apply_compat(
+        &self,
+        model: &ModelRef,
+        headers: &mut BTreeMap<String, String>,
+        row: Option<&RouteModel>,
+    ) -> ModelCompat {
+        let Some(row) = row else {
+            return ModelCompat::default();
+        };
+        let mut compat = row.apply_compat(self.kind.kind(), model, headers);
+        compat.headers.clear();
+        compat
+    }
+
+    fn auth_defaults(&self) -> AuthDefaults<'_> {
+        AuthDefaults {
+            credential: self.credential.as_ref(),
+            ..Default::default()
+        }
+    }
+
+    pub async fn stream_batches(
+        &self,
+        req: CompletionRequest,
+        session: SessionId,
+        message: MessageId,
+    ) -> Result<BatchEventStream, ProviderError> {
+        let (row, served_model, output_limit, max_output_tokens, images) = self
+            .route
+            .resolve_model(&req.model, req.max_output_tokens, |c| {
+                self.sends_tool_images(c)
+            });
+        let mut headers = req.headers;
+        let compat = self.apply_compat(&served_model, &mut headers, row);
+        let compat_json =
+            serde_json::to_value(&compat).map_err(|e| ProviderError::Http(e.to_string()))?;
+        let prompt_cache = row
+            .and_then(|r| r.metadata.prompt_cache)
+            .unwrap_or(self.route.prompt_caching);
+        let reasoning_effort = req.reasoning.map(|e| e.as_str().to_owned());
+
+        // Pin resolved account, effective base_url, and bound headers ONCE for this attempt.
+        let mut current = self
+            .accounts
+            .resolve(req.account_selector.as_deref(), self.auth_defaults())
+            .await?;
+
+        let mut attempts = Attempts::new(self.retry.max_attempts, req.skip_transient_retry);
+        let mut auth_recovered = false;
+
+        // Keep one copy of the (possibly multimodal) history across retries.
+        // Only the stream id and account material depend on the attempt.
+        let mut params = ProviderStreamStartParams {
+            stream_id: String::new(),
+            kind: self.route_kind.clone(),
+            provider_id: self.route.id.clone(),
+            base_url: self.accounts.base_url(&current).to_owned(),
+            credential: None,
+            session,
+            message,
+            model: served_model.as_str().to_owned(),
+            system: req.system,
+            messages: req.messages,
+            tools: req.tools,
+            temperature: req.temperature,
+            max_output_tokens,
+            output_limit,
+            reasoning_effort,
+            images,
+            prompt_cache,
+            headers: BTreeMap::new(),
+            compat: compat_json,
+            proxy: self.proxy.clone(),
+        };
+
+        loop {
+            let merged_headers =
+                merge_account_headers(headers.iter().chain(&current.extra_headers));
+            let has_explicit_auth = merged_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("authorization"));
+            let attempted = (!has_explicit_auth)
+                .then(|| current.credential.as_ref().map(|c| c.token.clone()))
+                .flatten();
+            let wire_cred = current
+                .credential
+                .as_ref()
+                .filter(|c| !c.token().is_empty())
+                .map(|c| ProviderCredentialWire {
+                    token: c.token().to_owned(),
+                    account_id: c.account_id.clone(),
+                    oauth_type: c.oauth_type.clone(),
+                });
+            params.stream_id = Uuid::new_v4().to_string();
+            params.credential = wire_cred;
+            params.headers = merged_headers;
+            let start_result = self
+                .kind
+                .conn
+                .start_provider_stream_ref(&params, self.response_header_timeout)
+                .await
+                .map_err(|e| map_plugin_error(&self.route.id, e));
+
+            let error = match start_result {
+                Ok(mut handle) => {
+                    match timeout(self.stream_idle_timeout, handle.next()).await {
+                        Ok(Some(ProviderStreamFrame::Events(first))) => {
+                            return Ok(stream_from_handle(
+                                handle,
+                                first,
+                                self.stream_idle_timeout,
+                                self.route.id.clone(),
+                            ));
+                        }
+                        Ok(Some(ProviderStreamFrame::End(None))) => {
+                            return Ok(Box::pin(stream::empty()));
+                        }
+                        Ok(Some(ProviderStreamFrame::End(Some(wire_err)))) => {
+                            map_wire_error(&self.route.id, wire_err)
+                        }
+                        Ok(Some(ProviderStreamFrame::Closed(reason))) => {
+                            ProviderError::Transport(format!("provider process closed: {reason}"))
+                        }
+                        Ok(None) => ProviderError::Transport(
+                            "provider process stream closed unexpectedly".into(),
+                        ),
+                        Err(_) => {
+                            // Dropping `handle` emits `provider/stream_cancel`.
+                            drop(handle);
+                            ProviderError::Transport(format!(
+                                "provider stream idle for {:#?} before first event",
+                                self.stream_idle_timeout
+                            ))
+                        }
+                    }
+                }
+                Err(err) => err,
+            };
+
+            // The one allowed token rotation is independent of transient retries.
+            if !auth_recovered
+                && matches!(
+                    error,
+                    ProviderError::HttpStatus {
+                        status: 401 | 403,
+                        ..
+                    }
+                )
+                && self.accounts.can_refresh(&current)
+                && let Some(stale) = attempted
+                && let Some(refreshed) = self
+                    .accounts
+                    .refresh(&current, &params.base_url, &stale, self.auth_defaults())
+                    .await?
+                && refreshed.credential.as_ref().map(RouteCredential::token)
+                    != Some(stale.expose_secret().as_str())
+            {
+                current = refreshed;
+                auth_recovered = true;
+                continue;
+            }
+
+            sleep(attempts.delay(error, &self.retry)?).await;
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for ProcessProvider {
+    fn id(&self) -> &str {
+        &self.route.id
+    }
+
+    fn capabilities(&self, m: &ModelRef) -> Option<Capabilities> {
+        self.route.capabilities(m)
+    }
+
+    fn sends_tool_images(&self, c: &Capabilities) -> bool {
+        self.kind.info.tool_images && c.image_input != Some(false)
+    }
+
+    fn reasoning_replay_policy(&self) -> ReasoningReplayPolicy {
+        self.kind.replay
+    }
+
+    fn reasoning_default(&self, m: &ModelRef) -> Option<ReasoningEffort> {
+        self.route.reasoning_default(m)
+    }
+
+    fn supports_reasoning_effort(&self, m: &ModelRef, e: ReasoningEffort) -> Option<bool> {
+        self.route
+            .supports_reasoning_effort(m, e, || self.kind.reasoning_variant_labels())
+    }
+
+    fn catalog(&self) -> Vec<ProviderModel> {
+        self.route
+            .catalog(|| self.kind.reasoning_variant_labels().to_vec())
+    }
+
+    fn account_candidates(&self) -> Vec<ProviderAccountCandidate> {
+        self.accounts.candidates()
+    }
+
+    async fn stream_batches(
+        &self,
+        req: CompletionRequest,
+        s: SessionId,
+        m: MessageId,
+    ) -> Result<BatchEventStream, ProviderError> {
+        ProcessProvider::stream_batches(self, req, s, m).await
+    }
+
+    async fn stream(
+        &self,
+        req: CompletionRequest,
+        s: SessionId,
+        m: MessageId,
+    ) -> Result<EventStream, ProviderError> {
+        self.stream_batches(req, s, m)
+            .await
+            .map(crate::provider::router::flatten_batches)
+    }
+}
+
+struct StreamState {
+    handle: Option<ProviderStream>,
+    first: Option<Vec<Event>>,
+    idle_timeout: Duration,
+    provider_id: String,
+    done: bool,
+}
+
+fn stream_from_handle(
+    handle: ProviderStream,
+    first: Vec<Event>,
+    idle_timeout: Duration,
+    provider_id: String,
+) -> BatchEventStream {
+    let state = StreamState {
+        handle: Some(handle),
+        first: (!first.is_empty()).then_some(first),
+        idle_timeout,
+        provider_id,
+        done: false,
+    };
+    Box::pin(stream::unfold(state, |mut st| async move {
+        if st.done {
+            return None;
+        }
+        if let Some(batch) = st.first.take() {
+            return Some((Ok(batch), st));
+        }
+        loop {
+            let handle = st.handle.as_mut()?;
+            match timeout(st.idle_timeout, handle.next()).await {
+                Ok(Some(ProviderStreamFrame::Events(evs))) => {
+                    if evs.is_empty() {
+                        continue;
+                    }
+                    return Some((Ok(evs), st));
+                }
+                Ok(Some(ProviderStreamFrame::End(None))) => {
+                    return None;
+                }
+                Ok(Some(ProviderStreamFrame::End(Some(wire_err)))) => {
+                    st.done = true;
+                    st.handle = None;
+                    return Some((Err(map_wire_error(&st.provider_id, wire_err)), st));
+                }
+                Ok(Some(ProviderStreamFrame::Closed(reason))) => {
+                    st.done = true;
+                    st.handle = None;
+                    return Some((
+                        Err(ProviderError::StreamInterrupted(format!(
+                            "provider process closed: {reason}"
+                        ))),
+                        st,
+                    ));
+                }
+                Ok(None) => {
+                    st.done = true;
+                    st.handle = None;
+                    return Some((
+                        Err(ProviderError::StreamInterrupted(
+                            "provider stream closed before end".into(),
+                        )),
+                        st,
+                    ));
+                }
+                Err(_) => {
+                    st.done = true;
+                    st.handle = None; // drops handle -> sends provider/stream_cancel
+                    return Some((
+                        Err(ProviderError::StreamInterrupted(format!(
+                            "provider stream idle for {:#?}",
+                            st.idle_timeout
+                        ))),
+                        st,
+                    ));
+                }
+            }
+        }
+    }))
+}
+
+fn map_wire_error(provider_id: &str, err: ProviderWireError) -> ProviderError {
+    match err.kind {
+        ProviderWireErrorKind::HttpStatus => ProviderError::HttpStatus {
+            status: err.status.unwrap_or(500),
+            message: err.message,
+            retry_after: err.retry_after_ms.map(Duration::from_millis),
+        },
+        ProviderWireErrorKind::AuthExpired => ProviderError::AuthExpired {
+            provider: provider_id.to_owned(),
+            hint: err.message,
+        },
+        ProviderWireErrorKind::Transport => ProviderError::Transport(err.message),
+        ProviderWireErrorKind::StreamInterrupted => ProviderError::StreamInterrupted(err.message),
+        ProviderWireErrorKind::Decode => ProviderError::Decode(err.message),
+        ProviderWireErrorKind::Incompatible => ProviderError::Incompatible(err.message),
+        ProviderWireErrorKind::Http => ProviderError::Http(err.message),
+    }
+}
+
+fn map_plugin_error(provider_id: &str, err: PluginError) -> ProviderError {
+    match err {
+        PluginError::Rpc {
+            message,
+            data: Some(data),
+            ..
+        } => match serde_json::from_value::<ProviderWireError>(data) {
+            Ok(wire) => map_wire_error(provider_id, wire),
+            Err(_) => ProviderError::Http(message),
+        },
+        PluginError::Rpc { message, .. } => ProviderError::Http(message),
+        PluginError::Timeout { method } => {
+            ProviderError::Transport(format!("provider RPC timed out: {method}"))
+        }
+        PluginError::Closed | PluginError::Io(_) | PluginError::Overloaded => {
+            ProviderError::Transport(err.to_string())
+        }
+        other => ProviderError::Http(other.to_string()),
+    }
+}
+
+impl From<ProviderModelsErrorWire> for CatalogFailure {
+    fn from(err: ProviderModelsErrorWire) -> Self {
+        match err.kind {
+            ProviderCatalogErrorKindWire::Transport => Self::Transport,
+            ProviderCatalogErrorKindWire::Timeout => Self::Timeout,
+            ProviderCatalogErrorKindWire::HttpStatus => Self::HttpStatus {
+                status: err.status.unwrap_or(500),
+            },
+            ProviderCatalogErrorKindWire::Decode => Self::Decode,
+            ProviderCatalogErrorKindWire::Schema => Self::Schema,
+            ProviderCatalogErrorKindWire::InvalidUrl => Self::InvalidUrl,
+        }
+    }
+}
+
+fn map_discovered_model(m: ProviderDiscoveredModelWire) -> DiscoveredModel {
+    DiscoveredModel {
+        id: m.id,
+        reasoning_default: m.reasoning_default,
+        reasoning_variants: m.reasoning_variants,
+        display_name: m.display_name,
+        context_limit: m.context_limit,
+        output_limit: m.output_limit,
+        tools: m.tools,
+        image_input: m.image_input,
+        cost: m
+            .cost
+            .and_then(|c| ModelCost::checked(c.input, c.output, c.cache_read, c.cache_write)),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use std::time::Duration;
+
+    #[test]
+    fn parse_manual_oauth_code_accepts_hash_and_callback_with_matching_state() {
+        use super::parse_manual_oauth_code;
+
+        for (raw, code) in [
+            ("abc123#st-1\n", "abc123"),
+            (
+                "http://localhost:53692/callback?code=urlcode&state=st-1",
+                "urlcode",
+            ),
+        ] {
+            assert_eq!(
+                parse_manual_oauth_code(raw, "st-1").unwrap(),
+                (code.into(), "st-1".into()),
+            );
+        }
+    }
+
+    #[test]
+    fn parse_manual_oauth_code_rejects_missing_empty_and_mismatched_state() {
+        use super::parse_manual_oauth_code;
+
+        for raw in [
+            "   ",
+            "abc123",
+            "abc123#",
+            "#st-1",
+            "abc123#wrong",
+            "http://localhost/callback?code=urlcode",
+            "http://localhost/callback?code=urlcode&state=",
+            "http://localhost/callback?code=urlcode&state=wrong",
+        ] {
+            let error = parse_manual_oauth_code(raw, "st-1").unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Paste code#state or the full callback URL")
+            );
+        }
+
+        let error = parse_manual_oauth_code(
+            "http://localhost/callback?error=access_denied&state=st-1",
+            "st-1",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("access_denied"));
+    }
+    const DUPLICATE_CALLBACK_QUERIES: [(&str, &str); 4] = [
+        ("code=good&code=bogus&state=st-1", "code"),
+        ("code=bogus&code=good&state=st-1", "code"),
+        ("code=good&state=st-1&state=bogus", "state"),
+        ("code=good&state=bogus&state=st-1", "state"),
+    ];
+
+    #[test]
+    fn parse_manual_oauth_code_rejects_duplicate_callback_parameters() {
+        for (query, field) in DUPLICATE_CALLBACK_QUERIES {
+            let url = format!("http://localhost/callback?{query}");
+            let error = super::parse_manual_oauth_code(&url, "st-1").unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("Duplicate OAuth callback `{field}` parameter."))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_oauth_rejects_duplicate_callback_parameters() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let callback = format!("http://{}/callback", listener.local_addr().unwrap());
+        let accept = tokio::spawn(async move {
+            super::accept_loopback_callback(listener, "/callback", "st-1").await
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        for (query, field) in DUPLICATE_CALLBACK_QUERIES {
+            let response = client
+                .get(format!("{callback}?{query}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 400);
+            assert_eq!(
+                response.text().await.unwrap(),
+                format!("Duplicate OAuth callback `{field}` parameter."),
+            );
+        }
+        let response = client
+            .get(format!("{callback}?code=good&state=st-1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            accept.await.unwrap().unwrap(),
+            ("good".into(), "st-1".into())
+        );
+    }
+}

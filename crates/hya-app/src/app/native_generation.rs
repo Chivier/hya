@@ -1,0 +1,177 @@
+//! Negotiate a native descriptor and provider codecs before binding a live host.
+pub(crate) mod descriptor_cache;
+pub(super) mod model_provider;
+
+use crate::app::native_rpc::{LazyLoaded, load_raw};
+use crate::bundle::{Bundle, PreparedNativeCapability as Cap, RuntimeBundle};
+use crate::tool_loader::{HostRpc, LoadedV3, RUNTIME_HOST_INTERFACES, Reply};
+use hya_native_v3_wire::{
+    dispatch::{
+        host::{self, stream_governor},
+        provider::oauth_host,
+    },
+    ffi::*,
+    wire as w,
+};
+use std::sync::{Arc, OnceLock};
+
+pub(super) const GOVERNOR_INTERFACE: (&str, u32, u32) = (
+    "hya.native.v3.host.StreamGovernor",
+    stream_governor::ID,
+    stream_governor::REVISION,
+);
+
+pub(crate) fn declares_providers(bundle: &Bundle) -> bool {
+    bundle
+        .runtime()
+        .is_some_and(|r| r.capabilities.contains(&Cap::Providers))
+}
+
+fn granted_of(loaded: &LoadedV3) -> Vec<u32> {
+    [
+        host::stream_governor::ID,
+        host::bundle_storage::ID,
+        host::event_bus::ID,
+        host::rewrite_host::ID,
+    ]
+    .into_iter()
+    .filter(|&id| loaded.granted(id))
+    .collect()
+}
+
+// OAuth has an independent lifetime. An unmounted runtime must never
+// intercept OAuth calls or accept session operations.
+pub(super) fn reverse_route<'a>(
+    interface: u32,
+    oauth: &'a HostRpc,
+    runtime: &'a OnceLock<HostRpc>,
+) -> Result<&'a HostRpc, StatusCode> {
+    let rpc = if interface == oauth_host::ID {
+        Some(oauth)
+    } else {
+        runtime.get()
+    };
+    rpc.filter(|rpc| rpc.dispatch.is_some())
+        .ok_or(STATUS_UNAVAILABLE)
+}
+
+struct Offers {
+    runtime: Arc<OnceLock<HostRpc>>,
+    oauth: Arc<model_provider::Flows>,
+    rpc: HostRpc,
+}
+
+impl Offers {
+    fn new(bundle: &Bundle, official: bool) -> Self {
+        let runtime = Arc::new(OnceLock::new());
+        let oauth = Arc::new(model_provider::Flows::default());
+        let rt = Arc::clone(&runtime);
+        let mut interfaces = RUNTIME_HOST_INTERFACES.to_vec();
+        interfaces.push((
+            "hya.native.v3.host.RewriteHost",
+            host::rewrite_host::ID,
+            host::rewrite_host::REVISION,
+        ));
+        if official {
+            interfaces.push(GOVERNOR_INTERFACE);
+        }
+        let mut oauth_rpc = if declares_providers(bundle) {
+            oauth.offer()
+        } else {
+            HostRpc::default()
+        };
+        interfaces.append(&mut oauth_rpc.interfaces);
+        let rpc = HostRpc {
+            interfaces,
+            dispatch: Some(Arc::new(move |call, packet| {
+                match reverse_route(call.options.interface_id, &oauth_rpc, &rt) {
+                    Ok(HostRpc {
+                        dispatch: Some(d), ..
+                    }) => d(call, packet),
+                    _ => Box::pin(async { Reply::new(STATUS_UNAVAILABLE, vec![]) }),
+                }
+            })),
+        };
+        Self {
+            runtime,
+            oauth,
+            rpc,
+        }
+    }
+}
+
+pub(crate) struct Negotiated {
+    pub(crate) loaded: Arc<LazyLoaded>,
+    pub(crate) kinds: Vec<model_provider::NativeKind>,
+    pub(crate) runtime: Arc<OnceLock<HostRpc>>,
+}
+
+impl Negotiated {
+    fn assemble(
+        source: &RuntimeBundle,
+        desc: Arc<w::handshake::DescribeResponse>,
+        granted: Vec<u32>,
+        eager: Option<Arc<LoadedV3>>,
+        offers: Offers,
+    ) -> anyhow::Result<Self> {
+        let Offers {
+            runtime,
+            oauth,
+            rpc,
+        } = offers;
+        let loaded = Arc::new(LazyLoaded::new(source, desc, granted, eager, rpc));
+        let kinds = model_provider::registrations(source.bundle(), &loaded, &oauth)?;
+        Ok(Self {
+            loaded,
+            kinds,
+            runtime,
+        })
+    }
+
+    pub(crate) fn load(source: &RuntimeBundle, official: bool) -> anyhow::Result<Self> {
+        let (neg, pending) = Self::load_eager_with_pending(source, official)?;
+        if let Some(p) = pending {
+            descriptor_cache::store_batch(vec![p]);
+        }
+        Ok(neg)
+    }
+
+    pub(crate) fn load_eager_with_pending(
+        source: &RuntimeBundle,
+        official: bool,
+    ) -> anyhow::Result<(Self, Option<descriptor_cache::PendingDescriptor>)> {
+        let bundle = source.bundle();
+        let offers = Offers::new(bundle, official);
+        let raw = Arc::new(load_raw(source, offers.rpc.clone())?);
+        let granted = granted_of(&raw);
+        let pending =
+            descriptor_cache::prepare_entry(bundle, official, &raw.description, granted.clone());
+        let desc = Arc::new(raw.description.clone());
+        Ok((
+            Self::assemble(source, desc, granted, Some(raw), offers)?,
+            pending,
+        ))
+    }
+
+    pub(crate) fn try_load_cached(
+        source: &RuntimeBundle,
+        official: bool,
+    ) -> anyhow::Result<Option<Self>> {
+        let bundle = source.bundle();
+        crate::tool_loader::check_bundle_v3_compatibility(bundle)?;
+        if !crate::tool_loader::has_runtime_v3_library_available(source) {
+            return Ok(None);
+        }
+        let Some(c) = descriptor_cache::lookup(bundle, official) else {
+            return Ok(None);
+        };
+        let offers = Offers::new(bundle, official);
+        Ok(Some(Self::assemble(
+            source,
+            c.description,
+            c.granted_interfaces,
+            None,
+            offers,
+        )?))
+    }
+}

@@ -1,5 +1,6 @@
 //! Durable restore prompts for sessions interrupted by a process stop.
 
+use crate::store::error::sqlite;
 use hya_domain::domain::{
     Envelope, Event, FinishReason, MessageId, OwnerRunId, PartId, PartProjection, Role, SessionId,
     ToolPartState,
@@ -10,14 +11,7 @@ use crate::store::{
     SessionStore, StoreError, append_event_in_transaction, decode_session_key, replay_projection,
 };
 
-/// A shutdown-interrupted message waiting for the next runtime owner.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingResume {
-    /// Interrupted session.
-    pub session: SessionId,
-    /// Assistant message cancelled by shutdown.
-    pub message: MessageId,
-}
+pub use hya_session::store::PendingResume;
 
 impl SessionStore {
     /// Discover pending restores in creation order without consuming them.
@@ -26,16 +20,19 @@ impl SessionStore {
             "SELECT session_id, message_id FROM pending_resume ORDER BY created_at, session_id",
         )
         .fetch_all(self.read_pool_checked()?)
-        .await?;
+        .await
+        .map_err(sqlite)?;
         rows.iter()
             .map(|row| {
-                let key: Vec<u8> = row.try_get("session_id")?;
+                let key: Vec<u8> = row.try_get("session_id").map_err(sqlite)?;
                 Ok(PendingResume {
                     session: decode_session_key(&key)?,
                     message: row
-                        .try_get::<String, _>("message_id")?
+                        .try_get::<String, _>("message_id")
+                        .map_err(sqlite)?
                         .parse()
-                        .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
+                        .map_err(|error| sqlx::Error::Decode(Box::new(error)))
+                        .map_err(sqlite)?,
                 })
             })
             .collect()
@@ -60,20 +57,23 @@ impl SessionStore {
         )
         .bind(session.storage_key())
         .fetch_optional(&mut *tx)
-        .await?;
+        .await
+        .map_err(sqlite)?;
         let Some(row) = row else {
             return Ok(None);
         };
         let projection = replay_projection(&self.projections, &mut tx, session).await?;
-        let interrupted: String = row.try_get("message_id")?;
+        let interrupted: String = row.try_get("message_id").map_err(sqlite)?;
         let injected = row
-            .try_get::<Option<Vec<u8>>, _>("prompt_message_id")?
+            .try_get::<Option<Vec<u8>>, _>("prompt_message_id")
+            .map_err(sqlite)?
             .map(|bytes| {
                 uuid::Uuid::from_slice(&bytes)
                     .map(MessageId::from_uuid)
                     .map_err(|error| sqlx::Error::Decode(Box::new(error)))
             })
-            .transpose()?;
+            .transpose()
+            .map_err(sqlite)?;
         let visible = |id: MessageId| projection.session.messages.iter().any(|m| m.id == id);
         let interrupted = projection
             .session
@@ -90,7 +90,8 @@ impl SessionStore {
             sqlx::query("DELETE FROM pending_resume WHERE session_id = ?")
                 .bind(session.storage_key())
                 .execute(&mut *tx)
-                .await?;
+                .await
+                .map_err(sqlite)?;
             tx.commit().await?;
             return Ok(None);
         };
@@ -167,7 +168,8 @@ impl SessionStore {
             .bind(message.as_uuid().as_bytes().as_slice())
             .bind(session.storage_key())
             .execute(&mut *tx)
-            .await?;
+            .await
+            .map_err(sqlite)?;
         tx.commit().await?;
         Ok(Some((message, envelopes)))
     }

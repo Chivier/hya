@@ -16,14 +16,16 @@ workspace = true
 
 [features]
 # Compile the unary HTTP/gRPC transcoders independently of the host runtime.
-server = ["dep:serde_json"]
+server = ["json"]
+# Convert JSON values without compiling the HTTP/gRPC transcoders.
+json = ["dep:serde_json"]
 # The generated tonic clients (`hya_api::v2::*_client`) and HTTP/SSE SDK (`hya_api::sdk`).
 client = [
     "tonic/channel",
     "dep:eventsource-stream",
     "dep:futures",
     "dep:reqwest",
-    "dep:serde_json",
+    "json",
 ]
 
 [[test]]
@@ -32,6 +34,7 @@ path = "tests/it/main.rs"
 required-features = ["client"]
 
 [dependencies]
+hya-protojson.workspace = true
 base64 = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 eventsource-stream = { workspace = true, optional = true }
@@ -45,12 +48,8 @@ thiserror = { workspace = true }
 tonic = { workspace = true }
 
 [build-dependencies]
-prost.workspace = true
+hya-proto-build = { workspace = true, features = ["v2", "protojson"] }
 anyhow.workspace = true
-heck = "0.5"
-prost-build.workspace = true
-prost-types.workspace = true
-protoc-bin-vendored.workspace = true
 tonic-build.workspace = true
 
 [dev-dependencies]

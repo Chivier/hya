@@ -14,192 +14,17 @@ use crate::bundle::{
 };
 use crate::bundle_tooling::{admin as bundle_admin, write_public_package};
 use anyhow::{Context as _, bail};
-use clap::{Subcommand, ValueEnum};
 use futures::future::BoxFuture;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
-mod dispatch;
+mod args;
+pub(crate) use args::{BundleCommand, ReadScope, RegistryCommand, WriteScope};
+pub(crate) mod dispatch;
 pub(crate) mod install;
-pub(crate) mod retirement;
 #[cfg(test)]
-pub(crate) use dispatch::run;
-pub(crate) use dispatch::run_with_selection;
+mod install_command_tests;
+pub(crate) mod retirement;
 
-#[derive(ValueEnum, Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum WriteScope {
-    #[default]
-    User,
-    Project,
-}
-#[derive(ValueEnum, Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum ReadScope {
-    #[default]
-    All,
-    Builtin,
-    User,
-    Project,
-}
-#[derive(Subcommand)]
-pub(crate) enum RegistryCommand {
-    List {
-        #[arg(long)]
-        json: bool,
-    },
-    Add {
-        name: String,
-        url: String,
-    },
-    Remove {
-        name: String,
-    },
-    Refresh {
-        name: Option<String>,
-    },
-}
-#[derive(Subcommand)]
-pub(crate) enum BundleCommand {
-    Install {
-        #[arg(value_name = "TARGET", conflicts_with_all = ["claude", "profile"])]
-        packages: Vec<PathBuf>,
-        /// Install only the requested targets.
-        #[arg(long, conflicts_with = "profile")]
-        no_deps: bool,
-        #[arg(long, value_name = "SOURCE", conflicts_with = "profile")]
-        claude: Option<PathBuf>,
-        #[arg(long)]
-        profile: Option<String>,
-        #[arg(long)]
-        registry: Option<String>,
-        #[arg(long, conflicts_with_all = ["claude", "sigstore"])]
-        require_official: bool,
-        #[arg(long, conflicts_with_all = ["claude", "sigstore"])]
-        from_source: bool,
-        #[arg(long, conflicts_with_all = ["claude", "sigstore"])]
-        auto_toolchain: bool,
-        #[arg(
-            long,
-            value_name = "PATH",
-            requires = "packages",
-            conflicts_with = "claude"
-        )]
-        sigstore: Option<PathBuf>,
-        #[arg(long)]
-        overwrite: bool,
-        #[arg(long, value_enum, default_value_t = WriteScope::User)]
-        scope: WriteScope,
-        /// Create the bundle's configuration profile on user-scope installs if it is missing.
-        #[arg(long)]
-        profile_setup: bool,
-        #[arg(short = 'y', long)]
-        yes: bool,
-    },
-    #[command(subcommand)]
-    Registry(RegistryCommand),
-    /// Upgrade one installed bundle or all installed bundles with --all.
-    #[command(visible_alias = "update")]
-    Upgrade {
-        #[arg(
-            value_name = "BUNDLE_ID",
-            required_unless_present = "all",
-            conflicts_with = "all"
-        )]
-        name: Option<String>,
-        #[arg(long, hide = true)]
-        retired_only: bool,
-        #[arg(long)]
-        all: bool,
-        #[arg(long)]
-        registry: Option<String>,
-        #[arg(short = 'y', long)]
-        yes: bool,
-    },
-    Mirror {
-        #[arg(long)]
-        profile: String,
-        #[arg(long)]
-        target: String,
-        #[arg(long)]
-        out: PathBuf,
-        #[arg(long)]
-        registry: Option<String>,
-    },
-    Enable {
-        name: String,
-    },
-    Disable {
-        name: String,
-    },
-    Refresh,
-    List {
-        #[arg(long, value_enum, default_value_t = ReadScope::All)]
-        scope: ReadScope,
-        #[arg(long)]
-        json: bool,
-    },
-    Search {
-        #[arg(value_name = "QUERY")]
-        query: String,
-        #[arg(long)]
-        remote: bool,
-        #[arg(long)]
-        installed: bool,
-        #[arg(long)]
-        registry: Option<String>,
-        #[arg(long, value_enum, default_value_t = ReadScope::All)]
-        scope: ReadScope,
-        #[arg(long)]
-        json: bool,
-    },
-    Remove {
-        name: String,
-        #[arg(long, value_enum, default_value_t = WriteScope::User)]
-        scope: WriteScope,
-        #[arg(short = 'y', long)]
-        yes: bool,
-    },
-    Pack {
-        #[arg(value_name = "SOURCE_DIR")]
-        source: PathBuf,
-        #[arg(value_name = "OUTPUT")]
-        output: PathBuf,
-    },
-    Verify {
-        #[arg(value_name = "PACKAGE_OR_LIBRARY")]
-        package: PathBuf,
-        #[arg(long, conflicts_with_all = ["overwrite", "strict", "protocol_smoke", "scope", "json"])]
-        conformance: bool,
-        #[arg(long, hide = true, requires = "conformance")]
-        conformance_worker: bool,
-        #[arg(long)]
-        overwrite: bool,
-        #[arg(long)]
-        strict: bool,
-        #[arg(long)]
-        protocol_smoke: bool,
-        #[arg(long, value_enum, default_value_t = WriteScope::User)]
-        scope: WriteScope,
-        #[arg(long)]
-        json: bool,
-    },
-    Info {
-        #[arg(value_name = "BUNDLE_ID_OR_FILE")]
-        target: String,
-        #[arg(long)]
-        registry: Option<String>,
-        #[arg(long, value_enum, default_value_t = ReadScope::All)]
-        scope: ReadScope,
-        #[arg(long)]
-        json: bool,
-    },
-    Schema {
-        #[arg(value_name = "BUNDLE_ID_OR_FILE")]
-        target: String,
-        #[arg(long, value_enum, default_value_t = ReadScope::All)]
-        scope: ReadScope,
-        #[arg(long)]
-        json: bool,
-    },
-}
 #[derive(Clone, Debug)]
 pub(crate) struct RunningBackend {
     pub url: String,
@@ -216,26 +41,6 @@ pub(crate) fn find_backend(db: &str) -> BoxFuture<'_, Option<RunningBackend>> {
             pid: d.pid,
         })
     })
-}
-
-impl WriteScope {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::Project => "project",
-        }
-    }
-}
-impl ReadScope {
-    fn admits(self, s: &str) -> bool {
-        matches!(
-            (self, s),
-            (Self::All, _)
-                | (Self::Builtin, "builtin")
-                | (Self::User, "user")
-                | (Self::Project, "project")
-        )
-    }
 }
 
 pub(crate) fn check(ok: bool, msg: impl std::fmt::Display) -> anyhow::Result<()> {
@@ -276,10 +81,10 @@ pub(crate) fn verify_conformance(library: &Path, worker: bool) -> anyhow::Result
     #[cfg(unix)]
     {
         if worker {
-            return crate::tool_loader::conformance::run_worker(library)
+            return hya_abi_v3_conformance::conformance::run_worker(library)
                 .map_err(anyhow::Error::msg);
         }
-        crate::tool_loader::conformance::verify(
+        hya_abi_v3_conformance::conformance::verify(
             &["bundle", "verify", "--conformance", "--conformance-worker"],
             library,
         )
@@ -978,7 +783,8 @@ mod verify_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::bundle::prepare::prepare_package;
-    use crate::bundle_tooling::package::{native_library_fixture, validate_native_library_bytes};
+    use crate::bundle_tooling::package::validate_native_library_bytes;
+    use crate::package_fixture::native_library_fixture;
     #[tokio::test]
     async fn verify_strict_descriptors_secrets_and_native_headers() {
         let dir = tempfile::tempdir().unwrap();

@@ -23,8 +23,8 @@ async fn configured_models_replay_tool_result_images_unless_image_input_is_disab
         Some("configured_tool_result_images")
     );
     let dir = crate::common::Scratch::new("tool-result-images").unwrap();
-    let _lock = crate::app::support::env_lock().await;
-    let mut env = crate::app::support::EnvVarGuard::new();
+    let _lock = crate::environment::env_lock().await;
+    let mut env = crate::environment::EnvVarGuard::new();
     env.set("HYA_CONFIG", dir.0.join("config.toml"));
     env.set("HYA_MODELS_CONFIG", dir.0.join("models.toml"));
     env.set("XDG_CACHE_HOME", dir.0.join("cache"));

@@ -9,19 +9,19 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use super::model_binding::{CodeTool, ProviderSnapshot};
 use crate::bundle::BundleCatalog;
 use crate::core_kernel::CoreError;
 use crate::engine::agent_catalog::AgentCatalog;
-use crate::engine::bundle_apis::PublishedBundleApis;
 use crate::engine::category::CategoryRegistry;
-use crate::engine::engine::{CodeTool, ProviderSnapshot};
 use crate::engine::hooks::HookChain;
 use crate::engine::permission_mode::PublishedPermissionMode;
 use crate::engine::runtime_registry::{BundleCommandTemplate, RuntimeSnapshot};
-use crate::provider::{ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
+use crate::provider::{ModelRouting, ProviderCatalogSnapshot, ReasoningEffort};
 use crate::store::ReducerRegistry;
 use crate::tool::ToolRegistrySnapshot;
 use hya_domain::domain::{ConfigGeneration, ModelRef, ToolSchema};
+use hya_runtime_catalog::bundle_apis::PublishedBundleApis;
 use std::time::Duration;
 
 /// Monotonic identifier of a published [`RuntimeGeneration`].
@@ -104,12 +104,21 @@ macro_rules! generation {
 
 // Build the change inside the RCU retry so it always borrows the winning snapshot.
 macro_rules! publish_generation {
+    (advance $target:expr, $($field:ident: $value:expr),+ $(,)?) => {{
+        let previous = publish_generation!(@apply $target, 1, $($field: $value),+);
+        previous.id + 1
+    }};
     ($target:expr, $($field:ident: $value:expr),+ $(,)?) => {
+        publish_generation!(@apply $target, 0, $($field: $value),+);
+    };
+    (@apply $target:expr, $advance:literal, $($field:ident: $value:expr),+ $(,)?) => {
         $target.rcu(|cur| {
+            let id = cur.id + $advance;
             let mut fields = cur.fields();
+            fields.id = &id;
             $(if let Some(v) = $value { fields.$field = v; })+
             fields.snapshot()
-        });
+        })
     };
 }
 pub(super) use publish_generation;
@@ -185,7 +194,7 @@ impl RuntimeGeneration {
 
     /// Provider router belonging to this generation.
     #[must_use]
-    pub fn provider_router(&self) -> &Arc<ProviderRouter> {
+    pub fn provider_router(&self) -> &Arc<dyn ModelRouting> {
         self.providers.router_arc()
     }
 

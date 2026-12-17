@@ -199,7 +199,7 @@ async fn router_preserves_http_batch_dispatch_after_catalog_filtering() {
     let http = route("p", "openai", &url, None, ["gpt-5".into()]).unwrap();
     let mut router = ProviderRouter::new()
         .with(Arc::new(hya_backend::provider::DevProvider::new()))
-        .with_http(Arc::new(http));
+        .with(Arc::new(http));
     router.retain(|provider| provider.id() == "p");
 
     let session = SessionId::new();
@@ -1108,7 +1108,7 @@ async fn borrowed_http_candidates_encode_in_place_and_restore_round_metadata() {
             output: 32,
         },
     )]);
-    let router = ProviderRouter::new().with_http(Arc::new(route));
+    let router = ProviderRouter::new().with(Arc::new(route));
 
     for candidate in ["route/reject#high", "route/accept#high"] {
         let model = ModelRef::new(candidate);

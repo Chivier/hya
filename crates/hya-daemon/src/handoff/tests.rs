@@ -3,7 +3,8 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::sync::atomic::AtomicUsize;
 
 use hya_domain::domain::{MessageId, OwnerRunId, Role, SessionKind};
-use hya_store::store::MigrationCompat;
+use hya_session::store::MigrationCompat;
+use hya_store::store::SessionStore;
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -96,7 +97,7 @@ async fn delegated_writes_distinguish_store_errors_from_unexpected_responses() {
 
 #[tokio::test]
 async fn control_socket_binds_at_the_unix_address_limit() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tempfile::tempdir().unwrap();
     // Exercise the longest legal hashed address on this platform. A
     // temporary name made by appending a suffix would fail to bind.
     let path = (1..)

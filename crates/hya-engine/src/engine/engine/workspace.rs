@@ -6,8 +6,9 @@ use serde_json::{Value, json};
 
 use tokio_util::sync::CancellationToken;
 
-use super::{SessionEngine, TurnBinding, TurnLease};
+use super::{SessionEngine, TurnLease};
 use crate::core_kernel::CoreError;
+use crate::engine::TurnBinding;
 use crate::tool::host_runtime::{DriverReport, DriverRequest, NativeDriver};
 
 // A host-owned extension key, outside the publisher/name bundle namespace.

@@ -1,27 +1,13 @@
 //! Generic bundle-scoped key/value state storage (`bundle_state`).
 
+use crate::store::error::sqlite;
 use hya_domain::domain::now_millis;
 use sqlx::Row;
 
 use crate::store::durable_write::MutationKind;
 use crate::store::{SessionStore, StoreError};
 
-/// One row stored in `bundle_state`.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct BundleStateEntry {
-    /// Owning bundle identifier.
-    pub bundle: String,
-    /// Logical scope within the bundle (empty string for unscoped legacy keys).
-    pub scope: String,
-    /// Key within `(bundle, scope)`.
-    pub key: String,
-    /// Raw stored bytes.
-    pub value: Vec<u8>,
-    /// Monotonic optimistic-concurrency version counter (`>= 1`).
-    pub version: u64,
-    /// Unix epoch milliseconds when the entry was last written.
-    pub updated_at: i64,
-}
+pub use hya_session::store::BundleStateEntry;
 
 fn validate_bundle_and_key(bundle: &str, key: &str) -> Result<(), StoreError> {
     if bundle.trim().is_empty() {
@@ -71,7 +57,8 @@ impl SessionStore {
             .bind(scope_owned)
             .bind(key_owned)
             .fetch_optional(conn)
-            .await?;
+            .await
+            .map_err(sqlite)?;
             row.map(decode_entry).transpose()
         })
         .await
@@ -141,7 +128,7 @@ impl SessionStore {
                 .bind(value)
                 .bind(now)
                 .fetch_optional(conn)
-                .await?
+                .await.map_err(sqlite)?
             }
             Some(0) => {
                 sqlx::query(
@@ -156,7 +143,7 @@ impl SessionStore {
                 .bind(value)
                 .bind(now)
                 .fetch_optional(conn)
-                .await?
+                .await.map_err(sqlite)?
             }
             Some(expected) => {
                 let expected_i64 = i64::try_from(expected).map_err(|_| {
@@ -177,7 +164,7 @@ impl SessionStore {
                 .bind(key)
                 .bind(expected_i64)
                 .fetch_optional(conn)
-                .await?
+                .await.map_err(sqlite)?
             }
         };
                     let Some(row) = row else {
@@ -223,7 +210,8 @@ impl SessionStore {
                     .bind(scope)
                     .bind(key)
                     .execute(conn)
-                    .await?;
+                    .await
+                    .map_err(sqlite)?;
                     Ok(res.rows_affected() > 0)
                 })
             },
@@ -247,26 +235,27 @@ impl SessionStore {
         let scope = scope.to_owned();
         let prefix = prefix.filter(|p| !p.is_empty()).map(str::to_owned);
         self.run_read_bounded("list_scoped_bundle_state", async |conn| {
-            let rows =
-                match prefix {
-                    Some(prefix) => sqlx::query(
-                        "SELECT bundle, scope, key, value, version, updated_at FROM bundle_state \
+            let rows = match prefix {
+                Some(prefix) => sqlx::query(
+                    "SELECT bundle, scope, key, value, version, updated_at FROM bundle_state \
                          WHERE bundle = ? AND scope = ? AND instr(key, ?) = 1 ORDER BY key",
-                    )
-                    .bind(bundle)
-                    .bind(scope)
-                    .bind(prefix)
-                    .fetch_all(conn)
-                    .await?,
-                    None => sqlx::query(
-                        "SELECT bundle, scope, key, value, version, updated_at FROM bundle_state \
+                )
+                .bind(bundle)
+                .bind(scope)
+                .bind(prefix)
+                .fetch_all(conn)
+                .await
+                .map_err(sqlite)?,
+                None => sqlx::query(
+                    "SELECT bundle, scope, key, value, version, updated_at FROM bundle_state \
                          WHERE bundle = ? AND scope = ? ORDER BY key",
-                    )
-                    .bind(bundle)
-                    .bind(scope)
-                    .fetch_all(conn)
-                    .await?,
-                };
+                )
+                .bind(bundle)
+                .bind(scope)
+                .fetch_all(conn)
+                .await
+                .map_err(sqlite)?,
+            };
             rows.into_iter().map(decode_entry).collect()
         })
         .await
@@ -274,17 +263,17 @@ impl SessionStore {
 }
 
 fn decode_entry(row: sqlx::sqlite::SqliteRow) -> Result<BundleStateEntry, StoreError> {
-    let version_raw: i64 = row.try_get("version")?;
+    let version_raw: i64 = row.try_get("version").map_err(sqlite)?;
     let version = u64::try_from(version_raw)
         .ok()
         .filter(|v| *v >= 1)
         .ok_or_else(|| StoreError::BundleStateData("invalid bundle_state version".to_string()))?;
     Ok(BundleStateEntry {
-        bundle: row.try_get("bundle")?,
-        scope: row.try_get("scope")?,
-        key: row.try_get("key")?,
-        value: row.try_get("value")?,
+        bundle: row.try_get("bundle").map_err(sqlite)?,
+        scope: row.try_get("scope").map_err(sqlite)?,
+        key: row.try_get("key").map_err(sqlite)?,
+        value: row.try_get("value").map_err(sqlite)?,
         version,
-        updated_at: row.try_get("updated_at")?,
+        updated_at: row.try_get("updated_at").map_err(sqlite)?,
     })
 }

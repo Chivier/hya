@@ -546,7 +546,18 @@ async fn delete_session_stops_background_job() {
     let keep = create_session(&app, &dir).await;
     run_prompt(&app, &id, "start job").await;
     let session = id.parse().unwrap();
-    let hub = hya_backend::tool::jobs::hub();
+    let hub = engine.job_hub();
+    assert_eq!(hub.running(session), 1);
+    // An independently assembled engine in the same process and working
+    // directory cannot see, wait on, or stop the first engine's job.
+    let (_other_state, _, other) = crate::server::harness::state_with_rules(
+        FakeProvider::scripted_turns(vec![]),
+        crate::common::policy(&["Bash"], &[]),
+        dir.clone(),
+    )
+    .await;
+    assert!(other.job_hub().list(session).is_empty());
+    other.job_hub().shutdown().await;
     assert_eq!(hub.running(session), 1);
     public_delete(state, session, false).await.unwrap();
     assert!(hub.list(session).is_empty());
@@ -643,7 +654,7 @@ async fn awaited_background_job_holds_the_turn_until_cancel_stops_it() {
     )
     .await;
     let app = router(state.build());
-    let hub = hya_backend::tool::jobs::hub();
+    let hub = engine.job_hub();
 
     // Without the flag the turn ends with the model's reply.
     let plain = create_session(&app, &dir).await;
@@ -1176,14 +1187,15 @@ async fn shutdown_cancels_grpc_pty_input_blocked_on_stdin() {
 
 async fn status_state(provider: FakeProvider, workdir: std::path::PathBuf) -> AppState {
     let (perm, _) = PermissionPlane::new(crate::common::policy(&["Read"], &[]));
+    let store = SessionStore::connect_memory().await.unwrap();
     let engine = Arc::new(SessionEngine::new(
-        SessionStore::connect_memory().await.unwrap(),
+        store.clone(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
         support::test_runtime(support::hashline_tools()),
         perm,
         EventBus::default(),
     ));
-    state_of(engine, workdir).build()
+    state_of(store.clone(), engine, workdir).build()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1199,7 +1211,7 @@ async fn v2_session_cost_updates_cached_ancestor_from_grandchild() {
         perm,
         bus.clone(),
     ));
-    let app = router(state_of(engine, dir.clone()).build());
+    let app = router(state_of(store.clone(), engine, dir.clone()).build());
     let root = create_session(&app, &dir).await;
     let child = create_session_id(&app, json!({"parent": root, "workdir": dir})).await;
     let leaf = create_session_id(&app, json!({"parent": child, "workdir": dir})).await;

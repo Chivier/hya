@@ -1,0 +1,34 @@
+[package]
+name = "hya-runtime-catalog"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[package.metadata.hya]
+version-reference = "hya"
+
+[lints]
+workspace = true
+
+[dependencies]
+arc-swap = "1.7"
+futures = { workspace = true }
+hashlink = "0.10"
+hya-bundle-catalog.workspace = true
+hya-domain.workspace = true
+hya-model.workspace = true
+hya-tool-runtime.workspace = true
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio.workspace = true
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+hya-builtins.workspace = true
+hya-bundle-package.workspace = true
+tempfile = "3"

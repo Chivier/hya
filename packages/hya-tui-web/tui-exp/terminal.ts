@@ -2,7 +2,7 @@ import { Terminal } from "@xterm/headless"
 import type { Subprocess } from "bun"
 import { mkdir, writeFile } from "node:fs/promises"
 import { join } from "node:path"
-import type { Cell } from "../e2e/harness"
+import type { Cell } from "../testing/terminal"
 
 export type KeyboardModes = { applicationCursor: boolean; shiftEnterLf: boolean }
 export type MousePoint = { col: number; row: number }

@@ -215,7 +215,14 @@ fn allow_all() -> PermissionPolicy {
 }
 
 async fn eng_with(cat: Arc<AgentCatalog>, provider: Arc<dyn Provider>) -> SessionEngine {
-    engine_with_router_and_runtime(
+    eng_with_store(cat, provider).await.0
+}
+
+async fn eng_with_store(
+    cat: Arc<AgentCatalog>,
+    provider: Arc<dyn Provider>,
+) -> (SessionEngine, SessionStore) {
+    support::engine_and_store(
         Arc::new(ProviderRouter::new().with(provider)),
         builtin_test_runtime_with_catalog(cat),
         allow_all(),
@@ -1891,7 +1898,8 @@ async fn category_routing_resolution_failover_and_child_execution() {
     );
 
     let provider = RecordingProvider::new();
-    let engine = Arc::new(eng_with(builtin_only_catalog(), provider.clone()).await);
+    let (engine, store) = eng_with_store(builtin_only_catalog(), provider.clone()).await;
+    let engine = Arc::new(engine);
     let dir = TestDir::new("category-children");
     let lead = create_root_session(&engine, "hya-main", "base", dir.path()).await;
     let base = agent_spec("hya-main", "base", dir.path());
@@ -1902,6 +1910,7 @@ async fn category_routing_resolution_failover_and_child_execution() {
             ..base.clone()
         };
         support::run_fenced_child(
+            &store,
             &engine,
             lead,
             &agent,
@@ -2309,17 +2318,16 @@ impl RuntimeCatalogRefresh for RecordingScopeRefresh {
     }
 }
 
-async fn scoped_engine() -> (SessionEngine, Arc<RecordingScopeRefresh>) {
+async fn scoped_engine() -> (SessionEngine, Arc<RecordingScopeRefresh>, SessionStore) {
     let refresh = Arc::new(RecordingScopeRefresh::default());
-    let engine = eng_with(
+    let (engine, store) = eng_with_store(
         builtin_only_catalog(),
         Arc::new(FakeProvider::scripted_turns(vec![vec![FakeStep::Finish(
             FinishReason::Stop,
         )]])),
     )
-    .await
-    .with_catalog_refresh(refresh.clone());
-    (engine, refresh)
+    .await;
+    (engine.with_catalog_refresh(refresh.clone()), refresh, store)
 }
 
 fn subdir(dir: &TestDir, child: &str) -> PathBuf {
@@ -2328,12 +2336,12 @@ fn subdir(dir: &TestDir, child: &str) -> PathBuf {
     p
 }
 
-async fn mk_project(engine: &SessionEngine, roots: &[&Path]) -> ProjectId {
+async fn mk_project(store: &SessionStore, roots: &[&Path]) -> ProjectId {
     let r: Vec<_> = roots
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
-    engine.store().create_project("demo", &r).await.unwrap().id
+    store.create_project("demo", &r).await.unwrap().id
 }
 
 async fn mk_sess(
@@ -2367,8 +2375,8 @@ async fn session_catalog_scope_project_directory_child_and_skills() {
         subdir(&dir, "out"),
         subdir(&dir, "elsewhere"),
     );
-    let (engine, refresh) = scoped_engine().await;
-    let id = mk_project(&engine, &[&a, &b]).await;
+    let (engine, refresh, store) = scoped_engine().await;
+    let id = mk_project(&store, &[&a, &b]).await;
     let ab = CatalogScope::Project {
         id,
         roots: vec![a.clone(), b.clone()],
@@ -2405,8 +2413,7 @@ async fn session_catalog_scope_project_directory_child_and_skills() {
     assert!(global.resolve_agent("scoped").is_none());
 
     // Root edit takes effect on next bind and run_turn binds that scope.
-    engine
-        .store()
+    store
         .update_project(
             id,
             None,
@@ -2491,7 +2498,7 @@ async fn session_catalog_scope_project_directory_child_and_skills() {
     sk_a.write_skill("only-a");
     sk_b.write_skill("shared");
     sk_b.write_skill("only-b");
-    let sk_id = mk_project(&engine, &[sk_a.path(), sk_b.path()]).await;
+    let sk_id = mk_project(&store, &[sk_a.path(), sk_b.path()]).await;
     let sk_sess = mk_sess(
         &engine,
         None,
@@ -2529,8 +2536,8 @@ async fn session_catalog_scope_apis_modes_invalidation_lru_and_ttl() {
         subdir(&dir, "z"),
     );
 
-    let (engine, _) = scoped_engine().await;
-    let id = mk_project(&engine, &[&a]).await;
+    let (engine, _, store) = scoped_engine().await;
+    let id = mk_project(&store, &[&a]).await;
     let mut notices = engine.subscribe_catalog_scope_invalidations();
     let sess = mk_sess(&engine, None, &a, Some(id), SessionKind::Project).await;
     let call = |session| BundleApiCall {
@@ -2600,7 +2607,7 @@ async fn session_catalog_scope_apis_modes_invalidation_lru_and_ttl() {
     assert_eq!(notices.try_recv().unwrap(), ScopeKey::Project(id));
 
     // LRU cap skips in-flight bound scope.
-    let (lru, _) = scoped_engine().await;
+    let (lru, _, _) = scoped_engine().await;
     lru.set_catalog_scope_cache_config(CatalogScopeCacheConfig {
         max_directory_scopes: 2,
         max_project_scopes: 2,
@@ -2617,7 +2624,7 @@ async fn session_catalog_scope_apis_modes_invalidation_lru_and_ttl() {
     assert_eq!(lru.runtime_registry().scope_keys(), vec![key(&x), key(&y)]);
 
     // Idle TTL sweep skips held bindings and sweeps once idle past TTL.
-    let (ttl, _) = scoped_engine().await;
+    let (ttl, _, _) = scoped_engine().await;
     let ttl = ttl.with_catalog_scope_cache(CatalogScopeCacheConfig {
         max_directory_scopes: 32,
         max_project_scopes: 32,
@@ -3597,7 +3604,7 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
         Arc::new(AtomicUsize::new(0)),
     );
     let multi_agent = support::first_party_bundle("hya/multi-agent").bundles()[0].clone();
-    let em = engine_with_router_and_runtime(
+    let (em, store) = support::engine_and_store(
         Arc::new(ProviderRouter::new().with(pm.clone())),
         Arc::new(local_runtime(tools_m, catalog_from_bundles(&[multi_agent]))),
         allow_all(),
@@ -3606,6 +3613,7 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
     let lead = create_root_session(&em, "hya-task", "fake", dir.path()).await;
     let em = Arc::new(em.with_catalog_refresh(FnRefresh::new(cm.clone(), |_, _| Ok(false))));
     support::run_fenced_child(
+        &store,
         &em,
         lead,
         &agent_spec("hya-task", "fake", dir.path()),
