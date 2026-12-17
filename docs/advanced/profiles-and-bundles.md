@@ -207,6 +207,8 @@ Hya imports `agents/*.md`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`, an
 
 Tool hook `matcher` values follow Claude Code: `""` or `*` matches every tool, a list of names separated by `|` or `,` matches those names exactly, and any other value is an unanchored JavaScript regular expression (`mcp__.*`, `^Notebook`). A plugin whose matcher is not a valid regular expression is rejected.
 
+As in Claude Code, all commands that match one hook event start at once, so a command must not depend on another running first. For `PreToolUse`, any command that fails or vetoes blocks the tool call.
+
 ---
 
 ## 3. Per-run bundle selection (`--bundles`)
