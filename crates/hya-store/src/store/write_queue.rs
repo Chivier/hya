@@ -1276,30 +1276,18 @@ impl WriteQueue {
         Ok(guard)
     }
 
-    /// Lazily seed the in-memory session summary index so non-empty databases
-    /// skip the full-log `GROUP BY` scan at `connect()`. The scan reads a
-    /// snapshot from `reads`; the writer barrier covers only the later tail.
-    pub(crate) async fn ensure_session_index_seeded(
-        &self,
-        reads: &sqlx::SqlitePool,
-    ) -> Result<(), StoreError> {
+    /// Lazily seed the in-memory session summary index under the writer barrier
+    /// so non-empty databases skip the full-log `GROUP BY` scan at `connect()`.
+    pub(crate) async fn ensure_session_index_seeded(&self) -> Result<(), StoreError> {
         let inner = &self.0.0;
         if inner.session_index.is_enabled() || inner.session_index.is_permanently_disabled() {
             return Ok(());
         }
-        let _seeding = inner.session_index.seeding.lock().await;
-        if inner.session_index.is_enabled() || inner.session_index.is_permanently_disabled() {
-            return Ok(());
-        }
-        let seed = inner.session_index.read_seed(reads).await?;
         let _guard = self.acquire_raw_barrier().await?;
         if inner.session_index.is_enabled() || inner.session_index.is_permanently_disabled() {
             return Ok(());
         }
-        inner
-            .session_index
-            .finish_seed(&inner.writer_pool, seed)
-            .await
+        inner.session_index.seed_from_pool(&inner.writer_pool).await
     }
 
     /// Wait for queued appends ahead to complete, then acquire an exclusive writer tx and guard.
@@ -2553,13 +2541,8 @@ async fn publish_batch(
             st.next_seq = st.next_seq.max(seq);
             inner.fence_session(session);
             st.publishing_sessions.insert(session);
-            // Route with the session's pinned registry so its reducers run in
-            // a job, not synchronously under the publication lock.
-            let session_registry = inner.projections.registry_for(session);
             if st.reducer_tails.contains_key(&session)
-                || events
-                    .iter()
-                    .any(|event| session_registry.route(event).is_some())
+                || events.iter().any(|event| registry.route(event).is_some())
             {
                 let (done, published) = oneshot::channel();
                 let published = published.shared();

@@ -2382,52 +2382,6 @@ mod projection_contention {
         ));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-    async fn pinned_reducer_batch_leaves_other_sessions_publishing() {
-        let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
-        let (entered, running) = oneshot::channel();
-        let (resume, paused) = std::sync::mpsc::channel();
-        let gate = Box::new(move || {
-            entered.send(()).unwrap();
-            paused.recv().unwrap();
-        });
-        store
-            .set_stateful_reducers(vec![Gated::new("pinned", 1, Some(gate))])
-            .unwrap();
-        let [pinned, other] = [SessionId::new(), SessionId::new()];
-        store
-            .projections
-            .pin_session_reducers(pinned, store.projections.stateful());
-        store.set_stateful_reducers(Vec::new()).unwrap();
-        store
-            .append_batch_ok(pinned, title(pinned, "base".into()))
-            .await;
-        drop(store.read_projection_shared(pinned).await.unwrap());
-        let tick = crate::events::extension(
-            pinned,
-            "pinned".into(),
-            "gate".into(),
-            serde_json::Value::Null,
-        );
-        let append = tokio::spawn({
-            let store = store.clone();
-            async move { store.append_event(pinned, &tick).await }
-        });
-        running.await.unwrap();
-        let unrelated = tokio::time::timeout(
-            Duration::from_secs(1),
-            store.append_events(other, title(other, "other".into())),
-        )
-        .await;
-        resume.send(()).unwrap();
-        unrelated
-            .expect("an unrelated append published while a pinned reducer ran")
-            .unwrap();
-        append.await.unwrap().unwrap();
-        let projection = store.read_projection_shared(pinned).await.unwrap();
-        assert_eq!(projection.extensions["pinned"], serde_json::json!(1));
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_publishes_while_a_sqlite_tail_reducer_is_paused() {
         let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
@@ -2764,40 +2718,6 @@ mod projection_contention {
             .unwrap();
         assert_eq!(racing.extensions["versioned"], 2);
         assert_eq!(store.projections.render(session, &warm).unwrap(), racing);
-    }
-
-    #[tokio::test]
-    async fn session_index_seed_adds_its_tail_and_reseeds_after_a_removal() {
-        use crate::store::session_index::SessionSummaryIndex;
-        let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
-        let created =
-            |session| crate::events::project_session(session, None, "build", "fake", "/tmp");
-        let [kept, grown, added, removed] = std::array::from_fn(|_| SessionId::new());
-        for session in [kept, grown, removed] {
-            store.append_ok(session, &created(session)).await;
-        }
-        let index = SessionSummaryIndex::new();
-        let seed = index.read_seed(&store.read_pool).await.unwrap();
-        store
-            .append_batch_ok(grown, title(grown, "later".into()))
-            .await;
-        store.append_ok(added, &created(added)).await;
-        index.finish_seed(&store.writer_pool, seed).await.unwrap();
-        let full = SessionSummaryIndex::new();
-        let seed = full.read_seed(&store.read_pool).await.unwrap();
-        full.finish_seed(&store.writer_pool, seed).await.unwrap();
-        let listed = index.list_sessions(None).unwrap();
-        assert_eq!(listed.len(), 4);
-        assert_eq!(index.session_info(grown).unwrap().unwrap().events, 2);
-        assert_eq!(Some(listed), full.list_sessions(None));
-
-        let index = SessionSummaryIndex::new();
-        let seed = index.read_seed(&store.read_pool).await.unwrap();
-        store.delete_session(removed).await.unwrap();
-        index.remove_all([removed]);
-        index.finish_seed(&store.writer_pool, seed).await.unwrap();
-        assert_eq!(index.session_info(removed), Some(None));
-        assert_eq!(index.list_sessions(None).unwrap().len(), 3);
     }
 
     #[tokio::test]
