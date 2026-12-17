@@ -1,14 +1,15 @@
-# 0.66.6
+# 0.67.0
 
-## Sessions and command-line execution
+## Sessions and editor integrations
 
-- **Resume the right session (#574, #575).** `hya exec --continue` now searches every page of daemon sessions. Local runs only resume sessions from the current working directory.
-- **Report failed runs (#573, #577).** Hya stops before dispatching tools from a failed model round. When a provider reports a final error, `hya exec` writes the finish events and exits with a nonzero status.
-- **Keep session history consistent (#570, #578, #579, #580).** Deleting a session waits for its background jobs and their final writes. Resolve a pending revert before starting manual compaction. Forks retain eligible messages after compaction and reject unfinished assistant replies.
-- **Keep prompts with their session (#572, #581).** Switching sessions no longer sends a pending prompt or shell command to another conversation. Reopening an active session keeps its queued input. The terminal recognizes a completed reply even when the request to start the turn returns late or the event stream missed the reply.
+- **Wait for the final reply (#586).** ACP prompts and server-backed `hya exec` runs now stay open while finite background jobs and subagents finish and report back. Cancelling an ACP prompt stops that work. Long-running services do not delay the reply. Run `hya server restart` to pick up this behavior on an older daemon.
+- **Keep editors in sync (#595, #596, #597).** Editors sharing a session receive each other's messages and tool updates. Deleting a session cancels its running prompt first. If another turn is waiting for a permission or an answer, ACP returns `-32010` (session busy) so you can answer in the original client and retry.
+- **Show only usable commands (#593, #594).** ACP hides built-in TUI-only commands and rejects them before contacting the model. Project and user commands with the same names still work. When a daemon rejects an MCP server, ACP returns the daemon's error message.
+- **Keep sessions usable across upgrades (#587).** A draining server finishes active turns with the bundles it loaded. The next prompt moves an idle session tree to the new server. Clients still connected to the old address can follow or cancel the new turn.
+- **Keep pagination and run hooks consistent (#584, #585).** Renaming a session preserves its place in creation order. Reading a directory across pages no longer skips entries. Headless start and end hooks run once per invocation.
 
-## Storage and native bundles
+## Rust embedding and native bundles
 
-- **Reduce memory use during session writes (#576).** Hya appends events to SQLite in bounded batches and reuses projection state when possible. Bundle discovery also tolerates staging directories that disappear during a scan.
-- **Check native writes before commit (#582).** Hya checks that a reply fits after applying usage prices and accepts prepared events only from the dispatcher that authorized them.
-- **Update Rust integrations (#582).** The SDK now includes `hya-domain`. Hya can build bundles from both SDK layouts. Native ABI v3 stays at `3.0.0`. Rust embedders should move `hya_engine::tool_loader` imports to `hya_native_v3_loader::tool_loader` and use `PendingInteraction` and `InteractionResponse` from `hya_tools::tool::host_runtime` for the two interaction methods.
+- **Choose the components you need (#598).** Embed `hya-engine` with your own session store, run `hya-app` without a transport, or attach `hya-server` to an existing application without starting a daemon or opening SQLite. See the [embedding examples](https://github.com/chrono-foundry/hya/blob/da52c7ba91595e6efe76bbbe7ce9dae477c65fa8/docs/developers/contributing.md#replacing-host-components).
+- **Update direct Rust imports (#598).** The unpublished `hya-tools` and `hya-native-v3-loader` crates have been removed. Use `hya-tool-runtime` for tool contracts, `hya-builtins` for built-in tools, `hya-native-v3-host` for the loader, and `hya-native-v3-transport` for the shared transport.
+- **Upgrade Hya before using SDK layout 3 (#598).** The standalone Rust SDK now includes `hya-protojson` and `hya-proto-build`. This host also accepts layouts 1 and 2. Native ABI v3 remains at `3.0.0`.
