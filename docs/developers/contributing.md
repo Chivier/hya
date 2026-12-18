@@ -352,12 +352,46 @@ To preview the documentation site locally with hot reload, run `cd docs/site && 
 
 ---
 
+## SDK releases
+
+Hya SDK has one release number, independent of the host and of bundle versions.
+Change `crates/hya-bundle-sdk/Cargo.toml`, mirror it in `crates/hya-bus/Cargo.toml`,
+refresh `Cargo.lock`, and prepend one `# X.Y.Z (patch|minor|major)` section to
+`sdk/CHANGELOG.md` for every SDK change. Include the impact, migration steps and
+replacement for deprecated APIs. Never rewrite previous entries. Rebase before
+merging if another SDK change landed first.
+
+- **Patch**: fixes only, with no interface or observable behavior change.
+- **Minor**: add features or mark APIs deprecated without removing them. An
+  existing signature may gain optional parameters only if every previous call
+  still works unchanged and omitting them preserves behavior. For example,
+  `read(path)` may become `read(path, encoding?)` if the default stays the same.
+  Test both the old and new calls. Adding a Rust `Option<T>` argument still
+  requires callers to pass it; keep the original entry point instead.
+- **Major**: everything else, including removals or changed behavior. The highest
+  applicable level wins. The independent ABI v3 compatibility rules still apply.
+
+Run `python3 .github/scripts/sdk_release.py --base origin/main`. CI checks the
+version step, history, SDK inputs and shared dependencies. For same-major changes
+it also checks Rust and TUI public declarations. The `sdk-compatibility` job is
+required even for the first major. After `cargo fetch --locked`, run
+`bash .github/scripts/check-sdk-components.sh` to exercise the archived client
+against its HTTP/SSE fixtures and type-check and import the packaged TUI SDK.
+Reviewers must verify behavior
+with regression tests; a source comparison alone cannot establish equivalence.
+
+Only tag a green main commit `sdk-vX.Y.Z`. The SDK jobs in the release workflow
+publish target-specific Native and tools archives plus portable TUI and Rust
+client archives. Each archive, the release manifest and the checksum list get a
+Sigstore proof. The tag never promotes host `latest`; never reuse an SDK tag.
+See [Native SDK installation](native-abi.md#1-get-hya-bundle-sdk).
+
 ## Releasing
 
-**Do not bump versions or edit `CHANGELOG.md` in regular PRs**—`.github/scripts/check_repo_text.py` rejects version/changelog edits unless a maintainer labels the PR `release`.
+**Do not bump host versions or edit root `CHANGELOG.md` in regular PRs**—`.github/scripts/check_repo_text.py` rejects host version/changelog edits unless a maintainer labels the PR `release`.
 
 When preparing a requested release:
 
-1. **Align unified host versions:** Root `versions.toml` is the single source of truth for `version`, `minimum_backend_version`, and `abi_version`. Mirror `version` across `Cargo.toml`, `crates/hya-backend/Cargo.toml`, `packages/hya-tui/frontend-version.ts` (`frontendVersion`), `README.md`, and the top `# <version>` heading of `CHANGELOG.md` (no `v` prefix; archive the previous `CHANGELOG.md` to `docs/changes/CHANGELOG_<old>.md`). All other internal crates keep placeholder `0.0.0`, while `@hya/tui-sdk` (`packages/hya-tui-sdk/package.json`) and bundles in `chrono-foundry/hya-bundles` version independently.
+1. **Align unified host versions:** Root `versions.toml` is the single source of truth for `version`, `minimum_backend_version`, and `abi_version`. Mirror `version` across `Cargo.toml`, `crates/hya-backend/Cargo.toml`, `packages/hya-tui/frontend-version.ts` (`frontendVersion`), `README.md`, and the top `# <version>` heading of `CHANGELOG.md` (no `v` prefix; archive the previous `CHANGELOG.md` to `docs/changes/CHANGELOG_<old>.md`). Do not bump the SDK, the TUI compatibility level or bundle versions for a host release.
 2. **Verify metadata & installer:** Run `cargo test -p xtask -p hya-backend --features xtask/codegen` and `bash tests/hya_install_script.sh`.
-3. **Tag `main` with `vX.Y.Z`:** Push the release commit to `main` first and wait until its `ci-gate` check is green, then push an annotated `v<version>` tag (e.g. `v0.59.0` for stable or `v0.59.0-rc.1` for pre-release; bare versions without `v` or split prefixes are rejected). Same-repo `release`-labelled PRs and unreleased `main` commits automatically pre-stage the verified platform archives, ABI v3 SDKs, and conformance kits; `.github/workflows/release.yml` fails unless the tagged commit is on `main` with a successful `ci-gate` (rerun the workflow once CI is green), then restores those pre-staged artifacts (or falls back to building them on a miss), signs `SHA256SUMS` and the ABI v3 SDK/kit archives with keyless Sigstore Rekor v2 bundles, and publishes the platform archives, `ABI-SDK-SHA256SUMS`, and Sigstore bundles automatically. Never manually publish releases or drafts in the GitHub UI—always push the `v<version>` tag so `release.yml` serializes signing and `latest` promotion under `OfficialPolicy`. If retracting a bad release tag, always run `gh release delete <tag> --cleanup-tag --yes` so no orphaned draft release remains.
+3. **Tag `main` with `vX.Y.Z`:** Push the release commit to `main` first and wait until its `ci-gate` check is green, then push an annotated `v<version>` tag (e.g. `v0.59.0` for stable or `v0.59.0-rc.1` for pre-release; bare versions without `v` or split prefixes are rejected). Same-repo `release`-labelled PRs and unreleased `main` commits automatically pre-stage the verified platform archives and ABI v3 conformance kits; `.github/workflows/release.yml` fails unless the tagged commit is on `main` with a successful `ci-gate` (rerun the workflow once CI is green), then restores those pre-staged artifacts (or falls back to building them on a miss), signs `SHA256SUMS`, the release manifest and ABI v3 kit archives with keyless Sigstore Rekor v2 bundles, and publishes the platform archives, `ABI-SDK-SHA256SUMS`, and Sigstore bundles automatically. Never manually publish releases or drafts in the GitHub UI—always push the `v<version>` tag so `release.yml` serializes signing and `latest` promotion under `OfficialPolicy`. If retracting a bad release tag, always run `gh release delete <tag> --cleanup-tag --yes` so no orphaned draft release remains.

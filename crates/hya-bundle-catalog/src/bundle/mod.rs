@@ -878,7 +878,10 @@ impl BuiltinBundleSelection {
         }
     }
     pub fn is_enabled(&self, id: &str) -> bool {
-        !self.disable.iter().any(|e| e == id)
+        // Temporarily retired: an existing installation must not override the
+        // core file tools while large stale-anchor edits exceed turn deadlines.
+        id != "hya/hashline"
+            && !self.disable.iter().any(|e| e == id)
             && (self.profile == BuiltinBundleProfile::Full || self.enable.iter().any(|e| e == id))
     }
     pub fn is_bare(&self) -> bool {
@@ -963,6 +966,15 @@ impl BuiltinBundleSelection {
         }
         Ok(sel)
     }
+}
+
+#[test]
+fn retired_hashline_cannot_override_core_file_tools() {
+    for spec in ["full", "full,hashline", "bare,hya/hashline"] {
+        let selection = BuiltinBundleSelection::parse_spec(spec).unwrap();
+        assert!(!selection.is_enabled("hya/hashline"));
+    }
+    assert!(BuiltinBundleSelection::full().is_enabled("hya/coding-extras"));
 }
 
 pub fn invalid_manifest(src: &str, detail: impl Into<String>) -> BundleError {
