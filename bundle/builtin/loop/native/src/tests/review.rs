@@ -146,6 +146,52 @@ async fn a_failed_or_unparseable_review_is_not_satisfied() -> Result<(), CallErr
     Ok(())
 }
 
+#[tokio::test]
+async fn a_verdict_sent_out_of_line_is_read() -> Result<(), CallError> {
+    // The host sends a reply over 1 KiB as an attachment, not as output_text.
+    let host = legacy_host();
+    let mut reply = Packet::new(h::TurnOutcome {
+        session: SessionId::new().to_string(),
+        ..Default::default()
+    });
+    let text = format!(
+        "{}\n{}",
+        "I ran make check and read answer.txt. ".repeat(40),
+        r#"{"score": 96, "satisfied": true, "evidence_quality": "verified", "critical_gaps": [], "iteration_summary": "wrote 42", "reason": "cat answer.txt prints 42"}"#
+    );
+    assert!(text.len() > 1024);
+    reply.message.output_body = Some(reply.attach(hya_bus::AttachmentData {
+        media: 0,
+        bytes: text.into_bytes(),
+    })?);
+    host.script(turn_runner::SPAWN_SESSION_AND_RUN, Ok(reply))?;
+    let context = host.context();
+    let verifier = AgentLoopVerifier::new(&context, SessionId::new(), None, None);
+    let cancel = CancellationToken::new();
+    let verdict = verifier
+        .grade("answer.txt holds 42", "done", &cancel)
+        .await?;
+    assert!(
+        verdict.satisfied && verdict.score == 96,
+        "{}",
+        verdict.reason
+    );
+
+    // A turn cut short by its output limit gives no verdict, whatever it ends with.
+    host.script(
+        turn_runner::SPAWN_SESSION_AND_RUN,
+        Ok(Packet::new(h::TurnOutcome {
+            session: SessionId::new().to_string(),
+            output_text: r#"{"score": 100, "satisfied": true}"#.into(),
+            finish_reason: hya_bus::wire::FinishReason::Length as i32,
+            ..Default::default()
+        })),
+    )?;
+    let truncated = verifier.grade("target", "done", &cancel).await?;
+    assert_eq!(truncated.reason, VERIFIER_NO_VERDICT_REASON);
+    Ok(())
+}
+
 struct RecordingExecutor(Mutex<Vec<String>>);
 
 #[async_trait]

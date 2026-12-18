@@ -5,10 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_bundle_native_v3::session::{complete_prompt, invoke_hook};
+use hya_bundle_native_v3::session::{complete_prompt, invoke_hook, turn_text};
 use hya_bus::conversion::model;
 use hya_bus::dispatch::host::turn_runner;
-use hya_bus::wire::{UsagePurpose, host as h};
+use hya_bus::wire::{FinishReason, UsagePurpose, host as h};
 use hya_bus::{CallContext, CallError, ModelRef, Packet, SessionId};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
@@ -192,8 +192,13 @@ impl LoopVerifier for AgentLoopVerifier<'_> {
             () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
             reply = host.call(turn_runner::SPAWN_SESSION_AND_RUN, Packet::new(request)) => reply,
         };
-        let outcome = match spawned {
-            Ok(reply) => reply.message,
+        let reply = spawned.and_then(|reply| {
+            let finish = reply.message.finish_reason();
+            Ok((finish, turn_text(reply)?))
+        });
+        let verdict = match reply {
+            Ok((FinishReason::Stop | FinishReason::Unspecified, text)) => parse_verdict(&text),
+            Ok(_) => None,
             Err(err) if err.code == hya_bus::status::STATUS_CANCELLED => {
                 return Err(hya_bus::status::STATUS_CANCELLED.into());
             }
@@ -201,13 +206,7 @@ impl LoopVerifier for AgentLoopVerifier<'_> {
                 return Ok(not_satisfied(format!("{VERIFIER_FAILED_REASON}: {error}")));
             }
         };
-        if let Some(message) = outcome.error {
-            return Ok(not_satisfied(format!(
-                "{VERIFIER_FAILED_REASON}: {message}"
-            )));
-        }
-        Ok(parse_verdict(&outcome.output_text)
-            .unwrap_or_else(|| not_satisfied(VERIFIER_NO_VERDICT_REASON.to_string())))
+        Ok(verdict.unwrap_or_else(|| not_satisfied(VERIFIER_NO_VERDICT_REASON.to_string())))
     }
 }
 

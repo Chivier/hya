@@ -5,7 +5,7 @@ use hya_bus::conversion::{decode_body, decode_bundle, encode_event, encode_messa
 use hya_bus::dispatch::host::{
     catalog_reader, event_bus, extension_registry, model_caller, session_store,
 };
-use hya_bus::status::STATUS_INTERNAL;
+use hya_bus::status::{STATUS_CANCELLED, STATUS_DATA_LOSS, STATUS_INTERNAL};
 use hya_bus::wire::{self as w, host as h};
 use hya_bus::{
     AttachmentData, CallContext, CallError, Event, Message, MessageId, ModelRef, Packet, Part,
@@ -24,6 +24,28 @@ pub fn parse_final_verdict<T>(reply: &str, parse: impl Fn(&str) -> Option<T>) ->
     }
     text.rmatch_indices('{')
         .find_map(|(start, _)| parse(&text[start..]))
+}
+
+/// Extract only this turn's output, taking ownership of out-of-line text.
+pub fn turn_text(reply: Packet<h::TurnOutcome, AttachmentData>) -> Result<String, CallError> {
+    if reply.message.finish_reason() == w::FinishReason::Cancelled {
+        return Err(STATUS_CANCELLED.into());
+    }
+    if let Some(message) = reply.message.error {
+        return Err(crate::error(STATUS_INTERNAL, message));
+    }
+    if reply.message.finish_reason() == w::FinishReason::Error {
+        return Err(crate::error(STATUS_INTERNAL, "turn failed"));
+    }
+    let Some(reference) = reply.message.output_body else {
+        return Ok(reply.message.output_text);
+    };
+    let data = reply
+        .attachments
+        .into_iter()
+        .nth(reference.index as usize)
+        .ok_or(STATUS_DATA_LOSS)?;
+    String::from_utf8(data.bytes).map_err(|_| STATUS_DATA_LOSS.into())
 }
 
 /// Get prepared bundle resources from the scoped catalog.
