@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 REPO = 'https://github.com/chrono-foundry/hya'
 TARGETS = {'aarch64-apple-darwin', 'aarch64-unknown-linux-gnu', 'x86_64-unknown-linux-gnu'}
+RETIRED = 'hya/hashline'
 
 
 def version(value):
@@ -57,7 +58,22 @@ def generate(dist, profiles, tag=None, commit=None, previous=None):
                 art.update({k: row[k] for k in ('encoding', 'required_interfaces', 'optional_interfaces') if k in row})
             artifacts[name][target] = art
     manifests, entries = {}, []
-    if previous and not previous['bundles'].keys() <= rows.keys():
+    if RETIRED in rows or any(dist.glob('hya--hashline-*.hyabundle')):
+        raise ValueError(f'{RETIRED}: retired bundle cannot be republished')
+    if previous and RETIRED in previous['bundles']:
+        # Keep every signed historical version discoverable. Only the active
+        # rows below may satisfy a new profile or a package prerequisite.
+        versions = previous['bundles'][RETIRED]['versions']
+        latest = versions[0]
+        manifests[RETIRED] = dict(schema_version=2, id=RETIRED, publisher='hya',
+                                  trust_tier=tier, versions=versions)
+        entries.append(dict(id=RETIRED, publisher='hya', tags=['deprecated'],
+                            summary='Temporarily deprecated. Use the built-in read, write, edit and grep tools.',
+                            capabilities=['tools'], runtime_kind=latest['runtime_kind'],
+                            latest_version=latest['version'], has_tui=False, trust_tier=tier,
+                            supported_targets=sorted(a['target'] for a in latest['artifacts']),
+                            supports_source_build='source' in latest))
+    if previous and previous['bundles'].keys() - rows.keys() - manifests.keys():
         raise ValueError('release would drop published bundle history')
     for name, members in profiles.items():
         if not members or len(members) != len(set(members)) or not set(members) <= rows.keys():
@@ -107,6 +123,7 @@ def generate(dist, profiles, tag=None, commit=None, previous=None):
                             capabilities=row['capabilities'], runtime_kind=row['runtime_kind'],
                             latest_version=v, supported_targets=sorted(targets), has_tui=row['has_tui'],
                             supports_source_build='source' in versions[0], trust_tier=tier))
+    entries.sort(key=lambda row: row['id'])
     pins = {k: dict(schema_version=2, name=k, bundles=[f"{b}@{rows[b]['version']}" for b in members])
             for k, members in profiles.items()}
     catalog = dict(schema_version=1, revision=(previous or {}).get('revision', 0) + 1,

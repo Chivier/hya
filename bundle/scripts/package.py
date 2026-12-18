@@ -42,7 +42,8 @@ def main():
     target = json.loads(Path(sdk_args[0]).read_text())["target"] if native else "any"
     libraries = {}
     if native:
-        command = ["cargo", "build", "--release", "--lib", "--message-format=json-render-diagnostics"]
+        command = ["cargo", "build", "--release", "--lib", "--workspace", "--exclude", "hya-hashline",
+                   "--message-format=json-render-diagnostics"]
         with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as process:
             for line in process.stdout:
                 message = json.loads(line)
@@ -63,6 +64,8 @@ def main():
             continue
         identity = bundle["identity"]
         bundle_id = identity["id"]
+        if bundle_id == "hya/hashline":
+            continue
         filename = f"{bundle_id.replace('/', '--')}-{target}.hyabundle"
         artifact = dist / filename
         if native:
@@ -103,7 +106,9 @@ def main():
                            ("encoding", "required_interfaces", "optional_interfaces")
                            if key in runtime})
         records.append(record)
-    expected = 19 if native else 13
+    if any(dist.glob("hya--hashline-*.hyabundle")):
+        raise ValueError("stale hya/hashline archive in release directory")
+    expected = 18 if native else 13
     if len(records) != expected:
         raise ValueError(f"expected {expected} {mode} bundles, got {len(records)}")
     (dist / f"inventory-{target}.json").write_text(json.dumps(records, indent=2) + "\n")

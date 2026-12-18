@@ -55,6 +55,8 @@ def main(dist):
         bundle = yaml.safe_load(path.read_bytes())
         root, identity = path.parent, bundle["identity"]
         name = identity["id"]
+        if name == "hya/hashline":
+            continue
         require(bundle["schema_version"] == 2 and name not in expected, path, "invalid or duplicate bundle")
         runtime = bundle.get("runtime", {})
         kind = runtime.get("kind", "static")
@@ -87,7 +89,8 @@ def main(dist):
             actual[name] = (row["runtime_kind"], row["version"], row["subdir"])
     require(actual == expected, dist, f"inventory differences {actual.items() ^ expected.items()}")
     counts = Counter(kind for kind, _, _ in expected.values())
-    require(counts == {"native": 19, "js": 6, "static": 7}, dist, f"unexpected coverage {counts}")
+    require(not any(dist.glob("hya--hashline-*.hyabundle")), dist, "retired Hashline archive")
+    require(counts == {"native": 18, "js": 6, "static": 7}, dist, f"unexpected coverage {counts}")
     print(f"Verified {len(actual)} bundles {dict(counts)}")
 
 

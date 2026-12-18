@@ -4,6 +4,10 @@ This workspace builds the first-party, extra, and example bundles in Hya.
 Use `hya bundle search --remote ""` to discover
 packages or `hya bundle install hya-extra/jev-model-router -y` to install one.
 
+New releases omit the temporarily deprecated `hya/hashline` override. The
+signed catalog keeps its historical versions for older clients. Use the
+built-in file tools and exact-text `edit` with `old` and `new`.
+
 ## Authoring with hya-bus
 
 Choose the interface that corresponds to the bundle manifest.
@@ -151,7 +155,7 @@ created by its own token.
   produces an independently signed feed PR. The weekly check warns after 14
   days; the installer normally rejects feeds older than 30 days. Merge that
   feed before a bundle release. No host or bundle release is created for it.
-* The initial historical lock is derived from the v2 tree at `50dbcdb`.
+* The initial historical lock is derived from the v2 tree at `0169000` (v0.5.9).
   Reconcile it with the final pre-cutover inventory, including any later releases.
   `python3 scripts/archive-history.py --extract /path/to/v2 --out history.lock.json`
   regenerates it from a local export. It is not a copy of the packages.

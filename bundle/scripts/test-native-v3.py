@@ -1,8 +1,7 @@
 """Run the packaged native bundles in an isolated real Hya server.
 
-The model endpoint scripts tool calls locally, including a single 2,560-read
-round. Every read's snapshot is then needed to recover a stale anchor
-while applying an edit farther down the same file.
+The model endpoint scripts tool calls locally. While Hashline is retired,
+verify the host's exact-text tools without installing the override.
 """
 import argparse
 import asyncio
@@ -29,7 +28,7 @@ from turn_wait import wait_turn
 
 
 MIGRATED = [
-    "hya/hashline", "hya/coding-extras", "hya/network", "hya/plan",
+    "hya/coding-extras", "hya/network", "hya/plan",
     "hya/workspace-files", "hya/direct-shell", "example/mini-agents",
     "hya/cli-driver-example",
 ]
@@ -152,7 +151,8 @@ def test(hya, dist, count):
         row for file in dist.glob("inventory-*.json") for row in json.loads(file.read_text())
     ]
     archives = {row["id"]: dist / row["filename"] for row in inventory}
-    assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 19, False: 13}
+    assert "hya/hashline" not in archives
+    assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 18, False: 13}
 
     with tempfile.TemporaryDirectory(prefix="hya-native-v3-") as scratch:
         root = Path(scratch)
@@ -188,7 +188,7 @@ def test(hya, dist, count):
             assert f"installed {bundle} " in result, result
         assert cli("example-echo", "--text", "bound to v3", "--times", "2", "--loud") == "BOUND TO V3\nBOUND TO V3\n"
         assert cli("example-status", "--name", "v3") == "v3: ok\n"
-        print("Installed eight v3 bundles. CLI driver and Global CLI endpoint passed.", flush=True)
+        print("Installed seven v3 bundles. CLI driver and Global CLI endpoint passed.", flush=True)
 
         def lines_for(index):
             return [f"line-{line}" for line in range(1, 13)] + [f"needle-{index}"]
@@ -200,9 +200,9 @@ def test(hya, dist, count):
             write_lines(index, lines_for(index))
 
         rounds = Counter()
-        read_outputs = {}
+        read_outputs = set()
         cases = {
-            "hashline batch", "plan visibility", "plan approval", "network fetch",
+            "core file batch", "plan visibility", "plan approval", "network fetch",
             "network disabled", "normalize write", "project changes", "mini task", "mini child",
         }
 
@@ -230,7 +230,7 @@ def test(hya, dist, count):
                 return done("network disabled")
             if case == "mini child":
                 return done("mini child ran")
-            if case != "hashline batch":
+            if case != "core file batch":
                 calls = {
                     "plan approval": ("plan_exit", {}),
                     "network fetch": ("webfetch", {"url": f"{model}/network", "format": "text"}),
@@ -269,32 +269,27 @@ def test(hya, dist, count):
                     text = output["content"]
                     if isinstance(text, str) and text.startswith("{"):
                         text = json.loads(text).get("output", text)
-                    stale = re.search(r"(?m)^\s*(3#[A-Z0-9]{2}):line-3$", text)
-                    fresh = re.search(r"(?m)^\s*(13#[A-Z0-9]{2}):needle-(\d+)$", text)
-                    assert stale and fresh, text[:500]
-                    index = int(fresh[2])
-                    read_outputs[index] = stale[1]
+                    fresh = re.search(r"needle-(\d+)", text)
+                    assert fresh and not re.search(r"\d+#[A-Z0-9]{2}:", text), text[:500]
+                    index = int(fresh[1])
+                    read_outputs.add(index)
                     lines = lines_for(index)
                     lines[1] = "outside change"
                     write_lines(index, lines)
                     edits.append(("edit", {
                         "path": f"read-{index}.txt",
-                        "edits": [
-                            {"op": "replace", "pos": stale[1], "lines": ["line-3"]},
-                            {"op": "replace", "pos": fresh[1], "lines": [f"changed-{index}"]},
-                        ],
+                        "old": f"needle-{index}", "new": f"changed-{index}",
                     }))
-                assert len(read_outputs) == count, len(read_outputs)
+                assert read_outputs == set(range(count)), len(read_outputs)
                 return tool_frames(edits, prefix="edit")
             edit_outputs = [row for row in outputs if row["tool_call_id"].startswith("edit_")]
             assert len(edit_outputs) == count, len(edit_outputs)
             for index, row in enumerate(edit_outputs):
-                assert "Recovered stale anchors" in row["content"], row
                 expected = lines_for(index)
                 expected[1] = "outside change"
                 expected[-1] = f"changed-{index}"
                 assert (workdir / f"read-{index}.txt").read_text() == "\n".join(expected) + "\n", row
-            return [chunk({"role": "assistant", "content": "hashline batch passed"}, "stop")]
+            return [chunk({"role": "assistant", "content": "core file batch passed"}, "stop")]
 
         bundle_cfg = cfg / "bundles" / "hya"
         bundle_cfg.mkdir(parents=True)
@@ -344,10 +339,10 @@ def test(hya, dist, count):
                 row = request(f"{base}/v2/bundles/{encoded}/api/fs/read?{query}")
                 assert base64.b64decode(row["content"]) == b"direct-shell", row
                 print("Direct shell and workspace-files API passed.", flush=True)
-                run_turn(session(""), {"prompt": {"text": "hashline batch"}})
-                assert rounds["hashline batch"] == 3, rounds
+                run_turn(session(""), {"prompt": {"text": "core file batch"}})
+                assert rounds["core file batch"] == 3, rounds
                 assert len(read_outputs) == count
-                print(f"{count:,} reads in one turn, and {count:,} edits recovering those exact snapshots.", flush=True)
+                print(f"{count:,} core reads and {count:,} exact-text edits preserved external changes.", flush=True)
 
                 for case in ["network fetch", "normalize write", "project changes", "mini task"]:
                     sid = session()
@@ -457,7 +452,8 @@ def test_stateful(hya, dist):
         row for file in dist.glob("inventory-*.json") for row in json.loads(file.read_text())
     ]
     archives = {row["id"]: dist / row["filename"] for row in inventory}
-    assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 19, False: 13}
+    assert "hya/hashline" not in archives
+    assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 18, False: 13}
     for row in inventory:
         if row["id"] in STATEFUL:
             source = (Path(row["subdir"]) / "bundle.yaml").read_text()
@@ -494,7 +490,7 @@ def test_stateful(hya, dist):
         signature = official_test_signature(hya, root, archives["hya/multi-agent"], env)
         # Install hya/core-agents before hya/session-title, which requires it; otherwise
         # the host resolves the prerequisite from the official registry.
-        for bundle in ["hya/core-agents", *STATEFUL, "hya/provider-openai", "hya/hashline", "hya/multi-agent"]:
+        for bundle in ["hya/core-agents", *STATEFUL, "hya/provider-openai", "hya/multi-agent"]:
             proof = signature if bundle == "hya/multi-agent" else ()
             output = cli("bundle", "install", "-y", str(archives[bundle]), *proof)
             assert f"installed {bundle} " in output, output

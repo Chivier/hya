@@ -55,6 +55,33 @@ class CatalogTest(unittest.TestCase):
             self.assertEqual(art['optional_interfaces'][0]['interface_id'], 16)
             self.assertEqual(art['download_url'], REPO + '/releases/download/bundle-v1.1.0/' + art['filename'])
 
+    def test_hashline_is_historical_only(self):
+        first = self.catalog()
+        name = 'hya/hashline'
+        self.assertNotIn(name, first['bundles'])
+        # The first release imports history as a list of versions, without
+        # index metadata. Subsequent releases inherit the previous manifest.
+        old = first['bundles']['hya/test']['versions']
+        first['bundles'][name] = dict(versions=old)
+        second = self.catalog(first, 'bundle-v1.0.1')
+        third = self.catalog(second, 'bundle-v1.0.2')
+        for release in (second, third):
+            self.assertEqual(release['bundles'][name]['versions'], old)
+            entry, = [e for e in release['index']['bundles'] if e['id'] == name]
+            self.assertEqual(entry['tags'], ['deprecated'])
+            self.assertEqual(entry['latest_version'], old[0]['version'])
+            self.assertEqual(set(entry['supported_targets']), TARGETS)
+        self.profiles['default'].append(name)
+        with self.assertRaisesRegex(ValueError, 'profile member'):
+            self.catalog(third, 'bundle-v1.0.3')
+        self.profiles['default'].pop()
+        first['bundles']['hya/other'] = dict(versions=old)
+        with self.assertRaisesRegex(ValueError, 'drop published'):
+            self.catalog(first, 'bundle-v1.0.1')
+        (self.dist / 'hya--hashline-aarch64-apple-darwin.hyabundle').touch()
+        with self.assertRaisesRegex(ValueError, 'retired bundle'):
+            self.catalog()
+
     def test_immutable(self):
         prev = self.catalog()
         with self.assertRaisesRegex(ValueError, 'must increase'):
