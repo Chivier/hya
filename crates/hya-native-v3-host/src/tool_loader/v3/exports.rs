@@ -839,8 +839,7 @@ impl Tool for NativeTool {
                 run: Some(crate::tool::deadline::context()),
                 deadline_mono_ns: opts.deadline_mono_ns,
                 stage,
-                tool: Some(scope.clone()),
-                bus_lifetime: Some(scope.bus_lifetime()),
+                ..Scope::for_tool(scope.clone())
             };
             let att = raw_args(&client.tools().metrics, raw.as_deref(), &input)?;
             if self.conduit {
