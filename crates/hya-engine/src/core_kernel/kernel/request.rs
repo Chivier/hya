@@ -867,7 +867,10 @@ mod tests {
                 step_cut: None,
             },
         );
-        apply_ev(&mut p, finished(s, a2, Role::Assistant, FinishReason::Refusal));
+        apply_ev(
+            &mut p,
+            finished(s, a2, Role::Assistant, FinishReason::Refusal),
+        );
         assert_eq!(refused_turns(&p), HashSet::from([u1, a1, u2, a2]));
         let msgs = projection_to_messages(
             &AgentName::new(super::super::AGENT),
