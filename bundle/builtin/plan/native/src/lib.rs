@@ -49,6 +49,13 @@ impl Approvals {
         approved.insert(child.to_owned(), plan.to_owned());
         true
     }
+
+    /// Drop the plan `child` had approved, if any.
+    fn withdraw(&self, session: &str, child: &str) {
+        if let Some(approved) = self.lock().get_mut(session) {
+            approved.remove(child);
+        }
+    }
 }
 
 async fn summary(
@@ -356,6 +363,16 @@ impl Tool for PlanExit {
                 message: "plan_exit requires the complete plan".into(),
                 detail: Vec::new(),
             })?;
+        // Only a `/plan` run can hand the plan on: the host owns the session's agent.
+        let parent = summary(context, &session)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|summary| summary.parent);
+        // A new proposal replaces an earlier approval, whatever the user answers.
+        if let Some(parent) = &parent {
+            self.0.withdraw(parent, &session);
+        }
         let response = context
             .host()
             .call(
@@ -407,12 +424,6 @@ impl Tool for PlanExit {
                 detail: Vec::new(),
             });
         }
-        // Only a `/plan` run can hand the plan on: the host owns the session's agent.
-        let parent = summary(context, &session)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|summary| summary.parent);
         let output = if parent.is_some_and(|parent| self.0.approve(&parent, &session, plan)) {
             "The user approved the plan. End your turn now: the session's agent implements it next."
         } else {
@@ -464,66 +475,78 @@ mod tests {
     use hook::Handler;
     use hya_bus::test_host::TestHost;
 
+    fn answer(host: &TestHost, index: u32) -> Result<(), CallError> {
+        host.script(
+            tool_host::APPLY_EFFECTS,
+            Ok(Packet::new(h::ApplyEffectsResponse {
+                completions: vec![h::EffectCompletion {
+                    effect_id: 1,
+                    outcome: Some(h::effect_completion::Outcome::Answers(h::Answers {
+                        answers: vec![h::QuestionAnswer {
+                            answer: Some(h::question_answer::Answer::Selected(
+                                h::SelectedOptions {
+                                    indices: vec![index],
+                                },
+                            )),
+                        }],
+                    })),
+                }],
+            })),
+        )?;
+        host.script(
+            session_store::SESSION_METADATA,
+            Ok(Packet::new(h::SessionMetadataResponse {
+                metadata: Some(h::SessionSummary {
+                    session: "test-session".into(),
+                    parent: Some("lead-session".into()),
+                    ..Default::default()
+                }),
+            })),
+        )
+    }
+
+    async fn propose(
+        host: &TestHost,
+        approvals: &Arc<Approvals>,
+        plan: &str,
+    ) -> Result<ToolOutput, CallError> {
+        let mut packet = Packet::new(w::Empty::default());
+        let arguments = hya_bus::conversion::json(&mut packet, &json!({"plan": plan}))?;
+        PlanExit(Arc::clone(approvals))
+            .execute(
+                &host.context(),
+                1,
+                ToolRequest {
+                    message: b::ToolBatchItem {
+                        call: Some(w::ToolInvocation {
+                            tool: NAME.into(),
+                            arguments: Some(arguments),
+                            ..Default::default()
+                        }),
+                        context: Some(b::ToolCallContext {
+                            session: "test-session".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    attachments: &packet.attachments,
+                },
+            )
+            .await
+    }
+
     #[tokio::test]
     async fn approval_uses_the_scoped_question_effect() -> Result<(), CallError> {
         let host = TestHost::new("hya/plan");
         for index in [0, 1, 2] {
-            host.script(
-                tool_host::APPLY_EFFECTS,
-                Ok(Packet::new(h::ApplyEffectsResponse {
-                    completions: vec![h::EffectCompletion {
-                        effect_id: 1,
-                        outcome: Some(h::effect_completion::Outcome::Answers(h::Answers {
-                            answers: vec![h::QuestionAnswer {
-                                answer: Some(h::question_answer::Answer::Selected(
-                                    h::SelectedOptions {
-                                        indices: vec![index],
-                                    },
-                                )),
-                            }],
-                        })),
-                    }],
-                })),
-            )?;
+            answer(&host, index)?;
             let approvals = Arc::new(Approvals::default());
-            // The first call runs in the child session of a `/plan` run.
+            // Only the first call has a `/plan` run waiting on its approval.
             if index == 0 {
                 approvals.lock().insert("lead-session".into(), Plans::new());
-                host.script(
-                    session_store::SESSION_METADATA,
-                    Ok(Packet::new(h::SessionMetadataResponse {
-                        metadata: Some(h::SessionSummary {
-                            session: "test-session".into(),
-                            parent: Some("lead-session".into()),
-                            ..Default::default()
-                        }),
-                    })),
-                )?;
             }
-            let mut packet = Packet::new(w::Empty::default());
             let plan = if index == 2 { "   " } else { "Add a retry." };
-            let arguments = hya_bus::conversion::json(&mut packet, &json!({"plan": plan}))?;
-            let result = PlanExit(Arc::clone(&approvals))
-                .execute(
-                    &host.context(),
-                    1,
-                    ToolRequest {
-                        message: b::ToolBatchItem {
-                            call: Some(w::ToolInvocation {
-                                tool: NAME.into(),
-                                arguments: Some(arguments),
-                                ..Default::default()
-                            }),
-                            context: Some(b::ToolCallContext {
-                                session: "test-session".into(),
-                                ..Default::default()
-                            }),
-                            ..Default::default()
-                        },
-                        attachments: &packet.attachments,
-                    },
-                )
-                .await;
+            let result = propose(&host, &approvals, plan).await;
             if index == 0 {
                 let output: serde_json::Value =
                     serde_json::from_slice(&result?.bytes).map_err(|_| STATUS_INTERNAL)?;
@@ -545,6 +568,25 @@ mod tests {
                 assert!(matches!(result, Err(error) if error.code == STATUS_INVALID_ARGUMENT));
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_later_rejection_withdraws_an_earlier_approval() -> Result<(), CallError> {
+        let host = TestHost::new("hya/plan");
+        let approvals = Arc::new(Approvals::default());
+        approvals.lock().insert("lead-session".into(), Plans::new());
+        answer(&host, 0)?;
+        propose(&host, &approvals, "A").await?;
+        answer(&host, 1)?;
+        let rejected = propose(&host, &approvals, "B").await;
+        assert!(matches!(rejected, Err(error) if error.message.contains("rejected")));
+        // What `PlanRunner::run` hands to the implementation turn.
+        let handed = approvals
+            .lock()
+            .remove("lead-session")
+            .and_then(|mut plans| plans.remove("test-session"));
+        assert_eq!(handed, None, "a rejected proposal must not leave plan A");
         Ok(())
     }
 
