@@ -72,7 +72,7 @@ jobs:
           [[ "$GITHUB_REF_NAME" =~ ^bundle-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$(git rev-parse origin/main)" = "$GITHUB_SHA"
           test "$(gh run list --workflow ci.yml --branch main --event push --commit "$GITHUB_SHA" --limit 1 --json conclusion --jq '.[0].conclusion')" = success
-          pending=$(gh pr list --state open --json headRefName --jq '.[] | select(.headRefName | startswith("catalog/bundle-v")) | .headRefName')
+          pending=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" --jq '.[] | select(.head.ref | startswith("catalog/bundle-v")) | .head.ref')
           test -z "$pending"
           releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
           if grep -Fxq "$GITHUB_REF_NAME" <<< "$releases"; then exit 1; fi
