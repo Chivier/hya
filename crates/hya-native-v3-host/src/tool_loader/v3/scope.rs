@@ -83,6 +83,16 @@ pub(super) struct Scope {
 }
 
 impl Scope {
+    pub(super) fn for_tool(tool: Arc<ToolScope>) -> Self {
+        // Cancellation propagates from a finished tool to its bus requests,
+        // but cancelling only those requests must not expire tool cleanup.
+        Self {
+            bus_lifetime: Some(tool.expired.child_token()),
+            tool: Some(tool),
+            ..Self::default()
+        }
+    }
+
     pub fn deadline(&self) -> Option<&RunDeadline> {
         self.run.as_ref().and_then(deadline::RunContext::deadline)
     }
@@ -112,12 +122,6 @@ pub(super) struct Reservation {
 }
 
 impl ToolScope {
-    /// The lifetime that reverse hya-bus work borrows from this call. A child:
-    /// an advisory cancel ends that work while the call itself stays active
-    /// until its terminal callback.
-    pub(super) fn bus_lifetime(&self) -> CancellationToken {
-        self.expired.child_token()
-    }
     pub(super) fn active(
         &self,
     ) -> Result<tokio_util::task::task_tracker::TaskTrackerToken, CallError> {
