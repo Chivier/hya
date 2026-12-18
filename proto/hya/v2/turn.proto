@@ -37,6 +37,13 @@ service Turn {
   //
   // hya.http: POST /v2/sessions/{session}/turns/{turn}/cancel
   rpc CancelTurn(CancelTurnRequest) returns (TurnInfo);
+
+  // Deliver a user steer into one active prompt turn, or report why it cannot
+  // be accepted. The target is the public turn id (the admitted user message
+  // id). Never starts a new turn.
+  //
+  // hya.http: POST /v2/sessions/{session}/turns/{turn}/steer
+  rpc SteerTurn(SteerTurnRequest) returns (SteerTurnResponse);
 }
 
 // A plain user prompt turn.
@@ -188,4 +195,29 @@ message CancelTurnRequest {
   string session = 1;
   // Turn identifier.
   string turn = 2;
+}
+
+message SteerTurnRequest {
+  // Session identifier. The path is authoritative; a conflicting value is
+  // rejected with `invalid_argument`.
+  string session = 1;
+  // Public target turn identifier (the path is authoritative; a conflicting
+  // value is rejected with `invalid_argument`).
+  string turn = 2;
+  // User content and attachments delivered as a real user message in the
+  // target turn. Validated like a `CreateTurn` prompt.
+  PromptTurn prompt = 3;
+  // Optional client-chosen idempotency key. Repeating the same key in a
+  // session returns the original receipt; the same key with different
+  // content or target is rejected.
+  optional string client_message_id = 4;
+}
+
+message SteerTurnResponse {
+  // `injected`, `noActiveTurn`, `turnMismatch`, or `notSteerable`.
+  string outcome = 1;
+  // Public target turn identifier.
+  string turn_id = 2;
+  // Admitted user message identifier when `injected`; empty otherwise.
+  string message_id = 3;
 }

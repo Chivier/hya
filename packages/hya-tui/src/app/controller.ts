@@ -854,8 +854,8 @@ export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms),
   function reconcileTurn() {
     const id = store.state.turnId
     if (!id) return
-    const end = store.fold.turnEnd(id, store.state.messages)
-    if (end) complete(end)
+    const end = store.fold.turnEnd(id, store.state.messages, { steeredMessageIds: store.steerMessageIds(id) })
+    if (end && !store.steerSupersedes(id, end.message)) complete(end)
   }
   function failedSubmission(error: unknown, shell: boolean) {
     const detail = String(error)
@@ -925,7 +925,8 @@ export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms),
       if (tid) {
         // A replayed finish may belong to a turn already completed by a refresh.
         if (store.isProjectedFinished(fin.message)) return reconcileTurn()
-        const end = store.fold.knows(tid) ? store.fold.turnEnd(tid) : fin
+        const end = store.fold.knows(tid) ? store.fold.turnEnd(tid, undefined, { steeredMessageIds: store.steerMessageIds(tid) }) : fin
+        if (end && store.steerSupersedes(tid, end.message)) return
         if (end) complete(end)
         return
       }
@@ -1103,6 +1104,11 @@ type FileRead = { size: number; data?: string } | { error: string }
 export const fileSuggestionLimit = 8
 export class NoProjectError extends Error { constructor() { super(noProjectStatus); this.name = "NoProjectError" } }
 export const secretEntryHint = "paste or type the relay link (hidden) · Enter connects · Esc cancels", relayLinkRefusedStatus = "Not sent · the input holds a relay link, which is a secret · /connect-remote takes it", bridgeDownPromptStatus = "Not sent · the relay bridge exited · /connect-remote <link> connects again", stoppedPromptStatus = "Not sent · the backend is stopped (hya server stop) · /reconnect starts it again"
+export const steerUnavailableStatus = "Steer unavailable: this server does not support native steering · message not sent · press Enter to queue"
+export const steerOutcomeStatus = (outcome: string | undefined, turnId: string) => outcome === "noActiveTurn" ? "No active turn to steer · message not sent · press Enter to queue"
+  : outcome === "turnMismatch" ? `Turn ${turnId || "unknown"} is no longer active · steer not applied to another turn · press Enter to queue`
+  : outcome === "notSteerable" ? "The active turn cannot accept a steer right now · message not applied · press Enter to queue"
+  : `Steer outcome unknown (${outcome || "missing"}) · delivery not confirmed · not retried`
 
 export function createController({ client, store, directory, remote: startedRemote = false, registry = createCommandRegistry(), quit = () => undefined, startup = { continue: false }, connectionHint = "run hya server start", preferencesPath, stateDir, preferredPermissionMode, terminal, env = process.env, reconnect, find, onRestarted, refreshExtensions, probe, bridge: startRemoteBridge, home, onScopeChanged, waitForServer, knownExtensions, loadPreloadedExtensions, interceptSubmit, structure, reloadTui }: ControllerOptions) {
   const sessionViews = new SessionViews(client), notifiedAsks = new Set<string>(), secret = new SecretEntry(), ui: UiHandles = {}, localPastes = new Set<string>(), chips = new ChipTable(), remotePreviews = new Map<string, Promise<FileRead | undefined>>()
@@ -1271,6 +1277,62 @@ export function createController({ client, store, directory, remote: startedRemo
   const resumer = createResumer({ store, openSession, openPicker, client: { listSessions: (o) => client.listSessions(o), setArchived: (id, a) => client.setArchived(id, a) }, refresh: async () => { store.setSessions(await client.listSessions()) } })
   async function reviewPending() { const p = store.state.interactions.find((i) => i.session && !treeSessionIds(store.state.selected?.id ?? "", store.state.sessions).has(i.session)); if (!p?.session) { status("No pending request in another session"); return }; await resumer.resume(await keeper.rootOf(await client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(p.session)}`))) }
   function savePreferencesPatch(patch: Partial<TuiPreferences>) { if (!preferencesPath) return; const next = "paneLayout" in patch && !store.state.structure.sidebar.enabled ? (({ paneLayout: _c, ...rest }) => rest)(patch) : patch; if (Object.keys(next).length) savePreferences(preferencesPath, next) }
+  let steerSeq = 0
+  const newSteerClientId = () => {
+    try { const c = globalThis.crypto; if (c && typeof c.randomUUID === "function") return c.randomUUID() } catch {}
+    return `tui-steer-${Date.now().toString(36)}-${++steerSeq}`
+  }
+  const restoreSteerDraft = (text: string) => {
+    if (!composer || composer.text().trim()) return false
+    composer.setText(text); return true
+  }
+  const currentSteerTurnId = () => {
+    const sel = store.state.selected
+    if (!sel) return undefined
+    if (store.state.turnId) return store.state.turnId
+    const transcript = store.state.mergedTranscript
+    for (let i = transcript.length - 1; i >= 0; i--) {
+      const m = transcript[i]!
+      if (m.role !== "ROLE_USER") continue
+      const applied = [...store.state.steers].reverse().find((r) => r.phase === "applied" && r.session === sel.id && r.messageId === m.id)
+      return applied?.turnId ?? m.id
+    }
+    return undefined
+  }
+  async function steerActiveTurn(text: string) {
+    const sel = store.state.selected
+    if (!sel) throw new Error("No session is open")
+    if (sel.parent) { status(readOnlyStatus); return }
+    const restore = () => restoreSteerDraft(text)
+    const report = (message: string, restored = false) => status(restored ? `${message} · draft restored` : message)
+    if (!turnActive(store.state)) { report(steerOutcomeStatus("noActiveTurn", ""), restore()); return }
+    if (typeof client.steerTurn !== "function") { report(steerUnavailableStatus, restore()); return }
+    if (typeof client.health === "function") {
+      try { const caps = (await client.health())?.capabilities; if (Array.isArray(caps) && !caps.includes("steering")) { report(steerUnavailableStatus, restore()); return } } catch {}
+      if (store.state.selected?.id !== sel.id) return
+    }
+    const turn = currentSteerTurnId()
+    if (!turn) { report("Cannot steer: the active turn id is not known yet · message not sent", restore()); return }
+    const clientMessageId = newSteerClientId()
+    status("Steering…")
+    try {
+      const res = await client.steerTurn(sel.id, turn, text, undefined, clientMessageId)
+      if (store.state.selected?.id !== sel.id) return
+      const outcome = typeof res?.outcome === "string" ? res.outcome : undefined
+      if (outcome === "injected") {
+        const turnId = res?.turnId || res?.turn_id || turn, messageId = res?.messageId || res?.message_id || undefined
+        store.noteSteerAccepted({ session: sel.id, turnId, ...(messageId ? { messageId } : {}), clientMessageId })
+        status(`Steer accepted · ${messageId ? `message ${messageId} · ` : ""}applies at the next safe boundary · not applied yet · Esc still stops`)
+        return
+      }
+      report(steerOutcomeStatus(outcome, turn), restore())
+    } catch (e) {
+      if (store.state.selected?.id !== sel.id) return
+      if (e instanceof HttpError && (e.status === 404 || e.status === 405 || e.status === 501)) { report(steerUnavailableStatus, restore()); return }
+      const detail = errorLine(e)
+      report(e instanceof HttpError && e.status >= 400 && e.status < 500 ? `Steer rejected: ${detail} · message not applied · press Enter to queue` : `Steer failed: ${detail} · delivery unknown · not retried`, restore())
+    }
+  }
   const actions: AppActions = {
     reviewPending, refresh, refreshMessages, openSession, newSession, scheduleRefresh, sessionUsed: (id: string) => keeper.used(id), openHelp, openEditor, switchProject, refreshProjects, deleteSession, openPicker, quit, structure,
     newTemporarySession: (a, m) => newSession(a, m, { temporary: true }), openProviders: () => views.open("providers"), openDiff: () => views.open("diff"), openMcp: () => views.open("mcp"),
@@ -1278,7 +1340,7 @@ export function createController({ client, store, directory, remote: startedRemo
     projectTrust: (a) => trust.command(activeProject(store.state)?.roots[0] ?? client.directory, a), copyText: (t) => terminal?.copy(t) ?? false,
     undo: () => revert.undo(), redo: () => revert.redo(), fork: () => revert.fork(), reconnect: () => backend.reconnectNow(), disconnectRemote: () => backend.disconnectRemote(),
     connectRemote: async (args) => { const { link, flags } = parseConnectRemote(args); if (link === undefined) { secret.clear(); secretFlags = flags; store.set("secretEntry", { title: "Relay link", length: 0, hint: secretEntryHint }); status("") } else await backend.connectRemote(link, flags) },
-    cancelTurn: () => turns.cancel(), sendPrompt: (t) => submit(t, "message"), reload: (t, o) => reloader.run(t, o), resume: (id) => resumer.resume(id),
+    cancelTurn: () => turns.cancel(), steer: (text) => steerActiveTurn(text), sendPrompt: (t) => submit(t, "message"), reload: (t, o) => reloader.run(t, o), resume: (id) => resumer.resume(id),
     requestPermissionMode: (m) => modes.request(m), savePreferences: savePreferencesPatch, expandChip: (i) => ui.expandChip?.(i) ?? false, pasteClipboard: (r) => ui.pasteClipboard?.(r) ?? Promise.resolve(false),
     paneBounds: () => new Map([...(ui.paneBounds ?? [])].map(([id, read]) => [id, read()])), loadPaneLayout: () => { if (!preferencesPath) throw new Error("No TUI preferences path configured"); return { layout: loadPaneLayout(preferencesPath), path: preferencesPath } },
   }

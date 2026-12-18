@@ -44,6 +44,7 @@ use messages::binding_recorded;
 use routes::core_route_failure_class;
 pub use routes::{ExplicitModelRoute, ExplicitModelRouteCandidate, ExplicitTurnRoute};
 mod exec;
+pub(super) mod execution;
 mod invocation;
 mod nested_tools;
 use exec::{GateCtx, ToolState, TurnToolGate};
@@ -552,6 +553,11 @@ impl SessionEngine {
         mut outcome: Result<FinishReason, CoreError>,
     ) -> Result<FinishReason, CoreError> {
         let session = lease.session();
+        // A steer can have opened a later assistant segment under this lease.
+        let message = lease.current_message().unwrap_or(message);
+        if let Some(inbox) = lease.steering() {
+            inbox.close();
+        }
         let cause = lock(&self.turn_gate.state)
             .active
             .get(&session)
@@ -952,6 +958,7 @@ impl SessionEngine {
             };
             let tc = Arc::new(TurnContext {
                 engine: self.clone(),
+                steering: lease.steering(),
                 spawn_child,
                 session,
                 message,

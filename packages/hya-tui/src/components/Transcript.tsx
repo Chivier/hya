@@ -231,6 +231,7 @@ function UserMessage(props: { view: MessageView }) {
   const skill = createMemo(() => parseSkillBlock(raw())), plain = () => skill() ? (skill()?.request ?? "") : raw(), folds = createMemo(() => foldedAttachments(plain()).length > 0), text = () => folds() && !unfolded() ? foldAttachments(plain()) : plain()
   return (
     <box width="100%" flexDirection="column" border={["left"]} borderStyle="heavy" borderColor={props.view.queued ? colors.muted : colors.border} backgroundColor={colors.panel} paddingX={1} paddingY={1}>
+      <Show when={props.view.steered && !props.view.queued}><text height={1} wrapMode="none" fg={colors.muted}>steered · mid-turn correction</text></Show>
       <Show when={skill()}>{(b) => <box width="100%" flexDirection="column" {...useClick(() => setUnfolded(!unfolded()))}><text height={1} wrapMode="none" fg={colors.heading}>{skillBlockLabel(b(), unfolded())}</text><Show when={unfolded()}><text width="100%" wrapMode="word" fg={colors.muted}>{b().content}</text></Show></box>}</Show>
       <box width="100%" flexDirection="row" {...useClick(() => { if (folds()) setUnfolded(!unfolded()) })}><Show when={props.view.queued} fallback={<Show when={text()}><Markdown text={text()} /></Show>}><text flexGrow={1} wrapMode="word" fg={colors.muted}>{text()}</text><text flexShrink={0} fg={colors.muted}> queued</text></Show></box>
       <For each={props.view.blocks.filter((b): b is Extract<Block, { kind: "attachment" }> => b.kind === "attachment")}>{(b) => <text wrapMode="word" fg={colors.muted}>{attachText(b)}</text>}</For>

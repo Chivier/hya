@@ -105,7 +105,8 @@ pub const TOOL_RECOVERY_NOTICE_PREFIX: &str = "[hya] Tool feedback:";
 /// Whether `text` is an ephemeral harness notice rendered as a trailing `Message::User`.
 #[must_use]
 pub fn is_harness_transient_notice_text(text: &str) -> bool {
-    const PFX: [&str; 6] = [
+    const PFX: [&str; 7] = [
+        "[Execution updates]\n",
         TOOL_RECOVERY_NOTICE_PREFIX,
         "[hya] Reasoning replay notice:",
         REASONING_DEADLINE_NOTICE_PREFIX,

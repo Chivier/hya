@@ -10,11 +10,15 @@ use serde_json::{Value, json};
 use crate::common::{ForegroundServer, Scratch};
 use crate::plugin::mcp::{STREAMABLE_FIXTURE, spawn_fixture};
 
+#[cfg(unix)]
+mod steer_fixture;
+
 pub(super) struct Acp {
     child: Child,
     stdin: ChildStdin,
     lines: mpsc::Receiver<String>,
     next: u64,
+    init: Value,
 }
 
 impl Acp {
@@ -45,12 +49,17 @@ impl Acp {
             stdin,
             lines,
             next: 0,
+            init: Value::Null,
         };
-        acp.call(
+        acp.init = acp.call(
             "initialize",
             json!({"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "it", "version": "0"}}),
         )?;
         Ok(acp)
+    }
+
+    pub(super) fn initialize_result(&self) -> &Value {
+        &self.init["result"]
     }
 
     pub(super) fn call(
@@ -429,4 +438,1788 @@ fn routed_exec_prints_the_background_job_report() -> crate::common::TestResult {
         assert!(started.is_some() && fin > started, "{stdout}");
     }
     Ok(())
+}
+
+#[cfg(unix)]
+mod steering_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::time::Instant;
+
+    use serde_json::json;
+
+    use crate::acp_cli::steer_fixture::{
+        Gate, McpFixture, ModelRequest, ModelServer, box_err, message_text, read_text_or_empty,
+        session_events, session_messages, wait_file, wait_user_message_id,
+    };
+
+    type ConvResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+    struct Conversation {
+        acp: Acp,
+        frames: Vec<Value>,
+        responses: HashMap<u64, Value>,
+        sent: Vec<Value>,
+    }
+
+    impl Conversation {
+        fn start(scratch: &Scratch, db: &Path) -> ConvResult<Self> {
+            let acp = Acp::start(scratch, db)?;
+            Ok(Self {
+                acp,
+                frames: Vec::new(),
+                responses: HashMap::new(),
+                sent: Vec::new(),
+            })
+        }
+
+        fn request(&mut self, method: &str, params: Value) -> ConvResult<u64> {
+            self.acp.next += 1;
+            let id = self.acp.next;
+            let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+            self.sent.push(message.clone());
+            self.acp.send(&message)?;
+            Ok(id)
+        }
+
+        fn notify(&mut self, method: &str, params: Value) -> ConvResult<()> {
+            let message = json!({"jsonrpc": "2.0", "method": method, "params": params});
+            self.sent.push(message.clone());
+            self.acp.send(&message)?;
+            Ok(())
+        }
+
+        fn process(&mut self, message: Value) -> ConvResult<()> {
+            if message.get("method").and_then(Value::as_str) == Some("session/request_permission") {
+                let option = message["params"]["options"]
+                    .as_array()
+                    .and_then(|options| {
+                        options
+                            .iter()
+                            .find(|option| {
+                                option["kind"]
+                                    .as_str()
+                                    .is_some_and(|kind| kind.starts_with("allow"))
+                            })
+                            .map(|option| option["optionId"].clone())
+                    })
+                    .ok_or_else(|| box_err(format!("no allow option in {}", message)))?;
+                self.acp.send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": {"outcome": {"outcome": "selected", "optionId": option}}
+                }))?;
+            }
+            if message.get("method").is_none()
+                && let Some(id) = message["id"].as_u64()
+            {
+                self.responses.insert(id, message.clone());
+            }
+            self.frames.push(message);
+            Ok(())
+        }
+
+        fn wait_response(&mut self, id: u64, timeout: Duration) -> ConvResult<Value> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(response) = self.responses.get(&id) {
+                    return Ok(response.clone());
+                }
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or_else(|| box_err(format!("timed out waiting for response id {id}")))?;
+                let line =
+                    self.acp.lines.recv_timeout(remaining).map_err(|error| {
+                        box_err(format!("waiting for response id {id}: {error}"))
+                    })?;
+                let message: Value = serde_json::from_str(&line)?;
+                self.process(message)?;
+            }
+        }
+
+        fn wait_frame<F>(&mut self, what: &str, timeout: Duration, pred: F) -> ConvResult<Value>
+        where
+            F: Fn(&Value) -> bool,
+        {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(found) = self.frames.iter().find(|frame| pred(frame)) {
+                    return Ok(found.clone());
+                }
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or_else(|| box_err(format!("timed out waiting for frame: {what}")))?;
+                let line = self
+                    .acp
+                    .lines
+                    .recv_timeout(remaining)
+                    .map_err(|error| box_err(format!("waiting for frame `{what}`: {error}")))?;
+                let message: Value = serde_json::from_str(&line)?;
+                self.process(message)?;
+            }
+        }
+
+        fn drain_for(&mut self, duration: Duration) -> ConvResult<()> {
+            let deadline = Instant::now() + duration;
+            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                if remaining.is_zero() {
+                    break;
+                }
+                match self.acp.lines.recv_timeout(remaining) {
+                    Ok(line) => {
+                        let message: Value = serde_json::from_str(&line)?;
+                        self.process(message)?;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(box_err("hya acp stdout closed"));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn new_session(
+            &mut self,
+            cwd: &str,
+            servers: Value,
+            timeout: Duration,
+        ) -> ConvResult<String> {
+            let id = self.request("session/new", json!({"cwd": cwd, "mcpServers": servers}))?;
+            let response = self.wait_response(id, timeout)?;
+            response["result"]["sessionId"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| box_err(format!("session/new returned no sessionId: {response}")))
+        }
+    }
+
+    struct Env {
+        conv: Conversation,
+        _server: ForegroundServer,
+        _model: ModelServer,
+        _scratch: Scratch,
+        work: PathBuf,
+        url: String,
+    }
+
+    impl Env {
+        fn start(name: &str, model: ModelServer, config_extra: Option<&str>) -> ConvResult<Self> {
+            let scratch = Scratch::new(name)?;
+            let work = scratch.0.join("work");
+            std::fs::create_dir_all(&work)?;
+            let cfg = crate::common::configure_mock(&scratch, &model.url)?;
+            if let Some(extra) = config_extra {
+                std::fs::write(
+                    cfg.join("config.toml"),
+                    format!("schema_version = 3\ndefault_model = \"mock/test-model\"\n{extra}"),
+                )?;
+            }
+            std::fs::write(
+                cfg.join("permissions.toml"),
+                format!(
+                    "schema_version = 1\ndefault_mode = 'bypass'\n[projects.{work:?}]\ntrust = 'all'\n"
+                ),
+            )?;
+            let db = scratch.0.join("acp.sqlite");
+            crate::common::create_db(&db)?;
+            let mut cmd = scratch.hya_with_runtime();
+            cmd.args(["server", "run", "--bind", "127.0.0.1:0", "--db"])
+                .arg(&db);
+            let server = ForegroundServer::start(
+                cmd,
+                "hya server listening on ",
+                Some(&scratch.0.join("acp.sqlite.server.json")),
+            )?;
+            let url = server.url.clone();
+            let conv = Conversation::start(&scratch, &db)?;
+            let acp = &conv.acp;
+            assert_eq!(
+                acp.initialize_result()["_meta"]["steering"]["supported"],
+                json!(true),
+                "initialize must advertise native steer for a steering daemon: {}",
+                acp.initialize_result()
+            );
+            Ok(Self {
+                conv,
+                _server: server,
+                _model: model,
+                _scratch: scratch,
+                work,
+                url,
+            })
+        }
+
+        fn session(&mut self, mcp: Value) -> ConvResult<String> {
+            let cwd = self
+                .work
+                .to_str()
+                .ok_or_else(|| box_err("workdir is not UTF-8"))?
+                .to_owned();
+            self.conv.new_session(&cwd, mcp, Duration::from_secs(60))
+        }
+    }
+
+    fn text_blocks(text: &str) -> Vec<Value> {
+        vec![json!({"type": "text", "text": text})]
+    }
+
+    fn steer_params(
+        session: &str,
+        blocks: Vec<Value>,
+        idle: Option<&str>,
+        expected_turn: Option<&str>,
+        client_message_id: Option<&str>,
+    ) -> Value {
+        let mut meta = serde_json::Map::new();
+        if let Some(idle) = idle {
+            meta.insert("steering".into(), json!({"idleBehavior": idle}));
+        }
+        let mut hya = serde_json::Map::new();
+        if let Some(turn) = expected_turn {
+            hya.insert("expectedTurnId".into(), json!(turn));
+        }
+        if let Some(client) = client_message_id {
+            hya.insert("clientMessageId".into(), json!(client));
+        }
+        if !hya.is_empty() {
+            meta.insert("hya".into(), Value::Object(hya));
+        }
+        let mut params = json!({"sessionId": session, "prompt": blocks});
+        if !meta.is_empty() {
+            params["_meta"] = Value::Object(meta);
+        }
+        params
+    }
+
+    fn steer_text_params(
+        session: &str,
+        text: &str,
+        idle: Option<&str>,
+        expected_turn: Option<&str>,
+        client_message_id: Option<&str>,
+    ) -> Value {
+        steer_params(
+            session,
+            text_blocks(text),
+            idle,
+            expected_turn,
+            client_message_id,
+        )
+    }
+
+    fn steer_outcome(response: &Value) -> &str {
+        response["result"]["outcome"].as_str().unwrap_or("")
+    }
+
+    fn steer_field(response: &Value, camel: &str, snake: &str) -> Option<String> {
+        let result = &response["result"];
+        for key in [camel, snake] {
+            if let Some(value) = result
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+            {
+                return Some(value.to_owned());
+            }
+            if let Some(value) = result["_meta"]["hya"]
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+            {
+                return Some(value.to_owned());
+            }
+        }
+        None
+    }
+
+    fn steer_reason(response: &Value) -> Option<String> {
+        let result = &response["result"];
+        result["reason"]
+            .as_str()
+            .or_else(|| result["_meta"]["hya"]["reason"].as_str())
+            .or_else(|| result["_meta"]["reason"].as_str())
+            .filter(|reason| !reason.is_empty())
+            .map(str::to_owned)
+    }
+
+    fn assert_injected(response: &Value, expected_turn: &str) -> ConvResult<String> {
+        assert!(
+            response.get("error").is_none(),
+            "expected injected result, got error: {response}"
+        );
+        assert_eq!(
+            steer_outcome(response),
+            "injected",
+            "expected injected outcome: {response}"
+        );
+        let turn = steer_field(response, "turnId", "turn_id")
+            .ok_or_else(|| box_err(format!("injected receipt has no turnId: {response}")))?;
+        assert_eq!(turn, expected_turn, "receipt turn mismatch: {response}");
+        steer_field(response, "messageId", "message_id")
+            .ok_or_else(|| box_err(format!("injected receipt has no messageId: {response}")))
+    }
+
+    fn response_count(frames: &[Value], id: u64) -> usize {
+        frames
+            .iter()
+            .filter(|frame| frame.get("method").is_none() && frame["id"] == id)
+            .count()
+    }
+
+    fn agent_text(frames: &[Value], session: &str) -> String {
+        frames
+            .iter()
+            .filter_map(|frame| {
+                if frame["method"] != "session/update" || frame["params"]["sessionId"] != session {
+                    return None;
+                }
+                let update = &frame["params"]["update"];
+                (update["sessionUpdate"] == "agent_message_chunk")
+                    .then(|| update["content"]["text"].as_str())
+                    .flatten()
+            })
+            .collect::<String>()
+    }
+
+    fn is_agent_text(frame: &Value, session: &str, needle: &str) -> bool {
+        frame["method"] == "session/update"
+            && frame["params"]["sessionId"] == session
+            && frame["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+            && frame["params"]["update"]["content"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(needle))
+    }
+
+    fn ensure_no_cancel(conv: &Conversation) {
+        assert!(
+            !conv
+                .sent
+                .iter()
+                .any(|message| message["method"] == "session/cancel"),
+            "test must not send session/cancel for a steer"
+        );
+    }
+
+    fn gate_command(prefix: &str, payload: &str) -> String {
+        format!(
+            "echo started >> {prefix}.starts; while [ ! -f {prefix}.release ]; do sleep 0.02; done; echo done > {prefix}.done; printf '{payload}\\n'"
+        )
+    }
+
+    fn notification_count(request: &ModelRequest) -> usize {
+        request
+            .runtime_texts()
+            .iter()
+            .filter(|text| text.contains("artifact://"))
+            .count()
+    }
+
+    fn has_runtime_notice(request: &ModelRequest) -> bool {
+        request.runtime_texts().iter().any(|text| {
+            text.contains("[Execution updates]")
+                || (text.contains("[BACKGROUND JOB") && text.contains("FINISHED"))
+                || text.contains("artifact://")
+        })
+    }
+
+    fn usage(response: &Value, key: &str) -> Option<u64> {
+        response["result"]["usage"][key].as_u64()
+    }
+
+    fn run_bash_gate_artifact(
+        name: &str,
+        prompt_text: &'static str,
+        steer_text: &'static str,
+        payload: &'static str,
+        prefix: &str,
+    ) -> ConvResult<()> {
+        let command = gate_command(prefix, payload);
+        let cmd = command.clone();
+        let model = ModelServer::start(move |request, responder| {
+            if request.is_title() {
+                responder.text("Steer test", None);
+                return;
+            }
+            let cmd = cmd.clone();
+            if let Some(result) = request.tool_result("call_read") {
+                if result.contains(payload) {
+                    responder.text("FINAL-ARTIFACT-OK", Some((40, 6)));
+                } else {
+                    responder.text("FINAL-ARTIFACT-BAD", Some((40, 6)));
+                }
+            } else if let Some(uri) = request.artifact_uri() {
+                responder.tool_call("call_read", "read", &json!({"path": uri}), Some((31, 5)));
+            } else if request.has_user_text(steer_text) {
+                responder.text("ACK STEER", Some((30, 4)));
+            } else if request.has_user_text(prompt_text)
+                && request.tool_results("call_gate").is_empty()
+            {
+                responder.tool_call(
+                    "call_gate",
+                    "bash",
+                    &json!({"command": cmd, "background": false}),
+                    Some((20, 5)),
+                );
+            } else {
+                responder.text("UNEXPECTED-MODEL-REQUEST", None);
+            }
+        })?;
+        let log = model.log.clone();
+        let mut env = Env::start(name, model, None)?;
+        let session = env.session(json!([]))?;
+        let prompt_id = env.conv.request(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": text_blocks(prompt_text)
+            }),
+        )?;
+        wait_file(
+            &env.work.join(format!("{prefix}.starts")),
+            Duration::from_secs(30),
+        )?;
+        let turn = wait_user_message_id(&env.url, &session, Duration::from_secs(20))?;
+        assert_eq!(
+            read_text_or_empty(&env.work.join(format!("{prefix}.starts")))
+                .lines()
+                .count(),
+            1
+        );
+        assert!(!env.work.join(format!("{prefix}.cancelled")).exists());
+
+        let steer_id = env.conv.request(
+            "_session/steering",
+            steer_text_params(
+                &session,
+                steer_text,
+                Some("promptRequired"),
+                Some(&turn),
+                Some("C2"),
+            ),
+        )?;
+        let steer_response = env.conv.wait_response(steer_id, Duration::from_secs(20))?;
+        let message_id = assert_injected(&steer_response, &turn)?;
+
+        let second = log.wait_scenario(
+            "model request with U2 and the running receipt while the gate is closed",
+            Duration::from_secs(30),
+            |request| request.has_user_text(steer_text) && request.has_running_receipt("call_gate"),
+        )?;
+        assert_eq!(
+            second.tool_results("call_gate").len(),
+            1,
+            "exactly one running receipt: {}",
+            second.raw
+        );
+        let messages = second.messages();
+        let u1_pos = messages
+            .iter()
+            .position(|message| {
+                message["role"] == "user" && message_text(message).contains(prompt_text)
+            })
+            .ok_or_else(|| box_err("second request lost U1"))?;
+        let call_pos = messages
+            .iter()
+            .position(|message| {
+                message["role"] == "assistant"
+                    && message["tool_calls"]
+                        .as_array()
+                        .is_some_and(|calls| calls.iter().any(|call| call["id"] == "call_gate"))
+            })
+            .ok_or_else(|| box_err("second request lost A1 tool call"))?;
+        let result_pos = messages
+            .iter()
+            .position(|message| message["role"] == "tool" && message["tool_call_id"] == "call_gate")
+            .ok_or_else(|| box_err("second request lost the running receipt"))?;
+        let u2_pos = messages
+            .iter()
+            .position(|message| {
+                message["role"] == "user" && message_text(message).contains(steer_text)
+            })
+            .ok_or_else(|| box_err("second request lost U2"))?;
+        assert!(
+            u1_pos < call_pos && call_pos < result_pos && result_pos < u2_pos,
+            "U1 -> A1 -> running receipt -> U2 order violated: {messages:?}"
+        );
+        assert!(
+            second.running_execution_id("call_gate").is_some(),
+            "running receipt must name its executionId: {}",
+            second.raw
+        );
+        assert!(
+            !env.work.join(format!("{prefix}.release")).exists(),
+            "the second model request must arrive before the gate is released"
+        );
+        assert_eq!(
+            read_text_or_empty(&env.work.join(format!("{prefix}.starts")))
+                .lines()
+                .count(),
+            1
+        );
+        assert!(!env.work.join(format!("{prefix}.cancelled")).exists());
+        let _ = env.conv.drain_for(Duration::from_millis(100));
+        assert!(
+            !env.conv.responses.contains_key(&prompt_id),
+            "original prompt ended while the detached execution was still running"
+        );
+
+        std::fs::write(env.work.join(format!("{prefix}.release")), "open")?;
+        let prompt_response = env.conv.wait_response(prompt_id, Duration::from_secs(40))?;
+        assert_eq!(
+            prompt_response["result"]["stopReason"], "end_turn",
+            "{prompt_response}"
+        );
+        let _ = env.conv.drain_for(Duration::from_millis(300));
+        let frames = env.conv.frames.clone();
+        assert_eq!(
+            response_count(&frames, prompt_id),
+            1,
+            "the original prompt must produce exactly one terminal response"
+        );
+        let text = agent_text(&frames, &session);
+        assert!(text.contains("ACK STEER"), "{text}");
+        assert!(text.contains("FINAL-ARTIFACT-OK"), "{text}");
+        assert!(!text.contains("FINAL-ARTIFACT-BAD"), "{text}");
+        assert_eq!(
+            read_text_or_empty(&env.work.join(format!("{prefix}.done"))).trim(),
+            "done"
+        );
+        assert_eq!(
+            read_text_or_empty(&env.work.join(format!("{prefix}.starts")))
+                .lines()
+                .count(),
+            1
+        );
+        assert!(!env.work.join(format!("{prefix}.cancelled")).exists());
+        ensure_no_cancel(&env.conv);
+        let requests = log.scenario_requests();
+        let last = requests
+            .last()
+            .ok_or_else(|| box_err("no final model request"))?;
+        assert_eq!(
+            notification_count(last),
+            1,
+            "exactly one completion notification in {}",
+            last.raw
+        );
+        assert_eq!(
+            last.tool_results("call_gate").len(),
+            1,
+            "the original call keeps one protocol result (running receipt): {}",
+            last.raw
+        );
+        let _ = message_id;
+        Ok(())
+    }
+
+    #[test]
+    fn acp_steer_injects_while_bash_gate_is_closed_and_delivers_artifact()
+    -> crate::common::TestResult {
+        run_bash_gate_artifact(
+            "hya-acp-steer-e2e",
+            "PROMPT-U1 run gated work",
+            "STEER-TEXT change course",
+            "ARTIFACT-PAYLOAD-7f3a",
+            "gate",
+        )
+    }
+
+    #[test]
+    fn acp_steer_can_stop_a_detached_call_without_stopping_the_prompt() -> crate::common::TestResult
+    {
+        let model = ModelServer::start(|req, reply| {
+            if req.is_title() {
+                reply.text("Steer test", None);
+            } else if req.tool_result("call_stop").is_some() {
+                reply.text("CANCEL-REPORTED", None);
+            } else if let Some(id) = req.running_execution_id("call_hold") {
+                reply.tool_call("call_stop", "job", &json!({"op":"stop", "ids":[id]}), None);
+            } else {
+                reply.tool_call(
+                    "call_hold",
+                    "bash",
+                    &json!({"command":gate_command("hold", "late"),"timeout":60}),
+                    None,
+                );
+            }
+        })?;
+        let log = model.log.clone();
+        let mut env = Env::start("hya-steer-job-stop", model, None)?;
+        let session = env.session(json!([]))?;
+        let prompt = env.conv.request(
+            "session/prompt",
+            json!({"sessionId":session, "prompt": text_blocks("start held command")}),
+        )?;
+        wait_file(&env.work.join("hold.starts"), Duration::from_secs(20))?;
+        let steer = env.conv.request(
+            "_session/steering",
+            steer_text_params(
+                &session,
+                "stop only the held command",
+                Some("promptRequired"),
+                None,
+                Some("stop-one"),
+            ),
+        )?;
+        assert_eq!(
+            steer_outcome(&env.conv.wait_response(steer, Duration::from_secs(10))?),
+            "injected"
+        );
+        let result = env.conv.wait_response(prompt, Duration::from_secs(15))?;
+        assert_eq!(result["result"]["stopReason"], "end_turn");
+        let requests = log.scenario_requests();
+        let last = requests
+            .last()
+            .ok_or_else(|| box_err("no cancellation report"))?;
+        assert!(
+            last.runtime_texts()
+                .iter()
+                .any(|text| text.contains("cancelled") && text.contains("artifact://")),
+            "{}",
+            last.raw
+        );
+        assert_eq!(last.tool_results("call_hold").len(), 1);
+        assert_eq!(last.tool_results("call_stop").len(), 1);
+        assert!(!env.work.join("hold.done").exists());
+        ensure_no_cancel(&env.conv);
+        Ok(())
+    }
+
+    #[test]
+    fn acp_steer_t02_reports_outcomes_errors_and_attachments() -> crate::common::TestResult {
+        let command = gate_command("t02", "T02-TOOL-RESULT");
+        let model = ModelServer::start(move |request, responder| {
+            if request.is_title() {
+                responder.text("T02", None);
+                return;
+            }
+            if request.artifact_uri().is_some() {
+                responder.text("T02-DONE", Some((9, 4)));
+            } else if request.has_user_text("IDLE-NEW") {
+                responder.text("IDLE-OK", Some((5, 3)));
+            } else if request.has_user_text("ATTACH-STEER") {
+                responder.text("ATTACH-ACK", Some((7, 3)));
+            } else if request.has_user_text("T02-GATE")
+                && request.tool_results("call_t02").is_empty()
+            {
+                responder.tool_call(
+                    "call_t02",
+                    "bash",
+                    &json!({"command": command.clone(), "background": false}),
+                    Some((8, 4)),
+                );
+            } else if request.has_user_text("T02-GATE") {
+                responder.text("T02-DONE", Some((9, 4)));
+            } else {
+                responder.text("T02-OK", None);
+            }
+        })?;
+        let log = model.log.clone();
+        let mut env = Env::start("hya-acp-steer-t02", model, None)?;
+
+        // Idle + promptRequired: no turn, no model request, nothing consumed.
+        let idle = env.session(json!([]))?;
+        let before = log.scenario_requests().len();
+        let id = env.conv.request(
+            "_session/steering",
+            steer_text_params(
+                &idle,
+                "IDLE-NOOP",
+                Some("promptRequired"),
+                None,
+                Some("idle-1"),
+            ),
+        )?;
+        let response = env.conv.wait_response(id, Duration::from_secs(20))?;
+        assert_eq!(steer_outcome(&response), "promptRequired", "{response}");
+        assert_eq!(
+            steer_reason(&response).as_deref(),
+            Some("noRunningTurn"),
+            "{response}"
+        );
+        let _ = env.conv.drain_for(Duration::from_millis(200));
+        assert_eq!(
+            log.scenario_requests().len(),
+            before,
+            "idle promptRequired must not call the model"
+        );
+        assert!(
+            !session_events(&env.url, &idle)?
+                .iter()
+                .any(|event| event["messageStarted"]["role"] == "ROLE_USER"),
+            "idle promptRequired must not record a user message"
+        );
+
+        // Unknown idleBehavior is invalid params.
+        let id = env.conv.request(
+            "_session/steering",
+            steer_text_params(&idle, "BOGUS-IDLE", Some("bogus"), None, None),
+        )?;
+        let response = env.conv.wait_response(id, Duration::from_secs(20))?;
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        let _ = env.conv.drain_for(Duration::from_millis(100));
+        assert_eq!(log.scenario_requests().len(), before);
+
+        // Idle without idleBehavior starts exactly one ordinary turn.
+        let started = env.session(json!([]))?;
+        let id = env.conv.request(
+            "_session/steering",
+            steer_text_params(&started, "IDLE-NEW", None, None, None),
+        )?;
+        let response = env.conv.wait_response(id, Duration::from_secs(20))?;
+        assert_eq!(steer_outcome(&response), "startedNewTurn", "{response}");
+        let request = log.wait_scenario(
+            "startedNewTurn model request",
+            Duration::from_secs(20),
+            |request| request.has_user_text("IDLE-NEW"),
+        )?;
+        assert!(request.messages().iter().any(|message| {
+            message["role"] == "user" && message_text(message).contains("IDLE-NEW")
+        }));
+        let _ = env.conv.wait_frame(
+            "startedNewTurn agent output",
+            Duration::from_secs(20),
+            |frame| is_agent_text(frame, &started, "IDLE-OK"),
+        )?;
+
+        // Idle with a stale explicit target fails without creating a turn.
+        let stale = env.session(json!([]))?;
+        let before = log.scenario_requests().len();
+        let id = env.conv.request(
+            "_session/steering",
+            steer_text_params(
+                &stale,
+                "STALE-TARGET-TEXT",
+                None,
+                Some(&hya_domain::domain::MessageId::new().to_string()),
+                Some("stale-1"),
+            ),
+        )?;
+        let response = env.conv.wait_response(id, Duration::from_secs(20))?;
+        assert_eq!(steer_outcome(&response), "failed", "{response}");
+        let reason = steer_reason(&response)
+            .ok_or_else(|| box_err(format!("failed outcome needs a reason: {response}")))?;
+        assert!(
+            !reason.is_empty() && reason != "noRunningTurn",
+            "{response}"
+        );
+        let _ = env.conv.drain_for(Duration::from_millis(200));
+        assert_eq!(log.scenario_requests().len(), before);
+
+        // Active busy session.
+        let active = env.session(json!([]))?;
+        let prompt_id = env.conv.request(
+            "session/prompt",
+            json!({
+                "sessionId": active,
+                "prompt": text_blocks("T02-GATE run gated work")
+            }),
+        )?;
+        wait_file(&env.work.join("t02.starts"), Duration::from_secs(30))?;
+        let turn = wait_user_message_id(&env.url, &active, Duration::from_secs(20))?;
+
+        // Ordinary concurrent prompts keep the existing busy rejection.
+        let busy_id = env.conv.request(
+            "session/prompt",
+            json!({
+                "sessionId": active,
+                "prompt": text_blocks("BUSY-SECOND")
+            }),
+        )?;
+        let busy = env.conv.wait_response(busy_id, Duration::from_secs(20))?;
+        assert_eq!(busy["error"]["code"], -32010, "{busy}");
+
+        // Stale target while busy: failed, distinguishable reason, nothing consumed.
+        let id = env.conv.request(
+            "_session/steering",
+            steer_text_params(
+                &active,
+                "STALE-ACTIVE-TEXT",
+                Some("promptRequired"),
+                Some(&hya_domain::domain::MessageId::new().to_string()),
+                Some("stale-active"),
+            ),
+        )?;
+        let response = env.conv.wait_response(id, Duration::from_secs(20))?;
+        assert_eq!(steer_outcome(&response), "failed", "{response}");
+        let reason = steer_reason(&response)
+            .ok_or_else(|| box_err(format!("failed outcome needs a reason: {response}")))?;
+        assert!(
+            !reason.is_empty() && reason != "noRunningTurn",
+            "{response}"
+        );
+
+        // Invalid attachment data is protocol invalid params, consumed nothing.
+        let blocks = vec![
+            json!({"type": "text", "text": "BAD-IMAGE-STEER"}),
+            json!({"type": "image", "data": "not-base64!!!", "mimeType": "image/png"}),
+        ];
+        let id = env.conv.request(
+            "_session/steering",
+            steer_params(
+                &active,
+                blocks,
+                Some("promptRequired"),
+                Some(&turn),
+                Some("bad-image"),
+            ),
+        )?;
+        let response = env.conv.wait_response(id, Duration::from_secs(20))?;
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+
+        // Valid attachment joins the active turn.
+        const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAF0lEQVR4nGP4z8BAEiJN9aiGUQ1DSgMAkPn/Afnh+ngAAAAASUVORK5CYII=";
+        let blocks = vec![
+            json!({"type": "text", "text": "ATTACH-STEER"}),
+            json!({
+                "type": "image",
+                "data": PNG_B64,
+                "mimeType": "image/png",
+                "uri": "file:///steer.png"
+            }),
+        ];
+        let id = env.conv.request(
+            "_session/steering",
+            steer_params(
+                &active,
+                blocks,
+                Some("promptRequired"),
+                Some(&turn),
+                Some("C-attach"),
+            ),
+        )?;
+        let response = env.conv.wait_response(id, Duration::from_secs(20))?;
+        let message_id = assert_injected(&response, &turn)?;
+        let steer_request = log.wait_scenario(
+            "steer request with attachment and running receipt",
+            Duration::from_secs(30),
+            |request| {
+                request.has_user_text("ATTACH-STEER") && request.has_running_receipt("call_t02")
+            },
+        )?;
+        assert_eq!(steer_request.tool_results("call_t02").len(), 1);
+        assert!(
+            !steer_request.raw.contains("STALE-ACTIVE-TEXT"),
+            "{}",
+            steer_request.raw
+        );
+        assert!(
+            !steer_request.raw.contains("BAD-IMAGE-STEER"),
+            "{}",
+            steer_request.raw
+        );
+        let _ = env
+            .conv
+            .wait_frame("attachment steer ack", Duration::from_secs(20), |frame| {
+                is_agent_text(frame, &active, "ATTACH-ACK")
+            })?;
+        let _ = env.conv.drain_for(Duration::from_millis(100));
+        assert!(!env.conv.responses.contains_key(&prompt_id));
+
+        std::fs::write(env.work.join("t02.release"), "open")?;
+        let prompt_response = env.conv.wait_response(prompt_id, Duration::from_secs(40))?;
+        assert_eq!(
+            prompt_response["result"]["stopReason"], "end_turn",
+            "{prompt_response}"
+        );
+        let _ = env.conv.drain_for(Duration::from_millis(300));
+        let frames = env.conv.frames.clone();
+        assert_eq!(response_count(&frames, prompt_id), 1);
+        let text = agent_text(&frames, &active);
+        assert!(text.contains("ATTACH-ACK"), "{text}");
+        assert!(text.contains("T02-DONE"), "{text}");
+        assert_eq!(
+            read_text_or_empty(&env.work.join("t02.starts"))
+                .lines()
+                .count(),
+            1
+        );
+        assert!(!env.work.join("t02.cancelled").exists());
+        ensure_no_cancel(&env.conv);
+        let messages = session_messages(&env.url, &active)?;
+        let wire = serde_json::to_string(&messages)?;
+        assert!(
+            wire.contains("steer.png"),
+            "accepted attachment not persisted: {wire}"
+        );
+        assert!(
+            wire.contains("image/png"),
+            "attachment MIME missing: {wire}"
+        );
+        let _ = message_id;
+        Ok(())
+    }
+
+    #[test]
+    fn acp_steer_t05_preempts_sampling_before_first_token() -> crate::common::TestResult {
+        let gate = Gate::new();
+        let held = gate.clone();
+        let model = ModelServer::start(move |request, responder| {
+            if request.is_title() {
+                responder.text("Steer test", None);
+                return;
+            }
+            if request.has_user_text("STEER-TEXT") {
+                responder.text("FINAL-FROM-STEER", Some((11, 7)));
+            } else if request.has_user_text("PROMPT-PRETOKEN") {
+                let _ = held.wait(Duration::from_secs(30));
+                responder.text("STALE-OLD-NEVER-SEEN", Some((99, 99)));
+            } else {
+                responder.text("ok", None);
+            }
+        })?;
+        let log = model.log.clone();
+        let mut env = Env::start("hya-acp-steer-t05-pre", model, None)?;
+        let session = env.session(json!([]))?;
+        let prompt_id = env.conv.request(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": text_blocks("PROMPT-PRETOKEN")
+            }),
+        )?;
+        let first =
+            log.wait_scenario("first model request", Duration::from_secs(30), |request| {
+                request.has_user_text("PROMPT-PRETOKEN")
+            })?;
+        assert!(!first.has_user_text("STEER-TEXT"));
+        let turn = wait_user_message_id(&env.url, &session, Duration::from_secs(20))?;
+        let steer_id = env.conv.request(
+            "_session/steering",
+            steer_text_params(
+                &session,
+                "STEER-TEXT",
+                Some("promptRequired"),
+                Some(&turn),
+                Some("C2"),
+            ),
+        )?;
+        let response = env.conv.wait_response(steer_id, Duration::from_secs(20))?;
+        let _ = assert_injected(&response, &turn)?;
+        let second = log.wait_scenario(
+            "steer request while the first response is still blocked",
+            Duration::from_secs(30),
+            |request| request.has_user_text("STEER-TEXT"),
+        )?;
+        assert!(
+            !gate.is_open(),
+            "the old sampling request must not have completed naturally"
+        );
+        assert!(second.tool_results("call_gate").is_empty());
+        let prompt_response = env.conv.wait_response(prompt_id, Duration::from_secs(30))?;
+        assert_eq!(
+            prompt_response["result"]["stopReason"], "end_turn",
+            "{prompt_response}"
+        );
+        assert_eq!(
+            usage(&prompt_response, "totalTokens"),
+            Some(18),
+            "{prompt_response}"
+        );
+        assert_eq!(
+            usage(&prompt_response, "inputTokens"),
+            Some(11),
+            "{prompt_response}"
+        );
+        assert_eq!(
+            usage(&prompt_response, "outputTokens"),
+            Some(7),
+            "{prompt_response}"
+        );
+        let text = agent_text(&env.conv.frames, &session);
+        assert!(text.contains("FINAL-FROM-STEER"), "{text}");
+        assert!(!text.contains("STALE-OLD-NEVER-SEEN"), "{text}");
+        gate.open();
+        let _ = env.conv.drain_for(Duration::from_millis(500));
+        assert_eq!(response_count(&env.conv.frames, prompt_id), 1);
+        assert!(!agent_text(&env.conv.frames, &session).contains("STALE-OLD-NEVER-SEEN"));
+        ensure_no_cancel(&env.conv);
+        assert_eq!(
+            log.scenario_requests().len(),
+            2,
+            "no retry or third model request"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn acp_steer_t05_preempts_midstream_thinking_and_text() -> crate::common::TestResult {
+        let gate = Gate::new();
+        let held = gate.clone();
+        let model = ModelServer::start(move |request, responder| {
+            if request.is_title() {
+                responder.text("Steer test", None);
+                return;
+            }
+            if request.has_user_text("STEER-TEXT") {
+                responder.text("FINAL-MIDSTEER", Some((13, 5)));
+            } else if request.has_user_text("PROMPT-MIDSTREAM") {
+                let _ = responder.delta(
+                    json!({"role": "assistant", "reasoning": "THINK-OLD-MARK"}),
+                    None,
+                    None,
+                );
+                let _ = responder.delta(json!({"content": "HALF-OLD-MARK"}), None, None);
+                let _ = held.wait(Duration::from_secs(30));
+                let _ = responder.delta(json!({"content": "STALE-FINAL-MARK"}), None, None);
+                let _ = responder.delta(json!({}), Some("stop"), Some((77, 77)));
+                let _ = responder.end();
+            } else {
+                responder.text("ok", None);
+            }
+        })?;
+        let log = model.log.clone();
+        let mut env = Env::start("hya-acp-steer-t05-mid", model, None)?;
+        let session = env.session(json!([]))?;
+        let prompt_id = env.conv.request(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": text_blocks("PROMPT-MIDSTREAM")
+            }),
+        )?;
+        let _ = env.conv.wait_frame(
+            "streamed old partial text",
+            Duration::from_secs(20),
+            |frame| is_agent_text(frame, &session, "HALF-OLD-MARK"),
+        )?;
+        let turn = wait_user_message_id(&env.url, &session, Duration::from_secs(20))?;
+        let steer_id = env.conv.request(
+            "_session/steering",
+            steer_text_params(
+                &session,
+                "STEER-TEXT",
+                Some("promptRequired"),
+                Some(&turn),
+                Some("C2"),
+            ),
+        )?;
+        let response = env.conv.wait_response(steer_id, Duration::from_secs(20))?;
+        let _ = assert_injected(&response, &turn)?;
+        let _ = log.wait_scenario(
+            "steer request while the old stream is blocked mid-text",
+            Duration::from_secs(30),
+            |request| request.has_user_text("STEER-TEXT"),
+        )?;
+        assert!(!gate.is_open());
+        let prompt_response = env.conv.wait_response(prompt_id, Duration::from_secs(30))?;
+        assert_eq!(
+            prompt_response["result"]["stopReason"], "end_turn",
+            "{prompt_response}"
+        );
+        assert_eq!(
+            usage(&prompt_response, "totalTokens"),
+            Some(18),
+            "{prompt_response}"
+        );
+        let text = agent_text(&env.conv.frames, &session);
+        assert!(text.contains("FINAL-MIDSTEER"), "{text}");
+        assert!(!text.contains("STALE-FINAL-MARK"), "{text}");
+        gate.open();
+        let _ = env.conv.drain_for(Duration::from_millis(500));
+        assert_eq!(response_count(&env.conv.frames, prompt_id), 1);
+        assert!(!agent_text(&env.conv.frames, &session).contains("STALE-FINAL-MARK"));
+        ensure_no_cancel(&env.conv);
+        assert_eq!(log.scenario_requests().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn acp_steer_t05_discards_half_tool_arguments_without_cancelled_turn()
+    -> crate::common::TestResult {
+        let gate = Gate::new();
+        let held = gate.clone();
+        let partial = Gate::new();
+        let partial_written = partial.clone();
+        let model = ModelServer::start(move |request, responder| {
+            if request.is_title() {
+                responder.text("Steer test", None);
+                return;
+            }
+            if request.has_user_text("STEER-TEXT") {
+                responder.text("FINAL-HALF-STEER", Some((9, 4)));
+            } else if request.has_user_text("PROMPT-HALF") {
+                let _ = responder.delta(
+                    json!({"role": "assistant", "reasoning": "THINK-HALF-MARK"}),
+                    None,
+                    None,
+                );
+                let _ = responder.delta(
+                    json!({
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_half",
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "arguments": "{\"command\":\"echo HALFARGS7391 > half.executed"
+                            }
+                        }]
+                    }),
+                    None,
+                    None,
+                );
+                partial_written.open();
+                let _ = held.wait(Duration::from_secs(30));
+                let _ = responder.delta(
+                    json!({"tool_calls": [{"index": 0, "function": {"arguments": "\"}"}}]}),
+                    None,
+                    None,
+                );
+                let _ = responder.delta(json!({}), Some("tool_calls"), Some((55, 11)));
+                let _ = responder.end();
+            } else {
+                responder.text("ok", None);
+            }
+        })?;
+        let log = model.log.clone();
+        let mut env = Env::start("hya-acp-steer-t05-half", model, None)?;
+        let session = env.session(json!([]))?;
+        let prompt_id = env.conv.request(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": text_blocks("PROMPT-HALF")
+            }),
+        )?;
+        assert!(
+            partial.wait(Duration::from_secs(20)),
+            "mock model did not write the half tool arguments"
+        );
+        let _ = env.conv.drain_for(Duration::from_millis(150));
+        let turn = wait_user_message_id(&env.url, &session, Duration::from_secs(20))?;
+        let steer_id = env.conv.request(
+            "_session/steering",
+            steer_text_params(
+                &session,
+                "STEER-TEXT",
+                Some("promptRequired"),
+                Some(&turn),
+                Some("C2"),
+            ),
+        )?;
+        let response = env.conv.wait_response(steer_id, Duration::from_secs(20))?;
+        let _ = assert_injected(&response, &turn)?;
+        let second = log.wait_scenario(
+            "steer request while half tool arguments are blocked",
+            Duration::from_secs(30),
+            |request| request.has_user_text("STEER-TEXT"),
+        )?;
+        assert!(!gate.is_open());
+        assert!(
+            !second.raw.contains("HALFARGS7391"),
+            "incomplete tool call leaked into the resampled request: {}",
+            second.raw
+        );
+        assert!(second.tool_results("call_half").is_empty());
+        let prompt_response = env.conv.wait_response(prompt_id, Duration::from_secs(30))?;
+        assert_eq!(
+            prompt_response["result"]["stopReason"], "end_turn",
+            "{prompt_response}"
+        );
+        assert_eq!(
+            usage(&prompt_response, "totalTokens"),
+            Some(13),
+            "{prompt_response}"
+        );
+        let text = agent_text(&env.conv.frames, &session);
+        assert!(text.contains("FINAL-HALF-STEER"), "{text}");
+        gate.open();
+        let _ = env.conv.drain_for(Duration::from_millis(500));
+        assert!(
+            !env.work.join("half.executed").exists(),
+            "a preempted half tool call must never execute"
+        );
+        assert_eq!(response_count(&env.conv.frames, prompt_id), 1);
+        ensure_no_cancel(&env.conv);
+        assert_eq!(log.scenario_requests().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn acp_steer_t07_detaches_delayed_mcp_and_delivers_artifact() -> crate::common::TestResult {
+        let model = ModelServer::start(move |request, responder| {
+            if request.is_title() {
+                responder.text("Steer test", None);
+                return;
+            }
+            if let Some(result) = request.tool_result("call_read") {
+                if result.contains("MCP-GATED-RESULT-9b2c") {
+                    responder.text("FINAL-MCP-OK", Some((40, 6)));
+                } else {
+                    responder.text("FINAL-MCP-BAD", Some((40, 6)));
+                }
+            } else if let Some(uri) = request.artifact_uri() {
+                responder.tool_call("call_read", "read", &json!({"path": uri}), Some((31, 5)));
+            } else if request.has_user_text("STEER-MCP") {
+                responder.text("ACK-MCP", Some((6, 3)));
+            } else if request.has_user_text("PROMPT-MCP")
+                && request.tool_results("call_mcp").is_empty()
+            {
+                responder.tool_call("call_mcp", "mcp__gate__gated", &json!({}), Some((12, 4)));
+            } else {
+                responder.text("UNEXPECTED-MCP", None);
+            }
+        })?;
+        let log = model.log.clone();
+        let mut env = Env::start("hya-acp-steer-t07-mcp", model, None)?;
+        let mcp = McpFixture::start(&env.work)?;
+        let session = env.session(json!([{
+            "type": "http",
+            "name": "gate",
+            "url": mcp.url(),
+            "headers": []
+        }]))?;
+        let prompt_id = env.conv.request(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": text_blocks("PROMPT-MCP call gated tool")
+            }),
+        )?;
+        wait_file(&env.work.join("mcp.starts"), Duration::from_secs(30))?;
+        let turn = wait_user_message_id(&env.url, &session, Duration::from_secs(20))?;
+        assert_eq!(
+            read_text_or_empty(&env.work.join("mcp.starts"))
+                .lines()
+                .count(),
+            1
+        );
+        let steer_id = env.conv.request(
+            "_session/steering",
+            steer_text_params(
+                &session,
+                "STEER-MCP change focus",
+                Some("promptRequired"),
+                Some(&turn),
+                Some("C2"),
+            ),
+        )?;
+        let response = env.conv.wait_response(steer_id, Duration::from_secs(20))?;
+        let _ = assert_injected(&response, &turn)?;
+        let second = log.wait_scenario(
+            "model request with U2 while the MCP call is blocked",
+            Duration::from_secs(30),
+            |request| request.has_user_text("STEER-MCP") && request.has_running_receipt("call_mcp"),
+        )?;
+        assert_eq!(second.tool_results("call_mcp").len(), 1);
+        assert!(!env.work.join("mcp.release").exists());
+        assert_eq!(
+            read_text_or_empty(&env.work.join("mcp.starts"))
+                .lines()
+                .count(),
+            1
+        );
+        std::fs::write(env.work.join("mcp.release"), "open")?;
+        let prompt_response = env.conv.wait_response(prompt_id, Duration::from_secs(40))?;
+        assert_eq!(
+            prompt_response["result"]["stopReason"], "end_turn",
+            "{prompt_response}"
+        );
+        let _ = env.conv.drain_for(Duration::from_millis(300));
+        let text = agent_text(&env.conv.frames, &session);
+        assert!(text.contains("ACK-MCP"), "{text}");
+        assert!(text.contains("FINAL-MCP-OK"), "{text}");
+        assert_eq!(response_count(&env.conv.frames, prompt_id), 1);
+        assert_eq!(
+            read_text_or_empty(&env.work.join("mcp.starts"))
+                .lines()
+                .count(),
+            1
+        );
+        ensure_no_cancel(&env.conv);
+        let requests = log.scenario_requests();
+        let last = requests
+            .last()
+            .ok_or_else(|| box_err("no final MCP model request"))?;
+        assert_eq!(notification_count(last), 1, "{}", last.raw);
+        assert_eq!(last.tool_results("call_mcp").len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn acp_steer_t07_detaches_code_mode_nested_calls_and_keeps_locals() -> crate::common::TestResult
+    {
+        let script = r#"
+const local = "LOCAL-VALUE-7731";
+const [a, b] = await Promise.all([
+  tools.bash({command: "echo started >> cm.starts; while [ ! -f cm.release ]; do sleep 0.02; done; echo CMCHILD-DONE >> cm.done"}),
+  tools.read({path: "seed.txt"})
+]);
+await tools.write({path: "cm.marker", content: local + ":" + local});
+return { local, localAgain: local, a, b };
+"#;
+        let script = script.to_owned();
+        let model = ModelServer::start(move |request, responder| {
+            if request.is_title() {
+                responder.text("Steer test", None);
+                return;
+            }
+            let script = script.clone();
+            if let Some(result) = request.tool_result("call_read") {
+                if result.contains("LOCAL-VALUE-7731") {
+                    responder.text("FINAL-CODEMODE-OK", Some((40, 6)));
+                } else {
+                    responder.text("FINAL-CODEMODE-BAD", Some((40, 6)));
+                }
+            } else if let Some(uri) = request.artifact_uri() {
+                responder.tool_call("call_read", "read", &json!({"path": uri}), Some((31, 5)));
+            } else if request.has_user_text("STEER-CM") {
+                responder.text("ACK-CM", Some((7, 3)));
+            } else if request.has_user_text("PROMPT-CM")
+                && request.tool_results("call_cm").is_empty()
+            {
+                responder.tool_call(
+                    "call_cm",
+                    "code-mode__run",
+                    &json!({"script": script}),
+                    Some((15, 5)),
+                );
+            } else {
+                responder.text("UNEXPECTED-CM", None);
+            }
+        })?;
+        let log = model.log.clone();
+        let mut env = Env::start(
+            "hya-acp-steer-t07-code",
+            model,
+            Some("[tools.code]\nmode = \"with_tools\"\n"),
+        )?;
+        std::fs::write(env.work.join("seed.txt"), "SEED-READ-OK")?;
+        let session = env.session(json!([]))?;
+        let prompt_id = env.conv.request(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": text_blocks("PROMPT-CM run nested calls")
+            }),
+        )?;
+        wait_file(&env.work.join("cm.starts"), Duration::from_secs(30))?;
+        let turn = wait_user_message_id(&env.url, &session, Duration::from_secs(20))?;
+        assert_eq!(
+            read_text_or_empty(&env.work.join("cm.starts"))
+                .lines()
+                .count(),
+            1
+        );
+        let steer_id = env.conv.request(
+            "_session/steering",
+            steer_text_params(
+                &session,
+                "STEER-CM change focus",
+                Some("promptRequired"),
+                Some(&turn),
+                Some("C2"),
+            ),
+        )?;
+        let response = env.conv.wait_response(steer_id, Duration::from_secs(20))?;
+        let _ = assert_injected(&response, &turn)?;
+        let second = log.wait_scenario(
+            "model request with U2 while nested Code Mode calls are blocked",
+            Duration::from_secs(30),
+            |request| request.has_user_text("STEER-CM") && request.has_running_receipt("call_cm"),
+        )?;
+        assert_eq!(second.tool_results("call_cm").len(), 1);
+        assert!(!env.work.join("cm.release").exists());
+        std::fs::write(env.work.join("cm.release"), "open")?;
+        let prompt_response = env.conv.wait_response(prompt_id, Duration::from_secs(40))?;
+        assert_eq!(
+            prompt_response["result"]["stopReason"], "end_turn",
+            "{prompt_response}"
+        );
+        let _ = env.conv.drain_for(Duration::from_millis(300));
+        let text = agent_text(&env.conv.frames, &session);
+        assert!(text.contains("ACK-CM"), "{text}");
+        assert!(text.contains("FINAL-CODEMODE-OK"), "{text}");
+        assert_eq!(response_count(&env.conv.frames, prompt_id), 1);
+        assert_eq!(
+            read_text_or_empty(&env.work.join("cm.marker")),
+            "LOCAL-VALUE-7731:LOCAL-VALUE-7731",
+            "script locals must survive detachment"
+        );
+        assert_eq!(
+            read_text_or_empty(&env.work.join("cm.starts"))
+                .lines()
+                .count(),
+            1
+        );
+        assert!(read_text_or_empty(&env.work.join("cm.done")).contains("CMCHILD-DONE"));
+        ensure_no_cancel(&env.conv);
+        let requests = log.scenario_requests();
+        let last = requests
+            .last()
+            .ok_or_else(|| box_err("no final Code Mode model request"))?;
+        assert_eq!(
+            notification_count(last),
+            1,
+            "only the top-level Code Mode execution notifies: {}",
+            last.raw
+        );
+        assert_eq!(last.tool_results("call_cm").len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn acp_steer_unknown_tool_does_not_create_a_ghost_execution() -> crate::common::TestResult {
+        let gate = Gate::new();
+        let held = gate.clone();
+        let model = ModelServer::start(move |request, responder| {
+            if request.is_title() {
+                responder.text("Steer test", None);
+                return;
+            }
+            if request.has_user_text("STEER-UNKNOWN") {
+                let result = request.tool_result("call_unknown").unwrap_or_default();
+                if result.contains("unknown") || result.contains("not found") {
+                    responder.text("FINAL-UNKNOWN-STEER", Some((10, 4)));
+                } else {
+                    responder.text("FINAL-UNKNOWN-BAD", Some((10, 4)));
+                }
+            } else if request.has_user_text("PROMPT-UNKNOWN")
+                && request.tool_results("call_unknown").is_empty()
+            {
+                responder.tool_call(
+                    "call_unknown",
+                    "no_such_bundle__tool",
+                    &json!({}),
+                    Some((8, 3)),
+                );
+            } else if request.has_user_text("PROMPT-UNKNOWN") {
+                let _ = held.wait(Duration::from_secs(30));
+                responder.text("STALE-UNKNOWN", Some((9, 2)));
+            } else {
+                responder.text("ok", None);
+            }
+        })?;
+        let log = model.log.clone();
+        let mut env = Env::start("hya-acp-steer-unknown", model, None)?;
+        let session = env.session(json!([]))?;
+        let prompt_id = env.conv.request(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": text_blocks("PROMPT-UNKNOWN call unknown tool")
+            }),
+        )?;
+        let _ = log.wait_scenario(
+            "model request carrying the unknown-tool error",
+            Duration::from_secs(30),
+            |request| !request.tool_results("call_unknown").is_empty(),
+        )?;
+        let turn = wait_user_message_id(&env.url, &session, Duration::from_secs(20))?;
+        let steer_id = env.conv.request(
+            "_session/steering",
+            steer_text_params(
+                &session,
+                "STEER-UNKNOWN",
+                Some("promptRequired"),
+                Some(&turn),
+                Some("C2"),
+            ),
+        )?;
+        let response = env.conv.wait_response(steer_id, Duration::from_secs(20))?;
+        let _ = assert_injected(&response, &turn)?;
+        let third = log.wait_scenario(
+            "resampled request with U2 and the unknown-tool error",
+            Duration::from_secs(30),
+            |request| {
+                request.has_user_text("STEER-UNKNOWN")
+                    && !request.tool_results("call_unknown").is_empty()
+            },
+        )?;
+        assert!(!gate.is_open());
+        assert_eq!(third.tool_results("call_unknown").len(), 1);
+        assert!(
+            third.artifact_uri().is_none(),
+            "unknown tool must not produce an artifact"
+        );
+        let prompt_response = env.conv.wait_response(prompt_id, Duration::from_secs(30))?;
+        assert_eq!(
+            prompt_response["result"]["stopReason"], "end_turn",
+            "{prompt_response}"
+        );
+        let text = agent_text(&env.conv.frames, &session);
+        assert!(text.contains("FINAL-UNKNOWN-STEER"), "{text}");
+        assert!(!text.contains("STALE-UNKNOWN"), "{text}");
+        gate.open();
+        let _ = env.conv.drain_for(Duration::from_millis(400));
+        assert_eq!(response_count(&env.conv.frames, prompt_id), 1);
+        ensure_no_cancel(&env.conv);
+        let requests = log.scenario_requests();
+        assert_eq!(
+            requests.len(),
+            3,
+            "no ghost execution or extra wake-up request"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.artifact_uri().is_none())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn acp_steer_t13_accepts_corrections_during_background_settlement_then_stops()
+    -> crate::common::TestResult {
+        let command = gate_command("bg", "BG-RESULT-5512");
+        let model = ModelServer::start(move |request, responder| {
+            if request.is_title() {
+                responder.text("Steer test", None);
+                return;
+            }
+            if request.has_user_text("CORRECTION-TWO") {
+                responder.text("ACK-TWO", Some((14, 4)));
+            } else if request.has_user_text("CORRECTION-ONE") {
+                responder.text("ACK-ONE", Some((13, 4)));
+            } else if request.has_user_text("PROMPT-BG")
+                && request.tool_results("call_bg").is_empty()
+            {
+                responder.tool_call(
+                    "call_bg",
+                    "bash",
+                    &json!({"command": command.clone(), "background": true}),
+                    Some((20, 5)),
+                );
+            } else if request.has_user_text("PROMPT-BG") {
+                responder.text("Started background job.", Some((21, 4)));
+            } else {
+                responder.text("UNEXPECTED-BG", None);
+            }
+        })?;
+        let log = model.log.clone();
+        let mut env = Env::start("hya-acp-steer-t13-stop", model, None)?;
+        let session = env.session(json!([]))?;
+        let prompt_id = env.conv.request(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": text_blocks("PROMPT-BG start the gated job")
+            }),
+        )?;
+        wait_file(&env.work.join("bg.starts"), Duration::from_secs(30))?;
+        let turn = wait_user_message_id(&env.url, &session, Duration::from_secs(20))?;
+        let _ = env.conv.wait_frame(
+            "background job started reply",
+            Duration::from_secs(20),
+            |frame| is_agent_text(frame, &session, "Started background job."),
+        )?;
+        assert!(!env.conv.responses.contains_key(&prompt_id));
+        assert!(!env.work.join("bg.release").exists());
+
+        let first_id = env.conv.request(
+            "_session/steering",
+            steer_text_params(
+                &session,
+                "CORRECTION-ONE first correction",
+                Some("promptRequired"),
+                Some(&turn),
+                Some("C2"),
+            ),
+        )?;
+        let first = env.conv.wait_response(first_id, Duration::from_secs(20))?;
+        let first_message = assert_injected(&first, &turn)?;
+        let _ = log.wait_scenario(
+            "model request for first settlement correction",
+            Duration::from_secs(30),
+            |request| request.has_user_text("CORRECTION-ONE"),
+        )?;
+        let _ = env
+            .conv
+            .wait_frame("first correction ack", Duration::from_secs(20), |frame| {
+                is_agent_text(frame, &session, "ACK-ONE")
+            })?;
+        let _ = env.conv.drain_for(Duration::from_millis(100));
+        assert!(
+            !env.conv.responses.contains_key(&prompt_id),
+            "background settlement must keep the original prompt open"
+        );
+
+        let second_id = env.conv.request(
+            "_session/steering",
+            steer_text_params(
+                &session,
+                "CORRECTION-TWO second correction",
+                Some("promptRequired"),
+                Some(&turn),
+                Some("C3"),
+            ),
+        )?;
+        let second = env.conv.wait_response(second_id, Duration::from_secs(20))?;
+        let second_message = assert_injected(&second, &turn)?;
+        assert_ne!(
+            first_message, second_message,
+            "each correction has its own message id"
+        );
+        let latest = log.wait_scenario(
+            "model request for second settlement correction",
+            Duration::from_secs(30),
+            |request| request.has_user_text("CORRECTION-TWO"),
+        )?;
+        let users = latest.user_texts();
+        let p1 = users
+            .iter()
+            .position(|text| text.contains("CORRECTION-ONE"))
+            .ok_or_else(|| box_err("first correction missing from history"))?;
+        let p2 = users
+            .iter()
+            .position(|text| text.contains("CORRECTION-TWO"))
+            .ok_or_else(|| box_err("second correction missing from history"))?;
+        assert!(p1 < p2, "corrections must keep FIFO order: {users:?}");
+        let _ = env
+            .conv
+            .wait_frame("second correction ack", Duration::from_secs(20), |frame| {
+                is_agent_text(frame, &session, "ACK-TWO")
+            })?;
+        let _ = env.conv.drain_for(Duration::from_millis(100));
+        assert!(!env.conv.responses.contains_key(&prompt_id));
+
+        let requests_before_stop = log.scenario_requests().len();
+        env.conv
+            .notify("session/cancel", json!({"sessionId": session}))?;
+        let prompt_response = env.conv.wait_response(prompt_id, Duration::from_secs(15))?;
+        assert_eq!(
+            prompt_response["result"]["stopReason"], "cancelled",
+            "{prompt_response}"
+        );
+        let _ = env.conv.drain_for(Duration::from_millis(300));
+        assert_eq!(response_count(&env.conv.frames, prompt_id), 1);
+        // If the explicit background job survived Stop, releasing its gate
+        // would finish it and wake another model request. It must not.
+        std::fs::write(env.work.join("bg.release"), "open")?;
+        let _ = env.conv.drain_for(Duration::from_millis(600));
+        assert!(
+            !env.work.join("bg.done").exists(),
+            "cancelled background job must be stopped"
+        );
+        assert_eq!(
+            log.scenario_requests().len(),
+            requests_before_stop,
+            "stopped background job must not wake the model"
+        );
+        assert_eq!(response_count(&env.conv.frames, prompt_id), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn acp_steer_t13_settlement_corrections_naturally_end_once() -> crate::common::TestResult {
+        let command = gate_command("bg", "BG-RESULT-5512");
+        let model = ModelServer::start(move |request, responder| {
+            if request.is_title() {
+                responder.text("Steer test", None);
+                return;
+            }
+            if has_runtime_notice(request) {
+                responder.text("NATURAL-FINAL", Some((30, 6)));
+            } else if request.has_user_text("CORRECTION-TWO") {
+                responder.text("ACK-TWO", Some((14, 4)));
+            } else if request.has_user_text("CORRECTION-ONE") {
+                responder.text("ACK-ONE", Some((13, 4)));
+            } else if request.has_user_text("PROMPT-BG")
+                && request.tool_results("call_bg").is_empty()
+            {
+                responder.tool_call(
+                    "call_bg",
+                    "bash",
+                    &json!({"command": command.clone(), "background": true}),
+                    Some((20, 5)),
+                );
+            } else if request.has_user_text("PROMPT-BG") {
+                responder.text("Started background job.", Some((21, 4)));
+            } else {
+                responder.text("UNEXPECTED-BG", None);
+            }
+        })?;
+        let log = model.log.clone();
+        let mut env = Env::start("hya-acp-steer-t13-natural", model, None)?;
+        let session = env.session(json!([]))?;
+        let prompt_id = env.conv.request(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": text_blocks("PROMPT-BG start the gated job")
+            }),
+        )?;
+        wait_file(&env.work.join("bg.starts"), Duration::from_secs(30))?;
+        let turn = wait_user_message_id(&env.url, &session, Duration::from_secs(20))?;
+        let _ = env.conv.wait_frame(
+            "background job started reply",
+            Duration::from_secs(20),
+            |frame| is_agent_text(frame, &session, "Started background job."),
+        )?;
+
+        for (text, client, ack) in [
+            ("CORRECTION-ONE first correction", "C2", "ACK-ONE"),
+            ("CORRECTION-TWO second correction", "C3", "ACK-TWO"),
+        ] {
+            let id = env.conv.request(
+                "_session/steering",
+                steer_text_params(
+                    &session,
+                    text,
+                    Some("promptRequired"),
+                    Some(&turn),
+                    Some(client),
+                ),
+            )?;
+            let response = env.conv.wait_response(id, Duration::from_secs(20))?;
+            let _ = assert_injected(&response, &turn)?;
+            let _ = log.wait_scenario(
+                &format!("model request for {client}"),
+                Duration::from_secs(30),
+                |request| request.has_user_text(text),
+            )?;
+            let _ = env.conv.wait_frame(
+                &format!("agent ack for {client}"),
+                Duration::from_secs(20),
+                |frame| is_agent_text(frame, &session, ack),
+            )?;
+            let _ = env.conv.drain_for(Duration::from_millis(80));
+            assert!(!env.conv.responses.contains_key(&prompt_id));
+        }
+
+        std::fs::write(env.work.join("bg.release"), "open")?;
+        let final_request = log.wait_scenario(
+            "wake-up request after background completion",
+            Duration::from_secs(30),
+            has_runtime_notice,
+        )?;
+        let users = final_request.user_texts();
+        let p1 = users
+            .iter()
+            .position(|text| text.contains("CORRECTION-ONE"))
+            .ok_or_else(|| box_err("first correction missing from final history"))?;
+        let p2 = users
+            .iter()
+            .position(|text| text.contains("CORRECTION-TWO"))
+            .ok_or_else(|| box_err("second correction missing from final history"))?;
+        assert!(
+            p1 < p2,
+            "final history must keep correction order: {users:?}"
+        );
+        let prompt_response = env.conv.wait_response(prompt_id, Duration::from_secs(40))?;
+        assert_eq!(
+            prompt_response["result"]["stopReason"], "end_turn",
+            "{prompt_response}"
+        );
+        let _ = env.conv.drain_for(Duration::from_millis(300));
+        assert_eq!(response_count(&env.conv.frames, prompt_id), 1);
+        let text = agent_text(&env.conv.frames, &session);
+        assert!(text.contains("Started background job."), "{text}");
+        assert!(text.contains("ACK-ONE"), "{text}");
+        assert!(text.contains("ACK-TWO"), "{text}");
+        assert!(text.contains("NATURAL-FINAL"), "{text}");
+        assert!(env.work.join("bg.done").exists());
+        assert_eq!(
+            read_text_or_empty(&env.work.join("bg.starts"))
+                .lines()
+                .count(),
+            1
+        );
+        ensure_no_cancel(&env.conv);
+        let _ = session_messages(&env.url, &session)?;
+        Ok(())
+    }
 }

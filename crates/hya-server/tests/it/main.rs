@@ -190,7 +190,36 @@ async fn independent_transports_share_only_the_supplied_application() -> anyhow:
             .into_inner();
         assert!(health.ok);
         assert_eq!(health.instance_id, "standalone-host");
+        assert_eq!(json["capabilities"][0], hya_api::CAPABILITY_STEERING);
         assert_eq!(serde_json::to_value(&health)?, json);
+
+        // The path is authoritative; a conflicting body target is rejected
+        // before any session lookup. gRPC reaches the same handler.
+        let sid = hya_domain::domain::SessionId::new();
+        let bad = Request::post(format!("/v2/sessions/{sid}/turns/msg_x/steer"))
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"session": "other", "turn": "msg_x", "prompt": {"text": "x"}})
+                    .to_string(),
+            ))?;
+        let res = router(state.clone()).oneshot(bad).await?;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let mut turns = pb::turn_client::TurnClient::new(V2Grpc::new(state.clone()));
+        let err = turns
+            .steer_turn(pb::SteerTurnRequest {
+                session: sid.to_string(),
+                turn: hya_domain::domain::MessageId::new().to_string(),
+                prompt: Some(pb::PromptTurn {
+                    text: "x".into(),
+                    ..Default::default()
+                }),
+                client_message_id: None,
+            })
+            .await
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("unknown steer target was accepted"))?;
+        assert_eq!(err.code(), tonic::Code::NotFound);
 
         #[cfg(not(feature = "relay"))]
         check_local_only_transport(state).await?;

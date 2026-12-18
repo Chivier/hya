@@ -1,0 +1,215 @@
+import { describe, expect, test } from "bun:test"
+import { HyaClient, type MessageInfo, type SessionInfo } from "../src/client"
+import { createCommandRegistry } from "../src/commands"
+import { resolveGrpcOperation } from "../src/grpc_client"
+import { steerOutcomeStatus, steerUnavailableStatus } from "../src/app/controller"
+import { createAppStore, parseSteerExtensions, TranscriptOverlay, transcriptViews, workingLineText } from "../src/state/store"
+import { renderApp } from "./support/appHarness"
+import { errorResponse, jsonResponse } from "./support/mockBackend"
+
+describe("Native steer", () => {
+  test("HyaClient.steerTurn posts the prompt and clientMessageId to the turn steer route", async () => {
+    const seen: { url: string; method?: string; body?: string }[] = []
+    const client = new HyaClient("http://127.0.0.1:4096", "/work", async (url, init) => {
+      seen.push({ url, ...(init?.method ? { method: init.method } : {}), ...(typeof init?.body === "string" ? { body: init.body } : {}) })
+      return Response.json({ outcome: "injected", turnId: "U1", messageId: "U2" })
+    })
+    const res = await client.steerTurn("s 1", "U1/x", "look at the pool", [{ name: "a.png", mime: "image/png", data: "AA==" }], "C2")
+    expect(seen[0]).toEqual({
+      url: "http://127.0.0.1:4096/v2/sessions/s%201/turns/U1%2Fx/steer",
+      method: "POST",
+      body: JSON.stringify({ prompt: { text: "look at the pool", attachments: [{ name: "a.png", mime: "image/png", data: "AA==" }] }, clientMessageId: "C2" }),
+    })
+    expect(res).toEqual({ outcome: "injected", turnId: "U1", messageId: "U2" })
+    expect(createCommandRegistry().get("/steer")).toBeDefined()
+    expect(resolveGrpcOperation("POST", "/v2/sessions/s1/turns/U1/steer", { prompt: { text: "look" }, clientMessageId: "C2" }, "/work")).toEqual({
+      service: "Turn", method: "SteerTurn", streaming: false,
+      request: { directory: "/work", prompt: { text: "look" }, clientMessageId: "C2", session: "s1", turn: "U1" },
+    })
+  })
+
+  test("turnEnd continues through a steered user message and ignores superseded segments", () => {
+    const ov = new TranscriptOverlay("0")
+    const rows: MessageInfo[] = [
+      { id: "U1", role: "ROLE_USER", parts: [] },
+      { id: "A1", role: "ROLE_ASSISTANT", finish: "FINISH_REASON_TOOL_CALLS", parts: [] },
+      { id: "U2", role: "ROLE_USER", parts: [] },
+      { id: "A2", role: "ROLE_ASSISTANT", finish: "FINISH_REASON_STOP", parts: [] },
+    ]
+    expect(ov.turnEnd("U1", rows)).toBeUndefined()
+    expect(ov.turnEnd("U1", rows, { steeredMessageIds: new Set(["U2"]) })).toMatchObject({ message: "A2", finish: "FINISH_REASON_STOP" })
+    const superseded: MessageInfo[] = [...rows.slice(0, 2), { id: "A1b", role: "ROLE_ASSISTANT", finish: "FINISH_REASON_STOP", parts: [] }, ...rows.slice(2)]
+    expect(ov.turnEnd("U1", superseded, { steeredMessageIds: new Set(["U2"]) })).toMatchObject({ message: "A2" })
+  })
+
+  test("projection and live events restore applied steers without duplicating receipts", () => {
+    const store = createAppStore()
+    const session: SessionInfo = {
+      id: "s1", agent: "hya-main", workdir: "/w", lastSeq: "10",
+      extensions: { "hya.steer": [{ kind: "applied", payload: { turnId: "U1", messageId: "U2", assistantId: "A2", clientMessageId: "C2", digest: "d" } }] },
+    }
+    store.openSession(session)
+    expect(store.state.steers).toEqual([{ id: "applied:U2", session: "s1", turnId: "U1", messageId: "U2", assistantId: "A2", clientMessageId: "C2", digest: "d", phase: "applied" }])
+    expect(parseSteerExtensions("s1", undefined)).toEqual([])
+    expect([...store.steerMessageIds("U1")]).toEqual(["U2"])
+    expect(store.steerSupersedes("U1", "A1")).toBe(true)
+    expect(store.steerSupersedes("U1", "A2")).toBe(false)
+
+    store.openSession({ id: "s1", agent: "hya-main", workdir: "/w", lastSeq: "10" })
+    store.set("turnId", "U1"); store.set("running", true)
+    store.noteSteerAccepted({ session: "s1", turnId: "U1", messageId: "U3", clientMessageId: "C3" })
+    expect(store.state.steers.map((r) => [r.messageId, r.phase])).toEqual([["U3", "accepted"]])
+    expect(workingLineText(store.state, Date.now())).toContain("Steer accepted")
+    store.applyEvent({ seq: "11", session: "s1", extensionEvent: { sessionId: "s1", bundle: "hya.steer", kind: "applied", payload: { turnId: "U1", messageId: "U3", assistantId: "A3", clientMessageId: "C3" } } })
+    expect(store.state.steers).toEqual([{ id: "applied:U3", session: "s1", turnId: "U1", messageId: "U3", clientMessageId: "C3", phase: "applied", assistantId: "A3" }])
+    // A late HTTP receipt must not downgrade an already applied steer.
+    store.noteSteerAccepted({ session: "s1", turnId: "U1", messageId: "U3", clientMessageId: "C3" })
+    expect(store.state.steers[0]!.phase).toBe("applied")
+    expect([...store.steerMessageIds("U1")]).toEqual(["U3"])
+    // The projection is authoritative for applied entries, while an unapplied receipt is dropped at turn end.
+    store.noteSteerAccepted({ session: "s1", turnId: "U1", messageId: "U4", clientMessageId: "C4" })
+    store.syncSession({ ...session, extensions: { "hya.steer": [{ kind: "applied", payload: { turnId: "U1", messageId: "U2", assistantId: "A2" } }, { kind: "applied", payload: { turnId: "U1", messageId: "U3", assistantId: "A3" } }] } })
+    expect(store.state.steers.map((r) => [r.messageId, r.phase])).toEqual([["U2", "applied"], ["U3", "applied"], ["U4", "accepted"]])
+    store.endTurn()
+    expect(store.state.steers.map((r) => r.messageId)).toEqual(["U2", "U3"])
+  })
+
+  test("coalescing two corrections into one sample preserves both message identities", () => {
+    const store = createAppStore()
+    store.openSession({ id: "s", agent: "main", workdir: "/work", lastSeq: "0" })
+    for (const seq of ["1", "2"]) {
+      store.applyEvent({ seq, session: "s", extensionEvent: { sessionId: "s", bundle: "hya.steer", kind: "applied", payload: { turnId: "U0", messageId: `U${seq}`, assistantId: "A1" } } })
+    }
+    expect([...store.steerMessageIds("U0")]).toEqual(["U1", "U2"])
+  })
+
+  test("transcriptViews marks only applied steer messages as steered", () => {
+    const store = createAppStore()
+    store.openSession({ id: "s1", agent: "hya-main", workdir: "/w", lastSeq: "3", extensions: { "hya.steer": [{ kind: "applied", payload: { turnId: "U1", messageId: "U2", assistantId: "A2" } }] } })
+    store.setMessages("s1", [
+      { id: "U1", role: "ROLE_USER", parts: [{ id: "p1", text: { text: "first" } }] },
+      { id: "A1", role: "ROLE_ASSISTANT", parts: [] },
+      { id: "U2", role: "ROLE_USER", parts: [{ id: "p2", text: { text: "correction" } }] },
+    ])
+    const views = transcriptViews(store.state)
+    expect(views.find((v) => v.id === "U2")?.steered).toBe(true)
+    expect(views.find((v) => v.id === "U1")?.steered).toBeUndefined()
+  })
+
+  test("outcome messages distinguish unapplied, mismatched, unsupported, and unknown results", () => {
+    expect(steerOutcomeStatus("noActiveTurn", "U1")).toContain("No active turn to steer")
+    expect(steerOutcomeStatus("turnMismatch", "U1")).toContain("Turn U1 is no longer active")
+    expect(steerOutcomeStatus("notSteerable", "U1")).toContain("cannot accept a steer")
+    expect(steerOutcomeStatus("somethingElse", "U1")).toContain("delivery not confirmed")
+    expect(steerOutcomeStatus("somethingElse", "U1")).not.toContain("not applied")
+    expect(steerUnavailableStatus).toContain("does not support native steering")
+  })
+})
+
+describe("Steering from the TUI", () => {
+  test("/steer uses the dedicated endpoint, reports acceptance, and marks the applied history segment", async () => {
+    const app = await renderApp({
+      seed: {
+        sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", busy: true, lastSeq: "5" }],
+        messages: { s1: [{ id: "U1", role: "ROLE_USER", parts: [{ id: "u1p", text: { text: "first" } }], finish: "FINISH_REASON_STOP" }] },
+        onRequest: (method, path, body) => {
+          if (method === "POST" && path === "/v2/sessions/s1/turns/U1/steer") return jsonResponse({ outcome: "injected", turnId: "U1", messageId: "U2" })
+          if (path.includes("/cancel")) throw new Error("steer must not cancel")
+          return undefined
+        },
+      },
+    })
+    try {
+      await app.controller.submit("/steer look at the pool", "command")
+      await app.waitFor(() => app.store.state.steers.some((r) => r.phase === "accepted" && r.messageId === "U2"))
+      const call = app.backend.calls.find((c) => c.path === "/v2/sessions/s1/turns/U1/steer")
+      expect(call?.method).toBe("POST")
+      expect(call?.body).toMatchObject({ prompt: { text: "look at the pool" }, clientMessageId: expect.any(String) })
+      expect(app.store.state.status).toContain("Steer accepted")
+      expect(app.store.state.selected?.busy).toBe(true)
+      expect(app.backend.calls.some((c) => c.path.includes("/cancel"))).toBe(false)
+
+      const clientMessageId = (call!.body as { clientMessageId: string }).clientMessageId
+      app.backend.emitSession("s1", { extensionEvent: { sessionId: "s1", bundle: "hya.steer", kind: "applied", payload: { turnId: "U1", messageId: "U2", assistantId: "A2", clientMessageId } } })
+      app.backend.emitSession("s1", { messageStarted: { message: "U2", role: "ROLE_USER" } })
+      app.backend.emitSession("s1", { messageStarted: { message: "A2", role: "ROLE_ASSISTANT" } })
+      app.backend.emitSession("s1", { messageFinished: { message: "A2", finish: "FINISH_REASON_STOP" } })
+      await app.waitForText("steered · mid-turn correction")
+      expect(app.store.state.steers.find((r) => r.messageId === "U2")?.phase).toBe("applied")
+      expect(app.store.state.status).not.toContain("Cancelled")
+    } finally {
+      await app.dispose()
+    }
+  })
+
+  test("an old server without steer support is reported without cancelling, and the draft is restored", async () => {
+    const app = await renderApp({
+      seed: {
+        sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", busy: true, lastSeq: "5" }],
+        messages: { s1: [{ id: "U1", role: "ROLE_USER", parts: [{ id: "u1p", text: { text: "first" } }], finish: "FINISH_REASON_STOP" }] },
+        onRequest: (method, path) => {
+          if (method === "POST" && path === "/v2/sessions/s1/turns/U1/steer") return errorResponse(404, "not_found", "unhandled fake route")
+          if (path.includes("/cancel")) throw new Error("steer must not cancel")
+          return undefined
+        },
+      },
+    })
+    try {
+      await app.controller.submit("/steer keep going", "command")
+      await app.waitFor(() => app.controller.ui.composerInput?.text === "keep going")
+      expect(app.store.state.status).toContain("does not support native steering")
+      expect(app.store.state.steers).toEqual([])
+      expect(app.store.state.selected?.busy).toBe(true)
+      expect(app.backend.calls.some((c) => c.path.includes("/cancel"))).toBe(false)
+    } finally {
+      await app.dispose()
+    }
+  })
+
+  test("a daemon that advertises capabilities without steering is not called and restores the draft", async () => {
+    const app = await renderApp({
+      seed: {
+        sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", busy: true, lastSeq: "5" }],
+        messages: { s1: [{ id: "U1", role: "ROLE_USER", parts: [{ id: "u1p", text: { text: "first" } }], finish: "FINISH_REASON_STOP" }] },
+        onRequest: (method, path) => {
+          if (method === "GET" && path === "/v2/health") return jsonResponse({ ok: true, capabilities: [] })
+          if (path.endsWith("/steer")) throw new Error("must not call steer without the capability")
+          return undefined
+        },
+      },
+    })
+    try {
+      await app.controller.submit("/steer no capability", "command")
+      await app.waitFor(() => app.controller.ui.composerInput?.text === "no capability")
+      expect(app.store.state.status).toContain("does not support native steering")
+      expect(app.backend.calls.some((c) => c.path.endsWith("/steer"))).toBe(false)
+      expect(app.store.state.selected?.busy).toBe(true)
+    } finally {
+      await app.dispose()
+    }
+  })
+
+  test("a turn mismatch leaves the turn running, records no receipt, and restores the draft", async () => {
+    const app = await renderApp({
+      seed: {
+        sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", busy: true, lastSeq: "5" }],
+        messages: { s1: [{ id: "U1", role: "ROLE_USER", parts: [{ id: "u1p", text: { text: "first" } }], finish: "FINISH_REASON_STOP" }] },
+        onRequest: (method, path) => {
+          if (method === "POST" && path === "/v2/sessions/s1/turns/U1/steer") return jsonResponse({ outcome: "turnMismatch", turnId: "U1" })
+          if (path.includes("/cancel")) throw new Error("steer must not cancel")
+          return undefined
+        },
+      },
+    })
+    try {
+      await app.controller.submit("/steer stale", "command")
+      await app.waitFor(() => app.controller.ui.composerInput?.text === "stale")
+      expect(app.store.state.status).toContain("no longer active")
+      expect(app.store.state.steers).toEqual([])
+      expect(app.store.state.selected?.busy).toBe(true)
+      expect(app.backend.calls.some((c) => c.path.includes("/cancel"))).toBe(false)
+    } finally {
+      await app.dispose()
+    }
+  })
+})

@@ -76,6 +76,29 @@ curl -sS -X POST "$base/v2/sessions/$session/turns" \
 
 `CreateTurn` returns immediately while events stream over SSE until `messageFinished` (`409 session_busy` if a turn is already active; `429 overloaded` if admission queues are full). Scripts that prefer blocking over streaming can wait on `POST $base/v2/sessions/$session/turns/$turn/wait?timeoutMs=60000` (or cancel with `POST .../cancel`).
 
+### Steering an active turn
+
+`Turn.SteerTurn` (`POST /v2/sessions/{session}/turns/{turn}/steer`) delivers a validated user prompt and attachments into an existing prompt turn; the target `turn` is the public turn id returned by `CreateTurn` (the admitted user message id). It never starts a new turn. The path session and turn are authoritative; a conflicting value in the request body fails with `invalid_argument`. The optional `clientMessageId` is an idempotency key scoped to the session: repeating it returns the original receipt, while reusing it with different content or target fails with `invalid_argument`.
+
+The response `outcome` is one of:
+
+| `outcome` | Meaning |
+| --- | --- |
+| `injected` | The user message was admitted into the target turn; `messageId` is its message id. It is recorded and replayable, not necessarily read by the model yet. The original prompt keeps ownership of the turn, usage, and final state. |
+| `noActiveTurn` | No admitted turn is accepting input on this session (for example after the prompt ended). |
+| `turnMismatch` | A turn is active, but its public id is not the requested target. |
+| `notSteerable` | The active turn is not a steerable user prompt (for example an exclusive command or direct shell turn). |
+
+An accepted steer is recorded as a regular user message preceded by an `Event::Extension` with bundle `hya.steer`, kind `applied`, and payload `{turnId, messageId, assistantId, clientMessageId, digest}`. Transcript replay keeps the steer message and its assistant segment attached to the origin `turnId`; `GetTurn`/`WaitTurn` accept the steer's `messageId` as an alias for that origin turn. Completion notices are recorded the same way with kind `delivered` and payload `{turnId, assistantId, executionId}`.
+
+Probe support before exposing steering:
+
+```sh
+curl -sS "$base/v2/health"   # {"ok":true,...,"capabilities":["steering"]}
+```
+
+Older daemons omit `capabilities`; treat that as steering unsupported. In Rust, `Sdk::supports_steering(&self).await -> bool` (and `Client::supports_steering`) checks `GetHealthResponse.capabilities` for `hya_api::CAPABILITY_STEERING` (`"steering"`) and returns `false` for older daemons and transport errors. Send steers with `Sdk::steer_turn(&self, &pb::SteerTurnRequest).await` (returns `pb::SteerTurnResponse`) or the generated gRPC `hya.v2.Turn/SteerTurn`.
+
 ### 4. Respond to Interactions (permissions & questions)
 
 When a tool requests approval or calls `ask_user`, a `permissionRequested` or `questionRequested` frame arrives on the stream (and in `GET /v2/interactions`). Reply to resume the turn:

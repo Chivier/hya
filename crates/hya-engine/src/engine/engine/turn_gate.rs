@@ -25,6 +25,7 @@ pub(super) struct ActiveTurn {
     pub(super) cause: Option<FinishCause>,
     pub(super) message: Option<MessageId>,
     pub(super) answers_prompt: bool,
+    pub(super) steering: Option<Arc<super::steering::Steering>>,
     message_lock: Arc<tokio::sync::Mutex<()>>,
     pub(super) binding: Option<TurnBinding>,
     _bundle_work: super::bundle_sessions::BundleWork,
@@ -193,6 +194,7 @@ impl TurnGate {
                 cause: None,
                 message: None,
                 answers_prompt: false,
+                steering: None,
                 message_lock: Arc::default(),
                 binding: None,
                 _bundle_work: self.bundle_sessions.start(s, true),
@@ -312,7 +314,11 @@ impl TurnGate {
             if st.active.get(&s).is_none_or(|t| t.id != id) {
                 return;
             }
-            st.active.remove(&s);
+            if let Some(t) = st.active.remove(&s)
+                && let Some(inbox) = t.steering
+            {
+                inbox.close();
+            }
             if st.released_at.len() >= RELEASED_PRUNE_AT {
                 st.released_at.retain(|_, t| t.elapsed() < RELEASED_KEEP);
             }
@@ -391,6 +397,22 @@ impl TurnLease {
     }
     pub(crate) fn set_binding(&self, b: TurnBinding) {
         self.edit(|t| t.binding = Some(b));
+    }
+    pub(super) fn enable_steering(&self, prompt: MessageId) {
+        self.edit(|t| {
+            t.steering
+                .get_or_insert_with(|| Arc::new(super::steering::Steering::new(prompt)));
+        });
+    }
+    pub(super) fn steering(&self) -> Option<Arc<super::steering::Steering>> {
+        let mut result = None;
+        self.edit(|t| result = t.steering.clone());
+        result
+    }
+    pub(super) fn current_message(&self) -> Option<MessageId> {
+        let mut result = None;
+        self.edit(|t| result = t.message);
+        result
     }
     pub(crate) fn session(&self) -> SessionId {
         self.hold.session

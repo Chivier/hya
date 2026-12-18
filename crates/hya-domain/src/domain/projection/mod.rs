@@ -345,6 +345,39 @@ macro_rules! msg_ts_id {
 }
 
 impl Projection {
+    /// Recover only calls with a committed running receipt but no terminal
+    /// observation. Use the same rule for an in-memory or a durable journal.
+    pub fn interrupted_executions(&self, session: SessionId) -> Vec<Event> {
+        let Some(entries) = self.extensions.get("hya.steer").and_then(|v| v.as_array()) else {
+            return Vec::new();
+        };
+        let mut pending = std::collections::BTreeMap::new();
+        for entry in entries {
+            let payload = &entry["payload"];
+            let Some(id) = payload["executionId"].as_str() else {
+                continue;
+            };
+            match entry["kind"].as_str() {
+                Some("detached") => {
+                    pending.insert(id, payload);
+                }
+                Some("finished" | "delivered" | "lost") => {
+                    pending.remove(id);
+                }
+                _ => {}
+            }
+        }
+        pending
+            .into_values()
+            .map(|p| Event::Extension {
+                session,
+                bundle: "hya.steer".into(),
+                kind: "lost".into(),
+                payload: p.clone(),
+            })
+            .collect()
+    }
+
     /// Fold envelopes in order without extension reducers.
     #[must_use]
     pub fn from_events(envs: &[Envelope]) -> Self {

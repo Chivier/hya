@@ -51,6 +51,7 @@ pub(super) struct TurnContext {
     pub(super) guidance: Option<Arc<str>>,
     pub(super) cancel: CancellationToken,
     pub(super) depth: u32,
+    pub(super) steering: Option<Arc<super::super::steering::Steering>>,
 }
 
 impl TurnContext {

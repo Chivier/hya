@@ -41,7 +41,7 @@ pub use {
         CatalogScopeCacheConfig, DepthAdmissionMetrics, DrivenTurnEnd, FencedSidecars, ForkAt,
         ForkError, ModelProbeReply, ProviderSnapshot, RevertError, RevertOutcome, RevertTarget,
         RuntimeCatalogRefresh, ServiceLease, SessionEngine, SessionGrantChange,
-        SessionGrantChangeKind, SideCallOptions, StepApprovalBatch, StoreHostAdapter,
+        SessionGrantChangeKind, SideCallOptions, SteerOutcome, StepApprovalBatch, StoreHostAdapter,
         StreamGovernorPolicy, TurnLease, TurnOutcome, TurnOutcomeWatch, fork_cut,
         session_state::{CreateSession, EphemeralReap, MAX_SESSION_INSTRUCTIONS_BYTES},
         shell::{ClaimedUserTool, ShellTurnOutcome},

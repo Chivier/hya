@@ -195,13 +195,14 @@ fn render_projection(
                     continue;
                 }
                 let (dl, kn) = (bare && is_bare_transient(&text), is_kernel_notice(&text));
-                let transient = text.starts_with(CRITERIA_CHECKPOINT) || dl || kn;
+                let updates = text.starts_with("[Execution updates]\n");
+                let transient = !updates && (text.starts_with(CRITERIA_CHECKPOINT) || dl || kn);
                 let after_a = marker.is_none_or(|m| m.id < r.id)
                     && a_floor.is_some_and(|u| u < r.id.as_uuid());
                 if (kn && last_sup.is_some_and(|id| id > r.id)) || (transient && !after_a) {
                     continue;
                 }
-                if dl || kn {
+                if dl || kn || updates {
                     let mut parts = map_parts(&r.parts);
                     if split_batches && text.starts_with(TOOL_RECOVERY_NOTICE_PREFIX) {
                         super::recovery::recall(&mut parts, user_text);
@@ -1519,5 +1520,42 @@ mod tests {
         );
         cache.reclaim_messages(req.messages);
         assert_eq!(cache.messages().len(), 2);
+    }
+
+    #[test]
+    fn execution_updates_system_record_is_delivered_as_nonprivileged_user_message() {
+        let session = SessionId::new();
+        let mut proj = Projection::default();
+        let (u1, up) = (MessageId::new(), PartId::new());
+        apply_ev(&mut proj, crate::events::started(session, u1, Role::User));
+        apply_ev(&mut proj, crate::events::text_start(session, u1, up));
+        apply_ev(
+            &mut proj,
+            crate::events::text_delta(session, u1, up, "hi".into()),
+        );
+        let (notice, np) = (MessageId::new(), PartId::new());
+        apply_ev(
+            &mut proj,
+            crate::events::started(session, notice, Role::System),
+        );
+        apply_ev(&mut proj, crate::events::text_start(session, notice, np));
+        apply_ev(
+            &mut proj,
+            crate::events::text_delta(
+                session,
+                notice,
+                np,
+                "[Execution updates]\nexecution E1 succeeded".into(),
+            ),
+        );
+        let msgs = projection_to_messages(
+            &AgentName::new(super::super::AGENT),
+            &proj,
+            &ModelRef::new("p/m"),
+            &AttachmentData::new(),
+        );
+        assert_eq!(msgs.len(), 2);
+        assert!(matches!(&msgs[1], Message::User { id, .. } if *id == notice));
+        assert!(!ends_with_transient_notice(&msgs));
     }
 }

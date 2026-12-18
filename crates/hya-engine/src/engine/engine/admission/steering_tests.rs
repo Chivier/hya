@@ -1,0 +1,337 @@
+#![allow(clippy::unwrap_used)]
+
+use super::super::SessionEngine;
+use super::super::steering::{BUNDLE, SteerOutcome};
+use super::super::{AdmittedTurn, AgentSpec, fixture};
+use crate::core_kernel::CoreError;
+use crate::engine::{
+    EventBus,
+    test_support::{runtime, stand_in_registry},
+};
+use crate::provider::{
+    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
+};
+use crate::provider_test_support::{FakeProvider, FakeStep};
+use crate::tool::{
+    PermissionPlane, PermissionPolicy, Tool, ToolCtx, ToolError, ToolPermission,
+    host_runtime::TurnStart,
+};
+use hya_domain::domain::{Event, MessageId, Projection, Role, SessionId};
+use hya_domain::domain::{FinishReason, Message, ModelRef, Part};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Notify;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+struct HeldModel(mpsc::UnboundedSender<CompletionRequest>);
+
+#[derive(Default)]
+struct UnknownTool {
+    entered: Notify,
+    release: Notify,
+    starts: std::sync::atomic::AtomicUsize,
+}
+
+impl Tool for UnknownTool {
+    fn name(&self) -> &str {
+        "hold_unknown"
+    }
+    fn schema(&self) -> hya_domain::domain::ToolSchema {
+        hya_domain::domain::ToolSchema {
+            name: self.name().into(),
+            description: "held tool".into(),
+            input_schema: json!({"type":"object"}),
+            output_schema: None,
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        _: Value,
+    ) -> futures::future::BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            self.starts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.entered.notify_one();
+            tokio::select! {
+                () = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
+                () = self.release.notified() => Ok(json!({"output":"held tool byte check"})),
+            }
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl Provider for HeldModel {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
+        Some(Capabilities {
+            max_context: 200_000,
+            streaming_tool_calls: true,
+            usage_reporting: true,
+            ..Default::default()
+        })
+    }
+    async fn stream(
+        &self,
+        req: CompletionRequest,
+        session: SessionId,
+        message: MessageId,
+    ) -> Result<EventStream, ProviderError> {
+        let steps = match user_texts(&req).last().copied() {
+            Some("run") => Some(FakeStep::tool_round("hold_unknown", json!({}))),
+            Some("redirect" | "done") => Some(FakeStep::text_round("answer")),
+            Some(text) if text.starts_with("[Execution updates]\n") => {
+                Some(FakeStep::text_round("complete"))
+            }
+            _ => None,
+        };
+        self.0.send(req).unwrap();
+        let Some(steps) = steps else {
+            return Ok(Box::pin(futures::stream::pending()));
+        };
+        let evs = FakeProvider::materialize(&steps, session, message);
+        Ok(Box::pin(futures::stream::iter(evs.into_iter().map(Ok))))
+    }
+}
+
+fn user_texts(req: &CompletionRequest) -> Vec<&str> {
+    req.messages
+        .iter()
+        .filter_map(|msg| match msg {
+            Message::User { parts, .. } => parts.iter().find_map(|p| match p {
+                Part::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn fixture() -> (
+    SessionEngine,
+    SessionId,
+    AgentSpec,
+    AdmittedTurn,
+    mpsc::UnboundedReceiver<CompletionRequest>,
+) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let engine = SessionEngine::new(
+        crate::store::SessionStore::connect_memory().await.unwrap(),
+        Arc::new(ProviderRouter::new().with(Arc::new(HeldModel(tx)))),
+        runtime(stand_in_registry()),
+        PermissionPlane::new(PermissionPolicy::default()).0,
+        EventBus::default(),
+    )
+    .with_pure_context(true);
+    let agent = fixture::agent("resident", "fake", std::env::temp_dir());
+    let s = engine
+        .create(fixture::project(
+            None,
+            agent.name.clone(),
+            agent.model.clone(),
+            agent.workdir.to_string_lossy().into_owned(),
+        ))
+        .await
+        .unwrap();
+    let admitted = engine
+        .admit_turn::<CoreError>(s, TurnStart::IfIdle, &CancellationToken::new(), async {
+            engine.admit_user_prompt(s, "start".into()).await.map(Some)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    admitted.enable_steering();
+    (engine, s, agent, admitted, rx)
+}
+
+#[tokio::test]
+async fn steer_preempts_an_unfinished_stream_and_replays_once() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (engine, s, agent, admitted, mut requests) = fixture().await;
+        let turn = admitted.prompt();
+        let run =
+            engine.run_admitted_turn(admitted, &agent, CancellationToken::new(), &[], None, None);
+        let steer = async {
+            assert_eq!(user_texts(&requests.recv().await.unwrap()), ["start"]);
+            assert_eq!(
+                engine
+                    .steer_turn(s, MessageId::new(), "wrong turn".into(), vec![], None)
+                    .await
+                    .unwrap(),
+                SteerOutcome::TurnMismatch
+            );
+            let send =
+                || engine.steer_turn(s, turn, "change".into(), vec![], Some("client1".into()));
+            let (a, b) = tokio::join!(send(), send());
+            let receipt = a.unwrap();
+            assert!(matches!(receipt,SteerOutcome::Injected{turn:t,..} if t==turn));
+            assert_eq!(b.unwrap(), receipt);
+            assert_eq!(
+                user_texts(&requests.recv().await.unwrap()),
+                ["start", "change"]
+            );
+            assert!(
+                engine
+                    .steer_turn(s, turn, "not change".into(), vec![], Some("client1".into()))
+                    .await
+                    .is_err()
+            );
+            engine
+                .steer_turn(s, turn, "done".into(), vec![], None)
+                .await
+                .unwrap();
+            assert_eq!(
+                user_texts(&requests.recv().await.unwrap()),
+                ["start", "change", "done"]
+            );
+            receipt
+        };
+        let (result, receipt) = tokio::join!(run, steer);
+        assert_eq!(result.unwrap(), FinishReason::Stop);
+        assert_eq!(
+            engine
+                .steer_turn(s, turn, "change".into(), vec![], Some("client1".into()))
+                .await
+                .unwrap(),
+            receipt
+        );
+        assert_eq!(
+            engine
+                .steer_turn(s, turn, "late".into(), vec![], None)
+                .await
+                .unwrap(),
+            SteerOutcome::NoActiveTurn
+        );
+        let log = engine.replay(s).await.unwrap();
+        let history = Projection::from_events(&log);
+        let live = engine.read_projection_shared(s).await.unwrap();
+        assert_eq!(history.session.messages, live.session.messages);
+        assert_eq!(history.extensions, live.extensions);
+        let roles: Vec<_> = history.session.messages.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            [
+                Role::User,
+                Role::Assistant,
+                Role::User,
+                Role::Assistant,
+                Role::User,
+                Role::Assistant
+            ]
+        );
+        assert!(
+            history
+                .session
+                .messages
+                .iter()
+                .all(|m| m.finish.is_some() && m.cause.is_none())
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn steer_stop_targets_opener_after_segment_switch() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (engine, s, agent, admitted, mut requests) = fixture().await;
+        let turn = admitted.prompt();
+        let run =
+            engine.run_admitted_turn(admitted, &agent, CancellationToken::new(), &[], None, None);
+        let control = async {
+            requests.recv().await.unwrap();
+            engine
+                .steer_turn(s, turn, "change".into(), vec![], None)
+                .await
+                .unwrap();
+            requests.recv().await.unwrap();
+            assert!(engine.cancel_user_turn_matching(s, turn));
+        };
+        let (out, ()) = tokio::join!(run, control);
+        assert_eq!(out.unwrap(), FinishReason::Cancelled);
+        let history = engine.read_projection_shared(s).await.unwrap();
+        assert_eq!(
+            history.session.messages.last().unwrap().finish,
+            Some(FinishReason::Cancelled)
+        );
+        assert_eq!(
+            history
+                .session
+                .messages
+                .iter()
+                .filter(|m| m.finish == Some(FinishReason::Cancelled))
+                .count(),
+            1
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn steer_unknown_tool_continues_and_delivers_exactly_one_readable_artifact() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let dir = tempfile::tempdir().unwrap();
+        let held = Arc::new(UnknownTool::default());
+        let registry = stand_in_registry();
+        registry.register_with_permission(held.clone(), ToolPermission::ReadOnly).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let model = Arc::new(HeldModel(tx));
+        let engine = SessionEngine::new(
+            crate::store::SessionStore::connect_memory().await.unwrap(),
+            Arc::new(ProviderRouter::new().with(model.clone())),runtime(registry),
+            PermissionPlane::new(PermissionPolicy::default()).0,EventBus::default(),
+        ).with_pure_context(true);
+        let agent = fixture::agent("resident", "fake", dir.path().to_path_buf());
+        let s = engine.create(fixture::project(None,agent.name.clone(),agent.model.clone(),agent.workdir.to_string_lossy().into_owned())).await.unwrap();
+        let admitted = engine.admit_turn::<CoreError>(s,TurnStart::IfIdle,&CancellationToken::new(),async {
+            engine.admit_user_prompt(s,"run".into()).await.map(Some)
+        }).await.unwrap().unwrap();
+        admitted.enable_steering();
+        let turn = admitted.prompt();
+        let run = engine.run_admitted_turn(admitted,&agent,CancellationToken::new(),&[],None,None);
+        let control = async {
+            held.entered.notified().await;
+            assert!(matches!(engine.steer_turn(s,turn,"redirect".into(),vec![],None).await.unwrap(),SteerOutcome::Injected{..}));
+            // A request cannot be caused by the still-closed tool gate.
+            assert_eq!(user_texts(&rx.recv().await.unwrap()), ["run"]);
+            let redirected = rx.recv().await.unwrap();
+            assert_eq!(user_texts(&redirected),["run","redirect"]);
+            let projected = engine.read_projection_shared(s).await.unwrap();
+            let receipts:Vec<_> = projected.session.messages.iter().flat_map(|m| &m.parts).filter_map(|p| match p {
+                hya_domain::domain::PartProjection::Tool {state:hya_domain::domain::ToolPartState::Completed { output,.. },..} => Some(output),
+                _ => None,
+            }).collect();
+            assert_eq!(receipts.len(),1);
+            assert_eq!(receipts[0]["status"],"running");
+            let id = receipts[0]["executionId"].as_str().unwrap().to_owned();
+            assert!(serde_json::to_string(&redirected.messages).unwrap().contains(&id));
+            let controls = engine.job_hub().executions().unwrap();
+            assert_eq!(controls.list_detached(s)[0].id,id);
+            assert!(!controls.request_stop(SessionId::new(), &id));
+            held.release.notify_one();
+            id
+        };
+        let (result,id) = tokio::join!(run,control);
+        assert_eq!(result.unwrap(),FinishReason::Stop);
+        assert_eq!(held.starts.load(std::sync::atomic::Ordering::SeqCst),1);
+        let completed = rx.recv().await.unwrap();
+        assert!(rx.try_recv().is_err());
+        let notice = user_texts(&completed).into_iter().find(|t|t.starts_with("[Execution updates]\n")).unwrap();
+        assert!(notice.contains(&id));
+        let uri = notice.split_whitespace().find_map(|x|x.strip_prefix("artifact://")).unwrap();
+        let artifact = crate::tool::handle::ArtifactId::parse(uri).unwrap();
+        let (_,body) = engine.artifacts.store(dir.path()).load(&artifact).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["output"], "held tool byte check");
+        let events = engine.replay(s).await.unwrap();
+        assert_eq!(events.iter().filter(|e|matches!(&e.event,Event::ToolResult{..})).count(),1);
+        for k in ["detached","finished","delivered"] {
+            assert_eq!(events.iter().filter(|e|matches!(&e.event,Event::Extension{bundle,kind,payload,..} if bundle==BUNDLE && kind==k && payload["executionId"]==id)).count(),1);
+        }
+    }).await.unwrap();
+}

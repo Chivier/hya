@@ -1,3 +1,8 @@
+mod submit;
+
+#[cfg(test)]
+mod steering_tests;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -30,6 +35,11 @@ pub struct AdmittedTurn {
 }
 
 impl AdmittedTurn {
+    /// Open the inbox before publishing an ordinary user prompt's admission.
+    /// Exclusive command, restore and direct-tool turns do not opt in.
+    pub fn enable_steering(&self) {
+        self.lease.enable_steering(self.prompt);
+    }
     pub fn with_step(mut self, step: super::stream_governor::StepReservation) -> Self {
         self.step = Some(step);
         self

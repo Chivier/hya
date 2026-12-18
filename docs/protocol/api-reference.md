@@ -1112,6 +1112,7 @@ Turn admission and control surface.
 | `GetTurn` | `GET /v2/sessions/{session}/turns/{turn}` | `hya.v2.Turn.GetTurn` | `GetTurnRequest` | `TurnInfo` |
 | `WaitTurn` | `POST /v2/sessions/{session}/turns/{turn}/wait` | `hya.v2.Turn.WaitTurn` | `WaitTurnRequest` | `TurnInfo` |
 | `CancelTurn` | `POST /v2/sessions/{session}/turns/{turn}/cancel` | `hya.v2.Turn.CancelTurn` | `CancelTurnRequest` | `TurnInfo` |
+| `SteerTurn` | `POST /v2/sessions/{session}/turns/{turn}/steer` | `hya.v2.Turn.SteerTurn` | `SteerTurnRequest` | `SteerTurnResponse` |
 
 ### `Turn.CreateTurn`
 
@@ -1135,6 +1136,13 @@ Block until the turn reaches a terminal state or the timeout elapses.
 ### `Turn.CancelTurn`
 
 Request cancellation of a running turn (cooperative abort).
+
+
+### `Turn.SteerTurn`
+
+Deliver a user steer into one active prompt turn, or report why it cannot
+be accepted. The target is the public turn id (the admitted user message
+id). Never starts a new turn.
 
 
 ## Messages
@@ -3223,6 +3231,7 @@ headless execution.
 | `generation` (3) | `uint64` | Current server-wide runtime generation (monotonic counter bumped on Tier 1 reloads). |
 | `instance_id` (4) | `string` | Unique per-process server instance id (distinguishes Tier 2 server processes even on the same port). |
 | `draining` (5) | `bool` | True while this server process is draining pinned active sessions after Tier 2 handoff. |
+| `capabilities` (6) | `repeated string` | Named capabilities this server implementation supports (for example `steering` for `Turn.SteerTurn`). An older daemon omits this field; clients must treat a missing or empty list as no optional capabilities. |
 
 ### `GetLocationRequest`
 
@@ -4458,6 +4467,25 @@ features return an empty id.
 | `only_if_current` (3) | `bool` | Cancel only the admitted turn identified by turn. A stale ID is a no-op. By default cancellation targets the current session execution. |
 | `session` (1) | `string` | Session identifier. |
 | `turn` (2) | `string` | Turn identifier. |
+
+### `SteerTurnRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `session` (1) | `string` | Session identifier. The path is authoritative; a conflicting value is rejected with `invalid_argument`. |
+| `turn` (2) | `string` | Public target turn identifier (the path is authoritative; a conflicting value is rejected with `invalid_argument`). |
+| `prompt` (3) | `PromptTurn` | User content and attachments delivered as a real user message in the target turn. Validated like a `CreateTurn` prompt. |
+| `client_message_id` (4) | `optional string` | Optional client-chosen idempotency key. Repeating the same key in a session returns the original receipt; the same key with different content or target is rejected. |
+
+### `SteerTurnResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `outcome` (1) | `string` | `injected`, `noActiveTurn`, `turnMismatch`, or `notSteerable`. |
+| `turn_id` (2) | `string` | Public target turn identifier. |
+| `message_id` (3) | `string` | Admitted user message identifier when `injected`; empty otherwise. |
 
 ## Enums
 

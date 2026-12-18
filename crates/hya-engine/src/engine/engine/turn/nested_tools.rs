@@ -14,6 +14,7 @@ use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use super::super::executions::{ExecutionSupervisor, FootprintGuard};
 use super::super::locks::lock;
 use super::super::stream_governor::Permit;
 use super::super::{AgentSpec, authorize_tool_call, session_state::CreateSession};
@@ -209,6 +210,8 @@ pub(super) struct TurnNestedTools {
     pub(super) stamps: Arc<Mutex<BTreeMap<String, FileStamp>>>,
     pub(super) base: ToolCtx,
     pub(super) visibility: ToolVisibilityOutcome,
+    pub(super) supervisor: Arc<ExecutionSupervisor>,
+    pub(super) execution_owner: String,
 }
 
 impl Deref for TurnNestedTools {
@@ -309,6 +312,7 @@ impl TurnNestedTools {
         let staged_guard = self.engine.open_staged_events(self.session, call);
         let started = std::time::Instant::now();
         let exec = ExecutionContext::default();
+        let mut footprint_guard: Option<FootprintGuard> = None;
         let (result, mut capture) = loop {
             let (slot, cap, queried) =
                 prepare_capture(&self.binding, &resolved, &input, &ctx, reported.as_deref())
@@ -317,12 +321,42 @@ impl TurnNestedTools {
             let run_in = (*input).clone();
             if let Some(r) = perm
                 .dispatch(gen_id, async {
-                    let _p = self.engine.stream_governor.leaf(
-                        &resolved,
-                        self.session,
-                        self.depth,
-                        true,
-                    )?;
+                    let _p = if resolved.controls_executions(&run_in) {
+                        None
+                    } else {
+                        let mut changes = self.supervisor.changes();
+                        let footprint = loop {
+                            if self.base.cancel.is_cancelled() {
+                                return Err(ToolError::Cancelled);
+                            }
+                            if let Some(fp) = self.supervisor.try_footprint(
+                                self.execution_owner.clone(),
+                                self.session,
+                                self.wd(),
+                                Some(ef.clone()),
+                                Some(ef.clone()),
+                            ) {
+                                break fp;
+                            }
+                            tokio::select! {
+                                biased;
+                                () = self.base.cancel.cancelled() => {
+                                    return Err(ToolError::Cancelled);
+                                }
+                                _ = changes.changed() => {}
+                            }
+                        };
+                        if self.base.cancel.is_cancelled() {
+                            return Err(ToolError::Cancelled);
+                        }
+                        footprint_guard = Some(footprint);
+                        self.engine.stream_governor.leaf(
+                            &resolved,
+                            self.session,
+                            self.depth,
+                            true,
+                        )?
+                    };
                     staged_guard
                         .scope(execute_body(
                             &self.tc,
@@ -424,6 +458,7 @@ impl TurnNestedTools {
             .lock()
             .await
             .extend(stamps.into_iter().map(|f| (f.path.clone(), f)));
+        drop(footprint_guard.take());
         result
     }
 

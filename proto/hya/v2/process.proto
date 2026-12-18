@@ -91,6 +91,10 @@ message GetHealthResponse {
   string instance_id = 4;
   // True while this server process is draining pinned active sessions after Tier 2 handoff.
   bool draining = 5;
+  // Named capabilities this server implementation supports (for example
+  // `steering` for `Turn.SteerTurn`). An older daemon omits this field;
+  // clients must treat a missing or empty list as no optional capabilities.
+  repeated string capabilities = 6;
 }
 
 message GetLocationRequest {

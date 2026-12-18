@@ -41,8 +41,8 @@ use crate::tool::{ResolvedTool, ToolError, rewrite::RewriteCtx};
 use futures::future::BoxFuture;
 use hya_domain::domain::context::ReasoningReplayPolicy;
 use hya_domain::domain::{
-    AgentName, ConfigGeneration, Event, FinishReason, ModelRef, PartProjection, Projection,
-    SessionId, TokenUsage, ToolCallId, ToolSchema,
+    AgentName, ConfigGeneration, Event, FinishReason, MessageId, ModelRef, PartProjection,
+    Projection, Role, SessionId, TokenUsage, ToolCallId, ToolSchema,
 };
 use std::{
     ops::Deref,
@@ -172,7 +172,7 @@ impl SessionEngine {
             TurnEmit::new(self, actor_claim, session),
             Arc::clone(&router),
         );
-        let scope = kernel::Scope {
+        let mut scope = kernel::Scope {
             watches: &self.workspace_watches,
             store: self.store(),
             emit: &emit,
@@ -204,7 +204,99 @@ impl SessionEngine {
                 ..HarnessState::default()
             },
         };
-        let out = kernel::drive(&scope, &mut h, &cancel).await;
+        let out = loop {
+            let finish = match kernel::drive(&scope, &mut h, &cancel).await {
+                Ok(finish) => finish,
+                Err(e) => break Err(e),
+            };
+            let Some(inbox) = h.tc.steering.clone() else {
+                break Ok(finish);
+            };
+            if matches!(
+                finish,
+                FinishReason::Cancelled | FinishReason::Error | FinishReason::Refusal
+            ) {
+                break Ok(finish);
+            }
+            // A detached operation must not reserve model capacity while we
+            // wait for either its completion or another user correction.
+            h.s.stream_permit = None;
+            h.s.step_permit = None;
+            let Some((writer, batch)) = inbox.next(&cancel).await else {
+                break Ok(if cancel.is_cancelled() {
+                    FinishReason::Cancelled
+                } else {
+                    finish
+                });
+            };
+            let guard = self.turn_gate.message_guard(session).await;
+            if cancel.is_cancelled() {
+                batch.acknowledge(inbox.turn, Err(CoreError::Cancelled));
+                break Ok(FinishReason::Cancelled);
+            }
+            let next = MessageId::new();
+            // A single journal transaction closes the prior segment, links
+            // the inputs and opens its successor. Never splice a user item
+            // between an assistant tool call and the corresponding result.
+            let mut events = vec![Event::MessageFinished {
+                session,
+                message: scope.message,
+                role: Role::Assistant,
+                finish: FinishReason::ToolCalls,
+                cause: None,
+                tokens: h.s.total_tokens,
+            }];
+            let blobs = batch.events(session, inbox.turn, Some(next), &mut events);
+            events.push(Event::MessageStarted {
+                session,
+                message: next,
+                role: Role::Assistant,
+                agent: Some(h.agent.name.clone()),
+                model: Some(h.model.clone()),
+            });
+            events.push(binding_recorded(
+                session,
+                next,
+                h.binding.generation(),
+                h.prompt.digests.clone(),
+            ));
+            let committed = if blobs.is_empty() {
+                self.commit_events(actor_claim, session, events).await
+            } else {
+                self.store
+                    .append_events_with_blobs(session, &blobs, events)
+                    .await
+                    .map_err(CoreError::from)
+            };
+            let envs = match committed {
+                Ok(envs) => envs,
+                Err(e) => {
+                    batch.acknowledge(inbox.turn, Err(e.clone()));
+                    break Err(e);
+                }
+            };
+            {
+                let mut state = super::super::locks::lock(&self.turn_gate.state);
+                if let Some(turn) = state.active.get_mut(&session) {
+                    turn.message = Some(next);
+                }
+            }
+            drop(guard);
+            drop(writer);
+            batch.acknowledge(inbox.turn, Ok(()));
+            self.emit_committed(envs).await;
+            scope.message = next;
+            Arc::make_mut(&mut h.tc).message = next;
+            h.recorded_digests.clone_from(&h.prompt.digests);
+            h.s.total_tokens = None;
+            h.s.tool_state.done = false;
+            h.s.empty_turns = 0;
+            h.s.retries = 0;
+            h.s.serving_model = None;
+            h.s.active_account_attempt = None;
+            h.s.transcript = RenderedTranscriptCache::default();
+            h.s.request_bodies = RequestBodyCache::default();
+        };
         if cancel.is_cancelled() {
             h.s.tool_state.shell_jobs.close();
             h.s.tool_state.shell_jobs.wait().await;
@@ -215,7 +307,7 @@ impl SessionEngine {
                 .end_turn_message(
                     actor_claim,
                     session,
-                    message,
+                    scope.message,
                     finish,
                     None,
                     h.s.total_tokens,
@@ -960,6 +1052,16 @@ impl ToolGate for EngineHarness<'_> {
 }
 
 impl Harness for EngineHarness<'_> {
+    fn sampling_preempt(&self) -> Option<tokio_util::sync::CancellationToken> {
+        self.steering.as_ref().map(|s| s.preempt())
+    }
+
+    fn observation_ready(&self) -> bool {
+        self.steering
+            .as_ref()
+            .is_some_and(|s| s.observation_ready())
+    }
+
     fn offered_tools(&self) -> &[ToolSchema] {
         self.prompt.tools.as_deref().unwrap_or(&self.s.offered)
     }

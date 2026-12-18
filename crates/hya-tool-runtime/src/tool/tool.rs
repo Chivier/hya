@@ -88,6 +88,7 @@ enum ToolAdmission {
     Leaf,
     HashlineReader,
     Coordinator,
+    ExecutionControl,
 }
 #[derive(Clone)]
 pub struct ResolvedTool {
@@ -332,9 +333,28 @@ impl ResolvedTool {
         }
         self
     }
+    /// A controller must be able to observe or stop a call even when that
+    /// call owns the last execution permit or an exclusive reservation.
+    pub fn with_execution_control(mut self) -> Self {
+        self.admission = ToolAdmission::ExecutionControl;
+        self
+    }
+    pub fn controls_executions(&self, input: &Value) -> bool {
+        self.admission == ToolAdmission::ExecutionControl
+            && (input["op"] == "list"
+                || (matches!(input["op"].as_str(), Some("stop" | "wait"))
+                    && input["ids"].as_array().is_some_and(|ids| {
+                        !ids.is_empty()
+                            && ids
+                                .iter()
+                                .all(|id| id.as_str().is_some_and(|id| id.starts_with("exec-")))
+                    })))
+    }
     pub fn orchestrates(&self) -> bool {
         match self.admission {
-            ToolAdmission::Leaf => self.permission == ToolPermission::Task,
+            ToolAdmission::Leaf | ToolAdmission::ExecutionControl => {
+                self.permission == ToolPermission::Task
+            }
             ToolAdmission::HashlineReader => false,
             ToolAdmission::Coordinator => true,
         }

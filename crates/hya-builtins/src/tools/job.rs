@@ -1,4 +1,4 @@
-//! Standard `job` tool: list, wait for, and stop background `bash` jobs.
+//! Session-scoped control of background processes and detached tool calls.
 
 use super::arguments::{args, cap, check_cancel, ensure};
 use crate::tool::jobs::{JobInfo, fmt_elapsed};
@@ -85,10 +85,28 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
     };
     let hub = &ctx.job_hub;
     let ids = ids.filter(|v| !v.is_empty());
+    let executions = hub.executions();
+    let detached = executions
+        .map(|c| c.list_detached(session))
+        .unwrap_or_default();
+    let execution_rows = |filter: Option<&[String]>| {
+        let mut lines = Vec::new();
+        let mut items = Vec::new();
+        if let Some(controls) = executions {
+            for e in controls.list_detached(session) {
+                if filter.is_some_and(|ids| !ids.contains(&e.id)) {
+                    continue;
+                }
+                lines.push(format!("{}  {}  {}", e.id, e.status, e.tool));
+                items.push(json!({"id": e.id, "status": e.status, "tool": e.tool, "running": e.status == "running"}));
+            }
+        }
+        (lines, items)
+    };
     if let Some(ids) = &ids {
         let unknown: Vec<&str> = ids
             .iter()
-            .filter(|id| !hub.owns(session, id))
+            .filter(|id| !hub.owns(session, id) && !detached.iter().any(|e| &e.id == *id))
             .map(String::as_str)
             .collect();
         ensure!(
@@ -96,10 +114,24 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
             "unknown job id(s) {}; op `list` shows this session's jobs",
             unknown.join(", ")
         );
+        if ids.iter().any(|id| id.starts_with("exec-")) {
+            ensure!(op != Op::Input, "input requires a bash job with a terminal");
+            ensure!(
+                ids.iter().all(|id| id.starts_with("exec-")),
+                "address detached executions separately from bash jobs"
+            );
+        }
     }
     match op {
         Op::List => {
             let all = hub.list(session);
+            if !detached.is_empty() {
+                let (mut lines, items) = execution_rows(None);
+                lines.extend(all.iter().map(row));
+                return cap(
+                    json!({"title":"job list","output":lines.join("\n"),"metadata":{"jobs":rows(&all),"executions":items}}),
+                );
+            }
             let text = if all.is_empty() {
                 "No background jobs in this session.".to_owned()
             } else {
@@ -113,6 +145,16 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
                     "op `stop` needs `ids`; op `list` shows this session's jobs".into(),
                 )
             })?;
+            if let Some(controls) = executions.filter(|_| ids[0].starts_with("exec-")) {
+                let requested = ids
+                    .iter()
+                    .filter(|id| controls.request_stop(session, id))
+                    .collect::<Vec<_>>();
+                let (lines, items) = execution_rows(Some(&ids));
+                return cap(
+                    json!({"title":"execution stop requested","output":lines.join("\n"),"metadata":{"requested":requested,"executions":items}}),
+                );
+            }
             let stopped = hub.stop(session, Some(&ids), JobEndReason::Stopped).await;
             let already: Vec<&str> = ids
                 .iter()
@@ -143,6 +185,20 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
                 }
                 None => requested,
             };
+            if let (Some(controls), Some(ids)) = (executions, ids.as_deref())
+                && ids[0].starts_with("exec-")
+            {
+                let waits = ids.iter().map(|id| controls.wait_detached(session, id));
+                tokio::select! {
+                    _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+                    _ = tokio::time::sleep(limit) => {},
+                    _ = futures::future::select_all(waits) => {},
+                }
+                let (lines, items) = execution_rows(Some(ids));
+                return cap(
+                    json!({"title":"execution wait","output":lines.join("\n"),"metadata":{"executions":items}}),
+                );
+            }
             let (notices, finished, running) =
                 hub.wait(session, ids.as_deref(), limit, &ctx.cancel).await;
             check_cancel(ctx)?;

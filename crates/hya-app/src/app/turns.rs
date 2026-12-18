@@ -3,14 +3,17 @@
 use super::{
     commands::{CatalogPlace, CommandCatalog, expand_session_prompt},
     control::ApiError,
-    runs::{CompletionResult, RunGuard, RunRegistry, SessionRuns, TurnCompletion},
+    runs::{
+        CompletionResult, RunGuard, RunRegistry, SessionRuns, SettlementControl, SettlementInput,
+        TurnCompletion,
+    },
     service_storage::SessionQueries,
     sessions::require_session,
 };
 use crate::{
     core_kernel::CoreError,
     engine::{
-        AgentSpec, SessionEngine, TurnOutcomeWatch,
+        AgentSpec, SessionEngine, SteerOutcome, TurnOutcomeWatch,
         attachments::{PromptAttachment, validate_prompt_attachments},
     },
     tool::host_runtime::TurnStart,
@@ -121,23 +124,112 @@ impl Turns<'_> {
         })
     }
     pub async fn get(&self, s: SessionId, turn: &str) -> Result<pb::TurnInfo, ApiError> {
+        // A steer message id belongs to its origin turn; resolve it before
+        // matching the completion receiver, which is anchored on the origin.
+        let parsed = turn.parse::<MessageId>().ok();
+        let proj = match parsed {
+            Some(_) => self.queries.read_projection_core(s).await.ok(),
+            None => None,
+        };
+        let resolved = parsed.map(|t| proj.as_ref().map_or(t, |p| canonical_turn(p, t)));
         // Still settling (for example awaiting background work), as `WaitTurn` reports.
-        if turn
-            .parse()
-            .ok()
-            .and_then(|t| self.runs.subscribe_completion(s, t))
-            .is_some_and(|rx| rx.borrow().is_none())
+        if let Some(rx) = resolved.and_then(|t| self.runs.subscribe_completion(s, t))
+            && rx.borrow().is_none()
         {
-            return Ok(running_info(s, turn));
+            let id = resolved
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| turn.to_owned());
+            return Ok(running_info(s, &id));
         }
         require_session(self.catalog.engine, s).await?;
+        let proj = match proj {
+            Some(p) => p,
+            None => self.queries.read_projection_core(s).await?,
+        };
         Ok(projected_turn_info(
-            self,
+            self.runs,
             s,
             turn,
-            &*self.queries.read_projection_core(s).await?,
+            &proj,
             self.session_runs().is_busy(s),
         ))
+    }
+    pub async fn steer(
+        &self,
+        session: SessionId,
+        turn: &str,
+        prompt: Option<pb::PromptTurn>,
+        client_message_id: Option<String>,
+    ) -> Result<pb::SteerTurnResponse, ApiError> {
+        require_session(self.catalog.engine, session).await?;
+        let target = turn
+            .parse::<MessageId>()
+            .map_err(|_| ApiError::invalid_argument("invalid turn id"))?;
+        let prompt = prompt.ok_or_else(|| ApiError::invalid_argument("missing prompt"))?;
+        let mut attachments: Vec<_> = prompt
+            .attachments
+            .into_iter()
+            .map(|a| PromptAttachment {
+                name: a.name,
+                mime: a.mime,
+                data: a.data,
+                path: Some(a.path),
+            })
+            .collect();
+        validate_prompt_attachments(&mut attachments)
+            .map_err(|e| ApiError::invalid_argument(e.to_string()))?;
+        if !attachments.is_empty() {
+            let agent = session_agent(self, session, None).await?;
+            let (model, caps) = self
+                .catalog
+                .engine
+                .root_turn_model_with_capabilities(session, &agent)
+                .await?;
+            if caps.and_then(|c| c.image_input) == Some(false) {
+                return Err(ApiError::invalid_argument(format!(
+                    "model `{model}` does not accept image input; switch to a model that does or send the prompt without attachments"
+                )));
+            }
+        }
+        let (mut text, mut attachments, mut client_message_id) =
+            (prompt.text, attachments, client_message_id);
+        let settlement = self.runs.settlement(session, target);
+        if self.catalog.engine.turn_active(session) || settlement.is_none() {
+            let fallback = settlement
+                .as_ref()
+                .map(|_| (text.clone(), attachments.clone(), client_message_id.clone()));
+            let outcome = self
+                .catalog
+                .engine
+                .steer_turn(session, target, text, attachments, client_message_id)
+                .await?;
+            if matches!(outcome, SteerOutcome::Injected { .. }) || settlement.is_none() {
+                return Ok(steer_response(target, outcome));
+            }
+            let Some((t, a, c)) = fallback else {
+                return Ok(steer_response(target, outcome));
+            };
+            (text, attachments, client_message_id) = (t, a, c);
+        }
+        let Some(control) = settlement else {
+            return Ok(steer_response(target, SteerOutcome::NoActiveTurn));
+        };
+        let (reply, received) = tokio::sync::oneshot::channel();
+        if control.turn() != target
+            || !control.submit(SettlementInput {
+                text,
+                attachments,
+                client_message_id,
+                reply,
+            })
+        {
+            return Ok(steer_response(target, SteerOutcome::NoActiveTurn));
+        }
+        match received.await {
+            Ok(Ok(outcome)) => Ok(steer_response(target, outcome)),
+            Ok(Err(error)) => Err(error.into()),
+            Err(_) => Ok(steer_response(target, SteerOutcome::NoActiveTurn)),
+        }
     }
     pub async fn wait(
         &self,
@@ -145,19 +237,18 @@ impl Turns<'_> {
         turn: &str,
         timeout_ms: u64,
     ) -> Result<pb::TurnInfo, ApiError> {
-        let Some(mut rx) = turn
-            .parse()
-            .ok()
-            .and_then(|t| self.runs.subscribe_completion(s, t))
-        else {
-            require_session(self.catalog.engine, s).await?;
-            return Ok(projected_turn_info(
-                self,
-                s,
-                turn,
-                &*self.queries.read_projection_core(s).await?,
-                false,
-            ));
+        let parsed = turn.parse::<MessageId>().ok();
+        let canonical = match parsed {
+            Some(t) if self.runs.subscribe_completion(s, t).is_some() => t,
+            Some(t) => self
+                .queries
+                .read_projection_core(s)
+                .await
+                .map_or(t, |p| canonical_turn(&p, t)),
+            None => return self.wait_projected(s, turn).await,
+        };
+        let Some(mut rx) = self.runs.subscribe_completion(s, canonical) else {
+            return self.wait_projected(s, turn).await;
         };
         let done = async { rx.wait_for(Option::is_some).await.map(|v| v.clone()) };
         let res = if timeout_ms == 0 {
@@ -171,11 +262,21 @@ impl Turns<'_> {
         match res {
             Ok(Some(CompletionResult::Finished(info))) => Ok(info),
             Ok(Some(CompletionResult::Deleted)) => Err(ApiError::session_not_found(&s.to_string())),
-            Ok(None) => Ok(running_info(s, turn)),
+            Ok(None) => Ok(running_info(s, &canonical.to_string())),
             Err(_) => Err(ApiError::internal(
                 "the turn task ended without publishing its result",
             )),
         }
+    }
+    async fn wait_projected(&self, s: SessionId, turn: &str) -> Result<pb::TurnInfo, ApiError> {
+        require_session(self.catalog.engine, s).await?;
+        Ok(projected_turn_info(
+            self.runs,
+            s,
+            turn,
+            &*self.queries.read_projection_core(s).await?,
+            false,
+        ))
     }
     /// Cancel and wait for local cleanup. Interactive hosts can split this into
     /// an immediate response and tracked cleanup via `begin_cancel`.
@@ -244,7 +345,7 @@ impl Turns<'_> {
         }
         let cancelled = !only_cur && self.session_runs().cancel_run(s).await;
         let mut info = projected_turn_info(
-            self,
+            self.runs,
             s,
             &turn,
             &*self.queries.read_projection_core(s).await?,
@@ -448,6 +549,7 @@ async fn spawn_turn_run(
             )));
             return;
         }
+        let steerable = matches!(&admission, Admission::Prompt { .. });
         let step = match &admission {
             Admission::Restore => None,
             _ => match st.engine.reserve_turn_step(session).await {
@@ -477,11 +579,20 @@ async fn spawn_turn_run(
                 return;
             }
         };
-        let (prompt, completion, outcomes) = (
-            admitted_turn.prompt(),
-            run.admitted(admitted_turn.prompt()),
-            st.engine.watch_turn_outcomes(session),
-        );
+        let prompt = admitted_turn.prompt();
+        if steerable {
+            admitted_turn.enable_steering();
+        }
+        let completion = run.admitted(prompt);
+        let outcomes = st.engine.watch_turn_outcomes(session);
+        let (settlement, settlement_rx) = if follow {
+            match st.runs.open_settlement(session, prompt) {
+                Some((control, rx)) => (Some(control), Some(rx)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
         let _ = tx.send(Ok(true));
         // The tree before the turn runs: subagents it creates are its own work.
         let follow = if follow {
@@ -506,7 +617,7 @@ async fn spawn_turn_run(
                 run.token(),
                 &[],
                 None,
-                explicit_model,
+                explicit_model.clone(),
             )
             .await;
         if let Err(error) = &res {
@@ -518,6 +629,10 @@ async fn spawn_turn_run(
             completion,
             outcomes,
             follow,
+            settlement,
+            settlement_rx,
+            agent,
+            explicit_model,
         };
         complete_prompt_turn(&st, run, turn, res).await;
     });
@@ -619,6 +734,11 @@ struct PromptCompletion {
     outcomes: TurnOutcomeWatch,
     /// Set with `CreateTurnRequest.await_background_work`.
     follow: Option<FollowStart>,
+    /// Input acceptance point for the settlement phase of a follow prompt.
+    settlement: Option<Arc<SettlementControl>>,
+    settlement_rx: Option<tokio::sync::mpsc::UnboundedReceiver<SettlementInput>>,
+    agent: AgentSpec,
+    explicit_model: Option<ModelRef>,
 }
 
 /// Where a turn that awaits background work started (`TurnRunner::background_work`).
@@ -633,10 +753,130 @@ struct FollowStart {
 /// when no turn ends in between.
 const FOLLOW_POLL: Duration = Duration::from_millis(250);
 
+async fn recv_settlement(
+    rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<SettlementInput>>,
+) -> Option<SettlementInput> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Wait until no other engine turn or service work owns `session`, so a
+/// settlement steer resumes the original turn instead of racing a wake-up.
+async fn wait_settlement_idle(
+    st: &TurnRunner,
+    session: SessionId,
+    cancel: &tokio_util::sync::CancellationToken,
+    deleted: &tokio_util::sync::CancellationToken,
+) -> bool {
+    loop {
+        if deleted.is_cancelled() || cancel.is_cancelled() {
+            return false;
+        }
+        if st.engine.has_active_service_work(session) {
+            tokio::select! {
+                biased;
+                () = deleted.cancelled() => return false,
+                () = cancel.cancelled() => return false,
+                res = st.engine.wait_service_work_idle(session) => {
+                    if res.is_err() {
+                        return false;
+                    }
+                }
+            }
+            continue;
+        }
+        if !st.engine.turn_active(session) {
+            return true;
+        }
+        let released = st.engine.turn_released();
+        if !st.engine.turn_active(session) {
+            return true;
+        }
+        tokio::select! {
+            biased;
+            () = deleted.cancelled() => return false,
+            () = cancel.cancelled() => return false,
+            () = released => {}
+        }
+    }
+}
+
+/// Admit one settlement steer under the original follow completion and run its
+/// next segment. The returned result (when a segment ran) replaces the
+/// previous outcome for the final `TurnInfo`.
+#[allow(clippy::too_many_arguments)]
+async fn resume_settlement_steer(
+    st: &TurnRunner,
+    session: SessionId,
+    prompt: MessageId,
+    control: &SettlementControl,
+    input: SettlementInput,
+    agent: &AgentSpec,
+    explicit_model: Option<&ModelRef>,
+    cancel: &tokio_util::sync::CancellationToken,
+    deleted: &tokio_util::sync::CancellationToken,
+) -> Option<Result<FinishReason, CoreError>> {
+    control.received();
+    let SettlementInput {
+        text,
+        attachments,
+        client_message_id,
+        reply,
+    } = input;
+    if !wait_settlement_idle(st, session, cancel, deleted).await {
+        let _ = reply.send(Ok(SteerOutcome::NoActiveTurn));
+        return None;
+    }
+    match st
+        .engine
+        .resume_turn_steering(
+            session,
+            prompt,
+            text,
+            attachments,
+            client_message_id,
+            cancel,
+        )
+        .await
+    {
+        Ok((outcome, admitted)) => {
+            let injected = matches!(&outcome, SteerOutcome::Injected { .. });
+            let _ = reply.send(Ok(outcome));
+            if injected && let Some(admitted) = admitted {
+                let res = st
+                    .engine
+                    .run_admitted_turn(
+                        admitted,
+                        agent,
+                        cancel.clone(),
+                        &[],
+                        None,
+                        explicit_model.cloned(),
+                    )
+                    .await;
+                if let Err(error) = &res {
+                    tracing::error!(%session, %error, "turn failed");
+                }
+                Some(res)
+            } else {
+                None
+            }
+        }
+        Err(error) => {
+            let _ = reply.send(Err(error));
+            None
+        }
+    }
+}
+
 /// Publish a prompt turn's result once its session settles: service work
 /// (Workflow drives its turns under a service lease) and the turns it starts
 /// have finished, and with `follow` also the background work the turn left
-/// behind. A cancel ends the wait at once and stops that work.
+/// behind. A cancel ends the wait at once and stops that work. A follow prompt
+/// also accepts steers while settling and resumes the same turn under this
+/// completion.
 async fn complete_prompt_turn(
     st: &TurnRunner,
     run: RunGuard,
@@ -649,15 +889,92 @@ async fn complete_prompt_turn(
         completion,
         outcomes,
         follow,
+        settlement,
+        mut settlement_rx,
+        agent,
+        explicit_model,
     } = turn;
     drop(run);
-    let settle = async {
-        loop {
-            if st.engine.has_active_service_work(session) {
-                st.engine.wait_service_work_idle(session).await?;
-                tokio::task::consume_budget().await;
+    let cancel = completion.cancel_token();
+    let deleted = completion.deleted_token();
+    let mut result = result;
+    // A turn that awaits background work and was itself cancelled does not
+    // wait for that work: it stops it, like a cancel that comes later.
+    let stopped = follow.is_some()
+        && matches!(
+            result,
+            Ok(FinishReason::Cancelled) | Err(CoreError::Cancelled)
+        );
+    let mut outcome: Option<Result<crate::engine::TurnOutcome, CoreError>> = None;
+    if stopped {
+        if let Some(control) = &settlement {
+            control.close();
+        }
+    } else {
+        'settle: loop {
+            if deleted.is_cancelled() {
+                if let Some(control) = &settlement {
+                    control.close();
+                }
+                return;
             }
-            let (epoch, outcome) = outcomes.wait_settled(&result).await;
+            if cancel.is_cancelled() {
+                if let Some(control) = &settlement {
+                    control.close();
+                }
+                break 'settle;
+            }
+            if st.engine.has_active_service_work(session) {
+                tokio::select! {
+                    biased;
+                    () = deleted.cancelled() => { if let Some(control) = &settlement { control.close(); } return; }
+                    () = cancel.cancelled() => { if let Some(control) = &settlement { control.close(); } break 'settle; }
+                    res = st.engine.wait_service_work_idle(session) => {
+                        if let Err(error) = res {
+                            outcome = Some(Err(error));
+                            if let Some(control) = &settlement { control.close(); }
+                            break 'settle;
+                        }
+                    }
+                }
+                tokio::task::consume_budget().await;
+                continue 'settle;
+            }
+            let (epoch, settled) = tokio::select! {
+                biased;
+                () = deleted.cancelled() => { if let Some(control) = &settlement { control.close(); } return; }
+                () = cancel.cancelled() => { if let Some(control) = &settlement { control.close(); } break 'settle; }
+                waited = outcomes.wait_settled(&result) => waited,
+            };
+            if let Some(control) = &settlement
+                && let Some(request) = settlement_rx.as_mut().and_then(|rx| rx.try_recv().ok())
+            {
+                if let Some(res) = resume_settlement_steer(
+                    st,
+                    session,
+                    prompt,
+                    control,
+                    request,
+                    &agent,
+                    explicit_model.as_ref(),
+                    &cancel,
+                    &deleted,
+                )
+                .await
+                {
+                    result = res;
+                    if matches!(
+                        result,
+                        Ok(FinishReason::Cancelled) | Err(CoreError::Cancelled)
+                    ) {
+                        if let Some(control) = &settlement {
+                            control.close();
+                        }
+                        break 'settle;
+                    }
+                }
+                continue 'settle;
+            }
             if let Some(f) = &follow {
                 // Registered first: a turn or signal change during the check
                 // ends the wait below.
@@ -668,35 +985,96 @@ async fn complete_prompt_turn(
                     BackgroundWork::Quieting(left) => Some(left.min(FOLLOW_POLL)),
                 };
                 if let Some(wait) = wait {
+                    let mut request = None;
                     tokio::select! {
+                        biased;
+                        () = deleted.cancelled() => { if let Some(control) = &settlement { control.close(); } return; }
+                        () = cancel.cancelled() => { if let Some(control) = &settlement { control.close(); } break 'settle; }
                         () = st.engine.job_hub().changed(wait) => {}
                         () = released => {}
+                        req = recv_settlement(&mut settlement_rx) => { request = req; }
                     }
-                    continue;
+                    if let Some(control) = &settlement
+                        && let Some(request) = request
+                        && let Some(res) = resume_settlement_steer(
+                            st,
+                            session,
+                            prompt,
+                            control,
+                            request,
+                            &agent,
+                            explicit_model.as_ref(),
+                            &cancel,
+                            &deleted,
+                        )
+                        .await
+                    {
+                        result = res;
+                        if matches!(
+                            result,
+                            Ok(FinishReason::Cancelled) | Err(CoreError::Cancelled)
+                        ) {
+                            if let Some(control) = &settlement {
+                                control.close();
+                            }
+                            break 'settle;
+                        }
+                    }
+                    continue 'settle;
                 }
             }
+            if st.engine.has_active_service_work(session) || !outcomes.still_settled(epoch) {
+                continue 'settle;
+            }
+            // Close the input acceptance point atomically before the final
+            // settled check so no accepted steer can race this outcome.
+            if let Some(control) = &settlement
+                && !control.try_close()
+            {
+                let request = tokio::select! {
+                    biased;
+                    () = deleted.cancelled() => { if let Some(control) = &settlement { control.close(); } return; }
+                    () = cancel.cancelled() => { if let Some(control) = &settlement { control.close(); } break 'settle; }
+                    req = recv_settlement(&mut settlement_rx) => req,
+                };
+                if let Some(request) = request {
+                    if let Some(res) = resume_settlement_steer(
+                        st,
+                        session,
+                        prompt,
+                        control,
+                        request,
+                        &agent,
+                        explicit_model.as_ref(),
+                        &cancel,
+                        &deleted,
+                    )
+                    .await
+                    {
+                        result = res;
+                        if matches!(
+                            result,
+                            Ok(FinishReason::Cancelled) | Err(CoreError::Cancelled)
+                        ) {
+                            break 'settle;
+                        }
+                    }
+                } else {
+                    control.reopen();
+                }
+                continue 'settle;
+            }
             if !st.engine.has_active_service_work(session) && outcomes.still_settled(epoch) {
-                return Ok::<_, CoreError>(outcome);
+                outcome = Some(Ok(settled));
+                break 'settle;
+            }
+            // The candidate outcome was invalidated at the last moment.
+            if let Some(control) = &settlement {
+                control.reopen();
             }
         }
-    };
-    // A turn that awaits background work and was itself cancelled does not
-    // wait for that work: it stops it, like a cancel that comes later.
-    let stopped = follow.is_some()
-        && matches!(
-            result,
-            Ok(FinishReason::Cancelled) | Err(CoreError::Cancelled)
-        );
-    let outcome = if stopped {
-        None
-    } else {
-        tokio::select! {
-            biased;
-            () = completion.deleted() => return,
-            () = completion.cancelled() => None,
-            r = settle => Some(r),
-        }
-    };
+    }
+    drop(settlement_rx.take());
     let turn = prompt.to_string();
     let info = match outcome {
         None => {
@@ -724,38 +1102,103 @@ async fn complete_prompt_turn(
     completion.publish(info);
 }
 
+/// Steer `applied` records in projection order: `(origin turn, steer message)`.
+fn steer_records(proj: &Projection) -> Vec<(MessageId, MessageId)> {
+    let Some(items) = proj.extensions.get("hya.steer").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter(|e| e.get("kind").and_then(|k| k.as_str()) == Some("applied"))
+        .filter_map(|e| {
+            let p = e.get("payload")?;
+            let parse = |k: &str| {
+                p.get(k)
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<MessageId>().ok())
+            };
+            Some((parse("turnId")?, parse("messageId")?))
+        })
+        .collect()
+}
+
+/// A steer input message id identifies its origin turn; all other ids are
+/// their own canonical turn.
+fn canonical_turn(proj: &Projection, turn: MessageId) -> MessageId {
+    steer_records(proj)
+        .into_iter()
+        .find_map(|(origin, message)| (message == turn).then_some(origin))
+        .unwrap_or(turn)
+}
+
+fn steer_response(target: MessageId, outcome: SteerOutcome) -> pb::SteerTurnResponse {
+    let (outcome, turn_id, message_id) = match outcome {
+        SteerOutcome::Injected { turn, message } => {
+            ("injected", turn.to_string(), message.to_string())
+        }
+        SteerOutcome::NoActiveTurn => ("noActiveTurn", target.to_string(), String::new()),
+        SteerOutcome::TurnMismatch => ("turnMismatch", target.to_string(), String::new()),
+        SteerOutcome::NotSteerable => ("notSteerable", target.to_string(), String::new()),
+    };
+    pb::SteerTurnResponse {
+        outcome: outcome.into(),
+        turn_id,
+        message_id,
+    }
+}
+
 fn projected_turn_info(
-    st: &Turns<'_>,
+    runs: &RunRegistry,
     session: SessionId,
     turn: &str,
     proj: &Projection,
     busy: bool,
 ) -> pb::TurnInfo {
-    let (tid, msgs) = (turn.parse::<MessageId>().ok(), &proj.session.messages);
+    let canonical = turn
+        .parse::<MessageId>()
+        .ok()
+        .map(|t| canonical_turn(proj, t));
+    let turn_id = canonical
+        .map(|t| t.to_string())
+        .unwrap_or_else(|| turn.to_owned());
+    let (tid, msgs) = (canonical, &proj.session.messages);
+    let steered: HashSet<MessageId> = steer_records(proj)
+        .into_iter()
+        .filter(|(origin, _)| tid == Some(*origin))
+        .map(|(_, message)| message)
+        .collect();
     let (assistant, admitted, has_later) = match tid
         .and_then(|id| msgs.iter().position(|m| m.id == id))
     {
         Some(i) if msgs[i].role == Role::User => {
-            let rest = &msgs[i + 1..];
-            let end = rest.iter().position(|m| m.role == Role::User);
-            let mut assts = rest[..end.unwrap_or(rest.len())]
-                .iter()
-                .rev()
-                .filter(|m| m.role == Role::Assistant);
+            let (mut assistants, mut has_later) = (Vec::new(), false);
+            for m in &msgs[i + 1..] {
+                if m.role == Role::User {
+                    if steered.contains(&m.id) {
+                        continue;
+                    }
+                    has_later = true;
+                    break;
+                }
+                if m.role == Role::Assistant {
+                    assistants.push(m);
+                }
+            }
+            let mut assistants = assistants.into_iter().rev();
             (
-                assts
+                assistants
                     .clone()
                     .find(|m| m.finish.is_some())
-                    .or_else(|| assts.next()),
+                    .or_else(|| assistants.next()),
                 msgs[i].finish,
-                end.is_some(),
+                has_later,
             )
         }
         Some(i) if msgs[i].role == Role::Assistant => (Some(&msgs[i]), None, i + 1 < msgs.len()),
         _ => (None, None, false),
     };
-    if busy && (st.runs.admitted_turn(session) == tid || !has_later) {
-        return running_info(session, turn);
+    if busy && (runs.admitted_turn(session) == tid || !has_later) {
+        return running_info(session, &turn_id);
     }
     let (code, msg) = assistant
         .filter(|m| m.finish == Some(FinishReason::Error))
@@ -763,10 +1206,10 @@ fn projected_turn_info(
         .map(|e| (e.code.clone(), e.message.clone()))
         .unwrap_or_default();
     match assistant.map_or(admitted, |m| m.finish) {
-        Some(reason) => finished_turn(session, turn, reason, code, msg),
+        Some(reason) => finished_turn(session, &turn_id, reason, code, msg),
         None => pb::TurnInfo {
             state: pb::TurnState::Admitted as i32,
-            ..running_info(session, turn)
+            ..running_info(session, &turn_id)
         },
     }
 }
@@ -874,4 +1317,112 @@ async fn run_shell_turn(
     })
     .await
     .map_err(|e| ApiError::internal(format!("shell turn task failed: {e}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hya_domain::domain::{Envelope, Event, EventSeq};
+
+    fn env(seq: u64, event: Event) -> Envelope {
+        Envelope {
+            seq: EventSeq(seq),
+            ts_millis: 0,
+            event,
+        }
+    }
+    fn started(session: SessionId, message: MessageId, role: Role) -> Event {
+        Event::MessageStarted {
+            session,
+            message,
+            role,
+            agent: None,
+            model: None,
+        }
+    }
+    fn finished(session: SessionId, message: MessageId, role: Role, finish: FinishReason) -> Event {
+        Event::MessageFinished {
+            session,
+            message,
+            role,
+            finish,
+            tokens: None,
+            cause: None,
+        }
+    }
+
+    #[test]
+    fn steer_messages_and_segments_belong_to_the_origin_turn() {
+        let s = SessionId::new();
+        let (u1, a1, u2, a2, u4) = (
+            MessageId::new(),
+            MessageId::new(),
+            MessageId::new(),
+            MessageId::new(),
+            MessageId::new(),
+        );
+        let applied = Event::Extension {
+            session: s,
+            bundle: "hya.steer".into(),
+            kind: "applied".into(),
+            payload: serde_json::json!({
+                "turnId": u1.to_string(),
+                "messageId": u2.to_string(),
+                "assistantId": a2.to_string(),
+                "clientMessageId": "C2",
+                "digest": "d"
+            }),
+        };
+        let events = vec![
+            env(1, started(s, u1, Role::User)),
+            env(2, finished(s, u1, Role::User, FinishReason::Stop)),
+            env(3, started(s, a1, Role::Assistant)),
+            env(4, finished(s, a1, Role::Assistant, FinishReason::Stop)),
+            env(5, applied),
+            env(6, started(s, u2, Role::User)),
+            env(7, finished(s, u2, Role::User, FinishReason::Stop)),
+            env(8, started(s, a2, Role::Assistant)),
+            env(9, finished(s, a2, Role::Assistant, FinishReason::Length)),
+        ];
+        let proj = Projection::from_events(&events);
+        let runs = RunRegistry::default();
+        let info = projected_turn_info(&runs, s, &u1.to_string(), &proj, false);
+        assert_eq!(info.id, u1.to_string());
+        assert_eq!(info.state, pb::TurnState::Finished as i32);
+        assert_eq!(info.finish, pb::FinishReason::Length as i32);
+        let alias = projected_turn_info(&runs, s, &u2.to_string(), &proj, false);
+        assert_eq!(alias.id, u1.to_string());
+        assert_eq!(alias.finish, pb::FinishReason::Length as i32);
+        // Busy with no later turn still reports running.
+        let busy = projected_turn_info(&runs, s, &u1.to_string(), &proj, true);
+        assert_eq!(busy.state, pb::TurnState::Running as i32);
+
+        // A later non-steer user message starts a new turn: the old one is terminal even while busy.
+        let mut events = events;
+        events.push(env(10, started(s, u4, Role::User)));
+        let proj = Projection::from_events(&events);
+        let old = projected_turn_info(&runs, s, &u1.to_string(), &proj, true);
+        assert_eq!(old.id, u1.to_string());
+        assert_eq!(old.state, pb::TurnState::Finished as i32);
+        assert_eq!(old.finish, pb::FinishReason::Length as i32);
+    }
+
+    #[test]
+    fn steer_outcomes_map_to_the_wire_spellings() {
+        let (turn, msg) = (MessageId::new(), MessageId::new());
+        let injected = steer_response(turn, SteerOutcome::Injected { turn, message: msg });
+        assert_eq!(injected.outcome, "injected");
+        assert_eq!(injected.turn_id, turn.to_string());
+        assert_eq!(injected.message_id, msg.to_string());
+        for (outcome, wire) in [
+            (SteerOutcome::NoActiveTurn, "noActiveTurn"),
+            (SteerOutcome::TurnMismatch, "turnMismatch"),
+            (SteerOutcome::NotSteerable, "notSteerable"),
+        ] {
+            let r = steer_response(turn, outcome);
+            assert_eq!(r.outcome, wire);
+            assert_eq!(r.turn_id, turn.to_string());
+            assert!(r.message_id.is_empty());
+        }
+    }
 }

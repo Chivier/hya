@@ -61,6 +61,19 @@ pub trait JobSink: Send + Sync {
     fn set_auto_wake(&self, _on: bool) {}
 }
 
+/// Session-local controls for detached calls. Waiting does not consume notices.
+pub trait ExecutionControl: Send + Sync {
+    fn list_detached(&self, session: SessionId) -> Vec<ExecutionView>;
+    fn request_stop(&self, session: SessionId, id: &str) -> bool;
+    fn wait_detached<'a>(&'a self, session: SessionId, id: &'a str) -> BoxFuture<'a, ()>;
+}
+
+pub struct ExecutionView {
+    pub id: String,
+    pub tool: String,
+    pub status: String,
+}
+
 /// A point-in-time view of one job.
 #[derive(Clone, Debug)]
 pub struct JobInfo {
@@ -182,6 +195,7 @@ struct SessionJobs {
 /// One registry per engine, shared with its tool contexts and turn guards.
 /// Only the process supervisor and output watcher retain it after a turn.
 pub struct JobHub {
+    executions: std::sync::OnceLock<Arc<dyn ExecutionControl>>,
     sessions: Mutex<HashMap<SessionId, SessionJobs>>,
     changed: watch::Sender<u64>,
 }
@@ -214,6 +228,7 @@ pub struct NewJob {
 impl Default for JobHub {
     fn default() -> Self {
         Self {
+            executions: Default::default(),
             sessions: Mutex::default(),
             changed: watch::channel(0).0,
         }
@@ -221,6 +236,14 @@ impl Default for JobHub {
 }
 
 impl JobHub {
+    pub fn bind_executions(&self, controls: Arc<dyn ExecutionControl>) {
+        let _ = self.executions.set(controls);
+    }
+
+    pub fn executions(&self) -> Option<&dyn ExecutionControl> {
+        self.executions.get().map(AsRef::as_ref)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, SessionJobs>> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
     }

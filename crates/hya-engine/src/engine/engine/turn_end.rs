@@ -92,7 +92,9 @@ impl SessionEngine {
     pub fn cancel_user_turn_matching(&self, s: SessionId, m: MessageId) -> bool {
         let cancelled = self
             .turn_gate
-            .cancel_where(s, FinishCause::UserCancel, |t| t.message == Some(m));
+            .cancel_where(s, FinishCause::UserCancel, |t| {
+                t.message == Some(m) || t.steering.as_ref().is_some_and(|i| i.turn == m)
+            });
         if cancelled
             && self
                 .turn_gate

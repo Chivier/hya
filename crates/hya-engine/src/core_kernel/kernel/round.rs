@@ -50,12 +50,22 @@ impl ToolCall {
     pub fn error_event(&self, session: SessionId, message: MessageId, failure: ToolFailure) -> E {
         failure.event(session, message, self.part, self.call, &self.name)
     }
+    #[must_use]
+    pub fn skipped_event(&self, session: SessionId, message: MessageId, reason: &str) -> E {
+        self.result_event(
+            session,
+            message,
+            serde_json::json!({ "status": "skipped", "reason": reason }),
+            0,
+        )
+    }
 }
 pub struct Round {
     pub tool_calls: Vec<ToolCall>,
     pub finish: FinishReason,
     pub tokens: Option<TokenUsage>,
     pub deadline_cut: Option<DeadlineCut>,
+    pub(crate) preempted: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeadlineCut {
@@ -93,6 +103,7 @@ struct State {
     saw_tool: bool,
     saw_reason: bool,
     cut: Option<DeadlineCut>,
+    preempted: bool,
 }
 impl State {
     // Observe the first useful provider output, including open latency. Do not
@@ -224,6 +235,7 @@ pub async fn collect_batches(
         stream,
         cancel,
         None,
+        None,
         std::time::Instant::now(),
     )
     .await
@@ -239,6 +251,7 @@ pub(super) async fn collect_priced_batches(
     model: &ModelRef,
     stream: BatchEventStream,
     cancel: &CancellationToken,
+    preempt: Option<&CancellationToken>,
     price: Option<crate::provider::ModelCost>,
     started: std::time::Instant,
 ) -> Result<Round, Failure> {
@@ -246,7 +259,16 @@ pub(super) async fn collect_priced_batches(
         waiting: Some((step, started)),
         ..Default::default()
     };
-    let mut res = drain(emit, complete, (session, message), stream, &mut b, cancel).await;
+    let mut res = drain(
+        emit,
+        complete,
+        (session, message),
+        stream,
+        &mut b,
+        cancel,
+        preempt,
+    )
+    .await;
     if let Some(tokens) = b.tokens.filter(|u| !u.is_zero()) {
         let ev = E::UsageRecorded {
             session,
@@ -271,6 +293,7 @@ pub(super) async fn collect_priced_batches(
             finish: b.finish.unwrap_or(FinishReason::Stop),
             tokens: b.tokens,
             deadline_cut: b.cut,
+            preempted: b.preempted,
         }),
         Err(error) => Err(Failure {
             error,
@@ -366,6 +389,15 @@ impl Live {
         }
     }
 }
+fn preempted(preempt: Option<&CancellationToken>) -> bool {
+    preempt.is_some_and(CancellationToken::is_cancelled)
+}
+async fn wait_preempt(preempt: Option<&CancellationToken>) {
+    match preempt {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
 async fn drain(
     emit: &dyn Emit,
     complete: Option<&dyn CompleteText>,
@@ -373,6 +405,7 @@ async fn drain(
     mut stream: BatchEventStream,
     b: &mut State,
     cancel: &CancellationToken,
+    preempt: Option<&CancellationToken>,
 ) -> Result<(), CoreError> {
     let mut cp: Option<(Arc<RunDeadline>, Stage, Pin<Box<Sleep>>)> = None;
     let (mut expired, mut live, mut batch) = (None, Live::default(), Vec::new());
@@ -384,6 +417,11 @@ async fn drain(
             biased;
             () = cancel.cancelled() => {
                 b.finish = Some(FinishReason::Cancelled);
+                break;
+            }
+            () = wait_preempt(preempt), if preempt.is_some() => {
+                b.preempted = true;
+                b.finish = Some(FinishReason::Stop);
                 break;
             }
             Some(stage) = async {
@@ -422,10 +460,21 @@ async fn drain(
                 break;
             }
             Err(error) => {
+                if !cancel.is_cancelled() && preempted(preempt) {
+                    b.preempted = true;
+                    b.finish = Some(FinishReason::Stop);
+                    break 'reads;
+                }
                 live.flush_all(emit);
                 b.persist_open(s, m, &mut batch);
                 if !batch.is_empty() {
-                    emit.emit(s, batch).await?;
+                    let outgoing = std::mem::take(&mut batch);
+                    emit.emit(s, outgoing).await?;
+                }
+                if !cancel.is_cancelled() && preempted(preempt) {
+                    b.preempted = true;
+                    b.finish = Some(FinishReason::Stop);
+                    return Ok(());
                 }
                 return Err(error.into());
             }
@@ -433,6 +482,11 @@ async fn drain(
         for event in events {
             if cancel.is_cancelled() {
                 b.finish = Some(FinishReason::Cancelled);
+                break 'reads;
+            }
+            if preempted(preempt) {
+                b.preempted = true;
+                b.finish = Some(FinishReason::Stop);
                 break 'reads;
             }
             b.first_output(s, &event);
@@ -581,7 +635,13 @@ async fn drain(
             provider_data: None,
         }));
     }
-    if !b.calls.is_empty() && b.finish != Some(FinishReason::Cancelled) {
+    if b.preempted {
+        let completed: std::collections::HashSet<PartId> = b.calls.iter().map(|c| c.part).collect();
+        batch.retain(
+            |event| !matches!(event, E::ToolInputStart { part, .. } if !completed.contains(part)),
+        );
+    }
+    if !b.calls.is_empty() && b.finish != Some(FinishReason::Cancelled) && !b.preempted {
         emit.emit_before_tools(s, batch, cancel).await?;
     } else if !batch.is_empty() {
         emit.emit(s, batch).await?;
@@ -767,5 +827,281 @@ mod tests {
                 .any(|e| matches!(e, Event::TextReplace { text, .. } if text == "HELLO"))
         );
         assert!(dur.iter().any(|e| matches!(e, Event::UsageRecorded { .. })));
+    }
+
+    fn pending_after_cancel(token: CancellationToken, events: Vec<Event>) -> BatchEventStream {
+        use futures::StreamExt as _;
+        Box::pin(
+            futures::stream::iter(vec![Ok(events)]).chain(futures::stream::once(async move {
+                token.cancel();
+                std::future::pending::<Result<Vec<Event>, ProviderError>>().await
+            })),
+        )
+    }
+
+    #[tokio::test]
+    async fn preempt_before_first_token_seals_without_consuming_stream() {
+        let (s, m, p) = (SessionId::new(), MessageId::new(), PartId::new());
+        let token = CancellationToken::new();
+        token.cancel();
+        let sink = Sink::default();
+        let stream: BatchEventStream = Box::pin(futures::stream::iter(vec![Ok(vec![
+            crate::events::text_start(s, m, p),
+            crate::events::text_delta(s, m, p, "late".into()),
+            crate::events::text_end(s, m, p),
+        ])]));
+        let round = collect_priced_batches(
+            &sink,
+            None,
+            s,
+            m,
+            0,
+            &ModelRef::new("p/m"),
+            stream,
+            &CancellationToken::new(),
+            Some(&token),
+            None,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("preempt is not a failure"));
+        assert_eq!(round.finish, FinishReason::Stop);
+        assert!(round.preempted);
+        assert!(round.tool_calls.is_empty());
+        assert!(sink.durable.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn preempt_while_waiting_for_first_token_seals_empty_round() {
+        let (s, m) = (SessionId::new(), MessageId::new());
+        let token = CancellationToken::new();
+        let wtoken = token.clone();
+        let stream: BatchEventStream = Box::pin(futures::stream::once(async move {
+            wtoken.cancel();
+            std::future::pending::<Result<Vec<Event>, ProviderError>>().await
+        }));
+        let sink = Sink::default();
+        let round = collect_priced_batches(
+            &sink,
+            None,
+            s,
+            m,
+            0,
+            &ModelRef::new("p/m"),
+            stream,
+            &CancellationToken::new(),
+            Some(&token),
+            None,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("preempt is not a failure"));
+        assert_eq!(round.finish, FinishReason::Stop);
+        assert!(round.preempted);
+        assert!(round.tool_calls.is_empty());
+        assert!(round.tokens.is_none());
+        assert!(sink.durable.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn preempt_mid_stream_keeps_complete_items_and_drops_incomplete_tool_input() {
+        let (s, m, tp, c, rp, xp) = (
+            SessionId::new(),
+            MessageId::new(),
+            PartId::new(),
+            ToolCallId::new(),
+            PartId::new(),
+            PartId::new(),
+        );
+        let token = CancellationToken::new();
+        let events = vec![
+            crate::events::reasoning_start(s, m, rp, None),
+            crate::events::reasoning_delta(s, m, rp, "thought".into()),
+            crate::events::reasoning_end(s, m, rp, None),
+            crate::events::text_start(s, m, xp),
+            crate::events::text_delta(s, m, xp, "partial".into()),
+            crate::events::text_end(s, m, xp),
+            crate::events::tool_input_start(s, m, tp, c, "read".into()),
+            Event::ToolInputDelta {
+                session: s,
+                message: m,
+                part: tp,
+                call: c,
+                name: "read".into(),
+                delta: "{\"path\":".into(),
+            },
+        ];
+        let sink = Sink::default();
+        let round = collect_priced_batches(
+            &sink,
+            None,
+            s,
+            m,
+            0,
+            &ModelRef::new("p/m"),
+            pending_after_cancel(token.clone(), events),
+            &CancellationToken::new(),
+            Some(&token),
+            None,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("preempt is not a failure"));
+        assert_eq!(round.finish, FinishReason::Stop);
+        assert!(round.preempted);
+        assert!(round.tool_calls.is_empty());
+        assert!(round.tokens.is_none());
+        let dur = sink.durable.lock().unwrap();
+        assert!(
+            dur.iter()
+                .any(|e| matches!(e, Event::TextReplace { text, .. } if text == "partial"))
+        );
+        assert!(dur.iter().any(|e| matches!(e, Event::ReasoningEnd { .. })));
+        assert!(
+            !dur.iter()
+                .any(|e| matches!(e, Event::ToolInputStart { part, .. } if *part == tp))
+        );
+        assert!(!dur.iter().any(|e| matches!(e, Event::UsageRecorded { .. })));
+    }
+
+    #[tokio::test]
+    async fn preempt_after_complete_tool_call_keeps_call_for_kernel_skip() {
+        let (s, m, tp, c) = (
+            SessionId::new(),
+            MessageId::new(),
+            PartId::new(),
+            ToolCallId::new(),
+        );
+        let token = CancellationToken::new();
+        let events = vec![
+            crate::events::tool_input_start(s, m, tp, c, "read".into()),
+            Event::ToolInputDelta {
+                session: s,
+                message: m,
+                part: tp,
+                call: c,
+                name: "read".into(),
+                delta: "{\"a\":1}".into(),
+            },
+            Event::ToolCallRequested {
+                session: s,
+                message: m,
+                part: tp,
+                call: c,
+                name: "read".into(),
+                input: serde_json::json!({"a": 1}),
+                provider_data: None,
+            },
+        ];
+        let sink = Sink::default();
+        let round = collect_priced_batches(
+            &sink,
+            None,
+            s,
+            m,
+            0,
+            &ModelRef::new("p/m"),
+            pending_after_cancel(token.clone(), events),
+            &CancellationToken::new(),
+            Some(&token),
+            None,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("preempt is not a failure"));
+        assert_eq!(round.finish, FinishReason::Stop);
+        assert!(round.preempted);
+        assert_eq!(round.tool_calls.len(), 1);
+        assert_eq!(round.tool_calls[0].call, c);
+        assert_eq!(round.tool_calls[0].part, tp);
+        let dur = sink.durable.lock().unwrap();
+        assert!(
+            dur.iter()
+                .any(|e| matches!(e, Event::ToolInputStart { .. }))
+        );
+        assert!(
+            dur.iter()
+                .any(|e| matches!(e, Event::ToolCallRequested { call, .. } if *call == c))
+        );
+        assert!(!dur.iter().any(|e| matches!(e, Event::ToolResult { .. })));
+    }
+
+    #[tokio::test]
+    async fn preempt_during_stream_error_returns_round_not_failure() {
+        let (s, m, p) = (SessionId::new(), MessageId::new(), PartId::new());
+        let token = CancellationToken::new();
+        let wtoken = token.clone();
+        let mut polled = 0u8;
+        let stream: BatchEventStream = Box::pin(futures::stream::poll_fn(move |_| match polled {
+            0 => {
+                polled = 1;
+                std::task::Poll::Ready(Some(Ok(vec![
+                    crate::events::text_start(s, m, p),
+                    crate::events::text_delta(s, m, p, "part".into()),
+                ])))
+            }
+            1 => {
+                polled = 2;
+                wtoken.cancel();
+                std::task::Poll::Ready(Some(Err(ProviderError::StreamInterrupted("boom".into()))))
+            }
+            _ => std::task::Poll::Pending,
+        }));
+        let sink = Sink::default();
+        let round = collect_priced_batches(
+            &sink,
+            None,
+            s,
+            m,
+            0,
+            &ModelRef::new("p/m"),
+            stream,
+            &CancellationToken::new(),
+            Some(&token),
+            None,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("preempt hides the concurrent stream error"));
+        assert_eq!(round.finish, FinishReason::Stop);
+        assert!(round.preempted);
+        assert!(round.tokens.is_none());
+        let dur = sink.durable.lock().unwrap();
+        assert!(
+            dur.iter()
+                .any(|e| matches!(e, Event::TextReplace { text, .. } if text == "part"))
+        );
+        assert!(!dur.iter().any(|e| matches!(e, Event::UsageRecorded { .. })));
+    }
+
+    #[tokio::test]
+    async fn cancel_takes_priority_over_preempt() {
+        let (s, m, p) = (SessionId::new(), MessageId::new(), PartId::new());
+        let cancel = CancellationToken::new();
+        let preempt = CancellationToken::new();
+        cancel.cancel();
+        preempt.cancel();
+        let sink = Sink::default();
+        let stream: BatchEventStream = Box::pin(futures::stream::iter(vec![Ok(vec![
+            crate::events::text_start(s, m, p),
+            crate::events::text_delta(s, m, p, "late".into()),
+        ])]));
+        let round = collect_priced_batches(
+            &sink,
+            None,
+            s,
+            m,
+            0,
+            &ModelRef::new("p/m"),
+            stream,
+            &cancel,
+            Some(&preempt),
+            None,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("cancel is a round"));
+        assert_eq!(round.finish, FinishReason::Cancelled);
+        assert!(!round.preempted);
     }
 }
