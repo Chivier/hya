@@ -300,16 +300,9 @@ impl RegistryClient {
                 a.follow()
             }
         });
-        // The catalog's advisory feed is signed apart from the v2 registry's, so it
-        // keeps its own cache and rollback state however it was selected.
-        let name = if root.as_str() == OFFICIAL_CATALOG {
-            "official-catalog".into()
-        } else {
-            entry.name
-        };
         Ok(Self {
             root,
-            name,
+            name: entry.name,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
                 .tcp_nodelay(true)
@@ -342,7 +335,14 @@ impl RegistryClient {
         self.root.scheme() == "https"
     }
     fn cache_dir(&self) -> anyhow::Result<PathBuf> {
-        Ok(hya_cache_dir()?.join("registry").join(&self.name))
+        // A catalog's advisory feed is signed apart from the v2 registry's, so an
+        // official catalog keeps its own cache and rollback state at any URL.
+        let key = if self.is_official() && self.is_snapshot() {
+            "official-catalog"
+        } else {
+            &self.name
+        };
+        Ok(hya_cache_dir()?.join("registry").join(key))
     }
     fn url(&self, path: &str) -> anyhow::Result<Url> {
         let url = self.root.join(path.trim_start_matches('/'))?;
@@ -1947,20 +1947,28 @@ mod tests {
         assert!(catalog.is_official() && v2.is_official());
         // Their advisory feeds are signed apart, so neither may roll the other back.
         assert_ne!(catalog.cache_dir().unwrap(), v2.cache_dir().unwrap());
-        // The catalog configured as the official entry, as HYA_REGISTRY_URL does.
-        let cfg = RegistryConfig {
-            official_disabled: false,
-            registries: vec![RegistryEntry {
-                name: "official".into(),
-                url: OFFICIAL_CATALOG.into(),
-            }],
-        };
-        let configured = cfg.clients(None).unwrap().remove(0);
-        assert!(configured.is_official());
-        assert_eq!(
-            configured.cache_dir().unwrap(),
-            catalog.cache_dir().unwrap()
-        );
+        // A catalog configured as the official entry, as HYA_REGISTRY_URL does, at
+        // any URL spelling. Its label stays the configured name, so it selects it.
+        for url in [
+            OFFICIAL_CATALOG,
+            "https://raw.githubusercontent.com/chrono-foundry/hya/refs/heads/main/bundle/registry.json",
+        ] {
+            let cfg = RegistryConfig {
+                official_disabled: false,
+                registries: vec![RegistryEntry {
+                    name: "official".into(),
+                    url: url.into(),
+                }],
+            };
+            let configured = cfg.clients(None).unwrap().remove(0);
+            assert!(configured.is_official());
+            assert_eq!(configured.name(), "official");
+            assert_eq!(cfg.clients(Some(configured.name())).unwrap().len(), 1);
+            assert_eq!(
+                configured.cache_dir().unwrap(),
+                catalog.cache_dir().unwrap()
+            );
+        }
     }
 
     #[tokio::test]
