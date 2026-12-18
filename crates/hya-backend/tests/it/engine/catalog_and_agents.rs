@@ -1418,7 +1418,7 @@ async fn agent_resource_view_optional_allow_and_inherited_denials() {
     assert_eq!(offered("listed", mixed).await, [true, false, false]);
 }
 
-async fn fenced_turn_inherits_denials_for_the_agent_it_runs_as() {
+async fn fenced_turn_and_its_spawns_are_limited_by_the_sessions_agent() {
     let dir = TestDir::new("fenced-inherited");
     let calls = Arc::new(AtomicUsize::new(0));
     let tools = support::stand_in_registry();
@@ -1456,8 +1456,16 @@ async fn fenced_turn_inherits_denials_for_the_agent_it_runs_as() {
     );
     let root = create_root_session(&engine, "delegator", "fake", dir.path()).await;
     // `delegator` names `worker` in `can_spawn` but not `open`, so a fenced
-    // turn run as `open` is limited the same on either child.
-    for own in ["open", "worker"] {
+    // turn of an `open` child is left only `alpha` and one of a `worker` child
+    // keeps `beta`. A session the child spawns is limited by the child's agent.
+    let offered = || {
+        let names = req_tools(provider.requests().last().unwrap());
+        ["alpha", "beta", "gamma"].map(|n| names.iter().any(|x| x == n))
+    };
+    for (own, expected) in [
+        ("open", [true, false, false]),
+        ("worker", [false, true, false]),
+    ] {
         let child = engine
             .create(CreateSession {
                 parent: Some(root),
@@ -1487,19 +1495,19 @@ async fn fenced_turn_inherits_denials_for_the_agent_it_runs_as() {
             owner_run_id: owner,
         };
         let binding = engine.bind_session_runtime(root, dir.path()).await.unwrap();
-        let agents = engine.agent_roster_for_binding(&binding, "open").unwrap();
+        let agents = engine.agent_roster_for_binding(&binding, own).unwrap();
         let resources = engine
-            .agent_resource_policy_for_binding(&binding, "open")
+            .agent_resource_policy_for_binding(&binding, own)
             .unwrap();
         let admitted = engine
-            .admit_user_prompt_with_binding(Some(&claim), child, "go".into(), &binding, "open")
+            .admit_user_prompt_with_binding(Some(&claim), child, "go".into(), &binding, own)
             .await
             .unwrap();
         engine
             .run_driven_turn(
                 child,
                 hya_backend::engine::DrivenTurn {
-                    agent: agent_spec("open", "fake", dir.path()),
+                    agent: agent_spec(own, "fake", dir.path()),
                     binding,
                     resolved: Some((agents, resources)),
                     claim: Some(claim),
@@ -1513,9 +1521,29 @@ async fn fenced_turn_inherits_denials_for_the_agent_it_runs_as() {
             )
             .await
             .unwrap();
-        let names = req_tools(provider.requests().last().unwrap());
-        let offered = ["alpha", "beta", "gamma"].map(|n| names.iter().any(|x| x == n));
-        assert_eq!(offered, [true, false, false], "child running as {own}");
+        assert_eq!(offered(), expected, "fenced turn of a {own} child");
+
+        let grandchild = engine
+            .create(CreateSession {
+                parent: Some(child),
+                agent: "open".into(),
+                model: "fake".into(),
+                workdir: dir.path().to_string_lossy().into_owned(),
+                project: None,
+                kind: SessionKind::Project,
+                additional_roots: Vec::new(),
+            })
+            .await
+            .unwrap();
+        prompt_turn(
+            &engine,
+            grandchild,
+            "go",
+            &agent_spec("open", "fake", dir.path()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(offered(), expected, "open grandchild of a {own} child");
     }
 }
 
@@ -5072,7 +5100,7 @@ async fn catalog_and_agents_suite_3() {
 async fn catalog_and_agents_suite_4() {
     agent_resource_view_canonical_allow_deny_alias_and_mcp_dispatch().await;
     agent_resource_view_optional_allow_and_inherited_denials().await;
-    fenced_turn_inherits_denials_for_the_agent_it_runs_as().await;
+    fenced_turn_and_its_spawns_are_limited_by_the_sessions_agent().await;
     agent_effort_precedence_between_round_updates_and_corrupt_propagation().await;
     #[cfg(target_os = "linux")]
     agent_effort_storage_fault_round_one_fail_vs_round_two_reuse().await;
