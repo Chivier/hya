@@ -140,7 +140,7 @@ unsafe extern "C" fn begin(user: *mut c_void, route: Bytes, payload: Bytes) {
         if input.request.is_some() || route.len == 0 {
             return Err(STATUS_DATA_LOSS);
         }
-        if route.len > BINARY_MAX_ROUTE || payload.len > BINARY_MAX_PAYLOAD {
+        if route.len > BINARY_MAX_ROUTE || payload.len > BUS_MAX_PAYLOAD {
             return Err(STATUS_RESOURCE_EXHAUSTED);
         }
         let mut req =

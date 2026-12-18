@@ -113,6 +113,12 @@ impl hya_native_v3_wire::codec::CodecAttachment for Attachment {
             Self::Slab(s) => s.bytes(),
         }
     }
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Bytes { data, .. } => data,
+            Self::Slab(s) => s.into_bytes(),
+        }
+    }
 }
 
 /// A transferred slab. Reading its range does not copy the backing buffer.
@@ -124,6 +130,19 @@ pub struct Slab {
 }
 
 impl Slab {
+    fn into_bytes(mut self) -> Vec<u8> {
+        if self.range != (0..self.data.len()) {
+            return self.bytes().to_vec();
+        }
+        // Leave the drop guard an empty allocation and transfer sole ownership
+        // of the original boxed slice. A partial view never exposes its backing.
+        let empty: Box<[u8]> = Box::default();
+        let ptr = std::mem::replace(&mut self.data.0, NonNull::from(Box::leak(empty)));
+        // SAFETY: SlabAllocation::new obtained this exact pointer from a Box,
+        // and the allocation is no longer reachable through the guard.
+        unsafe { Box::from_raw(ptr.as_ptr()) }.into_vec()
+    }
+
     /// Put host-owned bytes in a transferable slab attachment.
     pub fn new(media: u32, data: Box<[u8]>) -> Self {
         let range = 0..data.len();
@@ -326,6 +345,17 @@ impl EncodedPayload {
 #[cfg(test)]
 mod tests {
     use super::Slab;
+
+    #[test]
+    fn taking_a_slab_moves_the_whole_allocation_but_only_exposes_its_range() {
+        let whole = Slab::new(7, vec![1; 256 * 1024].into_boxed_slice());
+        let address = whole.bytes().as_ptr();
+        let bytes = whole.into_bytes();
+        assert_eq!(bytes.as_ptr(), address);
+        assert_eq!(bytes.len(), 256 * 1024);
+        let part = Slab::new(7, Box::new([0, 1, 2, 3])).into_range(1..3);
+        assert_eq!(part.map(Slab::into_bytes), Some(vec![1, 2]));
+    }
 
     #[test]
     fn slab_subranges_are_relative_checked_and_share_the_allocation() {

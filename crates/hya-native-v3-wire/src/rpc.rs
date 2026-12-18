@@ -12,6 +12,8 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{ffi, wire::AttachmentRef};
 
+pub mod bus;
+
 /// Generated protobuf message with its canonical protojson codec.
 pub trait WireMessage: Message + Default + Serialize + DeserializeOwned {}
 impl<T: Message + Default + Serialize + DeserializeOwned> WireMessage for T {}
@@ -37,6 +39,24 @@ fn err(code: ffi::StatusCode, msg: impl ToString) -> CallError {
         code,
         message: msg.to_string(),
         detail: Vec::new(),
+    }
+}
+
+/// Attachment storage the codec reads and fills.
+pub trait CodecAttachment: Sized {
+    /// Wrap bytes the receiver may keep beyond the call.
+    fn owned(media: u32, bytes: Vec<u8>) -> Self;
+    /// Wrap bytes the receiver only reads during the call.
+    fn borrowed(media: u32, bytes: Vec<u8>) -> Self {
+        Self::owned(media, bytes)
+    }
+    /// Wire media tag.
+    fn media(&self) -> u32;
+    /// Attached bytes.
+    fn bytes(&self) -> &[u8];
+    /// Consume an attachment, transferring an owned byte buffer when possible.
+    fn into_bytes(self) -> Vec<u8> {
+        self.bytes().to_vec()
     }
 }
 
@@ -202,6 +222,34 @@ impl<I: WireMessage, O: WireMessage> Method<I, O> {
 }
 
 macro_rules! service {
+    // Execute alone needs to restore the attached business payload. Keep
+    // the attachment bound off unrelated generated handlers.
+    (@dispatch capability_provider; $($methods:tt)*) => {
+        /// Restore the request before calling the provider exactly once.
+        pub async fn dispatch<C, A: crate::rpc::CodecAttachment>(
+            h: &impl Handler<C, A>, c: &C, rev: u32, m: u32, enc: u32, req: Encoded<A>,
+        ) -> Result<Encoded<A>, CallError> {
+            use crate::rpc::bus;
+            if m != EXECUTE.id.method || rev < EXECUTE.id.since {
+                return Err(STATUS_UNIMPLEMENTED.into());
+            }
+            let request = bus::unpack(req.decode(enc)?)?;
+            let reply = h.execute(c, Packet::new(request)).await?;
+            if !reply.attachments.is_empty() {
+                return Err(crate::ffi::STATUS_RESOURCE_EXHAUSTED.into());
+            }
+            bus::pack::<_, A>(reply.message)?.encode(enc)
+        }
+    };
+    (@dispatch $m:ident; $($f:ident = ($id:literal, $since:literal);)*) => {
+        /// Dispatch a request routed to this interface.
+        pub async fn dispatch<C, A>(h: &impl Handler<C, A>, c: &C, rev: u32, m: u32, enc: u32, req: Encoded<A>) -> Result<Encoded<A>, CallError> {
+            match m {
+                $($id if rev >= $since => h.$f(c, req.decode(enc)?).await?.encode(enc),)*
+                _ => Err(STATUS_UNIMPLEMENTED.into()),
+            }
+        }
+    };
     ($m:ident = ($iface:literal, $rev:literal); $($c:ident : $f:ident($in:path) -> $out:path = ($id:literal, $since:literal);)*) => {
         #[doc = concat!("Typed callers and dispatcher for ", stringify!($m), ".")]
         pub mod $m {
@@ -217,13 +265,7 @@ macro_rules! service {
                 $(#[doc = concat!("Handle ", stringify!($f), ".")]
                 fn $f<'a>(&'a self, _c: &'a C, _r: Packet<$in, A>) -> impl std::future::Future<Output = Result<Packet<$out, A>, CallError>> + Send + 'a { async { Err(STATUS_UNIMPLEMENTED.into()) } })*
             }
-            /// Dispatch a request routed to this interface.
-            pub async fn dispatch<C, A>(h: &impl Handler<C, A>, c: &C, rev: u32, m: u32, enc: u32, req: Encoded<A>) -> Result<Encoded<A>, CallError> {
-                match m {
-                    $($id if rev >= $since => h.$f(c, req.decode(enc)?).await?.encode(enc),)*
-                    _ => Err(STATUS_UNIMPLEMENTED.into()),
-                }
-            }
+            crate::rpc::service!(@dispatch $m; $($f = ($id, $since);)*);
         }
     };
 }

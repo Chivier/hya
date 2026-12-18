@@ -234,11 +234,19 @@ async fn check_limits(
     let dispatch = with_bus(HostRpc::default(), peer.clone()).dispatch.unwrap();
     let reply = dispatch(incoming(method, enc), request).await;
     assert_eq!(peer.received.load(Ordering::SeqCst), usize::from(admit));
-    assert!(reply.payload.attachments.is_empty());
+    assert_eq!(
+        reply.payload.attachments.len(),
+        expected.as_ref().map_or(0, |p| p.attachments.len())
+    );
     assert!(reply.detail.is_empty());
     if let Some(expected) = expected {
         assert_eq!(reply.code, STATUS_OK);
         assert_eq!(reply.payload.message, expected.message);
+        for (got, want) in reply.payload.attachments.iter().zip(&expected.attachments) {
+            use hya_native_v3_wire::codec::CodecAttachment;
+            assert_eq!(got.media(), want.media());
+            assert_eq!(got.bytes(), want.bytes());
+        }
     } else {
         assert_eq!(reply.code, STATUS_RESOURCE_EXHAUSTED);
         assert!(reply.payload.message.is_empty());
@@ -259,8 +267,8 @@ async fn decoded_payload_limits_are_independent_in_both_directions() {
                     payload: vec![0xfe; output],
                     ..Default::default()
                 };
-                let expected =
-                    (input <= MAX && output <= MAX).then(|| encoded(enc, response.clone()));
+                let expected = (input <= MAX)
+                    .then(|| bus::pack(response.clone()).unwrap().encode(enc).unwrap());
                 let peer = Peer {
                     invocation: Some(response),
                     ..Default::default()
@@ -398,15 +406,17 @@ async fn invoke_payload_and_control_frame_cross_product() {
                 let admit = request_len <= HOST_MESSAGE_BYTES && input <= MAX;
                 for output in payloads {
                     for reply_len in frames {
-                        let response = sized(enc, reply_len, |provider| InvokeCapabilityResponse {
-                            served_by: Some(CapabilityMatch {
-                                provider,
-                                spec: None,
-                            }),
-                            payload: vec![0xfe; output],
-                        });
-                        let expected = (admit && reply_len <= HOST_MESSAGE_BYTES && output <= MAX)
-                            .then(|| encoded(enc, response.clone()));
+                        let mut response =
+                            sized(enc, reply_len, |provider| InvokeCapabilityResponse {
+                                served_by: Some(CapabilityMatch {
+                                    provider,
+                                    spec: None,
+                                }),
+                                payload: vec![0xfe; if output <= MAX { output } else { 0 }],
+                            });
+                        response.payload.resize(output, 0xfe);
+                        let expected = (admit && reply_len <= HOST_MESSAGE_BYTES)
+                            .then(|| bus::pack(response.clone()).unwrap().encode(enc).unwrap());
                         check_limits(
                             enc,
                             directory::INVOKE.id.method,
@@ -423,5 +433,69 @@ async fn invoke_payload_and_control_frame_cross_product() {
                 }
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn attached_bodies_roundtrip_once_while_routing_stays_small() {
+    for enc in [ENCODING_PROTOBUF, ENCODING_PROTOJSON] {
+        let peer = Arc::new(Peer::default());
+        let dispatch = with_bus(HostRpc::default(), peer.clone()).dispatch.unwrap();
+        for (i, size) in [BINARY_MAX_PAYLOAD, BINARY_MAX_PAYLOAD + 1, 256 * 1024]
+            .into_iter()
+            .enumerate()
+        {
+            let payload: Vec<_> = (0..size).map(|x| x as u8).collect();
+            let request = bus::pack(InvokeCapabilityRequest {
+                payload: payload.clone(),
+                ..Default::default()
+            })
+            .unwrap()
+            .encode(enc)
+            .unwrap();
+            let count = usize::from(size > BINARY_MAX_PAYLOAD);
+            assert_eq!(request.attachments.len(), count);
+            if count > 0 {
+                assert!(request.message.len() < 128);
+            }
+            let reply = dispatch(incoming(directory::INVOKE.id.method, enc), request).await;
+            assert_eq!(reply.code, STATUS_OK);
+            assert_eq!(reply.payload.attachments.len(), count);
+            assert_eq!(peer.received.load(Ordering::SeqCst), i + 1);
+            let response = reply
+                .payload
+                .decode::<InvokeCapabilityResponse>(enc)
+                .unwrap();
+            assert_eq!(bus::unpack(response).unwrap().payload, payload);
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_or_unbudgeted_attachments_never_reach_the_provider() {
+    let method = directory::INVOKE.id.method;
+    let enc = ENCODING_PROTOBUF;
+    for (inline, media, size, count) in [
+        (1, MEDIA_OPAQUE, BINARY_MAX_PAYLOAD + 1, 1),
+        (0, MEDIA_JSON, BINARY_MAX_PAYLOAD + 1, 1),
+        (0, MEDIA_OPAQUE, BINARY_MAX_PAYLOAD, 1),
+        (0, MEDIA_OPAQUE, BINARY_MAX_PAYLOAD + 1, 2),
+        (0, MEDIA_OPAQUE, BUS_MAX_PAYLOAD + 1, 1),
+    ] {
+        let mut req = encoded(
+            enc,
+            InvokeCapabilityRequest {
+                payload: vec![1; inline],
+                ..Default::default()
+            },
+        );
+        for _ in 0..count {
+            req.attach(Attachment::Bytes {
+                media,
+                data: vec![1; size],
+            })
+            .unwrap();
+        }
+        check_limits(enc, method, Peer::default(), req, false, None).await;
     }
 }

@@ -635,8 +635,7 @@ Configure any bundle either in its own file at `~/.config/hya/bundles/<publisher
 | `hya/workspace-files` | `bundles/hya/workspace-files.toml` | `references = map<name, path_or_git>` (mounted into prompts as `<available_references>` with automatic external-directory read access) |
 | `hya/compaction` | `bundles/hya/compaction.toml` | `compaction = { keep_recent = 6 }` |
 | `hya/multi-agent` | `bundles/hya/multi-agent.toml` | `subagents = { max_concurrency?, per_run_budget = 1024, per_team_turn_budget = 1024, per_team_message_budget = 1024 }`, `summary_max_tokens = 4096` |
-| `hya/goal` | `bundles/hya/goal.toml` | `goal = { evaluator_model? = "provider/model" }` |
-| `hya/loop` | `bundles/hya/loop.toml` | `loop = { evaluator_model? = "provider/model" }` (falls back to `goal.evaluator_model`) |
+| `hya/loop` | `bundles/hya/loop.toml` | `loop = { evaluator_model? = "provider/model" }` (Loop still reads the legacy `goal.evaluator_model` setting as a fallback) |
 
 Example `~/.config/hya/bundles/hya/network.toml`:
 

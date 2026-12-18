@@ -211,25 +211,21 @@ To ship a workflow inside a `.hyabundle`, add `{ id: <name>, path: workflows/<na
 
 ## Customizing Goal & Loop Evaluators
 
-When you run `hya goal` (`hya -p`) or `hya loop` (see [Headless & CI Automation](../advanced/automation.md)), the host engine—never the worker session—decides when to stop. You can customize that evaluation logic in two ways:
+With the updated `hya/goal` bundle, the worker reports completion through `goal_complete`. The private reviewer gets the goal and a short report, then inspects the workspace in a child session. Remove old Goal evaluator registrations and CLI overrides when migrating. See [Goal mode](../advanced/automation.md#2-judge-verified-autopilot-hya-goal).
 
-1. **Pick a dedicated judge model:** Pass `--evaluator-model provider/model` on the command line, or set it in your user bundle config (`~/.config/hya/bundles/hya/goal.toml` or `~/.config/hya/bundles/hya/loop.toml`):
+For `hya loop`, you can customize the evaluation in two ways.
 
-   ```toml
-   [goal]
-   evaluator_model = "anthropic/claude-sonnet-4-6"
-   ```
+1. Pass `--evaluator-model provider/model` on the command line, or set it in `~/.config/hya/bundles/hya/loop.toml`.
 
    ```toml
    [loop]
    evaluator_model = "anthropic/claude-sonnet-4-6"
    ```
 
-2. **Implement an evaluation hook in a sidecar plugin or bundle:** Register one of the hook points declared by `hya/goal` and `hya/loop` (see [Sidecar Plugins, Custom Tools & Hooks](plugins-and-hooks.md)). Returning `null` defers cleanly to the next hook or built-in judge:
+2. Register a [sidecar plugin or bundle](plugins-and-hooks.md) for a hook declared by `hya/loop`. Returning `null` defers to the next hook or built-in evaluator.
 
    | Hook point | Input payload | Expected reply |
    | --- | --- | --- |
-   | `hya/goal:evaluate` | `{ condition, transcript }` | `{ met: boolean, reason: string }` |
    | `hya/loop:verifier` | `{ target, transcript }` | `{ score, satisfied, evidence_quality, critical_gaps, iteration_summary, reason }` |
    | `hya/loop:planner` | `{ target, history, last, planner_notes }` | `{ directive, continuity_brief, planner_notes, strategy_change, change_note }` |
    | `hya/loop:should_stop` | `{ target, transcript }` | `{ stop: boolean, reason: string }` (`stop: true` ends the loop immediately) |
