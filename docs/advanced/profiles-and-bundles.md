@@ -207,6 +207,31 @@ Hya imports `agents/*.md`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`, an
 
 Tool hook `matcher` values follow Claude Code: `""` or `*` matches every tool, a list of names separated by `|` or `,` matches those names exactly, and any other value is an unanchored JavaScript regular expression (`mcp__.*`, `^Notebook`). A plugin whose matcher is not a valid regular expression is rejected.
 
+### Single-file catalogs (`registry.json`)
+
+A catalog is one `registry.json` file that holds a registry's index, every bundle manifest, and its distribution profiles. When the path of a `--registry` URL, or of `HYA_REGISTRY_URL`, ends in `/registry.json`, `install`, `upgrade`, `search`, `info`, and `mirror` read that one file instead of a Registry v2 directory. Package downloads and their checks are the same as for Registry v2.
+
+```sh
+# Install a distribution profile from a catalog
+hya bundle install --registry "file://$PWD/dist/registry.json" --profile default -y
+
+# Export pinned versions from a catalog as an offline v2 mirror
+hya bundle mirror --registry "file://$PWD/dist/registry.json" \
+  --bundle hya/goal@0.2.7 --target x86_64-unknown-linux-gnu --out ./bundle-mirror
+```
+
+Hya requires a signed catalog when its URL is HTTPS, when it is the official catalog, when it names a `release`, or when it lists an `official` bundle. The proof is `registry.json.sigstore.json` beside the catalog. It must be signed by `release-bundle.yml` in chrono-foundry/hya at the catalog's own `release.tag`. A signed catalog lists only `official` bundles and declares `"advisories_url": "advisories.json"`, with `advisories.json.sigstore.json` beside it (see [Sigstore provenance](../developers/bundles.md#sigstore-provenance-advisories--testing-your-registry)). A `file://` or loopback `http://` catalog without a release or official entries may be unsigned, for local previews.
+
+Hya records the revision and SHA-256 digest of each signed catalog in its cache, under the registry's name. The official catalog keeps this state under `official-catalog`, apart from the Registry v2 `official`, however it is selected. These errors stop the command:
+
+| Error | Cause |
+| --- | --- |
+| `bundle catalog signature missing` | A catalog that must be signed has no `registry.json.sigstore.json`. |
+| `catalog signer tag mismatch` | The proof was signed at another tag than the catalog's `release.tag`. |
+| `bundle catalog rollback` | The catalog's `revision` is lower than one this cache already accepted. |
+| `bundle catalog revision changed` | The catalog's content differs from an accepted catalog with the same `revision`. |
+| `inconsistent catalog entry <ID>` | An index entry disagrees with its manifest, or a signed catalog lists a bundle that is not `official`. |
+
 ---
 
 ## 3. Per-run bundle selection (`--bundles`)

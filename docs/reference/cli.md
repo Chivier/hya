@@ -469,7 +469,7 @@ Logout with `claude-plan` clears local credentials only. Hya warns if it cannot 
 
 ### `hya bundle`
 
-Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundles/registry.sqlite3`), and `project` (`<root>/.hya/bundles/`) scopes. See [Profiles & Bundles](../advanced/profiles-and-bundles.md) and [Authoring & Publishing Bundles](../developers/bundles.md).
+Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundles/registry.sqlite3`), and `project` (`<root>/.hya/bundles/`) scopes. See [Profiles & Bundles](../advanced/profiles-and-bundles.md) and [Authoring & Publishing Bundles](../developers/bundles.md). `--registry` also takes a URL; a URL whose path ends in `/registry.json` reads a [single-file catalog](../advanced/profiles-and-bundles.md#single-file-catalogs-registryjson).
 
 | Command | Description |
 | --- | --- |
