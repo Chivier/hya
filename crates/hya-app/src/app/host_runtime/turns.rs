@@ -223,10 +223,9 @@ impl AppHostRuntime {
             .and_then(|m| m.workdir.as_deref())
             .filter(|w| !w.is_empty())
             .map_or_else(|| self.default_agent.workdir.clone(), PathBuf::from);
-        // A turn runs as its session's agent; another agent needs its own
-        // session. A fenced turn resolves the agent it names.
+        // A turn runs as its session's agent, fenced or not; another agent
+        // needs its own session.
         if let Some(named) = &req.agent
-            && req.actor_claim.is_none()
             && let Some(own) = meta.as_ref().and_then(|m| m.agent.as_ref())
             && named != own
         {
