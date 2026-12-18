@@ -844,22 +844,30 @@ async fn resume_settlement_steer(
         client_message_id,
         reply,
     } = input;
-    if !wait_settlement_idle(st, session, cancel, deleted).await {
-        let _ = reply.send(Ok(SteerOutcome::NoActiveTurn));
-        return None;
-    }
-    match st
-        .engine
-        .resume_turn_steering(
-            session,
-            prompt,
-            text,
-            attachments,
-            client_message_id,
-            cancel,
-        )
-        .await
-    {
+    let resumed = loop {
+        if !wait_settlement_idle(st, session, cancel, deleted).await {
+            let _ = reply.send(Ok(SteerOutcome::NoActiveTurn));
+            return None;
+        }
+        match st
+            .engine
+            .resume_turn_steering(
+                session,
+                prompt,
+                text.clone(),
+                attachments.clone(),
+                client_message_id.clone(),
+                cancel,
+            )
+            .await
+        {
+            // Another turn, such as a wake-up, claimed the session after the
+            // idle check: wait for it as well instead of dropping the steer.
+            Ok((SteerOutcome::NotSteerable, _)) => {}
+            resumed => break resumed,
+        }
+    };
+    match resumed {
         Ok((outcome, admitted)) => {
             let injected = matches!(&outcome, SteerOutcome::Injected { .. });
             let _ = reply.send(Ok(outcome));

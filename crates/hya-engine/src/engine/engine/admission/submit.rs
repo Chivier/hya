@@ -163,7 +163,9 @@ impl SessionEngine {
     }
 
     /// Only the owner of a still-open follow completion calls this after its
-    /// previous engine lease has settled. Never replace a competing turn.
+    /// previous engine lease has settled. Never replace a competing turn:
+    /// while another turn holds the session this writes nothing and returns
+    /// `NotSteerable`.
     pub async fn resume_turn_steering(
         &self,
         s: SessionId,
