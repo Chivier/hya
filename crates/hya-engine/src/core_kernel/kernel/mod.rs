@@ -592,7 +592,9 @@ pub async fn drive(
             }
         };
         harness.collected(&round).await?;
-        if !cancel.is_cancelled() && (preempted(pre) || round.preempted) {
+        // A refusal or error the provider already sent ends the turn; a steer never masks it.
+        let ended = matches!(round.finish, FR::Refusal | FR::Error);
+        if !cancel.is_cancelled() && !ended && (preempted(pre) || round.preempted) {
             harness.reclaim_request(req);
             seal_preempt(
                 emit,
@@ -643,7 +645,7 @@ pub async fn drive(
             usage,
         };
         harness.reclaim_request(req);
-        if !cancel.is_cancelled() && (preempted(pre) || round.preempted) {
+        if !cancel.is_cancelled() && !ended && (preempted(pre) || round.preempted) {
             seal_preempt(
                 emit,
                 harness,
@@ -671,9 +673,6 @@ pub async fn drive(
             emit.emit(session, vec![finish_step.clone()]).await?;
         }
         if terminal {
-            if !cancel.is_cancelled() && preempted(pre) {
-                return Ok(FR::Stop);
-            }
             return Ok(round.finish);
         }
         if let Some(cut) = round.deadline_cut {
@@ -1286,6 +1285,42 @@ mod tests {
                     .any(|e| matches!(e, E::MessageFinished { .. }))
             );
             assert!(!events.iter().any(|e| matches!(e, E::UsageRecorded { .. })));
+        }
+
+        #[tokio::test]
+        async fn preempt_after_refusal_frame_keeps_the_refusal() {
+            let (session, message, journal, watches, routing, cancel) = fixture("refusal").await;
+            let mut h = FakeHarness::new(CancellationToken::new());
+            h.opens.push_back(OpenPlan::Stream {
+                events: vec![Ok(vec![E::MessageFinished {
+                    session,
+                    message,
+                    role: Role::Assistant,
+                    finish: FR::Refusal,
+                    tokens: None,
+                    cause: None,
+                }])],
+                cancel_at_end: true,
+            });
+            let scope = Scope {
+                watches: &watches,
+                store: &journal as &dyn WorkspaceStorage,
+                emit: &journal,
+                complete: None,
+                provider: &routing,
+                session,
+                message,
+            };
+            assert_eq!(drive_ok(drive(&scope, &mut h, &cancel).await), FR::Refusal);
+            let finishes: Vec<_> = journal
+                .events()
+                .into_iter()
+                .filter_map(|e| match e {
+                    E::StepFinished { finish, .. } => Some(finish),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(finishes, vec![FR::Refusal]);
         }
 
         #[tokio::test]

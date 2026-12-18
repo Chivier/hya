@@ -106,6 +106,17 @@ struct State {
     preempted: bool,
 }
 impl State {
+    /// A steer supersedes the reply unless the provider already ended it with a
+    /// refusal or error: those end the turn, and the steer falls back to a new one.
+    fn preempt(&mut self) {
+        if !matches!(
+            self.finish,
+            Some(FinishReason::Refusal | FinishReason::Error)
+        ) {
+            self.preempted = true;
+            self.finish = Some(FinishReason::Stop);
+        }
+    }
     // Observe the first useful provider output, including open latency. Do not
     // cancel or replay a slow request: it may follow a successful mutation.
     fn first_output(&mut self, session: SessionId, event: &E) {
@@ -420,8 +431,7 @@ async fn drain(
                 break;
             }
             () = wait_preempt(preempt), if preempt.is_some() => {
-                b.preempted = true;
-                b.finish = Some(FinishReason::Stop);
+                b.preempt();
                 break;
             }
             Some(stage) = async {
@@ -461,8 +471,7 @@ async fn drain(
             }
             Err(error) => {
                 if !cancel.is_cancelled() && preempted(preempt) {
-                    b.preempted = true;
-                    b.finish = Some(FinishReason::Stop);
+                    b.preempt();
                     break 'reads;
                 }
                 live.flush_all(emit);
@@ -472,8 +481,7 @@ async fn drain(
                     emit.emit(s, outgoing).await?;
                 }
                 if !cancel.is_cancelled() && preempted(preempt) {
-                    b.preempted = true;
-                    b.finish = Some(FinishReason::Stop);
+                    b.preempt();
                     return Ok(());
                 }
                 return Err(error.into());
@@ -485,8 +493,7 @@ async fn drain(
                 break 'reads;
             }
             if preempted(preempt) {
-                b.preempted = true;
-                b.finish = Some(FinishReason::Stop);
+                b.preempt();
                 break 'reads;
             }
             b.first_output(s, &event);
