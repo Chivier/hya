@@ -21,7 +21,7 @@ use crate::{
 use futures::future::BoxFuture;
 use hya_api::v2::{self as pb, create_turn_request::Kind};
 use hya_domain::domain::{
-    AgentName, FinishReason, MessageId, ModelRef, Projection, Role, SessionId,
+    AgentName, FinishReason, MessageId, MessageProjection, ModelRef, Projection, Role, SessionId,
 };
 use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 
@@ -1198,17 +1198,19 @@ fn projected_turn_info(
         .and_then(|id| msgs.iter().position(|m| m.id == id))
     {
         Some(i) if msgs[i].role == Role::User => {
-            let (mut assistants, mut has_later) = (Vec::new(), false);
-            for m in &msgs[i + 1..] {
-                if m.role == Role::User {
-                    if steered.contains(&m.id) {
-                        continue;
+            // Another turn, such as a wake-up, can run between the prompt and a
+            // settlement steer, so the turn's segments need not be contiguous.
+            // An assistant row answers the nearest User row before it.
+            let own = |m: &MessageProjection| m.id == msgs[i].id || steered.contains(&m.id);
+            let (mut assistants, mut answers_turn, mut has_later) = (Vec::new(), false, false);
+            for m in &msgs[i..] {
+                match m.role {
+                    Role::User => {
+                        answers_turn = own(m);
+                        has_later = !answers_turn;
                     }
-                    has_later = true;
-                    break;
-                }
-                if m.role == Role::Assistant {
-                    assistants.push(m);
+                    Role::Assistant if answers_turn => assistants.push(m),
+                    _ => {}
                 }
             }
             let mut assistants = assistants.into_iter().rev();
@@ -1432,6 +1434,57 @@ mod tests {
         assert_eq!(old.id, u1.to_string());
         assert_eq!(old.state, pb::TurnState::Finished as i32);
         assert_eq!(old.finish, pb::FinishReason::Length as i32);
+    }
+
+    #[test]
+    fn a_settlement_segment_after_a_wake_turn_belongs_to_the_origin_turn() {
+        let s = SessionId::new();
+        let [u1, a1, w, aw, u2, a2, u3] = [(); 7].map(|()| MessageId::new());
+        let applied = Event::Extension {
+            session: s,
+            bundle: "hya.steer".into(),
+            kind: "applied".into(),
+            payload: serde_json::json!({
+                "turnId": u1.to_string(),
+                "messageId": u2.to_string(),
+                "assistantId": null,
+            }),
+        };
+        // A wake-up turn runs while the prompt settles; the settlement steer
+        // that resumes the prompt is appended after it.
+        let mut events = vec![applied];
+        for (id, role, finish) in [
+            (u1, Role::User, FinishReason::Stop),
+            (a1, Role::Assistant, FinishReason::Stop),
+            (w, Role::User, FinishReason::Stop),
+            (aw, Role::Assistant, FinishReason::Length),
+            (u2, Role::User, FinishReason::Stop),
+            (a2, Role::Assistant, FinishReason::Refusal),
+        ] {
+            events.push(started(s, id, role));
+            events.push(finished(s, id, role, finish));
+        }
+        let envs = |events: &[Event]| -> Vec<Envelope> {
+            (1..)
+                .zip(events.iter().cloned())
+                .map(|(i, e)| env(i, e))
+                .collect()
+        };
+        let proj = Projection::from_events(&envs(&events));
+        let runs = RunRegistry::default();
+        for id in [u1, u2] {
+            let info = projected_turn_info(&runs, s, &id.to_string(), &proj, true);
+            assert_eq!(info.id, u1.to_string());
+            assert_eq!(info.state, pb::TurnState::Running as i32);
+            let info = projected_turn_info(&runs, s, &id.to_string(), &proj, false);
+            assert_eq!(info.finish, pb::FinishReason::Refusal as i32);
+        }
+        let wake = projected_turn_info(&runs, s, &w.to_string(), &proj, true);
+        assert_eq!(wake.finish, pb::FinishReason::Length as i32);
+        events.push(started(s, u3, Role::User));
+        let proj = Projection::from_events(&envs(&events));
+        let old = projected_turn_info(&runs, s, &u1.to_string(), &proj, true);
+        assert_eq!(old.finish, pb::FinishReason::Refusal as i32);
     }
 
     #[test]
