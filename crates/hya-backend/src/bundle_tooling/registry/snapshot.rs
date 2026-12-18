@@ -28,7 +28,17 @@ impl RegistryClient {
                     .await?
                     .context("bundle catalog missing")?;
                 let digest = Sha256::digest(&bytes).into();
-                let signed = self.is_official() || self.is_https();
+                let mut catalog: Catalog = decode(url, &bytes)?;
+                // Explicit file and loopback URLs get a generated registry name.
+                // Only a local preview can omit the release signature.
+                let signed = self.is_official()
+                    || self.is_https()
+                    || catalog.release.is_some()
+                    || catalog
+                        .index
+                        .bundles
+                        .iter()
+                        .any(|e| e.trust_tier == "official");
                 let mut signed_ref = None;
                 if signed {
                     let proof = self
@@ -43,7 +53,6 @@ impl RegistryClient {
                     )?;
                     signed_ref = proof.extensions.source_repository_ref;
                 }
-                let mut catalog: Catalog = decode(url, &bytes)?;
                 check_ver(catalog.schema_version, 1)?;
                 check_ver(catalog.index.schema_version, 2)?;
                 if signed {

@@ -1094,6 +1094,23 @@ async fn signed_bundle_snapshot_install() {
     ];
     publish(&catalog, BUNDLE_CLAIMS);
     assert!(cli(&args).await.is_err());
+    // A direct file URL (as used by Bot) has a generated registry name.
+    // It must still authenticate a catalog claiming official packages.
+    let url = std::env::var("HYA_REGISTRY_URL").unwrap();
+    let direct = [
+        "mirror",
+        "--bundle",
+        "acme/snap@1.0.0",
+        "--registry",
+        url.as_str(),
+        "--target",
+        crate::version::TARGET,
+        "--out",
+        "direct",
+    ];
+    assert!(cli(&direct).await.is_err());
+    assert!(!root.join("direct").exists());
+
     let mut wrong_tag = catalog.clone();
     wrong_tag["release"]["tag"] = json!("bundle-v1.0.1");
     publish(&wrong_tag, claims);
@@ -1116,6 +1133,7 @@ async fn signed_bundle_snapshot_install() {
     );
     publish(&catalog, claims);
     cli(&args).await.unwrap();
+    cli(&direct).await.unwrap();
     let installed = records().await;
     assert_eq!(installed.len(), 1);
     assert_eq!(installed[0].trust_tier, TrustTier::Official);

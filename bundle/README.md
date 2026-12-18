@@ -132,7 +132,7 @@ This preview is local, never official. The v1 snapshot embeds a v2 `index`,
 resolve beside the snapshot. For a signed release, `scripts/catalog.py dist
 --tag bundle-vX.Y.Z --commit FULL_SHA` consumes the three native inventories,
 portable inventory, SDKs and detached proofs and updates `bundle/registry.json`.
-HTTPS snapshots require a `registry.json.sigstore.json` proof from the Hya
+HTTPS snapshots and catalogs declaring a release or official packages require a `registry.json.sigstore.json` proof from the Hya
 `release-bundle.yml` tag workflow and a signed advisory feed. The default
 client remains on v2 until a signed catalog has been published.
 

@@ -313,7 +313,33 @@ pub(crate) async fn build(
         inside(&bundle, &format!("{cdir}/Cargo.toml"))?,
         BundleSource::read_directory(&bundle)?,
     );
+    let ws = PathBuf::from(
+        String::from_utf8(
+            checked(
+                tool_cmd(opts.auto_toolchain, tc, "cargo")
+                    .current_dir(&root)
+                    .args([
+                        "locate-project",
+                        "--workspace",
+                        "--message-format",
+                        "plain",
+                        "--manifest-path",
+                    ])
+                    .arg(&manifest),
+                "locate-project",
+            )?
+            .stdout,
+        )?
+        .trim(),
+    )
+    .canonicalize()?;
+    ensure!(ws.starts_with(&root), "Cargo workspace leaves checkout");
+    // The SDK path dependencies, lockfile and Cargo configuration all belong
+    // to the package's workspace, which may be nested below the Git root.
+    let root = ws.parent().context("missing workspace root")?.to_path_buf();
     // Snapshot the bundle before adding any workspace-only files to the checkout.
+    let (sdk, layout) = acquire_sdk(sdk_src, opts, &cache, &root).await?;
+    let sdk_lock = fs::read(sdk.join("Cargo.lock.abi"))?;
     let bcache = std::env::var_os("HYA_NATIVE_BUILD_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| cache.join("native-build-target/v3"));
@@ -338,30 +364,6 @@ pub(crate) async fn build(
         .trim(),
     )
     .join("bin/rustc");
-    let ws = PathBuf::from(
-        String::from_utf8(
-            checked(
-                tool_cmd(opts.auto_toolchain, tc, "cargo")
-                    .current_dir(&root)
-                    .args([
-                        "locate-project",
-                        "--workspace",
-                        "--message-format",
-                        "plain",
-                        "--manifest-path",
-                    ])
-                    .arg(&manifest),
-                "locate-project",
-            )?
-            .stdout,
-        )?
-        .trim(),
-    )
-    .canonicalize()?;
-    ensure!(ws.starts_with(&root), "Cargo workspace leaves checkout");
-    let workspace = ws.parent().context("missing workspace root")?;
-    let (sdk, layout) = acquire_sdk(sdk_src, opts, &cache, workspace).await?;
-    let sdk_lock = fs::read(sdk.join("Cargo.lock.abi"))?;
     let mut patches = Vec::new();
     // The wire crate resolves its SDK siblings by relative path. Only the
     // public entry points replace dependencies from crates.io.
@@ -385,7 +387,7 @@ pub(crate) async fn build(
             .args(&patches);
         c
     };
-    staging::seed_lock(workspace, &sdk_lock)?;
+    staging::seed_lock(&root, &sdk_lock)?;
     checked(
         cargo()
             .args([
