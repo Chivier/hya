@@ -8,9 +8,11 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hya_bundle_iteration_driver::session_runs::{SessionRunner, SessionRuns};
+use hya_bus::conversion::{decode_body, json};
 use hya_bus::dispatch::{
     bundle::{bundle_api, hook, service, tool},
     host::{session_store, tool_host, turn_runner},
@@ -27,33 +29,64 @@ const NAME: &str = "plan_exit";
 const PLAN_AGENT: &str = "hya-plan";
 const IMPLEMENT: &str = "The user approved this plan. Implement it now.";
 
-/// Each active parent has approvals keyed by the child that asked. The
-/// runner accepts only the plan approved in its own spawned session.
-type Plans = HashMap<String, String>;
+/// Session metadata key holding the token of the `/plan` run that started a
+/// plan child. Other `hya-plan` sessions under the same parent carry none.
+const RUN_KEY: &str = "hya_plan_run";
+
+/// The `/plan` run waiting in a parent session.
+struct Run {
+    token: u64,
+    approved: Option<String>,
+}
 
 #[derive(Default)]
-struct Approvals(Mutex<HashMap<String, Plans>>);
+struct Approvals {
+    next: AtomicU64,
+    runs: Mutex<HashMap<String, Run>>,
+}
 
 impl Approvals {
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Plans>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Run>> {
+        self.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Record the approved `plan` of the run in `session`. `false` when no
-    /// `/plan` run there will act on it.
-    fn approve(&self, session: &str, child: &str, plan: &str) -> bool {
-        let mut runs = self.lock();
-        let Some(approved) = runs.get_mut(session) else {
-            return false;
-        };
-        approved.insert(child.to_owned(), plan.to_owned());
-        true
+    /// Start waiting for the plan of a run in `session`. Returns the token
+    /// its plan child carries.
+    fn begin(&self, session: &str) -> u64 {
+        let token = self.next.fetch_add(1, Ordering::Relaxed);
+        self.lock().insert(
+            session.to_owned(),
+            Run {
+                token,
+                approved: None,
+            },
+        );
+        token
     }
 
-    /// Drop the plan `child` had approved, if any.
-    fn withdraw(&self, session: &str, child: &str) {
-        if let Some(approved) = self.lock().get_mut(session) {
-            approved.remove(child);
+    /// Stop waiting in `session`, returning the approved plan, if any.
+    fn finish(&self, session: &str) -> Option<String> {
+        self.lock().remove(session)?.approved
+    }
+
+    /// Record `plan` for the run in `session` that started the child with
+    /// `token`. `false` when no `/plan` run will act on it.
+    fn approve(&self, session: &str, token: u64, plan: &str) -> bool {
+        match self.lock().get_mut(session) {
+            Some(run) if run.token == token => {
+                run.approved = Some(plan.to_owned());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Drop the plan approved for the run that started the child with `token`.
+    fn withdraw(&self, session: &str, token: u64) {
+        if let Some(run) = self.lock().get_mut(session)
+            && run.token == token
+        {
+            run.approved = None;
         }
     }
 }
@@ -61,15 +94,22 @@ impl Approvals {
 async fn summary(
     runtime: &CallContext<'_>,
     session: &str,
-) -> Result<Option<h::SessionSummary>, CallError> {
+) -> Result<Packet<h::SessionMetadataResponse, AttachmentData>, CallError> {
     let request = Packet::new(w::SessionRef {
         session: session.to_owned(),
     });
-    let reply = runtime
+    runtime
         .host()
         .call(session_store::SESSION_METADATA, request)
-        .await?;
-    Ok(reply.message.metadata)
+        .await
+}
+
+/// The parent of `child` and the token of the `/plan` run that started it.
+async fn plan_run(runtime: &CallContext<'_>, child: &str) -> Option<(String, u64)> {
+    let reply = summary(runtime, child).await.ok()?;
+    let summary = reply.message.metadata.as_ref()?;
+    let metadata: Value = decode_body(&reply, &summary.metadata).ok()??;
+    Some((summary.parent.clone()?, metadata.get(RUN_KEY)?.as_u64()?))
 }
 
 /// Runs `/plan <request>`: the plan agent in a child session, then the
@@ -93,30 +133,32 @@ fn failed(message: String) -> CallError {
     }
 }
 
-/// The plan agent's turn in a child of `session`. Returns the child's ID.
+/// The plan agent's turn in a child of `session`, tagged with the run's `token`.
 async fn plan_turn(
     runtime: &CallContext<'_>,
     session: SessionId,
     request: &str,
+    token: u64,
     cancel: &CancellationToken,
-) -> Result<String, CallError> {
+) -> Result<(), CallError> {
     let host = runtime.host();
-    let spawn = Packet::new(h::SpawnSessionAndRunRequest {
+    let mut spawn = Packet::new(h::SpawnSessionAndRunRequest {
         parent: Some(session.to_string()),
         agent: PLAN_AGENT.into(),
         title: Some("Plan".into()),
         prompt: request.into(),
         ..Default::default()
     });
+    spawn.message.metadata = Some(json(&mut spawn, &json!({ RUN_KEY: token }))?);
     let outcome = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
         outcome = host.call(turn_runner::SPAWN_SESSION_AND_RUN, spawn) => outcome?,
     };
-    match outcome.message.error {
-        Some(message) => Err(failed(message)),
-        None => Ok(outcome.message.session),
-    }
+    outcome
+        .message
+        .error
+        .map_or(Ok(()), |message| Err(failed(message)))
 }
 
 async fn implement_turn(
@@ -163,15 +205,17 @@ impl SessionRunner for PlanRunner {
                 detail: Vec::new(),
             })?;
             let key = session.to_string();
-            self.0.lock().insert(key.clone(), Plans::new());
-            let planned = plan_turn(runtime, session, &request, &cancel).await;
-            let approvals = self.0.lock().remove(&key);
-            let child = planned?;
-            let Some(plan) = approvals.and_then(|mut plans| plans.remove(&child)) else {
+            let token = self.0.begin(&key);
+            let planned = plan_turn(runtime, session, &request, token, &cancel).await;
+            let approved = self.0.finish(&key);
+            planned?;
+            let Some(plan) = approved else {
                 return Ok("plan ready, not approved: nothing was changed".to_owned());
             };
             let own_agent = summary(runtime, &key)
                 .await?
+                .message
+                .metadata
                 .and_then(|summary| summary.agent);
             if own_agent.as_deref() == Some(PLAN_AGENT) {
                 return Ok(format!(
@@ -363,15 +407,12 @@ impl Tool for PlanExit {
                 message: "plan_exit requires the complete plan".into(),
                 detail: Vec::new(),
             })?;
-        // Only a `/plan` run can hand the plan on: the host owns the session's agent.
-        let parent = summary(context, &session)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|summary| summary.parent);
+        // Only the `/plan` run that started this session can hand the plan on:
+        // the host owns the session's agent.
+        let run = plan_run(context, &session).await;
         // A new proposal replaces an earlier approval, whatever the user answers.
-        if let Some(parent) = &parent {
-            self.0.withdraw(parent, &session);
+        if let Some((parent, token)) = &run {
+            self.0.withdraw(parent, *token);
         }
         let response = context
             .host()
@@ -424,7 +465,7 @@ impl Tool for PlanExit {
                 detail: Vec::new(),
             });
         }
-        let output = if parent.is_some_and(|parent| self.0.approve(&parent, &session, plan)) {
+        let output = if run.is_some_and(|(parent, token)| self.0.approve(&parent, token, plan)) {
             "The user approved the plan. End your turn now: the session's agent implements it next."
         } else {
             "The user approved the plan. This session still runs the read-only plan agent, which \
@@ -475,7 +516,9 @@ mod tests {
     use hook::Handler;
     use hya_bus::test_host::TestHost;
 
-    fn answer(host: &TestHost, index: u32) -> Result<(), CallError> {
+    /// Scripts the user's answer, and the metadata of `test-session`: a child
+    /// of `lead-session`, started by the `/plan` run with token `run`, if any.
+    fn answer(host: &TestHost, index: u32, run: Option<u64>) -> Result<(), CallError> {
         host.script(
             tool_host::APPLY_EFFECTS,
             Ok(Packet::new(h::ApplyEffectsResponse {
@@ -493,16 +536,20 @@ mod tests {
                 }],
             })),
         )?;
-        host.script(
-            session_store::SESSION_METADATA,
-            Ok(Packet::new(h::SessionMetadataResponse {
-                metadata: Some(h::SessionSummary {
-                    session: "test-session".into(),
-                    parent: Some("lead-session".into()),
-                    ..Default::default()
-                }),
-            })),
-        )
+        let mut reply = Packet::new(h::SessionMetadataResponse {
+            metadata: Some(h::SessionSummary {
+                session: "test-session".into(),
+                parent: Some("lead-session".into()),
+                ..Default::default()
+            }),
+        });
+        if let Some(token) = run {
+            let metadata = json(&mut reply, &json!({ RUN_KEY: token }))?;
+            if let Some(summary) = reply.message.metadata.as_mut() {
+                summary.metadata = Some(metadata);
+            }
+        }
+        host.script(session_store::SESSION_METADATA, Ok(reply))
     }
 
     async fn propose(
@@ -511,7 +558,7 @@ mod tests {
         plan: &str,
     ) -> Result<ToolOutput, CallError> {
         let mut packet = Packet::new(w::Empty::default());
-        let arguments = hya_bus::conversion::json(&mut packet, &json!({"plan": plan}))?;
+        let arguments = json(&mut packet, &json!({"plan": plan}))?;
         PlanExit(Arc::clone(approvals))
             .execute(
                 &host.context(),
@@ -539,23 +586,20 @@ mod tests {
     async fn approval_uses_the_scoped_question_effect() -> Result<(), CallError> {
         let host = TestHost::new("hya/plan");
         for index in [0, 1, 2] {
-            answer(&host, index)?;
             let approvals = Arc::new(Approvals::default());
             // Only the first call has a `/plan` run waiting on its approval.
-            if index == 0 {
-                approvals.lock().insert("lead-session".into(), Plans::new());
-            }
+            let run = (index == 0).then(|| approvals.begin("lead-session"));
+            answer(&host, index, run)?;
             let plan = if index == 2 { "   " } else { "Add a retry." };
             let result = propose(&host, &approvals, plan).await;
             if index == 0 {
                 let output: serde_json::Value =
                     serde_json::from_slice(&result?.bytes).map_err(|_| STATUS_INTERNAL)?;
                 assert_eq!(output["title"], "Plan approved");
-                // A `/plan` run waits for this approval to start the implementation.
-                assert!(approvals.approve("lead-session", "other-child", "Other plan"));
+                // The `/plan` run hands this plan to the implementation turn.
                 assert_eq!(
-                    approvals.lock()["lead-session"]["test-session"],
-                    "Add a retry."
+                    approvals.finish("lead-session").as_deref(),
+                    Some("Add a retry.")
                 );
                 assert!(
                     output["output"]
@@ -575,18 +619,33 @@ mod tests {
     async fn a_later_rejection_withdraws_an_earlier_approval() -> Result<(), CallError> {
         let host = TestHost::new("hya/plan");
         let approvals = Arc::new(Approvals::default());
-        approvals.lock().insert("lead-session".into(), Plans::new());
-        answer(&host, 0)?;
+        let run = approvals.begin("lead-session");
+        answer(&host, 0, Some(run))?;
         propose(&host, &approvals, "A").await?;
-        answer(&host, 1)?;
+        answer(&host, 1, Some(run))?;
         let rejected = propose(&host, &approvals, "B").await;
         assert!(matches!(rejected, Err(error) if error.message.contains("rejected")));
         // What `PlanRunner::run` hands to the implementation turn.
-        let handed = approvals
-            .lock()
-            .remove("lead-session")
-            .and_then(|mut plans| plans.remove("test-session"));
+        let handed = approvals.finish("lead-session");
         assert_eq!(handed, None, "a rejected proposal must not leave plan A");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_the_runs_own_child_is_promised_an_implementation() -> Result<(), CallError> {
+        let host = TestHost::new("hya/plan");
+        let approvals = Arc::new(Approvals::default());
+        let run = approvals.begin("lead-session");
+        // Another `hya-plan` child of the same parent: none, or an earlier run's token.
+        for foreign in [None, Some(run + 1)] {
+            answer(&host, 0, foreign)?;
+            let output = propose(&host, &approvals, "cache plan").await?;
+            let output: serde_json::Value =
+                serde_json::from_slice(&output.bytes).map_err(|_| STATUS_INTERNAL)?;
+            let text = output["output"].as_str().unwrap_or_default();
+            assert!(!text.contains("implements it next"), "{text}");
+        }
+        assert_eq!(approvals.finish("lead-session"), None);
         Ok(())
     }
 
