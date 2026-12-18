@@ -1,0 +1,13 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya/openai-oauth
+  version: "0.2.6"
+  publisher: hya
+runtime:
+  kind: native
+  abi_version: 3
+  crate_dir: native
+  capabilities: [providers]
+  required_interfaces:
+    - { interface_id: 203, min_revision: 2 }

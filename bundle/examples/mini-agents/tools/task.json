@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "name": "task",
+  "description": "Run one child agent on a task in a new child session and return its final answer.",
+  "permission": "task",
+  "prompt_hint": "hand an independent task to a child agent; the call returns when the child's turn ends.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "description": {
+        "type": "string",
+        "description": "Short 3-5 word description of the task"
+      },
+      "prompt": {
+        "type": "string",
+        "description": "Task instructions for the child agent"
+      },
+      "agent": {
+        "type": "string",
+        "description": "Agent id to run (defaults to hya-bare)"
+      }
+    },
+    "required": ["description", "prompt"]
+  },
+  "entrypoint": {
+    "native": "task"
+  }
+}

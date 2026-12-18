@@ -1,0 +1,31 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: example/mini-agents
+  version: "0.2.6"
+  publisher: example
+runtime:
+  kind: native
+  abi_version: 3
+  required_interfaces:
+    - { interface_id: 1, min_revision: 1 }
+    - { interface_id: 3, min_revision: 1 }
+    - { interface_id: 6, min_revision: 1 }
+    - { interface_id: 13, min_revision: 1 }
+  crate_dir: native
+  capabilities:
+    - tools
+resources:
+  tools:
+    - id: task
+      path: tools/task.json
+assets:
+  - { id: tui-main, path: tui/main.ts }
+tui:
+  api_version: 2
+  entry: tui/main.ts
+  sdk: "2.1.0"
+  permissions:
+    - tui.render
+    - tui.transcript.read
+    - tui.transcript.embed

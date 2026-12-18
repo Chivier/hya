@@ -314,8 +314,6 @@ pub(crate) async fn build(
         BundleSource::read_directory(&bundle)?,
     );
     // Snapshot the bundle before adding any workspace-only files to the checkout.
-    let (sdk, layout) = acquire_sdk(sdk_src, opts, &cache, &root).await?;
-    let sdk_lock = fs::read(sdk.join("Cargo.lock.abi"))?;
     let bcache = std::env::var_os("HYA_NATIVE_BUILD_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| cache.join("native-build-target/v3"));
@@ -340,6 +338,30 @@ pub(crate) async fn build(
         .trim(),
     )
     .join("bin/rustc");
+    let ws = PathBuf::from(
+        String::from_utf8(
+            checked(
+                tool_cmd(opts.auto_toolchain, tc, "cargo")
+                    .current_dir(&root)
+                    .args([
+                        "locate-project",
+                        "--workspace",
+                        "--message-format",
+                        "plain",
+                        "--manifest-path",
+                    ])
+                    .arg(&manifest),
+                "locate-project",
+            )?
+            .stdout,
+        )?
+        .trim(),
+    )
+    .canonicalize()?;
+    ensure!(ws.starts_with(&root), "Cargo workspace leaves checkout");
+    let workspace = ws.parent().context("missing workspace root")?;
+    let (sdk, layout) = acquire_sdk(sdk_src, opts, &cache, workspace).await?;
+    let sdk_lock = fs::read(sdk.join("Cargo.lock.abi"))?;
     let mut patches = Vec::new();
     // The wire crate resolves its SDK siblings by relative path. Only the
     // public entry points replace dependencies from crates.io.
@@ -363,27 +385,7 @@ pub(crate) async fn build(
             .args(&patches);
         c
     };
-    let ws = PathBuf::from(
-        String::from_utf8(
-            checked(
-                cargo()
-                    .args([
-                        "locate-project",
-                        "--workspace",
-                        "--message-format",
-                        "plain",
-                        "--manifest-path",
-                    ])
-                    .arg(&manifest),
-                "locate-project",
-            )?
-            .stdout,
-        )?
-        .trim(),
-    )
-    .canonicalize()?;
-    ensure!(ws.starts_with(&root), "Cargo workspace leaves checkout");
-    staging::seed_lock(ws.parent().context("missing workspace root")?, &sdk_lock)?;
+    staging::seed_lock(workspace, &sdk_lock)?;
     checked(
         cargo()
             .args([
@@ -537,15 +539,19 @@ where
     Fut: std::future::Future<Output = anyhow::Result<Option<Vec<u8>>>>,
 {
     let sha: [u8; 32] = Sha256::digest(bytes).into();
-    if reg.is_official() && reg.is_https() {
+    if (reg.is_official() || reg.is_snapshot()) && reg.is_https() {
         let purl = super::sigstore_sidecar(url);
         let proof = fetch(purl.clone())
             .await?
             .with_context(|| format!("official ABI SDK requires Sigstore at {purl}"))?;
-        let policy = OfficialPolicy::new(
-            ["https://github.com/chrono-foundry/hya"],
-            "https://github.com/chrono-foundry/hya/.github/workflows/release.yml",
-        );
+        let policy = if reg.is_snapshot() {
+            OfficialPolicy::hya_bundle_release()
+        } else {
+            OfficialPolicy::new(
+                ["https://github.com/chrono-foundry/hya"],
+                "https://github.com/chrono-foundry/hya/.github/workflows/release.yml",
+            )
+        };
         let (verifier, _) = cached_bundle_verifier()?;
         verifier.verify_artifact_bundle(sha, std::str::from_utf8(&proof)?, &policy)?;
     }

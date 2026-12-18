@@ -1,0 +1,31 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya-extra/disk-inspector
+  version: "0.1.1"
+  publisher: hya-extra
+runtime:
+  kind: js
+  mode: process
+  entry: backend/main.ts
+  command: [bun, run, '${BUNDLE_ROOT}/backend/main.ts']
+assets:
+  - { id: hya-bus-process, path: hya-bus.ts }
+  - { id: backend-main, path: backend/main.ts }
+  - { id: backend-provider, path: backend/provider.ts }
+  - { id: contract, path: shared/contracts.ts }
+  - { id: tui-main, path: tui/main.ts }
+  - { id: tui-panel, path: tui/panel.ts }
+  - { id: info-schema, path: schemas/info.json }
+tui:
+  api_version: 2
+  entry: tui/main.ts
+  sdk: "2.0.0"
+  permissions: [tui.panel]
+apis:
+  - id: info
+    method: GET
+    scope: global
+    path: /info
+    description: Disk inspector provider identity and implemented capabilities
+    response_schema: schemas/info.json

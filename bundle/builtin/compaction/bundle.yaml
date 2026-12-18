@@ -1,0 +1,17 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya/compaction
+  version: "0.2.6"
+  publisher: hya
+namespace: compaction
+runtime:
+  kind: native
+  abi_version: 3
+  required_interfaces:
+    - { interface_id: 1, min_revision: 1 }
+    - { interface_id: 6, min_revision: 1 }
+    - { interface_id: 12, min_revision: 2 }
+  crate_dir: native
+  capabilities:
+    - rewriters

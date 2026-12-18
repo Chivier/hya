@@ -1,0 +1,155 @@
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value, json};
+
+use super::{cache, repository};
+
+pub(super) fn reference_entries(config: &Value) -> Option<&Map<String, Value>> {
+    config
+        .get("references")
+        .or_else(|| config.get("reference"))
+        .and_then(Value::as_object)
+}
+
+pub(super) fn reference(name: &str, entry: &Value, base: &Path) -> Option<Value> {
+    match entry {
+        Value::String(value) if is_local_shorthand(value) => {
+            local_reference(name, value, None, None, base)
+        }
+        Value::String(value) => git_reference(name, value, None, None, None),
+        Value::Object(object) if object.contains_key("path") => local_reference(
+            name,
+            object.get("path")?.as_str()?,
+            object.get("description").and_then(Value::as_str),
+            object.get("hidden").and_then(Value::as_bool),
+            base,
+        ),
+        Value::Object(object) if object.contains_key("repository") => git_reference(
+            name,
+            object.get("repository")?.as_str()?,
+            object.get("branch").and_then(Value::as_str),
+            object.get("description").and_then(Value::as_str),
+            object.get("hidden").and_then(Value::as_bool),
+        ),
+        _ => None,
+    }
+}
+
+pub(super) fn materialize_git(references: &[Value]) {
+    for reference in references {
+        let (Some(path), Some(source)) = (
+            reference.get("path").and_then(Value::as_str),
+            reference.get("source").and_then(Value::as_object),
+        ) else {
+            continue;
+        };
+        if source.get("type").and_then(Value::as_str) != Some("git") {
+            continue;
+        }
+        let Some(repo) = source.get("repository").and_then(Value::as_str) else {
+            continue;
+        };
+        cache::materialize(
+            repo,
+            source.get("branch").and_then(Value::as_str),
+            PathBuf::from(path),
+        );
+    }
+}
+
+pub(super) fn valid_alias(name: &str) -> bool {
+    !name.is_empty()
+        && !name
+            .chars()
+            .any(|ch| ch == '/' || ch.is_whitespace() || ch == '`' || ch == ',')
+}
+
+fn local_reference(
+    name: &str,
+    value: &str,
+    description: Option<&str>,
+    hidden: Option<bool>,
+    base: &Path,
+) -> Option<Value> {
+    let path = resolve_path(base, value).to_string_lossy().into_owned();
+    reference_value(
+        name,
+        &path,
+        description,
+        hidden,
+        Map::from_iter([
+            ("type".to_string(), json!("local")),
+            ("path".to_string(), json!(path)),
+        ]),
+    )
+}
+
+fn git_reference(
+    name: &str,
+    repo: &str,
+    branch: Option<&str>,
+    description: Option<&str>,
+    hidden: Option<bool>,
+) -> Option<Value> {
+    if let Some(branch) = branch
+        && !repository::valid_branch(branch)
+    {
+        return None;
+    }
+    let parsed = repository::parse(repo)?;
+    let path = repository::cache_path(&parsed)
+        .to_string_lossy()
+        .into_owned();
+    let mut source = Map::from_iter([
+        ("type".to_string(), json!("git")),
+        ("repository".to_string(), json!(repo)),
+    ]);
+    source.insert(
+        "branch".to_string(),
+        branch.map_or(Value::Null, |branch| json!(branch)),
+    );
+    reference_value(name, &path, description, hidden, source)
+}
+
+fn reference_value(
+    name: &str,
+    path: &str,
+    description: Option<&str>,
+    hidden: Option<bool>,
+    mut source: Map<String, Value>,
+) -> Option<Value> {
+    let mut out = Map::from_iter([
+        ("name".to_string(), json!(name)),
+        ("path".to_string(), json!(path)),
+    ]);
+    let description = description.map_or(Value::Null, |description| json!(description));
+    let hidden = hidden.map_or(Value::Null, |hidden| json!(hidden));
+    source.insert("description".to_string(), description.clone());
+    source.insert("hidden".to_string(), hidden.clone());
+    out.insert("description".to_string(), description);
+    out.insert("hidden".to_string(), hidden);
+    out.insert("source".to_string(), Value::Object(source));
+    Some(Value::Object(out))
+}
+
+fn is_local_shorthand(value: &str) -> bool {
+    value.starts_with('.') || value.starts_with('/') || value.starts_with('~')
+}
+
+fn resolve_path(base: &Path, value: &str) -> PathBuf {
+    let path = if let Some(path) = value.strip_prefix("~/") {
+        home_dir().unwrap_or_else(|| PathBuf::from("~")).join(path)
+    } else {
+        PathBuf::from(value)
+    };
+    let path = if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    };
+    std::fs::canonicalize(&path).unwrap_or(path)
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}

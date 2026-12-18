@@ -1,0 +1,22 @@
+[package]
+name = "hya-provider-openai-core"
+version = "0.2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+hya-bus = { workspace = true }
+hya-bus-transport = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+url = "2"
+
+[dev-dependencies]
+tokio = { workspace = true }

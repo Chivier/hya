@@ -27,6 +27,9 @@ macro_rules! reg_doc {
     };
 }
 
+mod snapshot;
+const OFFICIAL_CATALOG: &str =
+    "https://raw.githubusercontent.com/chrono-foundry/hya/main/bundle/registry.json";
 pub(crate) const OFFICIAL_REGISTRY_URL: &str =
     "https://raw.githubusercontent.com/chrono-foundry/hya-registry/main";
 const METADATA_LIMIT: usize = 8 * 1024 * 1024;
@@ -38,8 +41,25 @@ pub(crate) struct RegistryClient {
     name: String,
     http: reqwest::Client,
     discovery: Arc<OnceCell<RegistryDiscovery>>,
+    snapshot: Arc<OnceCell<Catalog>>,
     advisories: Arc<OnceCell<Option<Advisories>>>,
 }
+#[derive(Debug, Deserialize)]
+struct Catalog {
+    schema_version: u32,
+    revision: u64,
+    release: Option<CatalogRelease>,
+    index: RegistryIndex,
+    profiles: BTreeMap<String, RegistryProfile>,
+    bundles: BTreeMap<String, RegistryBundleManifest>,
+    advisories_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CatalogRelease {
+    tag: String,
+}
+
 #[derive(Debug)]
 struct Advisories {
     bytes: Vec<u8>,
@@ -166,6 +186,9 @@ impl RegistryEntry {
         let mut url = Url::parse(&self.url)?;
         validate_url(&url)?;
         ensure!(url.query().is_none(), "registry root URL cannot have query");
+        if url.path().ends_with("/registry.json") {
+            return Ok(url);
+        }
         url.path_segments_mut()
             .map_err(|()| anyhow::anyhow!("invalid URL"))?
             .pop_if_empty()
@@ -236,7 +259,8 @@ impl RegistryConfig {
     }
     pub(crate) fn clients(&self, sel: Option<&str>) -> anyhow::Result<Vec<RegistryClient>> {
         if let Some(u) = sel.filter(|s| s.contains("://")) {
-            let name = if u.trim_end_matches('/') == OFFICIAL_REGISTRY_URL {
+            let name = if u.trim_end_matches('/') == OFFICIAL_REGISTRY_URL || u == OFFICIAL_CATALOG
+            {
                 "official".into()
             } else {
                 format!(
@@ -288,6 +312,7 @@ impl RegistryClient {
                 .redirect(policy)
                 .build()?,
             discovery: Arc::default(),
+            snapshot: Arc::default(),
             advisories: Arc::default(),
         })
     }
@@ -298,7 +323,7 @@ impl RegistryClient {
         self.root.as_str()
     }
     pub(crate) fn is_official(&self) -> bool {
-        self.name == "official"
+        self.name == "official" || self.root.as_str() == OFFICIAL_CATALOG
     }
     pub(crate) async fn prefetch_advisories(&self, req_signed: bool) -> anyhow::Result<()> {
         let _ = self.advisories(req_signed).await?;
@@ -366,6 +391,7 @@ impl RegistryClient {
             };
             let root = self
                 .root
+                .join(".")?
                 .to_file_path()
                 .map_err(|()| anyhow::anyhow!("bad root"))?
                 .canonicalize()?;
@@ -433,6 +459,11 @@ impl RegistryClient {
     pub(crate) async fn discovery(&self) -> anyhow::Result<&RegistryDiscovery> {
         self.discovery
             .get_or_try_init(|| async {
+                if self.is_snapshot() {
+                    let mut disc = default_discovery(self.name.clone());
+                    disc.advisories_url = self.catalog().await?.advisories_url.clone();
+                    return Ok(disc);
+                }
                 if let Some(d) = self
                     .json::<RegistryDiscovery>(".well-known/hya-registry-v2.json")
                     .await?
@@ -449,6 +480,9 @@ impl RegistryClient {
             .await
     }
     pub(crate) async fn index(&self) -> anyhow::Result<RegistryIndex> {
+        if self.is_snapshot() {
+            return Ok(self.catalog().await?.index.clone());
+        }
         let url = self.url(&self.discovery().await?.index_url)?;
         let cache = (url.scheme() != "file")
             .then(|| self.cache_dir().map(|d| d.join("index.json")))
@@ -494,6 +528,9 @@ impl RegistryClient {
     }
     pub(crate) async fn bundle(&self, id: &str) -> anyhow::Result<Option<RegistryBundleManifest>> {
         let (pub_, name) = qualified_id(id)?;
+        if self.is_snapshot() {
+            return Ok(self.catalog().await?.bundles.get(id).cloned());
+        }
         let path = self
             .discovery()
             .await?
@@ -513,6 +550,9 @@ impl RegistryClient {
     }
     pub(crate) async fn profile(&self, name: &str) -> anyhow::Result<Option<RegistryProfile>> {
         segment(name)?;
+        if self.is_snapshot() {
+            return Ok(self.catalog().await?.profiles.get(name).cloned());
+        }
         let Some(t) = &self.discovery().await?.profile_url_template else {
             return Ok(None);
         };
@@ -1692,12 +1732,29 @@ async fn converge(
 }
 pub(crate) async fn mirror_profile(
     clients: &[RegistryClient],
-    pname: &str,
+    pname: Option<&str>,
+    bundles: Vec<String>,
     target: &ArtifactTarget,
     out: &Path,
 ) -> anyhow::Result<()> {
-    let (pos, mut prof) = find_profile(clients, pname).await?;
-    let client = &clients[pos];
+    let (client, mut prof) = if let Some(name) = pname {
+        let (pos, profile) = find_profile(clients, name).await?;
+        (&clients[pos], profile)
+    } else {
+        ensure!(
+            !bundles.is_empty() && clients.len() == 1,
+            "specify --profile or --bundle with --registry"
+        );
+        (
+            &clients[0],
+            RegistryProfile {
+                schema_version: 2,
+                name: "selected".into(),
+                bundles,
+                extra: Map::new(),
+            },
+        )
+    };
     let _ = client.discovery().await?;
     let roots: Vec<BundleSpec> = prof
         .bundles

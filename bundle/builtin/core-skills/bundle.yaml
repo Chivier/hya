@@ -1,0 +1,13 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya/core-skills
+  version: "0.1.0"
+  publisher: hya
+namespace: core-skills
+resources:
+  skills:
+    - id: agent-bundle-authoring
+      path: resources/skills/agent-bundle-authoring/SKILL.md
+    - id: secure-self-update
+      path: resources/skills/secure-self-update/SKILL.md

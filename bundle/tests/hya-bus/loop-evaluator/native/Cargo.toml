@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "loop-evaluator-fixture"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hya-bus = { path = "../../../../.abi-sdk-v3/crates/hya-bus" }
+hya-bundle-loop-contract = { path = "../../../../shared/loop-contract" }

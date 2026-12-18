@@ -1,0 +1,6 @@
+[target.'cfg(target_os = "linux")']
+rustflags = [
+    "-C", "link-arg=-Wl,--compress-debug-sections=zlib",
+    "-C", "link-arg=-Wl,--retain-symbols-file=/dev/null",
+    "-C", "link-arg=-Wl,-O2",
+]

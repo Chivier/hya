@@ -1,0 +1,23 @@
+[package]
+name = "hya-provider-google"
+version = "0.2.7"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json = { workspace = true }
+hya-bus = { workspace = true }
+serde = { workspace = true }
+hya-provider-openai-core = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+futures = { workspace = true }
+reqwest = { workspace = true }

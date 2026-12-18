@@ -1,0 +1,39 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya/plan
+  version: "0.2.6"
+  publisher: hya
+tool_plane: full
+namespace: plan
+runtime:
+  kind: native
+  abi_version: 3
+  required_interfaces:
+    - { interface_id: 13, min_revision: 1 }
+  crate_dir: native
+  capabilities:
+    - tools
+    - hooks
+resources:
+  tools:
+    - id: plan_exit
+      path: tools/plan_exit.json
+      aliases:
+        - plan
+  hooks:
+    - id: tool.visibility
+      path: hooks/tool_visibility.json
+agents:
+  - path: agents/hya-plan.md
+assets:
+  - { id: tui-main, path: tui/main.ts }
+tui:
+  api_version: 2
+  entry: tui/main.ts
+  sdk: "2.1.0"
+  permissions:
+    - tui.render
+    - tui.status_item
+    - tui.session.read
+    - tui.transcript.read

@@ -1,0 +1,16 @@
+[package]
+name = "hya-multi-agent"
+version = "0.2.7"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+hya-multi-agent-core = { workspace = true }
+hya-bus = { workspace = true }

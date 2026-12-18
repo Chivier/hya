@@ -1,0 +1,22 @@
+[package]
+name = "hya-agent-channels-core"
+version = "0.2.6"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+
+[lints]
+workspace = true
+
+[dependencies]
+hya-bus = { workspace = true }
+hya-bundle-native-v3 = { workspace = true }
+hya-bus-transport = { workspace = true }
+hya-bundle-team-contract = { workspace = true }
+rand_core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_norway = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

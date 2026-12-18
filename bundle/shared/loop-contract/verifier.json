@@ -1,0 +1,17 @@
+{
+  "namespace": "loop/evaluation",
+  "operation": "verifier",
+  "major": 1,
+  "revision": 1,
+  "encoding": "Little-endian packed fields in order. All fields required. No padding or trailing bytes.",
+  "max_bytes_per_message": 24576,
+  "types": {
+    "bool": "uint8, 0=false or 1=true",
+    "text": "uint16 byte length followed by strict UTF-8 bytes, including empty strings and embedded NULs",
+    "texts": "uint16 item count followed by that many text fields",
+    "Input": ["target:text", "transcript:text"],
+    "Verdict": ["score:uint8(0..100)", "satisfied:bool", "evidence_quality:uint8(0=missing,1=claim_only,2=supported,3=verified)", "critical_gaps:texts", "iteration_summary:text", "reason:text"]
+  },
+  "request": "Input",
+  "response": "Verdict"
+}

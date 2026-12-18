@@ -1,0 +1,137 @@
+[workspace]
+resolver = "3"
+exclude = [".abi-sdk-v3"]
+members = [
+    "crates/hya-bundle-native-v3",
+    "crates/hya-bus-transport",
+    "builtin/agent-channels/native",
+    "builtin/agent-channels/native/core",
+    "builtin/coding-extras/native",
+    "builtin/coding-extras/native/core",
+    "builtin/compaction/native",
+    "builtin/direct-shell/native",
+    "builtin/goal/native",
+    "builtin/hashline/native",
+    "builtin/loop/native",
+    "builtin/multi-agent/native",
+    "builtin/multi-agent/native/core",
+    "builtin/network/native",
+    "builtin/openai-oauth/native",
+    "builtin/plan/native",
+    "builtin/provider-google/native",
+    "builtin/provider-grok/native",
+    "builtin/provider-openai/native",
+    "builtin/provider-openai/native/core",
+    "builtin/session-title/native",
+    "builtin/workflow/native",
+    "builtin/workflow/native/core",
+    "builtin/workspace-files/native",
+    "examples/cli-driver-example/native",
+    "examples/mini-agents/native",
+    "shared/file-diff",
+    "shared/goal-evaluation",
+    "shared/loop-contract",
+    "shared/iteration-driver",
+    "shared/team-contract",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.91"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+hya-bus-transport = { path = "crates/hya-bus-transport" }
+hya-bundle-native-v3 = { path = "crates/hya-bundle-native-v3" }
+hya-bus = { path = ".abi-sdk-v3/crates/hya-bus" }
+hya-bundle-loop-contract = { path = "shared/loop-contract" }
+hya-native-v3-wire = { path = ".abi-sdk-v3/crates/hya-native-v3-wire" }
+hya-bundle-goal-evaluation = { path = "shared/goal-evaluation" }
+hya-bundle-file-diff = { path = "shared/file-diff" }
+hya-bundle-iteration-driver = { path = "shared/iteration-driver" }
+hya-bundle-team-contract = { path = "shared/team-contract" }
+hya-coding-extras-core = { path = "builtin/coding-extras/native/core" }
+hya-multi-agent-core = { path = "builtin/multi-agent/native/core" }
+hya-agent-channels-core = { path = "builtin/agent-channels/native/core" }
+hya-workflow-core = { path = "builtin/workflow/native/core" }
+hya-provider-openai-core = { path = "builtin/provider-openai/native/core" }
+tokio = { version = "1", features = [
+    "fs",
+    "io-std",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "test-util",
+    "time",
+] }
+tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
+futures = "0.3"
+async-trait = "0.1"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+sha2 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots", "stream"] }
+serde = { version = "1", features = ["derive", "alloc", "rc"] }
+serde_json = { version = "1", features = ["preserve_order", "alloc", "raw_value", "float_roundtrip"] }
+serde_norway = "0.9" # maintained serde_yaml fork — YAML config parsing
+regex = "1"
+rand_core = { version = "0.9", features = ["os_rng"] }
+similar = "2"
+xxhash-rust = { version = "0.8", features = ["xxh32"] }
+mime_guess = "2.0.5"
+libc = "0.2"
+thiserror = "1"
+uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
+time = { version = "0.3", features = ["serde", "macros", "parsing", "formatting"] }
+tracing = { version = "0.1", features = ["log"] }
+pbjson-types = "0.7"
+
+[workspace.lints.rust]
+# Documentation coverage gate. Every public item in the workspace carries a doc
+# comment; `deny` keeps it that way.
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.dev]
+opt-level = 0
+debug = 1
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.dev.build-override]
+debug = 0
+
+[profile.dev.package.hya-native-v3-wire]
+debug = 0
+codegen-units = 16
+
+[profile.dev.package.sha2]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.base64]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.serde_json]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.memchr]
+opt-level = 2
+debug = 0
+
+[profile.dev-full]
+inherits = "dev"
+debug = 2
+split-debuginfo = "unpacked"
+

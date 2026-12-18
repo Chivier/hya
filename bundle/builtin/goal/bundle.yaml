@@ -1,0 +1,57 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya/goal
+  version: "0.2.6"
+  publisher: hya
+namespace: goal
+runtime:
+  kind: native
+  abi_version: 3
+  required_interfaces:
+    - { interface_id: 1, min_revision: 1 }
+    - { interface_id: 6, min_revision: 1 }
+    - { interface_id: 3, min_revision: 1 }
+    - { interface_id: 4, min_revision: 1 }
+    - { interface_id: 7, min_revision: 1 }
+  optional_interfaces:
+    - { interface_id: 16, min_revision: 1 }
+  crate_dir: native
+  capabilities:
+    - services
+    - drivers
+resources:
+  skills:
+    - id: goal-contract
+      path: skills/goal-contract/SKILL.md
+    - id: guided-goal
+      path: skills/guided-goal/SKILL.md
+    - id: evaluator-prompt
+      path: skills/evaluator-prompt/SKILL.md
+agents:
+  - path: agents/hya-goal-guide.md
+  - path: agents/hya-goal-verifier.md
+cli:
+  - name: goal
+    about: >-
+      Headless goal mode: iterate the agent until an independent evaluator
+      reports the goal met, or the iteration cap trips.
+    driver: goal
+    args:
+      - id: prompt
+        required: true
+        value_name: GOAL
+        help: The condition the agent must satisfy.
+      - id: max_iterations
+        long: max-iterations
+        value: integer
+        default: "6"
+        help: Iteration cap for goal mode.
+      - id: evaluator_model
+        long: evaluator-model
+        value_name: PROVIDER/MODEL
+        help: >-
+          Evaluator model for goal mode as `provider/model`. Overrides the
+          bundle config `goal.evaluator_model`. Goal prefers an authorized
+          hya-bus evaluator, then the `hya/goal:evaluate` hook. Model evaluation
+          defaults to the worker's current model.

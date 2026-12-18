@@ -1,0 +1,8 @@
+id: parent-dm-default
+kind: parent_dm
+participants:
+  - { kind: role, role: parent }
+  - { kind: role, role: child }
+capabilities: [send, report, steer, follow_up, resident_mail]
+scope: vertical
+retention: team_session

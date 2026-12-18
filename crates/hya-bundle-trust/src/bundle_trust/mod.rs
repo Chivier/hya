@@ -30,6 +30,7 @@ use x509_cert::{
 
 type Res<T> = Result<T, TrustError>;
 const ORG: &str = "https://github.com/chrono-foundry/";
+const HYA: &str = "https://github.com/chrono-foundry/hya";
 const BUNDLES: &str = "https://github.com/chrono-foundry/hya-bundles";
 const REGISTRY: &str = "https://github.com/chrono-foundry/hya-registry";
 #[derive(Debug, thiserror::Error)]
@@ -93,6 +94,7 @@ pub struct FulcioExtensions {
 pub struct OfficialPolicy {
     repos: Vec<String>,
     signer: String,
+    release: Option<(&'static str, &'static str)>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedProvenance {
@@ -157,19 +159,30 @@ impl OfficialPolicy {
         Self {
             repos: repos.into_iter().map(Into::into).collect(),
             signer: format!("{signer}@refs/tags/"),
+            release: None,
         }
     }
     pub fn hya_official_bundles() -> Self {
-        Self::new(
+        let mut policy = Self::new(
             [BUNDLES, REGISTRY],
             format!("{BUNDLES}/.github/workflows/release-official-bundle.yml"),
-        )
+        );
+        policy.release = Some(("release-bundle.yml", "bundle-v"));
+        policy
+    }
+    /// Catalogs and their SDKs must never accept a legacy package signature.
+    pub fn hya_bundle_release() -> Self {
+        let mut policy = Self::new([HYA], format!("{HYA}/.github/workflows/release-bundle.yml"));
+        policy.release = Some(("release-bundle.yml", "bundle-v"));
+        policy
     }
     pub fn hya_official_advisories() -> Self {
-        Self::new(
+        let mut policy = Self::new(
             [REGISTRY],
             format!("{REGISTRY}/.github/workflows/release-advisories.yml"),
-        )
+        );
+        policy.release = Some(("bundle-advisories.yml", "advisories-v"));
+        policy
     }
     pub fn evaluate(&self, e: &FulcioExtensions) -> Res<()> {
         use TrustError::*;
@@ -191,6 +204,21 @@ impl OfficialPolicy {
             WrongOwnerId,
         )?;
         let repo = get("source repository URI", e.source_repository_uri.as_deref())?;
+        if repo == HYA
+            && let Some((signer_file, prefix)) = self.release
+        {
+            let source = get("source repository ref", e.source_repository_ref.as_deref())?;
+            chk(suf(source, &format!("refs/tags/{prefix}")), WrongSourceRef)?;
+            chk(
+                get("build signer URI", e.build_signer_uri.as_deref())?
+                    == format!("{HYA}/.github/workflows/{signer_file}@{source}"),
+                WrongBuildSigner,
+            )?;
+            return chk(
+                get("runner environment", e.runner_environment.as_deref())? == "github-hosted",
+                WrongRunner,
+            );
+        }
         chk(
             repo.starts_with(ORG) && self.repos.iter().any(|r| r == repo),
             WrongRepository,
@@ -219,6 +247,11 @@ impl OfficialPolicy {
         });
         h.update(b"hya-official-policy-v1\0https://token.actions.githubusercontent.com\x00338064108\0https://github.com/chrono-foundry/\0");
         lp(&mut h, self.signer.as_bytes());
+        if let Some((signer_file, prefix)) = self.release {
+            lp(&mut h, HYA.as_bytes());
+            lp(&mut h, signer_file.as_bytes());
+            lp(&mut h, prefix.as_bytes());
+        }
         let mut rs: Vec<_> = self.repos.iter().map(String::as_str).collect();
         rs.sort_unstable();
         rs.dedup();

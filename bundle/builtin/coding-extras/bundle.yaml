@@ -1,0 +1,37 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya/coding-extras
+  version: "0.2.7"
+  publisher: hya
+namespace: coding-extras
+runtime:
+  kind: native
+  abi_version: 3
+  required_interfaces:
+    - { interface_id: 1, min_revision: 1 }
+    - { interface_id: 3, min_revision: 1 }
+    - { interface_id: 6, min_revision: 1 }
+    - { interface_id: 13, min_revision: 1 }
+  crate_dir: native
+  capabilities:
+    - tools
+    - hooks
+    - services
+    - apis
+resources:
+  tools:
+    - id: ls
+      path: tools/ls.json
+    - id: glob
+      path: tools/glob.json
+    - id: find
+      path: tools/find.json
+    - id: apply_patch
+      path: tools/apply_patch.json
+    - id: ask_user
+      path: tools/ask_user.json
+    - id: lsp
+      path: tools/lsp.json
+    - id: project_activity
+      path: tools/project_activity.json

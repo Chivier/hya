@@ -1,0 +1,26 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya-extra/scout
+  version: "0.1.0"
+  publisher: hya-extra
+resources:
+  mcp:
+    - id: zvec-grep
+      path: mcp/zvec-grep.json
+agents:
+  - id: scout
+    description: 'Cheap retrieval scout: answers "where/what/how is X" questions about the local workspace with file:line evidence using zvec-grep semantic search.'
+    role: subagent
+    prompt: prompts/scout.md
+    model_policy:
+      category: quick
+      reasoning: low
+    # Domain tools only: the harness adds the coordination tools (report,
+    # wait, send, list_channel, channel reads) to every agent at startup.
+    resource_view:
+      allow:
+        - harness:tool/read
+        - harness:tool/grep
+        - harness:tool/glob
+        - zvec-grep

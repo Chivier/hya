@@ -1014,3 +1014,145 @@ async fn remote_registry_cli_lifecycle() {
     .unwrap_err();
     assert!(error.to_string().contains("advisory rollback"), "{error:#}");
 }
+
+#[tokio::test]
+async fn signed_bundle_snapshot_install() {
+    const CHILD: &str = "HYA_TEST_SNAPSHOT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["signed_bundle_snapshot_install", "--nocapture"])
+            .current_dir(tmp.path())
+            .env(CHILD, "1")
+            .env("HYA_HOME", tmp.path().join("home"))
+            .env("HYA_SIGSTORE_TRUSTED_ROOT", tmp.path().join("root.json"))
+            .env(
+                "HYA_REGISTRY_URL",
+                reqwest::Url::from_file_path(tmp.path().join("registry.json"))
+                    .unwrap()
+                    .as_str(),
+            )
+            .env("RUST_MIN_STACK", "8388608")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    let root = std::env::current_dir().unwrap();
+    let signer = crate::sigstore_fixture::FixtureSigner::new();
+    write(&root.join("root.json"), signer.root());
+    let mut claims = BUNDLE_CLAIMS;
+    claims[2].1 = "https://github.com/chrono-foundry/hya";
+    claims[3].1 = "https://github.com/chrono-foundry/hya/.github/workflows/release-bundle.yml@refs/tags/bundle-v1.0.0";
+    claims[4].1 = "refs/tags/bundle-v1.0.0";
+    let mut adv = claims;
+    adv[3].1 = "https://github.com/chrono-foundry/hya/.github/workflows/bundle-advisories.yml@refs/tags/advisories-v1";
+    adv[4].1 = "refs/tags/advisories-v1";
+    let feed = serde_json::to_vec(
+        &json!({"schema_version":1,"generated_at":"2026-01-01T00:00:00Z","advisories":[]}),
+    )
+    .unwrap();
+    write(&root.join("advisories.json"), &feed);
+    write(
+        &root.join("advisories.json.sigstore.json"),
+        signer.sign_fixture(&feed, adv, true),
+    );
+    let mut rel = release(&root, "snap", "1.0.0", &[], false);
+    let art = &mut rel["artifacts"][0];
+    let bytes = fs::read(root.join(art["download_url"].as_str().unwrap())).unwrap();
+    art["sigstore_bundle_url"] = json!("snap.sigstore.json");
+    write(
+        &root.join("snap.sigstore.json"),
+        signer.sign_fixture(&bytes, claims, true),
+    );
+    let mut entry = index_entry("snap", "1.0.0");
+    entry["trust_tier"] = json!("official");
+    let mut catalog = json!({"schema_version":1,"revision":2,"advisories_url":"advisories.json",
+        "release":{"tag":"bundle-v1.0.0"},
+        "index":{"schema_version":2,"profiles":["default"],"bundles":[entry]},
+        "profiles":{"default":{"schema_version":2,"name":"default","bundles":["acme/snap@1.0.0"]}},
+        "bundles":{"acme/snap":{"schema_version":2,"id":"acme/snap","publisher":"acme","trust_tier":"official","versions":[rel]}}});
+    let publish = |doc: &Value, identity| {
+        let data = serde_json::to_vec(doc).unwrap();
+        write(&root.join("registry.json"), &data);
+        write(
+            &root.join("registry.json.sigstore.json"),
+            signer.sign_fixture(&data, identity, true),
+        );
+    };
+    let args = [
+        "install",
+        "--profile",
+        "default",
+        "--require-official",
+        "-y",
+    ];
+    publish(&catalog, BUNDLE_CLAIMS);
+    assert!(cli(&args).await.is_err());
+    let mut wrong_tag = catalog.clone();
+    wrong_tag["release"]["tag"] = json!("bundle-v1.0.1");
+    publish(&wrong_tag, claims);
+    assert!(
+        cli(&args)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("signer tag mismatch")
+    );
+    let mut incomplete = catalog.clone();
+    incomplete["index"]["bundles"] = json!([]);
+    publish(&incomplete, claims);
+    assert!(
+        cli(&args)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("incomplete bundle index")
+    );
+    publish(&catalog, claims);
+    cli(&args).await.unwrap();
+    let installed = records().await;
+    assert_eq!(installed.len(), 1);
+    assert_eq!(installed[0].trust_tier, TrustTier::Official);
+    cli(&[
+        "mirror",
+        "--bundle",
+        "acme/snap@1.0.0",
+        "--registry",
+        "official",
+        "--target",
+        crate::version::TARGET,
+        "--out",
+        "selected",
+    ])
+    .await
+    .unwrap();
+    let selected: Value =
+        serde_json::from_slice(&fs::read(root.join("selected/v2/profiles/selected.json")).unwrap())
+            .unwrap();
+    assert_eq!(selected["bundles"], json!(["acme/snap@1.0.0"]));
+    let mut changed = catalog.clone();
+    changed["index"]["bundles"][0]["summary"] = json!("changed");
+    publish(&changed, claims);
+    assert!(
+        cli(&args)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("revision changed")
+    );
+    catalog["revision"] = json!(1);
+    write_json(&root.join("registry.json"), &catalog);
+    assert!(cli(&args).await.is_err());
+    publish(&catalog, claims);
+    let error = cli(&args).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("catalog rollback"),
+        "{error:#}"
+    );
+}

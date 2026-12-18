@@ -1,0 +1,14 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya/workspace-files
+  version: "0.2.6"
+  publisher: hya
+runtime:
+  kind: native
+  abi_version: 3
+  required_interfaces:
+    - { interface_id: 1, min_revision: 1 }
+    - { interface_id: 6, min_revision: 1 }
+  crate_dir: native
+  capabilities: [apis, hooks]

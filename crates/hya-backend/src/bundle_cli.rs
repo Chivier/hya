@@ -293,15 +293,10 @@ fn own_profile(cli: &mut Cli, local: Option<String>) {
     match &mut cli.command {
         Some(Command::Bundle {
             command: B::Install { profile, .. },
-        }) => *profile = local,
-        // clap requires mirror's own `--profile`, so the scan always finds it.
-        Some(Command::Bundle {
+        })
+        | Some(Command::Bundle {
             command: B::Mirror { profile, .. },
-        }) => {
-            if let Some(p) = local {
-                *profile = p;
-            }
-        }
+        }) => *profile = local,
         _ => {}
     }
 }
