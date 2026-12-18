@@ -47,20 +47,14 @@ pub(super) struct Directory {
 }
 
 impl Directory {
-    fn live_caller(&self, ctx: &BusContext) -> Result<Arc<LazyLoaded>, CallError> {
+    fn authorize(&self, ctx: &BusContext) -> Result<Arc<LazyLoaded>, CallError> {
         ctx.check()?;
         self.caller
             .upgrade()
-            .filter(|caller| !caller.bus.closed())
+            .filter(|caller| {
+                !caller.bus.closed() && caller.granted(crate::tool_loader::BUS_INTERFACE.1)
+            })
             .ok_or_else(|| STATUS_UNAVAILABLE.into())
-    }
-
-    fn authorize(&self, ctx: &BusContext) -> Result<Arc<LazyLoaded>, CallError> {
-        let caller = self.live_caller(ctx)?;
-        if !caller.granted(crate::tool_loader::BUS_INTERFACE.1) {
-            return Err(STATUS_UNAVAILABLE.into());
-        }
-        Ok(caller)
     }
 }
 

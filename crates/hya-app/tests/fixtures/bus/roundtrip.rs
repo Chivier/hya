@@ -249,8 +249,17 @@ async fn hya_bus_driver_discovers_then_invokes_across_refresh() {
         run(exact).await,
         json!({"error":STATUS_FAILED_PRECONDITION})
     );
-    assert_eq!(run(req).await, b);
+    assert_eq!(run(req.clone()).await, b);
     assert!(binary().await.is_err(), "no fallback to another schema");
+    // Removing the consumer retires its generation, which a pinned binding
+    // keeps. Ordinary Run still serves it, whether or not the projection
+    // matches, and only the bus calls made inside Run are refused.
+    registry.uninstall("test/bus-client").await.unwrap();
+    assert!(refresh.refresh_explicit(&runtime).await.unwrap());
+    let retired = json!({"error":STATUS_UNAVAILABLE});
+    assert_eq!(run(req).await, retired);
+    assert_eq!(run(json!({"text":"café","exact_v1":true})).await, retired);
+    assert!(matches!(binary().await, Err(HostError::Unavailable(_))));
     drop(client);
     runtime.shutdown_sources().await;
 }
