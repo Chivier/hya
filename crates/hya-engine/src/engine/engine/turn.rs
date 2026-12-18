@@ -877,7 +877,7 @@ impl SessionEngine {
             let g_text = (!is_uc).then_some(guidance.as_deref()).flatten();
             // A spawned session never holds a tool its spawners were refused.
             let inherited = self
-                .inherited_tool_denials(proj.session.parent, &binding)
+                .inherited_tool_denials(proj.session.parent, bound_agent.as_str(), &binding)
                 .await?;
             let (live_agent, agents, resources) = match resolved {
                 Some((agents, policy, tools)) => {

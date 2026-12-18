@@ -33,15 +33,17 @@ impl SessionEngine {
         }
         Ok((cur, depth))
     }
-    /// Tools withheld from the sessions that spawned this one, nearest
-    /// parent first. Each ancestor counts with the agent its latest turn
-    /// ran as, which may be an agent other than the session's own.
+    /// Tools withheld from a session running as `agent` by the sessions
+    /// that spawned it, nearest parent first. Each ancestor counts with the
+    /// agent its latest turn ran as, which may be an agent other than the
+    /// session's own.
     pub(crate) async fn inherited_tool_denials(
         &self,
         mut parent: Option<SessionId>,
+        agent: &str,
         binding: &TurnBinding,
     ) -> Result<BTreeSet<String>, CoreError> {
-        let mut denied = BTreeSet::new();
+        let (mut denied, mut child) = (BTreeSet::new(), agent.to_owned());
         for _ in 0..1024 {
             let Some(session) = parent else { break };
             let projection = self.store.read_projection_core(session).await?;
@@ -56,7 +58,12 @@ impl SessionEngine {
             let policy = binding
                 .agent_resource_policy(id)
                 .map_err(CoreError::bundle)?;
-            denied.extend(binding.withheld_tools(&policy).map_err(CoreError::bundle)?);
+            denied.extend(
+                binding
+                    .withheld_tools(&policy, &child)
+                    .map_err(CoreError::bundle)?,
+            );
+            child = id.to_owned();
             parent = projection.session.parent;
         }
         Ok(denied)

@@ -356,9 +356,9 @@ and `BundleAuthor::describe`.
 that one turn as the named agent: its prompt and tool view apply, and the
 session keeps its own agent. An unknown agent is `INVALID_ARGUMENT`. If a
 restart interrupts the turn, its restored continuation runs as the same agent.
-A session started by `SpawnSessionAndRun` with a `parent` is refused every tool
-the sessions above it were refused, each counted as the agent its latest turn
-ran as; see [Agent tool views](bundles.md#agent-tool-views).
+A session started by `SpawnSessionAndRun` with a `parent` is limited by the
+agents of the sessions above it, each counted as the agent its latest turn ran
+as; see [Agent tool views](bundles.md#agent-tool-views).
 
 `RunTurn`, `RunTurnWithAdmission`, and `SpawnSessionAndRun` accept an opt-in
 counted frame callback on the existing method IDs. Grant one item of credit

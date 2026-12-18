@@ -1242,10 +1242,17 @@ async fn agent_resource_view_optional_allow_inherited_denials_and_turn_agent() {
         .aliases
         .insert("renamed_beta".into(), "harness:tool/beta".into());
     renamed.advertise.push("renamed_beta".into());
+    // Like hya-plan, `delegator` names only some agents in `can_spawn`.
+    let mut delegator = agent("delegator", &["harness:tool/alpha"], &[]);
+    delegator.can_spawn = vec![AgentName::new("worker")];
+    let mut refuser = agent("refuser", &[], &["harness:tool/beta"]);
+    refuser.can_spawn = vec![AgentName::new("worker")];
     for a in [
         renamed,
+        delegator,
+        agent("worker", &["harness:tool/beta"], &[]),
         agent("open", &[], &[]),
-        agent("refuser", &[], &["harness:tool/beta"]),
+        refuser,
         agent("delta-refuser", &[], &["harness:tool/delta"]),
         agent("no-skills", &["harness:tool/alpha"], &[]),
         agent(
@@ -1296,7 +1303,10 @@ async fn agent_resource_view_optional_allow_inherited_denials_and_turn_agent() {
             .is_some()
     );
     let denied = binding
-        .withheld_tools(&binding.agent_resource_policy("refuser").unwrap())
+        .withheld_tools(
+            &binding.agent_resource_policy("refuser").unwrap(),
+            "renamed",
+        )
         .unwrap();
     let narrowed = binding
         .compile_agent_resources(
@@ -1361,6 +1371,23 @@ async fn agent_resource_view_optional_allow_inherited_denials_and_turn_agent() {
     let refuser_root = create_root_session(&engine, "refuser", "fake", dir.path()).await;
     let refused_child = child_of(refuser_root, "open").await;
     assert_eq!(offered("open", refused_child).await, [true, false, true]);
+    // An agent named in `can_spawn` gets what its own view grants, minus
+    // what its spawner denies. Any other agent is also refused what the
+    // spawner's `allow` leaves out.
+    let delegator_root = create_root_session(&engine, "delegator", "fake", dir.path()).await;
+    assert_eq!(
+        offered("delegator", delegator_root).await,
+        [true, false, false]
+    );
+    let named = child_of(delegator_root, "worker").await;
+    assert_eq!(offered("worker", named).await, [false, true, false]);
+    let unnamed = child_of(delegator_root, "open").await;
+    assert_eq!(offered("open", unnamed).await, [true, false, false]);
+    let named_refused = child_of(refuser_root, "worker").await;
+    assert_eq!(
+        offered("worker", named_refused).await,
+        [false, false, false]
+    );
     // An injected tool is passed on only when a spawner denies it.
     let offers_delta = |sess: SessionId| {
         let (engine, provider, dir) = (&engine, &provider, &dir);
