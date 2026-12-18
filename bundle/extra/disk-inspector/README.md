@@ -87,7 +87,7 @@ make the missing host bridge available.
 ## Implemented interface definitions
 
 Identity: `hya-extra/disk-inspector`; provider protocol id: `disk-inspector`;
-pane key: `hya-extra/disk-inspector#disk`. Manifest identity version is `0.1.0`.
+pane key: `hya-extra/disk-inspector#disk`. Manifest identity version is `0.1.1`.
 
 ### Backend
 
