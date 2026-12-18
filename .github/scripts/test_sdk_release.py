@@ -106,6 +106,11 @@ class SdkGate(unittest.TestCase):
             self.assertEqual(sdk.gate(before.__getitem__, after.__getitem__, {path}), 'minor')
         with self.assertRaisesRegex(ValueError, 'incompatible minor'):
             sdk.gate(releases[2].__getitem__, releases[3].__getitem__, {path})
+        before = self.base | {path: 'message M {\n  string foo = 1 [json_name = "f", ctype = CORD];\n}\n'}
+        for options in ['json_name = "f", ctype = CORD, deprecated = true', 'deprecated = true, json_name = "f", ctype = CORD',
+                        'json_name = "f", deprecated = true, ctype = CORD']:
+            after = snapshot('1.3.0', 'minor', before[sdk.LOG]) | {path: f'message M {{\n  string foo = 1 [{options}];\n}}\n'}
+            self.assertEqual(sdk.gate(before.__getitem__, after.__getitem__, {path}), 'minor')
 
     @patch('sdk_release.verify_live_tag_sha')
     def test_immutable_independent_tag(self, verify):
