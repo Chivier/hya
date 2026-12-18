@@ -34,11 +34,14 @@ export function tokenize(text: string): string[] | string {
   return tokens;
 }
 
-/** `run [name] [key=value ...]`: the first token without `=` names the workflow. */
+/**
+ * `run [name] [key=value ...]`: the first token without `=` names the workflow.
+ * No workflow name contains `=`, so the server checks the input names.
+ */
 export function parseRun(tokens: readonly string[]): { name?: string; inputs?: Record<string, string> } | string {
   const run: { name?: string; inputs?: Record<string, string> } = {};
   for (const token of tokens) {
-    const input = /^([A-Za-z_][\w.-]*)=(.*)$/s.exec(token);
+    const input = /^([^=]+)=(.*)$/s.exec(token);
     if (input) {
       (run.inputs ??= {})[input[1]!] = input[2]!;
     } else if (run.name === undefined && !run.inputs) {

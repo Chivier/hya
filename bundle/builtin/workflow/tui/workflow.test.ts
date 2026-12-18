@@ -105,6 +105,9 @@ test("workflow registers workflows pane and /workflow + /workflows commands back
     const refused = await call("tui/command", { name: "workflow", args: "run ship-fix bug=x stray", raw: "" });
     expect(refused.notice).toContain('unexpected "stray"');
     await call("tui/command", { name: "workflow", args: "run ship-fix bug=can't area=auth", raw: "" });
+    // Input names follow the workflow grammar, which allows a leading digit or `-`.
+    await call("tui/command", { name: "workflow", args: "run 2fa=123", raw: "" });
+    await call("tui/command", { name: "workflow", args: "run ship-fix 2fa=123 -x=1", raw: "" });
     const incomplete = await call("tui/command", { name: "workflow", args: 'run ship-fix bug="unfinished area=auth', raw: "" });
     expect(incomplete.notice).toContain("Unclosed quote");
     const commandCalls = apiCalls.filter((c) => c.params.path === "/command");
@@ -115,6 +118,8 @@ test("workflow registers workflows pane and /workflow + /workflows commands back
       { run: { inputs: { bug: "Reset button stays disabled", area: "auth" } } },
       { run: { name: "ship-fix", inputs: { bug: "a=b c" } } },
       { run: { name: "ship-fix", inputs: { bug: "can't", area: "auth" } } },
+      { run: { inputs: { "2fa": "123" } } },
+      { run: { name: "ship-fix", inputs: { "2fa": "123", "-x": "1" } } },
     ]);
   } finally {
     vm.dispose();
