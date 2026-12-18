@@ -4754,9 +4754,7 @@ mod tests {
         let mock = Arc::new(SteerMock::default());
         mock.health
             .store(true, std::sync::atomic::Ordering::Release);
-        let applied = |turn: &str, message: &str, key: &str| {
-            json!({"kind":"applied","payload":{"turnId":turn,"messageId":message,"clientMessageId":key}})
-        };
+        let applied = |turn: &str, message: &str, key: &str| json!({"kind":"applied","payload":{"turnId":turn,"messageId":message,"clientMessageId":key}});
         lock(&mock.recorded).extend([applied("U1", "U2", "C2"), applied("N1", "N1", "C3")]);
         lock(&mock.replies).push_back(("injected".into(), "N1".into(), "N1".into()));
         let url = spawn_steer_mock(mock.clone()).await;
@@ -4778,7 +4776,11 @@ mod tests {
             steering_call("T", "x", json!({"hya":{"clientMessageId":"C3"}})),
         );
         let wire = rpc_recv(&mut editor, 2).await;
-        assert_eq!(wire["result"], json!({"outcome": "startedNewTurn"}), "{wire}");
+        assert_eq!(
+            wire["result"],
+            json!({"outcome": "startedNewTurn"}),
+            "{wire}"
+        );
         // The key was injected into U1, which has ended: no new turn starts.
         rpc_send(
             &editor,

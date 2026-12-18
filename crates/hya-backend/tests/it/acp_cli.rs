@@ -2224,8 +2224,8 @@ return { local, localAgain: local, a, b };
     }
 
     #[test]
-    fn acp_steer_new_turn_reattaches_editor_mcp_after_daemon_restart()
-    -> crate::common::TestResult {
+    fn acp_steer_new_turn_reattaches_editor_mcp_after_daemon_restart() -> crate::common::TestResult
+    {
         let model = ModelServer::start(|request, responder| {
             if request.is_title() {
                 responder.text("Steer test", None);
