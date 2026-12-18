@@ -137,18 +137,17 @@ fn does_not_infer_codec_from_bytes_or_silently_accept_rejection() -> Result<(), 
 
 #[test]
 fn counts_headers_and_escapes_against_each_payload_limit() -> Result<(), CallError> {
-    assert_eq!(binary::MAX_PAYLOAD, bus::MAX_PAYLOAD);
-    for (spec, overhead) in [
-        (&*BINARY, binary(CONDITION, "")?.len()),
-        (&*JSON, json(CONDITION, "").len()),
+    for (spec, limit, overhead) in [
+        (&*BINARY, binary::MAX_PAYLOAD, binary(CONDITION, "")?.len()),
+        (&*JSON, bus::MAX_PAYLOAD, json(CONDITION, "").len()),
     ] {
-        let transcript = "x".repeat(bus::MAX_PAYLOAD - overhead);
+        let transcript = "x".repeat(limit - overhead);
         let mut payload = if spec == &*BINARY {
             binary(CONDITION, &transcript)?
         } else {
             json(CONDITION, &transcript)
         };
-        assert_eq!(payload.len(), bus::MAX_PAYLOAD);
+        assert_eq!(payload.len(), limit);
         evaluate(packet(spec, payload.clone()))?;
         payload.push(b' ');
         rejected(packet(spec, payload), STATUS_RESOURCE_EXHAUSTED);

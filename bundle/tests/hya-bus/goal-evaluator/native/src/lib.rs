@@ -72,7 +72,10 @@ fn evaluate(
     }
     let exact = msg.exact.as_ref().ok_or(STATUS_INVALID_ARGUMENT)?;
     let payload = if exact == &*BINARY {
-        let input = binary::Request::decode(&msg.payload).map_err(|_| STATUS_INVALID_ARGUMENT)?;
+        let input = binary::Request::decode(&msg.payload).map_err(|err| match err {
+            binary::Error::TooLarge => STATUS_RESOURCE_EXHAUSTED,
+            binary::Error::Invalid => STATUS_INVALID_ARGUMENT,
+        })?;
         if input.condition != CONDITION {
             return Err(STATUS_INVALID_ARGUMENT.into());
         }

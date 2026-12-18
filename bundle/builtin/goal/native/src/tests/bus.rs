@@ -1,5 +1,6 @@
 use super::*;
 use hya_bundle_goal_evaluation as contract;
+use hya_bundle_goal_evaluation::binary::MAX_PAYLOAD as BINARY_MAX_PAYLOAD;
 use hya_bus::bus::{MAX_PAYLOAD, Spec};
 use hya_bus::dispatch::host::capability_directory as dir;
 use hya_bus::status::{
@@ -228,7 +229,7 @@ async fn highest_revision_encodes_the_whole_transcript_and_can_change_next_round
     let ctx = host.context();
     let judge = PluginGoalEvaluator::new(&ctx, Some(SessionId::new()));
     let cancel = CancellationToken::new();
-    let full = "\n".repeat(MAX_PAYLOAD - 4 - "goal".len());
+    let full = "\n".repeat(BINARY_MAX_PAYLOAD - 4 - "goal".len());
     binary_response(&host, b"\0not yet\0")?;
     discover_both(&host)?;
     assert_eq!(
@@ -295,23 +296,23 @@ async fn binary_requires_unique_authorized_revision_and_never_reinterprets_error
 }
 
 #[test]
-fn utf8_payload_lengths_are_bytes_and_the_24_kib_limit_is_exact() -> Result<(), CallError> {
-    assert_eq!(MAX_PAYLOAD, 24 * 1024);
-    assert_eq!(contract::binary::MAX_PAYLOAD, MAX_PAYLOAD);
+fn utf8_payload_lengths_are_bytes_and_the_24_kib_limit_is_exact()
+-> Result<(), contract::binary::Error> {
+    assert_eq!(BINARY_MAX_PAYLOAD, 24 * 1024);
     let condition = "goal";
     let overhead = 4 + condition.len();
-    let transcript_len = MAX_PAYLOAD - overhead;
+    let transcript_len = BINARY_MAX_PAYLOAD - overhead;
     let mut transcript = "初".repeat(transcript_len / 3);
     transcript.push_str(&"x".repeat(transcript_len - transcript.len()));
     assert_eq!(transcript.len(), transcript_len);
-    assert!(transcript.chars().count() < MAX_PAYLOAD);
+    assert!(transcript.chars().count() < BINARY_MAX_PAYLOAD);
     let request = contract::binary::Request {
         condition,
         transcript: &transcript,
     };
-    let encoded = request.encode().expect("exact 24 KiB request");
-    assert_eq!(encoded.len(), MAX_PAYLOAD);
-    let decoded = contract::binary::Request::decode(&encoded).expect("valid request");
+    let encoded = request.encode()?;
+    assert_eq!(encoded.len(), BINARY_MAX_PAYLOAD);
+    let decoded = contract::binary::Request::decode(&encoded)?;
     assert_eq!(decoded.condition, condition);
     assert_eq!(
         decoded.transcript, transcript,
@@ -342,12 +343,12 @@ async fn authorized_utf8_oversize_fails_without_truncation_or_fallback() -> Resu
 
     // Revision 2 counts UTF-8 bytes. One byte over fails before invocation;
     // the exact boundary is delivered in full and never truncated.
-    let transcript_len = MAX_PAYLOAD - 4 - condition.len();
+    let transcript_len = BINARY_MAX_PAYLOAD - 4 - condition.len();
     let mut transcript = "初".repeat(transcript_len / 3);
     transcript.push_str(&"x".repeat(transcript_len - transcript.len()));
     assert_eq!(transcript.len(), transcript_len);
     let over = format!("{transcript}初");
-    assert!(over.chars().count() < MAX_PAYLOAD);
+    assert!(over.chars().count() < BINARY_MAX_PAYLOAD);
     discover_both(&host)?;
     binary_response(&host, b"\x01ok")?;
     assert_eq!(
@@ -367,8 +368,8 @@ async fn authorized_utf8_oversize_fails_without_truncation_or_fallback() -> Resu
         }
     );
 
-    // Revision 1 also rejects an over-limit UTF-8 transcript whose character
-    // count is below the limit, without retrying via another revision or model.
+    // Revision 1 rejects a transcript over the bus limit in UTF-8 bytes whose
+    // character count is below it, without retrying via another revision or model.
     discover(&host, &["test/json"])?;
     respond(&host, "test/json", br#"{"met":true,"reason":"old"}"#)?;
     let over_json = "初".repeat((MAX_PAYLOAD - condition.len()) / 3 + 1);
