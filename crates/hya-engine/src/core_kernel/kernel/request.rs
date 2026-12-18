@@ -250,19 +250,46 @@ pub(super) fn ends_with_transient_notice(messages: &[Message]) -> bool {
     }
 }
 /// Messages of the turns the model refused: each refused assistant message and
-/// the user prompts it answered. They stay in the transcript and leave model
+/// the user prompts it answered. In a steered turn that is everything from the
+/// turn's opening prompt on. They stay in the transcript and leave model
 /// context, which is what ACP `stopReason: refusal` tells the client.
 pub(super) fn refused_turns(proj: &Projection) -> HashSet<MessageId> {
     let (msgs, mut out) = (&proj.session.messages, HashSet::new());
+    // `hya.steer` records name the opening prompt (`turnId`) of the turn a
+    // steer message or a later assistant segment belongs to.
+    let opener = |id: MessageId| -> Option<usize> {
+        let id = id.to_string();
+        let records = proj.extensions.get("hya.steer")?.as_array()?;
+        let turn = records.iter().find_map(|e| {
+            let p = &e["payload"];
+            let linked = match e["kind"].as_str() {
+                Some("applied") => p["messageId"] == id || p["assistantId"] == id,
+                Some("delivered") => p["assistantId"] == id,
+                _ => false,
+            };
+            linked.then(|| p["turnId"].as_str()).flatten()
+        })?;
+        msgs.iter().position(|m| m.id.to_string() == turn)
+    };
     for (i, m) in msgs.iter().enumerate() {
         if m.role == Role::Assistant && m.finish == Some(FinishReason::Refusal) {
-            out.insert(m.id);
-            let prompts = msgs[..i]
+            let prompts: Vec<_> = msgs[..i]
                 .iter()
                 .rev()
                 .take_while(|p| p.role != Role::Assistant)
-                .filter(|p| p.role == Role::User);
-            out.extend(prompts.map(|p| p.id));
+                .filter(|p| p.role == Role::User)
+                .map(|p| p.id)
+                .collect();
+            match std::iter::once(m.id)
+                .chain(prompts.iter().copied())
+                .find_map(opener)
+            {
+                Some(start) => out.extend(msgs[start..=i].iter().map(|p| p.id)),
+                None => {
+                    out.insert(m.id);
+                    out.extend(prompts);
+                }
+            }
         }
     }
     out
@@ -751,6 +778,38 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    fn a_refusal_in_a_steered_segment_excludes_the_whole_prompt_turn() {
+        use crate::events::{extension, finished, started};
+        let s = SessionId::new();
+        let [u0, a0, u1, a1, u2, a2, u3] = [(); 7].map(|()| MessageId::new());
+        let steer = |assistant: Value| {
+            let payload = json!({"turnId": u1.to_string(), "messageId": u2.to_string(), "assistantId": assistant});
+            extension(s, "hya.steer".into(), "applied".into(), payload)
+        };
+        // The harness names the next segment; a settlement steer names none.
+        for record in [steer(json!(a2.to_string())), steer(Value::Null)] {
+            let mut p = Projection::default();
+            let rows = [
+                (u0, Role::User, FinishReason::Stop),
+                (a0, Role::Assistant, FinishReason::Stop),
+                (u1, Role::User, FinishReason::Stop),
+                (a1, Role::Assistant, FinishReason::ToolCalls),
+                (u2, Role::User, FinishReason::Stop),
+                (a2, Role::Assistant, FinishReason::Refusal),
+                (u3, Role::User, FinishReason::Stop),
+            ];
+            for (id, role, finish) in rows {
+                if id == u2 {
+                    apply_ev(&mut p, record.clone());
+                }
+                apply_ev(&mut p, started(s, id, role));
+                apply_ev(&mut p, finished(s, id, role, finish));
+            }
+            assert_eq!(refused_turns(&p), HashSet::from([u1, a1, u2, a2]));
+        }
     }
 
     #[test]
