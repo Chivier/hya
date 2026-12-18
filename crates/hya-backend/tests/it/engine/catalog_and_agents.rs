@@ -1228,7 +1228,14 @@ async fn agent_resource_view_optional_allow_inherited_denials_and_turn_agent() {
         listed,
         vec![bundle_skill(sb, "notes", "embedded", "notes body")],
     )];
+    let mut renamed = agent("renamed", &[], &[]);
+    renamed
+        .resource_view
+        .aliases
+        .insert("renamed_beta".into(), "harness:tool/beta".into());
+    renamed.advertise.push("renamed_beta".into());
     for a in [
+        renamed,
         agent("open", &[], &[]),
         agent("refuser", &[], &["harness:tool/beta"]),
         agent("no-skills", &["harness:tool/alpha"], &[]),
@@ -1268,6 +1275,39 @@ async fn agent_resource_view_optional_allow_inherited_denials_and_turn_agent() {
         Err(BundleError::UnknownResourceReference { ref reference, .. })
             if reference == "harness:tool/never_declared"
     ));
+
+    // A parent's refusal also removes valid aliases and advertised names.
+    // Reapplying restrictions must not undo the earlier ones.
+    let policy = binding.agent_resource_policy("renamed").unwrap();
+    assert!(
+        binding
+            .compile_agent_resources(&policy)
+            .unwrap()
+            .resolve_tool("renamed_beta")
+            .is_some()
+    );
+    let denied = binding
+        .withheld_tools(&binding.agent_resource_policy("refuser").unwrap())
+        .unwrap();
+    let narrowed = binding
+        .compile_agent_resources(
+            &policy
+                .with_inherited_denials(denied)
+                .with_inherited_denials(BTreeSet::from(["harness:tool/gamma".into()]))
+                .with_inherited_denials(BTreeSet::new()),
+        )
+        .unwrap();
+    for name in ["beta", "renamed_beta", "harness:tool/beta", "gamma"] {
+        assert!(narrowed.resolve_tool(name).is_none());
+        assert!(
+            !narrowed
+                .tool_schemas()
+                .iter()
+                .any(|schema| schema.name.as_str() == name)
+        );
+    }
+    assert!(narrowed.resolve_tool("alpha").is_some());
+    assert!(!narrowed.advertises("alpha"));
 
     let child_of = |parent: SessionId, agent: &'static str| {
         let (engine, workdir) = (&engine, dir.path().to_string_lossy().into_owned());
@@ -1312,6 +1352,17 @@ async fn agent_resource_view_optional_allow_inherited_denials_and_turn_agent() {
     let refuser_root = create_root_session(&engine, "refuser", "fake", dir.path()).await;
     let refused_child = child_of(refuser_root, "open").await;
     assert_eq!(offered("open", refused_child).await, [true, false, true]);
+    // A malformed parent policy must not silently become the default policy.
+    let invalid = create_root_session(&engine, "typo", "fake", dir.path()).await;
+    let invalid_child = child_of(invalid, "open").await;
+    let result = prompt_turn(
+        &engine,
+        invalid_child,
+        "go",
+        &agent_spec("open", "fake", dir.path()),
+    )
+    .await;
+    assert!(result.unwrap_err().to_string().contains("never_declared"));
     // The refusal survives a narrower agent in between.
     let mixed = child_of(refused_child, "listed").await;
     assert_eq!(offered("listed", mixed).await, [true, false, false]);

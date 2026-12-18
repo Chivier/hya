@@ -1944,7 +1944,12 @@ impl AgentResourcePolicy {
     /// empty set leaves the policy as it is.
     #[must_use]
     pub fn with_inherited_denials(mut self, denials: BTreeSet<String>) -> Self {
-        self.inherited_denials = (!denials.is_empty()).then(|| Arc::new(denials));
+        if !denials.is_empty() {
+            match &mut self.inherited_denials {
+                Some(existing) => Arc::make_mut(existing).extend(denials),
+                None => self.inherited_denials = Some(Arc::new(denials)),
+            }
+        }
         self
     }
     pub fn has_inherited_denials(&self) -> bool {
@@ -2515,17 +2520,6 @@ impl TurnBinding {
                 (&fresh.0, &fresh.1)
             }
         };
-        let narrowed;
-        let ids = match policy.inherited_denials.as_deref() {
-            Some(denied) => {
-                narrowed = ids.clone().map(|mut kind| {
-                    kind.retain(|id| !denied.contains(id));
-                    kind
-                });
-                &narrowed
-            }
-            None => ids,
-        };
         let mut valias: [SMap; 3] = Default::default();
         for (alias, target) in &policy.resource_view.aliases {
             let (k, canon) = resolve_ref(policy, target, by_kind)?;
@@ -2534,16 +2528,36 @@ impl TurnBinding {
             }
             valias[k].insert(alias.clone(), canon);
         }
-        let (pm0, mtools) = assign_kind(bid, ns, 0, by_kind, &ids[0], &valias[0], Some(2))?;
-        let (pm1, _) = assign_kind(bid, ns, 1, by_kind, &ids[1], &valias[1], None)?;
-        let (pm2, mut mmcps) = assign_kind(bid, ns, 2, by_kind, &ids[2], &valias[2], Some(0))?;
+        let (mut pm0, mut mtools) = assign_kind(bid, ns, 0, by_kind, &ids[0], &valias[0], Some(2))?;
+        let (mut pm1, _) = assign_kind(bid, ns, 1, by_kind, &ids[1], &valias[1], None)?;
+        let (mut pm2, mut mmcps) = assign_kind(bid, ns, 2, by_kind, &ids[2], &valias[2], Some(0))?;
         if let Some(dup) = pm0.keys().find(|n| pm2.contains_key(*n)) {
             return Err(coll(bid, dup.clone()));
         }
-        let skill_facade = ids[0].contains("harness:tool/skill");
+        // First validate the agent's own references, then remove every
+        // public spelling of a withheld tool, including explicit aliases.
+        // Keep the original advertise filter (empty means advertise all).
+        let mut withheld_names = BTreeSet::new();
+        let mut skill_facade = ids[0].contains("harness:tool/skill");
+        if let Some(denied) = policy.inherited_denials.as_deref() {
+            for (names, schemas) in [(&mut pm0, &mut mtools), (&mut pm2, &mut mmcps)] {
+                names.retain(|name, id| {
+                    if denied.contains(id) {
+                        schemas.remove(name);
+                        withheld_names.insert(name.clone());
+                        return false;
+                    }
+                    true
+                });
+            }
+            if skill_facade && denied.contains("harness:tool/skill") {
+                skill_facade = false;
+                pm1.retain(|_, id| by_kind[1].get(id).is_some_and(|c| c.local));
+            }
+        }
         if !skill_facade
-            && ids[1]
-                .iter()
+            && pm1
+                .values()
                 .any(|id| by_kind[1].get(id).is_some_and(|c| !c.local))
         {
             return Err(invalid(
@@ -2685,7 +2699,11 @@ impl TurnBinding {
             r.tool = ur;
             tools.insert("read".into(), r);
         }
-        if let Some(n) = policy.advertise.iter().find(|n| !tools.contains_key(*n)) {
+        if let Some(n) = policy
+            .advertise
+            .iter()
+            .find(|n| !tools.contains_key(*n) && !withheld_names.contains(*n))
+        {
             return Err(invalid(
                 bid,
                 format!(

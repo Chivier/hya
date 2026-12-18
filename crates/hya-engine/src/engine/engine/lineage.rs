@@ -46,12 +46,16 @@ impl SessionEngine {
             let projection = self.store.read_projection_core(session).await?;
             let fallback = binding.agent_catalog().default_agent_id();
             let recorded = projection.session.agent.as_ref().map(|a| a.as_str());
-            let policy = recorded
-                .and_then(|id| binding.agent_resource_policy(id).ok())
-                .or_else(|| binding.agent_resource_policy(fallback).ok());
-            if let Some(policy) = policy {
-                denied.extend(binding.withheld_tools(&policy).map_err(CoreError::bundle)?);
-            }
+            // Match the session's fallback for an agent no longer installed.
+            // A known agent with an invalid policy must never be widened to
+            // the default agent's tools.
+            let id = recorded
+                .filter(|id| binding.resolve_agent(id).is_some())
+                .unwrap_or(fallback);
+            let policy = binding
+                .agent_resource_policy(id)
+                .map_err(CoreError::bundle)?;
+            denied.extend(binding.withheld_tools(&policy).map_err(CoreError::bundle)?);
             parent = projection.session.parent;
         }
         Ok(denied)
