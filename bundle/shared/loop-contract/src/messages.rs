@@ -166,7 +166,7 @@ impl Verdict {
 pub struct Plan {
     /// Objective set by the caller.
     pub target: String,
-    /// Worker directives in iteration order.
+    /// Verifier iteration summaries in iteration order, the latest last.
     pub history: Vec<String>,
     /// Most recent verification.
     pub last: Verdict,
@@ -175,7 +175,7 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// Encode a planner request without copying the directive history first.
+    /// Encode a planner request without copying the summary history first.
     pub fn encode_parts<'a>(
         target: &str,
         history: &[String],

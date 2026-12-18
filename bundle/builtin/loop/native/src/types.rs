@@ -65,7 +65,7 @@ pub struct VerdictWire {
 pub struct PlanHookInput {
     /// Loop target.
     pub target: String,
-    /// Directive history.
+    /// Verifier iteration summaries in iteration order, the latest last.
     pub history: Vec<String>,
     /// Last verifier verdict.
     pub last: VerdictWire,
