@@ -201,3 +201,91 @@ fn the_bundle_ships_the_reviewer_agent_and_tool_it_names() {
     assert_eq!(tool["name"], TOOL);
     assert_eq!(tool["entrypoint"]["native"], TOOL);
 }
+
+struct NotMet;
+
+#[async_trait]
+impl GoalEvaluator for NotMet {
+    async fn evaluate(
+        &self,
+        _: &str,
+        _: &str,
+        _: &CancellationToken,
+    ) -> Result<Verdict, CallError> {
+        Ok(Verdict {
+            met: false,
+            reason: "not yet".into(),
+        })
+    }
+}
+
+/// Works one round, then reports completion during the wrap-up pass.
+struct WrapUpReporter<'a> {
+    host: &'a TestHost,
+    tool: &'a GoalComplete,
+    session: SessionId,
+    reply: &'a str,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl IterationExecutor for WrapUpReporter<'_> {
+    async fn run_iteration(
+        &self,
+        _directive: &str,
+        _cancel: &CancellationToken,
+    ) -> Result<String, CallError> {
+        if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            return Ok("worked".into());
+        }
+        reviewer_reply(self.host, self.reply)?;
+        report(self.host, self.tool, self.session).await?;
+        Ok("wrapped up".into())
+    }
+}
+
+#[tokio::test]
+async fn a_review_requested_during_wrap_up_decides_the_outcome() -> Result<(), CallError> {
+    let host = TestHost::new(BUNDLE_ID);
+    let goals = Arc::new(ActiveGoals::default());
+    let tool = GoalComplete(Arc::clone(&goals));
+    let session = SessionId::new();
+    let caps = SafetyCaps {
+        max_iterations: 1,
+        ..SafetyCaps::default()
+    };
+    for (reply, achieved) in [
+        (r#"{"met": true, "reason": "verified"}"#, true),
+        (r#"{"met": false, "reason": "missing file"}"#, false),
+    ] {
+        let _active = goals.begin(session, "ship it");
+        let gate = GoalGate::new("ship it".into(), Arc::new(NotMet))
+            .with_reviews(session, Arc::clone(&goals));
+        let worker = WrapUpReporter {
+            host: &host,
+            tool: &tool,
+            session,
+            reply,
+            calls: AtomicUsize::new(0),
+        };
+        let outcome = IterationDriver::new(caps)
+            .with_stall_guard()
+            .run(&worker, &gate, "ship it".into(), CancellationToken::new())
+            .await?;
+        let budget_limited = DriverRunOutcome::BudgetLimited {
+            iterations: 1,
+            which: "max_iterations".into(),
+        };
+        assert_eq!(outcome, budget_limited);
+        let expected = if achieved {
+            DriverRunOutcome::Achieved {
+                iterations: 1,
+                reason: "verified".into(),
+            }
+        } else {
+            budget_limited
+        };
+        assert_eq!(gate.settle(outcome), expected);
+    }
+    Ok(())
+}

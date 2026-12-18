@@ -138,6 +138,24 @@ impl<'a> GoalGate<'a> {
         self.reviews = Some((session, goals));
         self
     }
+
+    /// The wrap-up pass after a cap runs without the gate, but `goal_complete`
+    /// still works there: a confirmation it recorded achieves the goal.
+    pub(crate) fn settle(&self, outcome: DriverRunOutcome) -> DriverRunOutcome {
+        if let DriverRunOutcome::BudgetLimited { iterations, .. } = outcome
+            && let Some(verdict) = self
+                .reviews
+                .as_ref()
+                .and_then(|(session, goals)| goals.take_verdict(*session))
+                .filter(|verdict| verdict.met)
+        {
+            return DriverRunOutcome::Achieved {
+                iterations,
+                reason: verdict.reason,
+            };
+        }
+        outcome
+    }
 }
 
 #[async_trait]
@@ -277,10 +295,11 @@ async fn drive<'a>(
     cancel: CancellationToken,
 ) -> Result<DriverRunOutcome, CallError> {
     let executor = LeadTurnExecutor::new(runtime, session, agent, model);
-    IterationDriver::new(caps)
+    let outcome = IterationDriver::new(caps)
         .with_stall_guard()
         .run(&executor, &gate, directive, cancel)
-        .await
+        .await?;
+    Ok(gate.settle(outcome))
 }
 
 pub(super) async fn resolve_evaluator_system_prompt(runtime: &CallContext<'_>) -> String {
