@@ -34,9 +34,7 @@ impl SessionEngine {
         Ok((cur, depth))
     }
     /// Tools withheld from a session running as `agent` by the sessions
-    /// that spawned it, nearest parent first. Each ancestor counts with the
-    /// agent its latest turn ran as, which may be an agent other than the
-    /// session's own.
+    /// that spawned it, nearest parent first, each counted as its own agent.
     pub(crate) async fn inherited_tool_denials(
         &self,
         mut parent: Option<SessionId>,
@@ -48,7 +46,7 @@ impl SessionEngine {
             let Some(session) = parent else { break };
             let projection = self.store.read_projection_core(session).await?;
             let fallback = binding.agent_catalog().default_agent_id();
-            let recorded = projection.session.turn_agent().map(|a| a.as_str());
+            let recorded = projection.session.agent.as_ref().map(|a| a.as_str());
             // Match the session's fallback for an agent no longer installed.
             // A known agent with an invalid policy must never be widened to
             // the default agent's tools.

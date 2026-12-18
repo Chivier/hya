@@ -63,8 +63,8 @@ use hya_backend::tool::{
     SkillCatalogOrigin, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
 };
 use hya_native_v3_wire::domain::{
-    AgentName, ConfigGeneration, Envelope, Event, FinishCause, FinishReason, MessageId, ModelRef,
-    PartId, PartProjection, ProjectId, Role, SessionId, SessionKind, ToolPartState, ToolSchema,
+    AgentName, ConfigGeneration, Envelope, Event, FinishReason, MessageId, ModelRef, PartId,
+    PartProjection, ProjectId, Role, SessionId, SessionKind, ToolPartState, ToolSchema,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
@@ -1196,7 +1196,7 @@ async fn agent_resource_view_canonical_allow_deny_alias_and_mcp_dispatch() {
     assert_eq!(mcp_calls.load(Ordering::SeqCst), 1);
 }
 
-async fn agent_resource_view_optional_allow_inherited_denials_and_turn_agent() {
+async fn agent_resource_view_optional_allow_and_inherited_denials() {
     let dir = TestDir::new("resource-view-inherited");
     let calls = Arc::new(AtomicUsize::new(0));
     let tools = support::stand_in_registry();
@@ -1416,128 +1416,6 @@ async fn agent_resource_view_optional_allow_inherited_denials_and_turn_agent() {
     // The refusal survives a narrower agent in between.
     let mixed = child_of(refused_child, "listed").await;
     assert_eq!(offered("listed", mixed).await, [true, false, false]);
-
-    // A turn can run as another agent: that agent's view applies for the
-    // turn and the session keeps its own agent.
-    let run_as = |sess: SessionId, own: &'static str, turn_agent: &'static str| {
-        let (engine, dir) = (&engine, &dir);
-        async move {
-            let admitted = engine
-                .admit_user_prompt(sess, format!("as {turn_agent}"))
-                .await
-                .unwrap();
-            let binding = engine.bind_session_runtime(sess, dir.path()).await.unwrap();
-            engine
-                .run_driven_turn(
-                    sess,
-                    hya_backend::engine::DrivenTurn {
-                        agent: agent_spec(own, "fake", dir.path()),
-                        binding,
-                        resolved: None,
-                        agent_override: Some(AgentName::new(turn_agent)),
-                        claim: None,
-                        guidance: None,
-                        route: None,
-                        lease: None,
-                        admitted_prompt: Some(admitted),
-                    },
-                    &hya_backend::engine::FencedSidecars::default(),
-                    CancellationToken::new(),
-                )
-                .await
-                .unwrap();
-        }
-    };
-    run_as(open_root, "open", "listed").await;
-    let last = provider.requests().last().unwrap().clone();
-    let names = req_tools(&last);
-    assert!(names.iter().any(|n| n == "alpha") && !names.iter().any(|n| n == "beta"));
-    assert!(last.system.as_deref().is_some_and(|s| s.contains("listed")));
-    let recorded = engine.store().read_projection(open_root).await.unwrap();
-    assert_eq!(
-        recorded.session.agent.as_ref().map(AgentName::as_str),
-        Some("open")
-    );
-    // A spawning session counts as the agent its latest turn ran as, in
-    // both directions.
-    let spawned_by_listed = child_of(open_root, "open").await;
-    assert_eq!(
-        offered("open", spawned_by_listed).await,
-        [true, false, false]
-    );
-    run_as(listed_root, "listed", "open").await;
-    let spawned_by_open = child_of(listed_root, "open").await;
-    assert_eq!(offered("open", spawned_by_open).await, [true, true, true]);
-    assert_eq!(offered("open", open_root).await, [true, true, true]);
-}
-
-async fn restored_turn_runs_as_the_agent_it_was_interrupted_as() {
-    use crate::test_store::TestLog as _;
-    let dir = TestDir::new("restore-turn-agent");
-    let calls = Arc::new(AtomicUsize::new(0));
-    let tools = support::stand_in_registry();
-    for name in ["alpha", "beta"] {
-        tools
-            .register(Arc::new(CountingTool(name, calls.clone())))
-            .unwrap();
-    }
-    let mut listed = prep_agent("listed");
-    listed.resource_view.allow = vec!["harness:tool/alpha".into()];
-    let bundles = [listed, prep_agent("open")].map(|a| {
-        let id = format!("hya/test-fixture-{}", a.id.as_str());
-        make_bundle(&id, a, Vec::new())
-    });
-    let runtime = Arc::new(local_runtime(tools, catalog_from_bundles(&bundles)));
-    let store = SessionStore::connect_memory().await.unwrap();
-    let owner = OwnerRunId::new();
-    store.claim_runtime_owner(owner).unwrap();
-    let provider = RecordingProvider::new();
-    let (permission, _rx) = PermissionPlane::new(allow_all());
-    let engine = SessionEngine::new(
-        store.clone(),
-        Arc::new(ProviderRouter::new().with(provider.clone())),
-        runtime,
-        permission,
-        EventBus::default(),
-    )
-    .with_runtime_owner(owner);
-    let session = create_root_session(&engine, "open", "fake", dir.path()).await;
-    // The process stopped while the turn ran as `listed`.
-    store
-        .append_ok(
-            session,
-            &Event::MessageStarted {
-                session,
-                message: MessageId::new(),
-                role: Role::Assistant,
-                agent: Some(AgentName::new("listed")),
-                model: None,
-            },
-        )
-        .await;
-    store
-        .close_open_turns(session, FinishCause::Shutdown, "stopping")
-        .await
-        .unwrap();
-    let state = hya_backend::server::AppState::builder(
-        store.clone(),
-        Arc::new(engine),
-        Arc::new(agent_spec("open", "fake", dir.path())),
-    )
-    .build();
-    assert_eq!(state.resume_interrupted_turns().await, vec![session]);
-    let request = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(r) = provider.requests().pop() {
-                break r;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let names = req_tools(&request);
-    assert!(names.iter().any(|n| n == "alpha") && !names.iter().any(|n| n == "beta"));
 }
 
 // ===========================================================================
@@ -5092,8 +4970,7 @@ async fn catalog_and_agents_suite_3() {
 #[tokio::test]
 async fn catalog_and_agents_suite_4() {
     agent_resource_view_canonical_allow_deny_alias_and_mcp_dispatch().await;
-    agent_resource_view_optional_allow_inherited_denials_and_turn_agent().await;
-    restored_turn_runs_as_the_agent_it_was_interrupted_as().await;
+    agent_resource_view_optional_allow_and_inherited_denials().await;
     agent_effort_precedence_between_round_updates_and_corrupt_propagation().await;
     #[cfg(target_os = "linux")]
     agent_effort_storage_fault_round_one_fail_vs_round_two_reuse().await;

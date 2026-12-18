@@ -300,18 +300,6 @@ impl SessionProjection {
         s.as_i64()
             .or_else(|| s.as_f64().filter(|v| v.is_finite()).map(|v| v as i64))
     }
-    /// The agent the latest turn ran as, recorded on its assistant message.
-    /// A turn run as another agent differs from `agent`, which it leaves
-    /// unchanged. Without such a record, the session's own agent.
-    #[must_use]
-    pub fn turn_agent(&self) -> Option<&AgentName> {
-        self.messages
-            .iter()
-            .rev()
-            .find(|m| m.role == Role::Assistant)
-            .and_then(|m| m.agent.as_ref())
-            .or(self.agent.as_ref())
-    }
 }
 
 /// Compute the archive/unarchive event for `projection`, or `None` if already in that state.

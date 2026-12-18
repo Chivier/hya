@@ -352,13 +352,12 @@ rebuilds snapshots from older reducer versions using the original events.
 revision, or require `{ interface_id: 3, min_revision: 2 }` in `bundle.yaml`
 and `BundleAuthor::describe`.
 
-`RunTurn` and `RunTurnWithAdmission` with `agent` set and no `actor_claim` run
-that one turn as the named agent: its prompt and tool view apply, and the
-session keeps its own agent. An unknown agent is `INVALID_ARGUMENT`. If a
-restart interrupts the turn, its restored continuation runs as the same agent.
-A session started by `SpawnSessionAndRun` with a `parent` is limited by the
-agents of the sessions above it, each counted as the agent its latest turn ran
-as; see [Agent tool views](bundles.md#agent-tool-views).
+Without an `actor_claim`, `RunTurn` and `RunTurnWithAdmission` run the turn
+as the session's own agent. An `agent` naming any other agent is
+`INVALID_ARGUMENT`; to work as another agent, fork the session or start a new
+one. A session started by `SpawnSessionAndRun` with a `parent` is limited by
+the agents of the sessions above it, each counted as its own agent; see
+[Agent tool views](bundles.md#agent-tool-views).
 
 `RunTurn`, `RunTurnWithAdmission`, and `SpawnSessionAndRun` accept an opt-in
 counted frame callback on the existing method IDs. Grant one item of credit
