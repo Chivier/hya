@@ -45,8 +45,6 @@ pub(super) struct TurnContext {
     pub(super) resources: Arc<CompiledResourceView>,
     pub(super) agents: Arc<[AgentDef]>,
     pub(super) agent: AgentSpec,
-    /// Set when the turn runs as an agent other than the session's own.
-    pub(super) agent_override: Option<hya_domain::domain::AgentName>,
     pub(super) external_dirs: Arc<[PathBuf]>,
     pub(super) workspace: SessionWorkspace,
     pub(super) actor_claim: Option<ActorClaim>,

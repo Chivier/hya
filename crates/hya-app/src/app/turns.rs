@@ -273,21 +273,11 @@ impl Turns<'_> {
             let Ok(agent) = session_agent(self, s, None).await else {
                 continue;
             };
-            // Continue as the agent the interrupted turn ran as.
-            let Ok(p) = self.queries.read_projection_core(s).await else {
-                continue;
-            };
-            let turn_agent = p
-                .session
-                .turn_agent()
-                .filter(|a| p.session.agent.as_ref() != Some(*a))
-                .cloned();
             let Some(run) = self.session_runs().start_run(s) else {
                 continue;
             };
-            let restore = Admission::Restore { agent: turn_agent };
             if matches!(
-                spawn_turn_run(self, s, run, agent, None, restore, false).await,
+                spawn_turn_run(self, s, run, agent, None, Admission::Restore, false).await,
                 Ok(true)
             ) {
                 resumed.push(s);
@@ -352,9 +342,7 @@ enum Admission {
         arguments: String,
         text: String,
     },
-    /// Continue an interrupted turn, as `agent` when it ran as an agent
-    /// other than the session's own.
-    Restore { agent: Option<AgentName> },
+    Restore,
 }
 fn check_not_stopping(st: &TurnRunner) -> Result<(), ApiError> {
     if st.runs.draining() {
@@ -374,9 +362,7 @@ async fn admit(
     check_not_stopping(st)?;
     require_session(&st.engine, session).await?;
     let msg = match admission {
-        Admission::Restore { .. } => {
-            return Ok(st.engine.inject_restart_prompt(session).await?);
-        }
+        Admission::Restore => return Ok(st.engine.inject_restart_prompt(session).await?),
         Admission::Prompt {
             message,
             text,
@@ -462,10 +448,10 @@ async fn spawn_turn_run(
             )));
             return;
         }
-        let (restore_as, step) = match &admission {
-            Admission::Restore { agent } => (agent.clone(), None),
+        let step = match &admission {
+            Admission::Restore => None,
             _ => match st.engine.reserve_turn_step(session).await {
-                Ok(s) => (None, Some(s)),
+                Ok(s) => Some(s),
                 Err(e) => {
                     drop(run);
                     let _ = tx.send(Err(e.into()));
@@ -484,10 +470,7 @@ async fn spawn_turn_run(
             .await;
         let admitted_turn = match (claimed, step) {
             (Ok(Some(t)), Some(s)) => t.with_step(s),
-            (Ok(Some(t)), None) => match restore_as {
-                Some(a) => t.with_agent_override(a),
-                None => t,
-            },
+            (Ok(Some(t)), None) => t,
             (res, _) => {
                 drop(run);
                 let _ = tx.send(res.map(|_| false));

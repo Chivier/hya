@@ -76,10 +76,6 @@ pub struct DrivenTurn {
     pub agent: AgentSpec,
     pub binding: TurnBinding,
     pub resolved: Option<(Arc<[AgentDef]>, AgentResourcePolicy)>,
-    /// Run this turn as the named agent instead of the session's own. The
-    /// session keeps its agent. Ignored for a claimed turn, whose agent is
-    /// already in `resolved`.
-    pub agent_override: Option<AgentName>,
     pub claim: Option<ActorClaim>,
     pub guidance: Option<Arc<str>>,
     pub route: Option<ExplicitTurnRoute>,
@@ -108,7 +104,6 @@ pub(crate) struct TurnRequestContext<'a> {
     lease: Option<TurnLease>,
     admitted_prompt: Option<MessageId>,
     pub(super) user_call: Option<UserCall>,
-    agent_override: Option<AgentName>,
     step: Option<StepReservation>,
 }
 
@@ -131,7 +126,6 @@ impl<'a> TurnRequestContext<'a> {
             lease: None,
             admitted_prompt: None,
             user_call: None,
-            agent_override: None,
             step: None,
         }
     }
@@ -183,11 +177,10 @@ impl SessionEngine {
             lease,
             prompt,
             step,
-            agent_override,
         }) = admitted
         {
             req = req.with_admitted_prompt(Some(prompt)).with_lease(lease);
-            (req.step, req.agent_override) = (step, agent_override);
+            req.step = step;
         }
         req.ran_known_tool = Some(ran_known_tool);
         self.run_turn_with_external_dirs_and_claim(s, agent, TurnActivation::Root, req)
@@ -216,7 +209,6 @@ impl SessionEngine {
             lease,
             prompt,
             step,
-            agent_override,
         }: AdmittedTurn,
         agent: &AgentSpec,
         c: CancellationToken,
@@ -236,7 +228,7 @@ impl SessionEngine {
         let mut req = TurnRequestContext::new(c, external_dirs, guidance, None, None)
             .with_admitted_prompt(Some(prompt))
             .with_lease(lease);
-        (req.explicit_model, req.step, req.agent_override) = (explicit_model, step, agent_override);
+        (req.explicit_model, req.step) = (explicit_model, step);
         self.run_turn_with_external_dirs_and_claim(s, agent, TurnActivation::Root, req)
             .await
     }
@@ -278,7 +270,6 @@ impl SessionEngine {
             agent,
             binding,
             resolved,
-            agent_override,
             claim,
             guidance,
             route,
@@ -303,7 +294,6 @@ impl SessionEngine {
             }
             let req = TurnRequestContext {
                 lease,
-                agent_override,
                 ..TurnRequestContext::new(cancel, &[], guidance, claim.as_ref(), route)
                     .with_admitted_prompt(admitted_prompt)
             };
@@ -756,7 +746,6 @@ impl SessionEngine {
             explicit_model,
             ran_known_tool,
             user_call,
-            agent_override,
             step,
             ..
         } = req;
@@ -780,10 +769,7 @@ impl SessionEngine {
             proj = self.store.read_projection_core(session).await?;
         }
         let (cat_gen, is_uc) = (self.catalog_input_generation(), user_call.is_some());
-        let user_ov = user_call
-            .as_ref()
-            .and_then(|c| c.agent_override.clone())
-            .or(agent_override);
+        let user_ov = user_call.as_ref().and_then(|c| c.agent_override.clone());
         let (binding, resolved, root_sc_tools, mut sc_handle, overlays) = match activation {
             TurnActivation::Root => {
                 let b = tokio::select! {
@@ -846,7 +832,6 @@ impl SessionEngine {
             .as_ref()
             .and_then(|h| h.hook_dispatcher())
             .map(restricted_sidecar_hooks);
-        let turn_agent = user_ov.clone();
         let bound_agent = user_ov
             .or_else(|| proj.session.agent.clone())
             .unwrap_or_else(|| agent.name.clone());
@@ -876,8 +861,15 @@ impl SessionEngine {
             }
             let g_text = (!is_uc).then_some(guidance.as_deref()).flatten();
             // A spawned session never holds a tool its spawners were refused.
+            // A fenced turn's policy was resolved for `agent`, which need not
+            // be the session's own.
+            let viewed = if resolved.is_some() {
+                &agent.name
+            } else {
+                &bound_agent
+            };
             let inherited = self
-                .inherited_tool_denials(proj.session.parent, bound_agent.as_str(), &binding)
+                .inherited_tool_denials(proj.session.parent, viewed.as_str(), &binding)
                 .await?;
             let (live_agent, agents, resources) = match resolved {
                 Some((agents, policy, tools)) => {
@@ -980,7 +972,6 @@ impl SessionEngine {
                 resources,
                 agents,
                 agent: live_agent.clone(),
-                agent_override: turn_agent,
                 external_dirs: external_dirs.into(),
                 workspace,
                 actor_claim: actor_claim.copied(),

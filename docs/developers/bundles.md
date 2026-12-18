@@ -126,7 +126,7 @@ An agent's `resource_view` decides which tools, skills and MCP servers it is off
 - An `allow` entry `harness:tool/<name>` for a tool that is not installed selects nothing, so an agent can list tools from optional bundles. A `deny` entry is skipped only when a known bundle declares the tool; a name that no known bundle declares is an error, because a mistyped `deny` would remove nothing.
 - The harness adds its coordination tools on its own: `report` for subagents, `wait`, `send` and `list_channel`, plus `task` and `archive` for an agent with `can_spawn`. Do not list them.
 
-A spawned session is also limited by the sessions above it, through every generation. Each session above counts as the agent its latest turn ran as, which is not the session's own agent after a turn run as another agent. A child is refused:
+A spawned session is also limited by the sessions above it, through every generation. Each session above counts as its own agent. A child is refused:
 
 - every tool the session that spawned it was refused;
 - every tool the spawning agent's `deny` names;

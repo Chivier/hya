@@ -27,17 +27,11 @@ pub struct AdmittedTurn {
     pub(crate) lease: TurnLease,
     pub(crate) prompt: MessageId,
     pub(crate) step: Option<super::stream_governor::StepReservation>,
-    pub(crate) agent_override: Option<AgentName>,
 }
 
 impl AdmittedTurn {
     pub fn with_step(mut self, step: super::stream_governor::StepReservation) -> Self {
         self.step = Some(step);
-        self
-    }
-    /// Run this turn as `agent`; the session keeps its own agent.
-    pub fn with_agent_override(mut self, agent: AgentName) -> Self {
-        self.agent_override = Some(agent);
         self
     }
     pub fn prompt(&self) -> MessageId {
@@ -70,7 +64,6 @@ impl SessionEngine {
             lease,
             prompt,
             step: None,
-            agent_override: None,
         }))
     }
 }

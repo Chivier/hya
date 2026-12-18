@@ -118,10 +118,10 @@ impl SessionEngine {
                 text
             }
         };
-        let stable_id = tc
-            .agent_override
+        let stable_id = proj
+            .session
+            .agent
             .as_ref()
-            .or(proj.session.agent.as_ref())
             .unwrap_or(&tc.agent.name)
             .as_str()
             .to_string();
@@ -1008,11 +1008,10 @@ impl Harness for EngineHarness<'_> {
             if activation_hook_for(self.session).is_some_and(|h| !h.is_healthy()) {
                 return Err(CoreError::Cancelled);
             }
-            let tc = Arc::clone(&self.tc);
-            let sid = tc
-                .agent_override
+            let sid = proj
+                .session
+                .agent
                 .as_ref()
-                .or(proj.session.agent.as_ref())
                 .unwrap_or(&self.base_agent.name)
                 .as_str();
             let changed_agent = self.stable_id != sid;

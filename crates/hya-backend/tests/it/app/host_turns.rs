@@ -155,6 +155,41 @@ async fn a_fenced_turn_needs_a_parent_session() {
 }
 
 #[tokio::test]
+async fn an_unfenced_turn_runs_only_as_its_sessions_agent() {
+    let mut fx = fixture().await;
+    let before = log_len(&fx, fx.root).await;
+    let named = |agent: &str| TurnStartRequest {
+        agent: Some(AgentName::new(agent)),
+        ..prompted(fx.root, None, TurnStart::Always)
+    };
+
+    let refused = fx
+        .host
+        .run_turn(named("hya-other"), CancellationToken::new())
+        .await;
+    assert!(
+        matches!(refused, Err(HostError::InvalidInput(_))),
+        "{refused:?}"
+    );
+    assert_eq!(log_len(&fx, fx.root).await, before);
+
+    let outcome = fx
+        .host
+        .run_turn(
+            named(hya_backend::engine::BARE_AGENT_ID),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.finish_reason,
+        Some(hya_native_v3_wire::domain::FinishReason::Stop),
+        "{outcome:?}"
+    );
+    fx.built.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn if_idle_on_a_busy_session_is_a_conflict_that_admits_nothing() {
     let mut fx = fixture().await;
     let lease = fence(fx.host.as_ref(), fx.child, fx.root).await;
