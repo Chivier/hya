@@ -861,8 +861,15 @@ impl SessionEngine {
             }
             let g_text = (!is_uc).then_some(guidance.as_deref()).flatten();
             // A spawned session never holds a tool its spawners were refused.
+            // A fenced turn's policy was resolved for `agent`, which need not
+            // be the session's own.
+            let viewed = if resolved.is_some() {
+                &agent.name
+            } else {
+                &bound_agent
+            };
             let inherited = self
-                .inherited_tool_denials(proj.session.parent, bound_agent.as_str(), &binding)
+                .inherited_tool_denials(proj.session.parent, viewed.as_str(), &binding)
                 .await?;
             let (live_agent, agents, resources) = match resolved {
                 Some((agents, policy, tools)) => {

@@ -1418,6 +1418,107 @@ async fn agent_resource_view_optional_allow_and_inherited_denials() {
     assert_eq!(offered("listed", mixed).await, [true, false, false]);
 }
 
+async fn fenced_turn_inherits_denials_for_the_agent_it_runs_as() {
+    let dir = TestDir::new("fenced-inherited");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let tools = support::stand_in_registry();
+    for name in ["alpha", "beta", "gamma"] {
+        tools
+            .register(Arc::new(CountingTool(name, calls.clone())))
+            .unwrap();
+    }
+    let agent = |id: &str, allow: &[&str]| {
+        let mut a = prep_agent(id);
+        a.resource_view.allow = allow.iter().map(|r| (*r).into()).collect();
+        a
+    };
+    let mut delegator = agent("delegator", &["harness:tool/alpha"]);
+    delegator.can_spawn = vec![AgentName::new("worker")];
+    let bundles = [
+        delegator,
+        agent("worker", &["harness:tool/beta"]),
+        agent("open", &[]),
+    ]
+    .map(|a| {
+        let id = format!("hya/test-fixture-{}", a.id.as_str());
+        make_bundle(&id, a, Vec::new())
+    });
+    let runtime = Arc::new(local_runtime(tools, catalog_from_bundles(&bundles)));
+    let store = SessionStore::connect_memory().await.unwrap();
+    let provider = RecordingProvider::new();
+    let (permission, _rx) = PermissionPlane::new(allow_all());
+    let engine = SessionEngine::new(
+        store.clone(),
+        Arc::new(ProviderRouter::new().with(provider.clone())),
+        runtime,
+        permission,
+        EventBus::default(),
+    );
+    let root = create_root_session(&engine, "delegator", "fake", dir.path()).await;
+    // `delegator` names `worker` in `can_spawn` but not `open`, so a fenced
+    // turn run as `open` is limited the same on either child.
+    for own in ["open", "worker"] {
+        let child = engine
+            .create(CreateSession {
+                parent: Some(root),
+                agent: own.into(),
+                model: "fake".into(),
+                workdir: dir.path().to_string_lossy().into_owned(),
+                project: None,
+                kind: SessionKind::Project,
+                additional_roots: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let owner = OwnerRunId::new();
+        let fence = store
+            .acquire_bundle_claim(
+                hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
+                &child.to_string(),
+                &owner.as_uuid().to_string(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let claim = hya_native_v3_wire::domain::ActorClaim {
+            actor_id: child,
+            epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(fence.epoch),
+            owner_run_id: owner,
+        };
+        let binding = engine.bind_session_runtime(root, dir.path()).await.unwrap();
+        let agents = engine.agent_roster_for_binding(&binding, "open").unwrap();
+        let resources = engine
+            .agent_resource_policy_for_binding(&binding, "open")
+            .unwrap();
+        let admitted = engine
+            .admit_user_prompt_with_binding(Some(&claim), child, "go".into(), &binding, "open")
+            .await
+            .unwrap();
+        engine
+            .run_driven_turn(
+                child,
+                hya_backend::engine::DrivenTurn {
+                    agent: agent_spec("open", "fake", dir.path()),
+                    binding,
+                    resolved: Some((agents, resources)),
+                    claim: Some(claim),
+                    guidance: None,
+                    route: None,
+                    lease: None,
+                    admitted_prompt: Some(admitted),
+                },
+                &hya_backend::engine::FencedSidecars::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let names = req_tools(provider.requests().last().unwrap());
+        let offered = ["alpha", "beta", "gamma"].map(|n| names.iter().any(|x| x == n));
+        assert_eq!(offered, [true, false, false], "child running as {own}");
+    }
+}
+
 // ===========================================================================
 // Section 4: Agent Effort, Model Config, Preferences, Categories & Selection
 // ===========================================================================
@@ -4971,6 +5072,7 @@ async fn catalog_and_agents_suite_3() {
 async fn catalog_and_agents_suite_4() {
     agent_resource_view_canonical_allow_deny_alias_and_mcp_dispatch().await;
     agent_resource_view_optional_allow_and_inherited_denials().await;
+    fenced_turn_inherits_denials_for_the_agent_it_runs_as().await;
     agent_effort_precedence_between_round_updates_and_corrupt_propagation().await;
     #[cfg(target_os = "linux")]
     agent_effort_storage_fault_round_one_fail_vs_round_two_reuse().await;
