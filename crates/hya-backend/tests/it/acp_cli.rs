@@ -450,8 +450,8 @@ mod steering_tests {
     use serde_json::json;
 
     use crate::acp_cli::steer_fixture::{
-        Gate, McpFixture, ModelRequest, ModelServer, box_err, message_text, read_text_or_empty,
-        session_events, session_messages, wait_file, wait_user_message_id,
+        Gate, McpFixture, ModelRequest, ModelServer, box_err, http_json, message_text,
+        read_text_or_empty, session_events, session_messages, wait_file, wait_user_message_id,
     };
 
     type ConvResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -2220,6 +2220,108 @@ return { local, localAgain: local, a, b };
         );
         ensure_no_cancel(&env.conv);
         let _ = session_messages(&env.url, &session)?;
+        Ok(())
+    }
+
+    #[test]
+    fn settlement_steers_reach_the_model_in_accepted_order() -> crate::common::TestResult {
+        let command = gate_command("bg", "BG-RESULT-5512");
+        let (wake_gate, resume_gate) = (Gate::new(), Gate::new());
+        let (wake_held, resume_held) = (wake_gate.clone(), resume_gate.clone());
+        let model = ModelServer::start(move |request, responder| {
+            if request.is_title() {
+                responder.text("Steer test", None);
+            } else if request.has_user_text("FIX-C") {
+                responder.text("ACK-C", Some((14, 4)));
+            } else if request.has_user_text("FIX-A") {
+                let _ = resume_held.wait(Duration::from_secs(30));
+                responder.text("ACK-A", Some((13, 4)));
+            } else if has_runtime_notice(request) {
+                let _ = wake_held.wait(Duration::from_secs(30));
+                responder.text("WAKE-REPLY", Some((12, 4)));
+            } else if request.tool_results("call_bg").is_empty() {
+                responder.tool_call(
+                    "call_bg",
+                    "bash",
+                    &json!({"command": command.clone(), "background": true}),
+                    Some((20, 5)),
+                );
+            } else {
+                responder.text("Started background job.", Some((21, 4)));
+            }
+        })?;
+        let log = model.log.clone();
+        let mut env = Env::start("hya-acp-steer-settlement-fifo", model, None)?;
+        let session = env.session(json!([]))?;
+        let prompt_id = env.conv.request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_blocks("PROMPT-BG start the gated job")}),
+        )?;
+        wait_file(&env.work.join("bg.starts"), Duration::from_secs(30))?;
+        let turn = wait_user_message_id(&env.url, &session, Duration::from_secs(20))?;
+        let _ = env.conv.wait_frame(
+            "background job started reply",
+            Duration::from_secs(20),
+            |frame| is_agent_text(frame, &session, "Started background job."),
+        )?;
+        // A wake-up turn holds the session, so FIX-A and FIX-B queue for the
+        // settlement loop in that order.
+        std::fs::write(env.work.join("bg.release"), "open")?;
+        let _ = log.wait_scenario("wake-up request", Duration::from_secs(30), |r| {
+            has_runtime_notice(r) && !r.has_user_text("FIX-A")
+        })?;
+        let steer = |text: &'static str| {
+            let (url, path) = (
+                env.url.clone(),
+                format!("/v2/sessions/{session}/turns/{turn}/steer"),
+            );
+            std::thread::spawn(move || {
+                http_json(
+                    &url,
+                    "POST",
+                    &path,
+                    Some(&json!({"prompt": {"text": text}})),
+                )
+                .map_err(|e| e.to_string())
+            })
+        };
+        let a = steer("FIX-A first correction");
+        std::thread::sleep(Duration::from_millis(300));
+        let b = steer("FIX-B second correction");
+        std::thread::sleep(Duration::from_millis(300));
+        wake_gate.open();
+        // The resumed segment's request is held while a later correction arrives.
+        let _ = log.wait_scenario("resumed request", Duration::from_secs(30), |r| {
+            r.has_user_text("FIX-A")
+        })?;
+        let c = steer("FIX-C third correction");
+        let with_c = log.wait_scenario("request with FIX-C", Duration::from_secs(30), |r| {
+            r.has_user_text("FIX-C")
+        })?;
+        resume_gate.open();
+        let users = with_c.user_texts();
+        let order: Vec<_> = ["FIX-A", "FIX-B", "FIX-C"]
+            .map(|needle| users.iter().position(|text| text.contains(needle)))
+            .into();
+        assert!(
+            order.iter().all(Option::is_some) && order.is_sorted(),
+            "corrections must reach the model in accepted order: {users:?}"
+        );
+        for handle in [a, b, c] {
+            let (status, body) = handle
+                .join()
+                .map_err(|_| box_err("steer thread panicked"))??;
+            assert_eq!(
+                (status, &body["outcome"]),
+                (200, &json!("injected")),
+                "{body}"
+            );
+        }
+        let prompt_response = env.conv.wait_response(prompt_id, Duration::from_secs(40))?;
+        assert_eq!(
+            prompt_response["result"]["stopReason"], "end_turn",
+            "{prompt_response}"
+        );
         Ok(())
     }
 

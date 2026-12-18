@@ -201,7 +201,9 @@ impl Turns<'_> {
         let (mut text, mut attachments, mut client_message_id) =
             (prompt.text, attachments, client_message_id);
         let settlement = self.runs.settlement(session, target);
-        if self.catalog.engine.turn_active(session) || settlement.is_none() {
+        // Once the prompt's own run has ended, every steer goes through the
+        // settlement queue, whose one consumer keeps them in accepted order.
+        if settlement.is_none() || self.runs.admitted_turn(session) == Some(target) {
             let fallback = settlement
                 .as_ref()
                 .map(|_| (text.clone(), attachments.clone(), client_message_id.clone()));
@@ -822,15 +824,18 @@ async fn wait_settlement_idle(
     }
 }
 
-/// Admit one settlement steer under the original follow completion and run its
-/// next segment. The returned result (when a segment ran) replaces the
-/// previous outcome for the final `TurnInfo`.
+/// Admit a settlement steer under the original follow completion and run its
+/// next segment. Inputs queued meanwhile join that segment in accepted order;
+/// one the segment no longer takes opens the following segment. The returned
+/// result (when a segment ran) replaces the previous outcome for the final
+/// `TurnInfo`.
 #[allow(clippy::too_many_arguments)]
 async fn resume_settlement_steer(
     st: &TurnRunner,
     session: SessionId,
     prompt: MessageId,
     control: &SettlementControl,
+    rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<SettlementInput>>,
     input: SettlementInput,
     agent: &AgentSpec,
     explicit_model: Option<&ModelRef>,
@@ -838,64 +843,94 @@ async fn resume_settlement_steer(
     deleted: &tokio_util::sync::CancellationToken,
 ) -> Option<Result<FinishReason, CoreError>> {
     control.received();
-    let SettlementInput {
-        text,
-        attachments,
-        client_message_id,
-        reply,
-    } = input;
-    let resumed = loop {
-        if !wait_settlement_idle(st, session, cancel, deleted).await {
-            let _ = reply.send(Ok(SteerOutcome::NoActiveTurn));
-            return None;
-        }
-        match st
-            .engine
-            .resume_turn_steering(
+    let (mut next, mut result) = (Some(input), None);
+    while let Some(input) = next.take() {
+        let SettlementInput {
+            text,
+            attachments,
+            client_message_id,
+            reply,
+        } = input;
+        let resumed = loop {
+            if !wait_settlement_idle(st, session, cancel, deleted).await {
+                let _ = reply.send(Ok(SteerOutcome::NoActiveTurn));
+                return result;
+            }
+            match st
+                .engine
+                .resume_turn_steering(
+                    session,
+                    prompt,
+                    text.clone(),
+                    attachments.clone(),
+                    client_message_id.clone(),
+                    cancel,
+                )
+                .await
+            {
+                // Another turn, such as a wake-up, claimed the session after the
+                // idle check: wait for it as well instead of dropping the steer.
+                Ok((SteerOutcome::NotSteerable, _)) => {}
+                resumed => break resumed,
+            }
+        };
+        let admitted = match resumed {
+            Ok((outcome, admitted)) => {
+                let injected = matches!(&outcome, SteerOutcome::Injected { .. });
+                let _ = reply.send(Ok(outcome));
+                match admitted {
+                    Some(admitted) if injected => admitted,
+                    _ => continue,
+                }
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                continue;
+            }
+        };
+        let mut run = std::pin::pin!(st.engine.run_admitted_turn(
+            admitted,
+            agent,
+            cancel.clone(),
+            &[],
+            None,
+            explicit_model.cloned(),
+        ));
+        let res = loop {
+            let input = tokio::select! {
+                biased;
+                res = &mut run => break res,
+                Some(input) = recv_settlement(rx), if next.is_none() => input,
+            };
+            control.received();
+            let mut steer = std::pin::pin!(st.engine.steer_turn(
                 session,
                 prompt,
-                text.clone(),
-                attachments.clone(),
-                client_message_id.clone(),
-                cancel,
-            )
-            .await
-        {
-            // Another turn, such as a wake-up, claimed the session after the
-            // idle check: wait for it as well instead of dropping the steer.
-            Ok((SteerOutcome::NotSteerable, _)) => {}
-            resumed => break resumed,
-        }
-    };
-    match resumed {
-        Ok((outcome, admitted)) => {
-            let injected = matches!(&outcome, SteerOutcome::Injected { .. });
-            let _ = reply.send(Ok(outcome));
-            if injected && let Some(admitted) = admitted {
-                let res = st
-                    .engine
-                    .run_admitted_turn(
-                        admitted,
-                        agent,
-                        cancel.clone(),
-                        &[],
-                        None,
-                        explicit_model.cloned(),
-                    )
-                    .await;
-                if let Err(error) = &res {
-                    tracing::error!(%session, %error, "turn failed");
+                input.text.clone(),
+                input.attachments.clone(),
+                input.client_message_id.clone(),
+            ));
+            // The segment takes the input at a round boundary, so it keeps running.
+            let (receipt, ended) = tokio::select! {
+                receipt = &mut steer => (receipt, None),
+                res = &mut run => (steer.await, Some(res)),
+            };
+            match receipt {
+                Ok(SteerOutcome::Injected { .. }) | Err(_) => {
+                    let _ = input.reply.send(receipt);
                 }
-                Some(res)
-            } else {
-                None
+                Ok(_) => next = Some(input),
             }
+            if let Some(res) = ended {
+                break res;
+            }
+        };
+        if let Err(error) = &res {
+            tracing::error!(%session, %error, "turn failed");
         }
-        Err(error) => {
-            let _ = reply.send(Err(error));
-            None
-        }
+        result = Some(res);
     }
+    result
 }
 
 /// Publish a prompt turn's result once its session settles: service work
@@ -981,6 +1016,7 @@ async fn complete_prompt_turn(
                     session,
                     prompt,
                     control,
+                    &mut settlement_rx,
                     request,
                     &agent,
                     explicit_model.as_ref(),
@@ -1028,6 +1064,7 @@ async fn complete_prompt_turn(
                             session,
                             prompt,
                             control,
+                            &mut settlement_rx,
                             request,
                             &agent,
                             explicit_model.as_ref(),
@@ -1070,6 +1107,7 @@ async fn complete_prompt_turn(
                         session,
                         prompt,
                         control,
+                        &mut settlement_rx,
                         request,
                         &agent,
                         explicit_model.as_ref(),
