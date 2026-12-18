@@ -2725,9 +2725,9 @@ impl TurnBinding {
     /// not, plus those withheld from the sessions that spawned it. An agent
     /// it spawns is refused the same ones, so a child never holds a tool its
     /// parent was denied. Tools the harness injects for coordination are
-    /// governed by spawn rights and stay out of the set, and so does
-    /// anything the parent could not have been offered at all, such as a
-    /// tool private to the child's own bundle.
+    /// governed by spawn rights and stay out of the set unless the agent's
+    /// `deny` names them. So does anything the parent could not have been
+    /// offered at all, such as a tool private to the child's own bundle.
     pub fn withheld_tools(&self, policy: &AgentResourcePolicy) -> BRes<BTreeSet<String>> {
         let cached = lock(&self.place.selections)
             .get(&policy.agent_id)
@@ -2746,6 +2746,17 @@ impl TurnBinding {
             .as_deref()
             .cloned()
             .unwrap_or_default();
+        // The selection accepted every `deny` entry, so one that does not
+        // resolve names a tool that is not installed.
+        withheld.extend(
+            policy
+                .resource_view
+                .deny
+                .iter()
+                .filter_map(|r| resolve_ref(policy, r, by_kind).ok())
+                .filter(|(k, _)| *k != 1)
+                .map(|(_, id)| id),
+        );
         for k in [0, 2] {
             withheld.extend(
                 by_kind[k]

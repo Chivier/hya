@@ -1200,11 +1200,19 @@ async fn agent_resource_view_optional_allow_inherited_denials_and_turn_agent() {
     let dir = TestDir::new("resource-view-inherited");
     let calls = Arc::new(AtomicUsize::new(0));
     let tools = support::stand_in_registry();
-    for name in ["alpha", "beta", "gamma"] {
+    for name in ["alpha", "beta", "gamma", "delta"] {
         tools
             .register(Arc::new(CountingTool(name, calls.clone())))
             .unwrap();
     }
+    // Offered to every agent that does not deny it, like a coordination tool.
+    tools.set_view_flags(
+        "delta",
+        hya_backend::tool::ToolViewFlags {
+            inject: Some(hya_backend::tool::ToolViewInject::Always),
+            ..Default::default()
+        },
+    );
     let agent = |id: &str, allow: &[&str], deny: &[&str]| {
         let mut a = prep_agent(id);
         a.prompt = Some(id.into());
@@ -1238,6 +1246,7 @@ async fn agent_resource_view_optional_allow_inherited_denials_and_turn_agent() {
         renamed,
         agent("open", &[], &[]),
         agent("refuser", &[], &["harness:tool/beta"]),
+        agent("delta-refuser", &[], &["harness:tool/delta"]),
         agent("no-skills", &["harness:tool/alpha"], &[]),
         agent(
             "typo",
@@ -1352,6 +1361,20 @@ async fn agent_resource_view_optional_allow_inherited_denials_and_turn_agent() {
     let refuser_root = create_root_session(&engine, "refuser", "fake", dir.path()).await;
     let refused_child = child_of(refuser_root, "open").await;
     assert_eq!(offered("open", refused_child).await, [true, false, true]);
+    // An injected tool is passed on only when a spawner denies it.
+    let offers_delta = |sess: SessionId| {
+        let (engine, provider, dir) = (&engine, &provider, &dir);
+        async move {
+            prompt_turn(engine, sess, "go", &agent_spec("open", "fake", dir.path()))
+                .await
+                .unwrap();
+            req_tools(provider.requests().last().unwrap()).contains(&"delta".to_string())
+        }
+    };
+    assert!(offers_delta(refused_child).await);
+    let delta_refuser = create_root_session(&engine, "delta-refuser", "fake", dir.path()).await;
+    assert!(!offers_delta(delta_refuser).await);
+    assert!(!offers_delta(child_of(delta_refuser, "open").await).await);
     // A malformed parent policy must not silently become the default policy.
     let invalid = create_root_session(&engine, "typo", "fake", dir.path()).await;
     let invalid_child = child_of(invalid, "open").await;
