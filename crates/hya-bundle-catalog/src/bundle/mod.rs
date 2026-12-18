@@ -878,10 +878,7 @@ impl BuiltinBundleSelection {
         }
     }
     pub fn is_enabled(&self, id: &str) -> bool {
-        // Temporarily retired: an existing installation must not override the
-        // core file tools while large stale-anchor edits exceed turn deadlines.
-        id != "hya/hashline"
-            && !self.disable.iter().any(|e| e == id)
+        !self.disable.iter().any(|e| e == id)
             && (self.profile == BuiltinBundleProfile::Full || self.enable.iter().any(|e| e == id))
     }
     pub fn is_bare(&self) -> bool {
@@ -2407,13 +2404,14 @@ fn validate_prepared_content_digests(b: &Bundle, streamed: Option<&StreamedDiges
 mod tests {
     use super::*;
     #[test]
-    fn retired_hashline_cannot_override_core_file_tools() -> Res<()> {
-        for spec in ["full", "full,hashline", "bare,hya/hashline"] {
-            let selection = BuiltinBundleSelection::parse_spec(spec)?;
-            assert!(!selection.is_enabled("hya/hashline"));
-        }
-        assert!(BuiltinBundleSelection::full().is_enabled("hya/coding-extras"));
-        Ok(())
+    fn retired_hashline_cannot_override_core_file_tools() {
+        let overrides = installed::BundleProfileOverrides {
+            enabled: ["hya/hashline".into()].into(),
+            ..Default::default()
+        };
+        assert!(!overrides.allows("default", "hya/hashline", None));
+        assert!(!overrides.allows("hashline", "hya/hashline", Some("hashline")));
+        assert!(overrides.allows("default", "hya/coding-extras", None));
     }
 
     #[test]
