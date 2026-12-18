@@ -259,9 +259,12 @@ impl RegistryConfig {
     }
     pub(crate) fn clients(&self, sel: Option<&str>) -> anyhow::Result<Vec<RegistryClient>> {
         if let Some(u) = sel.filter(|s| s.contains("://")) {
-            let name = if u.trim_end_matches('/') == OFFICIAL_REGISTRY_URL || u == OFFICIAL_CATALOG
-            {
+            // The catalog's advisory feed is signed apart from the v2 registry's, so
+            // it keeps its own cache and rollback state.
+            let name = if u.trim_end_matches('/') == OFFICIAL_REGISTRY_URL {
                 "official".into()
+            } else if u == OFFICIAL_CATALOG {
+                "official-catalog".into()
             } else {
                 format!(
                     "direct-{}",
@@ -1931,6 +1934,16 @@ mod tests {
         assert!(
             check_prereqs("acme/app", "1.1.0", &["acme/new".into()], Some(&inst), &[]).is_err()
         );
+    }
+
+    #[test]
+    fn official_catalog_and_v2_registry_keep_separate_advisory_state() {
+        let cfg = RegistryConfig::default();
+        let catalog = cfg.clients(Some(OFFICIAL_CATALOG)).unwrap().remove(0);
+        let v2 = cfg.clients(Some(OFFICIAL_REGISTRY_URL)).unwrap().remove(0);
+        assert!(catalog.is_official() && v2.is_official());
+        // Their advisory feeds are signed apart, so neither may roll the other back.
+        assert_ne!(catalog.cache_dir().unwrap(), v2.cache_dir().unwrap());
     }
 
     #[tokio::test]
