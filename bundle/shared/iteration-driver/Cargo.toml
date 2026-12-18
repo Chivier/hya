@@ -11,4 +11,7 @@ workspace = true
 hya-bus = { workspace = true }
 hya-bus-transport = { workspace = true }
 async-trait = { workspace = true }
+futures = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
 tokio-util = { workspace = true }

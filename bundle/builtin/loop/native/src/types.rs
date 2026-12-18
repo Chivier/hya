@@ -108,7 +108,7 @@ pub const HARD_MAX_ITERATIONS: u32 = 100;
 /// Default iteration budget for loop runs.
 pub const DEFAULT_LOOP_BUDGET: u32 = 10;
 
-/// How strongly the transcript supports the loop target.
+/// How strongly the evidence the verifier saw supports the loop target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EvidenceQuality {
     /// No relevant evidence.
@@ -192,7 +192,9 @@ impl VerifierVerdict {
 
 /// Independent loop grader (not the worker agent).
 ///
-/// **Contract:** Grade only `target` + `transcript`. Do not mutate the session.
+/// **Contract:** Grade `target`. `transcript` is the worker's report of the
+/// latest round: a claim, not evidence. A grader may inspect the workspace to
+/// check it. Do not mutate the session or the workspace.
 #[async_trait]
 pub trait LoopVerifier: Send + Sync {
     /// Produce a structured verdict for the current transcript.
@@ -265,7 +267,7 @@ pub struct LoopConfig {
     pub satisfaction_threshold: u8,
     /// Consecutive no-progress iterations before giving up.
     pub max_no_progress: u32,
-    /// Deterministic exit predicate. When present it outranks the model
+    /// Deterministic exit predicate. When present it outranks the
     /// verifier's satisfied verdict: the predicate alone decides stop-vs-
     /// continue, and the verifier only feeds the planner.
     pub predicate: Option<LoopPredicate>,

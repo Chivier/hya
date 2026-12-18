@@ -118,6 +118,10 @@ impl<'a> ModelGoalEvaluator<'a> {
     }
 }
 
+/// Output budget of one verdict. A reasoning model spends part of it before
+/// the JSON, and a reply cut short counts as "not met".
+const VERDICT_MAX_TOKENS: u32 = 1024;
+
 #[derive(Deserialize)]
 struct VerdictJson {
     met: bool,
@@ -144,7 +148,7 @@ impl GoalEvaluator for ModelGoalEvaluator<'_> {
         let response = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
-            reply = complete_prompt(self.runtime, self.model.as_ref(), &self.system_prompt, prompt, 256, UsagePurpose::Unspecified) => reply?,
+            reply = complete_prompt(self.runtime, self.model.as_ref(), &self.system_prompt, prompt, VERDICT_MAX_TOKENS, UsagePurpose::Unspecified) => reply?,
         };
         match serde_json::from_str::<VerdictJson>(response.0.trim()) {
             Ok(v) => Ok(Verdict {

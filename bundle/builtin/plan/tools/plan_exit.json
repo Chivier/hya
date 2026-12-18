@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "plan_exit",
-  "description": "Exit plan mode after asking the user to approve switching to build mode.",
+  "description": "Ask the user to approve the finished plan so that it can be implemented.",
   "permission": "tool",
   "aliases": [
     {
@@ -12,8 +12,13 @@
   "prompt_hint": "submit the finished plan for the user's approval",
   "parameters": {
     "type": "object",
-    "properties": {},
-    "required": []
+    "properties": {
+      "plan": {
+        "type": "string",
+        "description": "The complete plan, as the implementing agent should receive it."
+      }
+    },
+    "required": ["plan"]
   },
   "entrypoint": {
     "native": "plan_exit"

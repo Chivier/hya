@@ -1,7 +1,7 @@
 [package]
 name = "hya-goal"
 build = "../../../shared/bus-build.rs"
-version = "0.2.6"
+version = "0.2.7"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

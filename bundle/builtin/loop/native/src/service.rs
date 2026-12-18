@@ -4,10 +4,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use hya_bundle_iteration_driver::session_runs::SessionRuns;
 use hya_bus::dispatch::bundle::service;
 use hya_bus::wire::{self as w, bundle as b};
 use hya_bus::{AttachmentData, CallContext, CallError, Packet};
 use serde_json::json;
+
+use crate::driver::LoopRunner;
 
 /// Lifecycle and health service for `hya/loop`.
 #[derive(Default)]
@@ -93,5 +96,42 @@ impl service::Handler<CallContext<'_>, AttachmentData> for LoopService {
             &json!({ "active_runs": self.active_runs(), "completed_runs": self.completed_runs() }),
         )?);
         Ok(reply)
+    }
+}
+
+/// The service the host starts and stops: [`LoopService`] plus the worker
+/// that runs the loops `/loop` starts.
+pub struct LoopLifecycle {
+    /// Run counters and health.
+    pub service: Arc<LoopService>,
+    /// Loops started by `/loop` in an open session.
+    pub runs: Arc<SessionRuns<LoopRunner>>,
+}
+
+impl service::Handler<CallContext<'_>, AttachmentData> for LoopLifecycle {
+    async fn start(
+        &self,
+        runtime: &CallContext<'_>,
+        export: Packet<b::ExportRef, AttachmentData>,
+    ) -> Result<Packet<w::Empty, AttachmentData>, CallError> {
+        self.runs.start(runtime)?;
+        self.service.start(runtime, export).await
+    }
+
+    async fn stop(
+        &self,
+        runtime: &CallContext<'_>,
+        request: Packet<b::StopRequest, AttachmentData>,
+    ) -> Result<Packet<w::Empty, AttachmentData>, CallError> {
+        self.runs.stop().await;
+        self.service.stop(runtime, request).await
+    }
+
+    async fn health(
+        &self,
+        runtime: &CallContext<'_>,
+        export: Packet<b::ExportRef, AttachmentData>,
+    ) -> Result<Packet<b::HealthResponse, AttachmentData>, CallError> {
+        self.service.health(runtime, export).await
     }
 }

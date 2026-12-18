@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/compaction
-  version: "0.2.6"
+  version: "0.2.7"
   publisher: hya
 namespace: compaction
 runtime:

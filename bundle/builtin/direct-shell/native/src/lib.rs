@@ -66,7 +66,7 @@ impl hook::Handler<CallContext<'_>, AttachmentData> for DirectShell {
     }
 }
 
-hya_bus::export_native_bundle_v3!(DirectShell, id = "hya/direct-shell", version = "0.2.6");
+hya_bus::export_native_bundle_v3!(DirectShell, id = "hya/direct-shell", version = "0.2.7");
 
 #[cfg(test)]
 mod tests {

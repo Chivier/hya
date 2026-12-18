@@ -1,14 +1,18 @@
 //! Native ABI v3 implementation of `hya/loop`.
 
-use hya_bus::dispatch::bundle::{driver as driver_api, service as service_api};
-use hya_bus::wire::handshake::{Concurrency, DescribeResponse, Export};
+use hya_bundle_iteration_driver::session_runs::SessionRuns;
+use hya_bus::dispatch::bundle::{bundle_api, driver as driver_api, service as service_api};
+use hya_bus::wire::bundle as b;
+use hya_bus::wire::handshake::{
+    Concurrency, DescribeResponse, Export, Registration, registration::Descriptor,
+};
 use hya_bus::{BundleAuthor, Router};
 #[cfg(hya_bus)]
 mod via_bus;
 
 /// Loop driver, worker session executor, and iteration runner.
 pub mod driver;
-/// Model-backed and hook-backed verifiers, planners, and stop hooks.
+/// The verifier agent, model-backed planner, hook wrappers, and stop hooks.
 pub mod evaluators;
 /// Verifier + planner + predicate [`LoopGate`].
 pub mod gate;
@@ -20,18 +24,20 @@ pub mod service;
 pub mod types;
 
 pub use driver::{
-    IterationDriver, LoopRunRequest, NativeLoopDriver, WorkerSessionExecutor, drive_loop, run_loop,
+    IterationDriver, LoopRunRequest, LoopRunner, NativeLoopDriver, WorkerSessionExecutor,
+    drive_loop, run_loop,
 };
 pub use evaluators::{
-    DEFAULT_LOOP_PLANNER_SYSTEM, DEFAULT_LOOP_VERIFIER_SYSTEM, HookLoopPlanner, HookLoopVerifier,
-    ModelLoopPlanner, ModelLoopVerifier, RuntimeShouldStopHook,
+    AgentLoopVerifier, DEFAULT_LOOP_PLANNER_SYSTEM, DEFAULT_LOOP_VERIFIER_RUBRIC, HookLoopPlanner,
+    HookLoopVerifier, ModelLoopPlanner, RuntimeShouldStopHook, VERIFIER_AGENT,
+    VERIFIER_FAILED_REASON, VERIFIER_NO_VERDICT_REASON,
 };
 pub use gate::LoopGate;
 pub use predicate::{
     DEFAULT_PREDICATE_TIMEOUT_SECS, LoopPredicate, LoopPredicateOutcome, LoopPredicateSpec,
     PredicateMode,
 };
-pub use service::LoopService;
+pub use service::{LoopLifecycle, LoopService};
 pub use types::{
     DEFAULT_LOOP_BUDGET, DEFAULT_MAX_WALL_CLOCK_SECS, EvidenceQuality, GateOutcome,
     HARD_MAX_ITERATIONS, IterationExecutor, IterationGate, LOOP_BUNDLE_ID, LOOP_DRIVER_ID,
@@ -41,9 +47,10 @@ pub use types::{
 };
 
 const DRIVER_HANDLE: u64 = 1;
+const API_HANDLE: u64 = 3;
 
 struct Loop {
-    service: std::sync::Arc<LoopService>,
+    service: LoopLifecycle,
     driver: NativeLoopDriver,
 }
 
@@ -52,7 +59,10 @@ impl BundleAuthor for Loop {
         let service = std::sync::Arc::new(LoopService::new());
         Self {
             driver: NativeLoopDriver::new(service.clone()),
-            service,
+            service: LoopLifecycle {
+                runs: std::sync::Arc::new(SessionRuns::new(LoopRunner::new(service.clone()))),
+                service,
+            },
         }
     }
 
@@ -97,6 +107,13 @@ impl BundleAuthor for Loop {
                     ..Default::default()
                 },
             ],
+            registrations: vec![Registration {
+                handle: API_HANDLE,
+                interface_id: bundle_api::ID,
+                descriptor: Some(Descriptor::Api(b::ApiRegistration {
+                    endpoints: SessionRuns::<LoopRunner>::endpoints("loop"),
+                })),
+            }],
             declared_points: types::LOOP_HOOK_POINTS
                 .map(|point| format!("hya/loop:{point}"))
                 .into(),
@@ -117,9 +134,19 @@ impl BundleAuthor for Loop {
         });
         #[cfg(hya_binary_driver)]
         via_bus::register_binary(router, DRIVER_HANDLE);
+        router.register(bundle_api::ID, |bundle, ctx, req, packet| {
+            Box::pin(bundle_api::dispatch(
+                bundle.service.runs.as_ref(),
+                ctx,
+                bundle_api::REVISION,
+                req.method,
+                req.context.encoding,
+                packet,
+            ))
+        });
         router.register(service_api::ID, |bundle, ctx, req, packet| {
             Box::pin(service_api::dispatch(
-                bundle.service.as_ref(),
+                &bundle.service,
                 ctx,
                 service_api::REVISION,
                 req.method,
@@ -130,7 +157,7 @@ impl BundleAuthor for Loop {
     }
 }
 
-hya_bus::export_native_bundle_v3!(Loop, id = "hya/loop", version = "0.2.6");
+hya_bus::export_native_bundle_v3!(Loop, id = "hya/loop", version = "0.2.7");
 
 #[cfg(test)]
 mod tests;

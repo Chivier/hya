@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/session-title
-  version: "0.2.6"
+  version: "0.2.7"
   publisher: hya
 namespace: session-title
 # The title call runs the `hya-title` agent that `hya/core-agents` defines.

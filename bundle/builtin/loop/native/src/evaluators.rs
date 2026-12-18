@@ -1,11 +1,15 @@
-//! Model-backed and hook-backed loop verifiers, planners, and `loop.should_stop`
-//! consults built on the host's ABI v3 reverse RPCs.
+//! The verifier agent, the model-backed planner, their hook-backed wrappers,
+//! and the `loop.should_stop` consult, built on the host's ABI v3 reverse RPCs.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use hya_bundle_native_v3::session::{complete_prompt, invoke_hook};
-use hya_bus::{CallContext, CallError, ModelRef, SessionId, wire::UsagePurpose};
+use hya_bus::conversion::model;
+use hya_bus::dispatch::host::turn_runner;
+use hya_bus::wire::{UsagePurpose, host as h};
+use hya_bus::{CallContext, CallError, ModelRef, Packet, SessionId};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
@@ -13,10 +17,18 @@ use crate::types::{
     EvidenceQuality, LoopPlanner, LoopShouldStopHook, LoopVerifier, PlannerOutput, VerifierVerdict,
 };
 
-/// Default system prompt for [`ModelLoopVerifier`]: an independent grader with
-/// no stake in the work and no tools.
-pub const DEFAULT_LOOP_VERIFIER_SYSTEM: &str = "You are an independent loop verifier. You have no stake \
-     in the work and no tools. Grade only the target against the transcript you are given.";
+/// The bundle's verifier agent (`agents/hya-loop-verifier.md`).
+pub const VERIFIER_AGENT: &str = "hya-loop-verifier";
+
+/// Grading rubric given to the verifier agent when the bundle's
+/// `loop-verifier-prompt` skill cannot be read.
+pub const DEFAULT_LOOP_VERIFIER_RUBRIC: &str = "The worker's report is a claim, not evidence.      `satisfied=true` requires evidence you checked yourself for every criterion of the target;      an uncertain or partial result is not satisfied.";
+
+/// Prefix of the reason recorded when the verifier agent could not run.
+pub const VERIFIER_FAILED_REASON: &str = "the verifier agent could not run";
+
+/// Reason recorded when the verifier agent ends without a parseable verdict.
+pub const VERIFIER_NO_VERDICT_REASON: &str = "the verifier agent returned no parseable verdict";
 
 /// Default system prompt for [`ModelLoopPlanner`].
 pub const DEFAULT_LOOP_PLANNER_SYSTEM: &str =
@@ -26,9 +38,6 @@ pub const DEFAULT_LOOP_PLANNER_SYSTEM: &str =
 /// making progress instead of aborting or repeating a broken plan.
 const NEUTRAL_LOOP_DIRECTIVE: &str = "Continue working toward the target. Re-check what the \
      verifier flagged as missing, keep changes small and verifiable, and summarize evidence.";
-
-/// Reason recorded when the verifier's reply is not a parseable verdict.
-const VERIFIER_MALFORMED_REASON: &str = "verifier returned malformed output";
 
 /// Tolerant strict-JSON object extraction: pulls the outermost `{...}` span out
 /// of a reply that may be fenced or prose-wrapped.
@@ -62,39 +71,6 @@ fn neutral_plan() -> PlannerOutput {
     }
 }
 
-/// Production verifier: a separate model call with NO tools through
-/// [`HostRuntime::model_caller`] that grades the target against the transcript
-/// and replies with strict JSON.
-///
-/// Tolerance contract: a malformed reply or failing provider degrades to a
-/// not-satisfied verdict with score 0 and [`EvidenceQuality::Missing`] so a
-/// broken verdict counts against no-progress/cap machinery instead of aborting
-/// or falsely satisfying the run.
-pub struct ModelLoopVerifier<'a> {
-    runtime: &'a CallContext<'a>,
-    model: Option<ModelRef>,
-    system_prompt: String,
-}
-
-impl<'a> ModelLoopVerifier<'a> {
-    /// Build a verifier that calls `model` through `runtime.model_caller()`.
-    #[must_use]
-    pub fn new(runtime: &'a CallContext<'a>, model: Option<ModelRef>) -> Self {
-        Self {
-            runtime,
-            model,
-            system_prompt: DEFAULT_LOOP_VERIFIER_SYSTEM.to_string(),
-        }
-    }
-
-    /// Replace the built-in verifier instructions with a bundle-owned prompt.
-    #[must_use]
-    pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
-        self.system_prompt = prompt.into();
-        self
-    }
-}
-
 #[derive(Deserialize)]
 struct VerifierReplyJson {
     #[serde(default)]
@@ -111,8 +87,82 @@ struct VerifierReplyJson {
     reason: Option<String>,
 }
 
+/// The verifier may explain its checks before the final JSON verdict.
+fn parse_verdict(reply: &str) -> Option<VerifierVerdict> {
+    let reply_json = hya_bundle_native_v3::session::parse_final_verdict(reply, |text| {
+        serde_json::from_str::<VerifierReplyJson>(text).ok()
+    })?;
+    Some(VerifierVerdict {
+        score: reply_json.score.unwrap_or(0),
+        satisfied: reply_json.satisfied.unwrap_or(false),
+        evidence_quality: EvidenceQuality::from_wire(reply_json.evidence_quality.as_deref()),
+        critical_gaps: reply_json.critical_gaps.unwrap_or_default(),
+        iteration_summary: reply_json.iteration_summary.unwrap_or_default(),
+        reason: reply_json
+            .reason
+            .unwrap_or_else(|| "no reason given".to_string()),
+    })
+}
+
+fn review_prompt(target: &str, report: &str, rubric: &str) -> String {
+    format!(
+        "Verify whether this loop target is met. The worker's report is a claim, not evidence: \
+         inspect the workspace yourself and run the checks the target names.\n\n\
+         ## TARGET\n{target}\n\n## WORKER REPORT\n{report}\n\n## RUBRIC\n{rubric}\n\n\
+         End your reply with exactly one JSON object and nothing after it: {{\"score\": 0-100, \
+         \"satisfied\": true|false, \"evidence_quality\": \
+         \"missing\"|\"claim_only\"|\"supported\"|\"verified\", \"critical_gaps\": [\"...\"], \
+         \"iteration_summary\": \"...\", \"reason\": \"...\"}}. If you could not check that the \
+         target is met, answer satisfied=false."
+    )
+}
+
+/// Default verifier: the bundle's own read-only agent ([`VERIFIER_AGENT`]),
+/// started in a child session of the lead session. It inspects the workspace
+/// with its own tools and ends its reply with the loop verdict JSON, so the
+/// worker's report is only a claim.
+///
+/// Tolerance contract: an agent that cannot start, fails, or ends without a
+/// parseable verdict yields a not-satisfied verdict with score 0 and
+/// [`EvidenceQuality::Missing`]. Such a round counts against the no-progress
+/// and cap machinery. It is never satisfied and no other judge is asked.
+pub struct AgentLoopVerifier<'a> {
+    runtime: &'a CallContext<'a>,
+    lead_session: SessionId,
+    model: Option<ModelRef>,
+    workdir: Option<PathBuf>,
+    rubric: String,
+}
+
+impl<'a> AgentLoopVerifier<'a> {
+    /// Build a verifier that starts [`VERIFIER_AGENT`] under `lead_session`
+    /// in `workdir`, on `model` when one is given.
+    #[must_use]
+    pub fn new(
+        runtime: &'a CallContext<'a>,
+        lead_session: SessionId,
+        model: Option<ModelRef>,
+        workdir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            runtime,
+            lead_session,
+            model,
+            workdir,
+            rubric: DEFAULT_LOOP_VERIFIER_RUBRIC.to_string(),
+        }
+    }
+
+    /// Replace the built-in grading rubric with a bundle-owned one.
+    #[must_use]
+    pub fn with_rubric(mut self, rubric: impl Into<String>) -> Self {
+        self.rubric = rubric.into();
+        self
+    }
+}
+
 #[async_trait]
-impl LoopVerifier for ModelLoopVerifier<'_> {
+impl LoopVerifier for AgentLoopVerifier<'_> {
     async fn grade(
         &self,
         target: &str,
@@ -122,43 +172,40 @@ impl LoopVerifier for ModelLoopVerifier<'_> {
         if cancel.is_cancelled() {
             return Err(hya_bus::status::STATUS_CANCELLED.into());
         }
-        let prompt = format!(
-            "## TARGET\n{target}\n\n## TRANSCRIPT\n{transcript}\n\nReply with ONLY a JSON \
-             object: {{\"score\": 0-100, \"satisfied\": true|false, \"evidence_quality\": \
-             \"missing\"|\"claim_only\"|\"supported\"|\"verified\", \"critical_gaps\": [\"...\"], \
-             \"iteration_summary\": \"...\", \"reason\": \"...\"}}. Judge only from the \
-             transcript; if you cannot see evidence the target is met, answer satisfied=false."
-        );
-        let call = tokio::select! {
+        let request = h::SpawnSessionAndRunRequest {
+            parent: Some(self.lead_session.to_string()),
+            agent: VERIFIER_AGENT.into(),
+            model: self.model.as_ref().map(model),
+            workdir: self
+                .workdir
+                .as_ref()
+                .map(|path| path.as_os_str().as_encoded_bytes().to_vec()),
+            title: Some("Loop verification".into()),
+            prompt: review_prompt(target, transcript, &self.rubric),
+            ..Default::default()
+        };
+        let host = self.runtime.host();
+        let spawned = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
-            response = complete_prompt(self.runtime, self.model.as_ref(), &self.system_prompt, prompt, 1024, UsagePurpose::Unspecified) => response,
+            reply = host.call(turn_runner::SPAWN_SESSION_AND_RUN, Packet::new(request)) => reply,
         };
-        let response = match call {
-            Ok(response) => response,
+        let outcome = match spawned {
+            Ok(reply) => reply.message,
             Err(err) if err.code == hya_bus::status::STATUS_CANCELLED => {
                 return Err(hya_bus::status::STATUS_CANCELLED.into());
             }
             Err(error) => {
-                return Ok(not_satisfied(format!("verifier provider failed: {error}")));
+                return Ok(not_satisfied(format!("{VERIFIER_FAILED_REASON}: {error}")));
             }
         };
-        let Some(json) = extract_json_object(&response.0) else {
-            return Ok(not_satisfied(VERIFIER_MALFORMED_REASON.to_string()));
-        };
-        match serde_json::from_str::<VerifierReplyJson>(json) {
-            Ok(reply) => Ok(VerifierVerdict {
-                score: reply.score.unwrap_or(0),
-                satisfied: reply.satisfied.unwrap_or(false),
-                evidence_quality: EvidenceQuality::from_wire(reply.evidence_quality.as_deref()),
-                critical_gaps: reply.critical_gaps.unwrap_or_default(),
-                iteration_summary: reply.iteration_summary.unwrap_or_default(),
-                reason: reply
-                    .reason
-                    .unwrap_or_else(|| "no reason given".to_string()),
-            }),
-            Err(_) => Ok(not_satisfied(VERIFIER_MALFORMED_REASON.to_string())),
+        if let Some(message) = outcome.error {
+            return Ok(not_satisfied(format!(
+                "{VERIFIER_FAILED_REASON}: {message}"
+            )));
         }
+        Ok(parse_verdict(&outcome.output_text)
+            .unwrap_or_else(|| not_satisfied(VERIFIER_NO_VERDICT_REASON.to_string())))
     }
 }
 
@@ -270,7 +317,8 @@ impl LoopPlanner for ModelLoopPlanner<'_> {
     }
 }
 
-/// Session-scoped verifier. Without a bus provider the legacy hook and model still apply.
+/// Session-scoped verifier: an authorized bus provider, then the
+/// `hya/loop:verifier` hook, then `fallback` (the verifier agent in production).
 pub struct HookLoopVerifier<'a> {
     runtime: &'a CallContext<'a>,
     session: SessionId,
@@ -278,7 +326,7 @@ pub struct HookLoopVerifier<'a> {
 }
 
 impl<'a> HookLoopVerifier<'a> {
-    /// Try the authorized verifier, then the legacy hook on absence.
+    /// Try the authorized verifier, then the legacy hook, then `fallback`.
     #[must_use]
     pub fn new(
         runtime: &'a CallContext<'a>,
@@ -328,7 +376,7 @@ impl LoopVerifier for HookLoopVerifier<'_> {
                 Err(hya_bus::status::STATUS_CANCELLED.into())
             }
             Err(error) => {
-                tracing::warn!(%error, "loop.verifier hook failed; using model fallback");
+                tracing::warn!(%error, "loop.verifier hook failed; using the default verifier");
                 self.fallback.grade(target, transcript, cancel).await
             }
         }

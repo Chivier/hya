@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/workflow
-  version: "0.2.6"
+  version: "0.2.7"
   publisher: hya
 namespace: workflow
 runtime:
@@ -29,6 +29,19 @@ agents:
     private: true
     role: subagent
     prompt: prompts/planner.md
+    resource_view:
+      allow:
+        - harness:skill/*
+        - harness:tool/find
+        - harness:tool/glob
+        - harness:tool/grep
+        - harness:tool/ls
+        - harness:tool/lsp
+        - harness:tool/project_activity
+        - harness:tool/read
+        - harness:tool/skill
+        - harness:tool/webfetch
+        - harness:tool/websearch
   - id: hya-pir-implementer
     private: true
     role: subagent
@@ -37,6 +50,21 @@ agents:
     private: true
     role: subagent
     prompt: prompts/reviewer.md
+    resource_view:
+      allow:
+        - harness:skill/*
+        - harness:tool/bash
+        - harness:tool/find
+        - harness:tool/glob
+        - harness:tool/grep
+        - harness:tool/job
+        - harness:tool/ls
+        - harness:tool/lsp
+        - harness:tool/project_activity
+        - harness:tool/read
+        - harness:tool/skill
+        - harness:tool/webfetch
+        - harness:tool/websearch
 assets:
   - { id: plan-impl-review, path: workflows/plan-impl-review.hya.md }
   - { id: tui-main, path: tui/main.ts }

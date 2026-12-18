@@ -121,7 +121,11 @@ are never silently rewritten to `general`.
 resources. They narrow domain tools only: the harness gives every Agent its
 coordination tools at startup (`report` for subagents, `wait`, `task`/`archive`
 with spawn rights, `send`/`list_channel`/`read channel://` with the channel
-tools), so never list them; `deny` cannot remove `report`. Private hooks run only when listed in `hook_refs`; shared Plugin hooks
+tools), so never list them; `deny` cannot remove `report`. With `allow`, skills and
+MCP servers are left out unless listed (`harness:skill/*` selects every skill), and an
+entry for a tool that is not installed selects nothing. A spawned Agent is also refused
+every tool the sessions above it were refused, so restrict with `allow` and keep
+`can_spawn` short for an Agent that must stay read-only. Private hooks run only when listed in `hook_refs`; shared Plugin hooks
 join Full-plane Agents. Channel policy templates constrain existing unit or
 parent-DM operations; runtime channel ids still come from engine events.
 

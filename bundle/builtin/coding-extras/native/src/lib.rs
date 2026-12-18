@@ -2,4 +2,4 @@
 
 use hya_coding_extras_core::CodingExtras;
 
-hya_bus::export_native_bundle_v3!(CodingExtras, id = "hya/coding-extras", version = "0.2.7");
+hya_bus::export_native_bundle_v3!(CodingExtras, id = "hya/coding-extras", version = "0.2.8");

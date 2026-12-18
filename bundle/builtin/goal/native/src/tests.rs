@@ -163,7 +163,9 @@ async fn goal_driver_runs_the_host_turn_then_judges_the_transcript() -> Result<(
         &mut request,
         &serde_json::json!({"prompt":"test"}),
     )?);
-    let reply = NativeGoalDriver.run(&host.context(), request).await?;
+    let reply = NativeGoalDriver::default()
+        .run(&host.context(), request)
+        .await?;
     assert!(
         reply
             .message
@@ -364,6 +366,31 @@ async fn stall_guard_pre_cancel_and_zero_iteration_cap() -> Result<(), CallError
 }
 
 #[tokio::test]
+async fn empty_and_truncated_model_verdicts_never_report_achieved() -> Result<(), CallError> {
+    let host = TestHost::new(BUNDLE_ID);
+    let context = host.context();
+    let evaluator = ModelGoalEvaluator::new(&context, None);
+    let cancel = CancellationToken::new();
+    for reply in [
+        "",
+        " \n",
+        "{\"met\":true",
+        "{\"met\":true,\"reason\":\"trunc",
+    ] {
+        model_reply(&host, reply)?;
+        assert_eq!(
+            evaluator.evaluate("goal", "evidence", &cancel).await?,
+            Verdict {
+                met: false,
+                reason: MALFORMED_VERDICT_REASON.into()
+            },
+            "{reply:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn malformed_model_output_consumes_budget_and_wraps_up() -> Result<(), CallError> {
     let host = TestHost::new(BUNDLE_ID);
     let session = SessionId::new();
@@ -489,3 +516,4 @@ async fn goal_prefers_the_prepared_evaluator_skill_without_its_frontmatter() -> 
 
 #[cfg(hya_bus)]
 mod bus;
+mod review;

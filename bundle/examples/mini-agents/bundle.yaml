@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: example/mini-agents
-  version: "0.2.6"
+  version: "0.2.7"
   publisher: example
 runtime:
   kind: native

@@ -1,6 +1,11 @@
 # Hya bundles
 
 This workspace builds the first-party, extra, and example bundles in Hya.
+The bundled sources follow [hya-bundles at 08cb3ea](https://github.com/chrono-foundry/hya-bundles/commit/08cb3ea8056e1296d84789be3618723972bed10f).
+Keep `shared/bus-build.rs` relative to this nested workspace. When updating
+the sources, check the runtime versions against published history and use the
+matching host support for child sessions and tool permissions.
+
 Use `hya bundle search --remote ""` to discover
 packages or `hya bundle install hya-extra/jev-model-router -y` to install one.
 
@@ -54,6 +59,9 @@ python3 scripts/check-bus.py dist
 python3 scripts/test-process-bundles.py dist
 python3 scripts/test-bus-drivers.py .. dist "$(mktemp -d)"
 python3 scripts/test-native-v3.py "$HYA_BIN" dist
+python3 scripts/test-goal-review.py "$HYA_BIN" dist
+python3 scripts/test-loop-review.py "$HYA_BIN" dist
+python3 scripts/test-plan-command.py "$HYA_BIN" dist
 ```
 
 Packaging checks each library's `hya_v3_entry` export and verifies the

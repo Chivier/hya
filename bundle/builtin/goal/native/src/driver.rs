@@ -2,11 +2,13 @@
 //! The `hya/goal` driver (`hya/goal:goal`), backed strictly by [`HostRuntime`].
 
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use hya_bundle_iteration_driver::DriverRunOutcome;
+use hya_bundle_iteration_driver::session_runs::SessionRunner;
 pub use hya_bundle_iteration_driver::{
     GateOutcome, IterationDriver, IterationExecutor, IterationGate, SafetyCaps, render_transcript,
     wrap_up_directive,
@@ -27,6 +29,7 @@ use crate::evaluator::{
     DEFAULT_EVALUATOR_SYSTEM_PROMPT, GoalEvaluator, ModelGoalEvaluator, PluginGoalEvaluator,
     extract_config_string, resolve_evaluator_model, skill_prompt_body,
 };
+use crate::review::{ActiveGoals, REPORT_HINT, TOOL};
 use crate::service::BUNDLE_ID;
 
 /// Stable driver identifier registered by `hya/goal`.
@@ -114,6 +117,7 @@ pub fn validate_goal_condition(condition: &str) -> Result<(), CallError> {
 pub struct GoalGate<'a> {
     condition: String,
     evaluator: Arc<dyn GoalEvaluator + 'a>,
+    reviews: Option<(SessionId, Arc<ActiveGoals>)>,
 }
 
 impl<'a> GoalGate<'a> {
@@ -123,7 +127,16 @@ impl<'a> GoalGate<'a> {
         Self {
             condition,
             evaluator,
+            reviews: None,
         }
+    }
+
+    /// Let a review started by the worker's `goal_complete` call decide the
+    /// round. The evaluator still judges a round that ends without a report.
+    #[must_use]
+    pub fn with_reviews(mut self, session: SessionId, goals: Arc<ActiveGoals>) -> Self {
+        self.reviews = Some((session, goals));
+        self
     }
 }
 
@@ -134,22 +147,40 @@ impl IterationGate for GoalGate<'_> {
         transcript: &str,
         cancel: &CancellationToken,
     ) -> Result<GateOutcome, CallError> {
-        let verdict = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
-            verdict = self.evaluator.evaluate(&self.condition, transcript, cancel) => verdict?,
+        let reviewed = self
+            .reviews
+            .as_ref()
+            .and_then(|(session, goals)| goals.take_verdict(*session));
+        let verdict = match reviewed {
+            Some(verdict) if verdict.met => verdict,
+            Some(verdict) => {
+                return Ok(GateOutcome::Continue {
+                    directive: format!(
+                        "{}\n\nThe reviewer did not confirm the goal: {}\nContinue working \
+                         toward it, then call `{TOOL}` again.",
+                        self.condition, verdict.reason
+                    ),
+                });
+            }
+            None => tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
+                verdict = self.evaluator.evaluate(&self.condition, transcript, cancel) => verdict?,
+            },
         };
         if verdict.met {
             Ok(GateOutcome::Stop {
                 reason: verdict.reason,
             })
         } else {
-            Ok(GateOutcome::Continue {
-                directive: format!(
-                    "{}\n\nThe goal is not yet met: {}\nContinue working toward it.",
-                    self.condition, verdict.reason
-                ),
-            })
+            let mut directive = format!(
+                "{}\n\nThe goal is not yet met: {}\nContinue working toward it.",
+                self.condition, verdict.reason
+            );
+            if self.reviews.is_some() {
+                directive = format!("{directive}\n\n{REPORT_HINT}");
+            }
+            Ok(GateOutcome::Continue { directive })
         }
     }
 }
@@ -227,11 +258,28 @@ pub async fn run_goal<'a>(
     caps: SafetyCaps,
     cancel: CancellationToken,
 ) -> Result<DriverRunOutcome, CallError> {
-    let executor = LeadTurnExecutor::new(runtime, session, agent, model);
     let gate = GoalGate::new(condition.clone(), evaluator);
+    drive(
+        runtime, session, agent, model, condition, gate, caps, cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive<'a>(
+    runtime: &'a CallContext<'a>,
+    session: SessionId,
+    agent: Option<AgentName>,
+    model: Option<ModelRef>,
+    directive: String,
+    gate: GoalGate<'a>,
+    caps: SafetyCaps,
+    cancel: CancellationToken,
+) -> Result<DriverRunOutcome, CallError> {
+    let executor = LeadTurnExecutor::new(runtime, session, agent, model);
     IterationDriver::new(caps)
         .with_stall_guard()
-        .run(&executor, &gate, condition, cancel)
+        .run(&executor, &gate, directive, cancel)
         .await
 }
 
@@ -303,6 +351,17 @@ pub async fn prepare_goal<'a>(
     request: GoalRunRequest,
     cancel: CancellationToken,
 ) -> Result<impl Future<Output = Result<DriverRunOutcome, CallError>> + use<'a>, CallError> {
+    prepare(runtime, request, None, cancel).await
+}
+
+/// [`prepare_goal`], with the goal registered in `goals` for the whole run so
+/// the worker's `goal_complete` call can find and review it.
+async fn prepare<'a>(
+    runtime: &'a CallContext<'a>,
+    request: GoalRunRequest,
+    goals: Option<Arc<ActiveGoals>>,
+    cancel: CancellationToken,
+) -> Result<impl Future<Output = Result<DriverRunOutcome, CallError>> + use<'a>, CallError> {
     validate_goal_condition(&request.goal)?;
 
     let cli_model = extract_config_string(&request.config, "evaluator_model");
@@ -347,21 +406,41 @@ pub async fn prepare_goal<'a>(
         },
     };
 
-    Ok(run_goal(
-        runtime,
-        request.session,
-        request.agent,
-        request.model,
-        request.goal,
-        evaluator,
-        caps,
-        cancel,
-    ))
+    let gate = GoalGate::new(request.goal.clone(), evaluator);
+    let (gate, active, directive) = match goals {
+        Some(goals) => {
+            let active = goals.begin(request.session, &request.goal);
+            (
+                gate.with_reviews(request.session, goals),
+                Some(active),
+                format!("{}\n\n{REPORT_HINT}", request.goal),
+            )
+        }
+        None => (gate, None, request.goal),
+    };
+    Ok(async move {
+        // Held until the run ends: the goal is active exactly that long.
+        let _active = active;
+        drive(
+            runtime,
+            request.session,
+            request.agent,
+            request.model,
+            directive,
+            gate,
+            caps,
+            cancel,
+        )
+        .await
+    })
 }
 
 /// Native ABI v3 driver `hya/goal:goal`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct NativeGoalDriver;
+#[derive(Debug, Default, Clone)]
+pub struct NativeGoalDriver {
+    /// Shared with the `goal_complete` tool of the same bundle instance.
+    pub goals: Arc<ActiveGoals>,
+}
 
 impl driver::Handler<CallContext<'_>, AttachmentData> for NativeGoalDriver {
     async fn run(
@@ -382,11 +461,73 @@ impl driver::Handler<CallContext<'_>, AttachmentData> for NativeGoalDriver {
             model: request.model.as_ref().map(model_ref),
             config: serde_json::json!({ "evaluator_model": args.evaluator_model }),
         };
-        let outcome = prepare_goal(runtime, run, cancel).await?.await?;
+        let outcome = prepare(runtime, run, Some(Arc::clone(&self.goals)), cancel)
+            .await?
+            .await?;
         Ok(Packet::new(b::RunResponse {
             stdout: format!("goal outcome: {outcome:?}\n"),
             ..b::RunResponse::default()
         }))
+    }
+}
+
+/// Body of the bundle API's `POST /start`, sent by the `/goal` command.
+#[derive(serde::Deserialize)]
+struct StartGoal {
+    goal: String,
+    #[serde(default)]
+    max_iterations: Option<u32>,
+}
+
+fn start_goal(body: &Value) -> Result<StartGoal, String> {
+    let start: StartGoal =
+        serde_json::from_value(body.clone()).map_err(|_| "a goal is required".to_owned())?;
+    if start.goal.trim().is_empty() {
+        return Err("a goal is required".into());
+    }
+    validate_goal_condition(&start.goal).map_err(|error| error.message)?;
+    Ok(start)
+}
+
+/// Runs a goal in an open session for the `/goal` command, on the same path
+/// as `hya goal`: the session's own agent works, `goal_complete` reviews.
+#[derive(Debug, Default, Clone)]
+pub struct GoalRunner {
+    /// Shared with the `goal_complete` tool of the same bundle instance.
+    pub goals: Arc<ActiveGoals>,
+}
+
+impl SessionRunner for GoalRunner {
+    fn describe(&self, body: &Value) -> Result<String, String> {
+        let start = start_goal(body)?;
+        Ok(start.goal.lines().next().unwrap_or_default().to_owned())
+    }
+
+    fn run<'a>(
+        &'a self,
+        runtime: &'a CallContext<'a>,
+        session: SessionId,
+        body: Value,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<String, CallError>> + Send + 'a>> {
+        Box::pin(async move {
+            let start = start_goal(&body).map_err(|message| {
+                hya_bundle_native_v3::error(hya_bus::status::STATUS_INVALID_ARGUMENT, message)
+            })?;
+            let run = GoalRunRequest {
+                session,
+                goal: start.goal,
+                max_iterations: start.max_iterations.unwrap_or(DEFAULT_MAX_ITERATIONS),
+                max_wall_clock_secs: 0,
+                agent: None,
+                model: None,
+                config: Value::Null,
+            };
+            let outcome = prepare(runtime, run, Some(Arc::clone(&self.goals)), cancel)
+                .await?
+                .await?;
+            Ok(outcome.describe())
+        })
     }
 }
 

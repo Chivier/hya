@@ -50,27 +50,42 @@ def exercise(args, root):
         output = cli("bundle", "install", "-y", str(path))
         assert "installed " in output, output
 
+    answers = {"worker": "verified-42", "judge": '{"met":true,"reason":"fallback model"}'}
+
     def model(body):
         text = json.dumps(body["messages"])
         if "## CONDITION" in text:
             assert "verified-42" in text, text
             counts["judge"] += 1
-            answer = '{"met":true,"reason":"fallback model"}'
+            answer = answers["judge"]
         else:
             counts["worker"] += 1
-            answer = "verified-42"
+            answer = answers["worker"]
         return [support["chunk"]({"role": "assistant", "content": answer}, "stop")]
 
-    def check(name, route, prompt="Return the release marker", *, expected_error=None):
+    def check(name, route, prompt="Return the release marker", *, expected_error=None,
+              worker=None, judge=None):
         counts.clear()
+        answers["worker"] = "verified-42" if worker is None else worker
+        answers["judge"] = ('{"met":true,"reason":"fallback model"}'
+                            if judge is None else judge)
         output = cli("--bundles", "full", "--yolo", "goal", prompt, "--max-iterations", "1",
-                     fails=route == "reject")
+                     fails=route in ("reject", "oversize"))
         expected = Counter(worker=1, judge=int(route == "fallback model"))
+        if route == "malformed":
+            expected = Counter(worker=2, judge=1)
         assert counts == expected, (name, counts, output)
         if route == "reject":
             assert "Achieved" not in output, output
             if expected_error is not None:
                 assert expected_error in output, output
+        elif route == "oversize":
+            assert "Achieved" not in output, (name, output)
+            assert v1 not in output and v2 not in output and legacy not in output, (name, output)
+            if expected_error is not None:
+                assert expected_error in output, output
+        elif route == "malformed":
+            assert "Achieved" not in output and "BudgetLimited" in output, (name, output)
         else:
             assert "Achieved" in output and route in output, (name, output)
         print(f"{name} -> {route}, worker={counts['worker']} judge={counts['judge']}", flush=True)
@@ -104,6 +119,9 @@ def exercise(args, root):
         env["HYA_BUS_DRIVER_POLICY"] = str(policy)
         allow(1, 2)
         check("provider absent", legacy)
+        check("empty judge response is not achieved", "malformed", judge="")
+        check("truncated judge response is not achieved", "malformed",
+              judge='{"met":true,"reason":"trunc')
         if args.legacy_evaluator:
             install(args.legacy_evaluator.resolve())
             check("revision 1 evaluator, both authorized", v1)
@@ -114,6 +132,12 @@ def exercise(args, root):
 
         install(packages / "evaluator.hyabundle")
         check("both authorized, prefer binary", v2)
+        large = "x" * 25000 + "\n[Assistant] verified-42"
+        allow()
+        check("oversize without grant falls back to model", legacy, worker=large)
+        allow(1, 2)
+        check("oversize authorized evaluator fails hard", "oversize", worker=large)
+        check("authorized evaluator still judges after oversize", v2)
         # A retry in revision 1 would succeed for this exact prompt. Prove
         # the control below before checking refusal with both grants.
         sentinel = "Reject binary only"

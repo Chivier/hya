@@ -26,4 +26,4 @@ impl Providers for BundleProviders {
     }
 }
 
-hya_bus::export_native_bundle_v3!(Bundle, id = "hya/openai-oauth", version = "0.2.6");
+hya_bus::export_native_bundle_v3!(Bundle, id = "hya/openai-oauth", version = "0.2.7");

@@ -3,13 +3,18 @@ id: hya-scout
 description: Fast read-only scout for codebase research and broad pattern searches; returns compressed findings with path:line evidence.
 role: subagent
 resource_view:
-  deny:
-    - harness:tool/write
-    - harness:tool/edit
-    - harness:tool/apply_patch
-    - harness:tool/bash
-    - harness:tool/task
-    - harness:tool/archive
+  allow:
+    - harness:skill/*
+    - harness:tool/find
+    - harness:tool/glob
+    - harness:tool/grep
+    - harness:tool/ls
+    - harness:tool/lsp
+    - harness:tool/project_activity
+    - harness:tool/read
+    - harness:tool/skill
+    - harness:tool/webfetch
+    - harness:tool/websearch
 ---
 Investigate the repository rapidly and return compressed findings another agent can use without re-reading everything.
 

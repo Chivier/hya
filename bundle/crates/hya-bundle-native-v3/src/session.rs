@@ -13,6 +13,19 @@ use hya_bus::{
 };
 use serde_json::Value;
 
+/// Read a verifier's final JSON object, optionally in a Markdown fence.
+/// A quoted result followed by more commentary is not a verdict. The parser
+/// must consume the whole candidate, including any nested objects.
+pub fn parse_final_verdict<T>(reply: &str, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
+    let text = reply.trim_end();
+    let text = text.strip_suffix("```").unwrap_or(text).trim_end();
+    if !text.ends_with('}') {
+        return None;
+    }
+    text.rmatch_indices('{')
+        .find_map(|(start, _)| parse(&text[start..]))
+}
+
 /// Get prepared bundle resources from the scoped catalog.
 pub async fn get_bundle(host: &CallContext<'_>, id: &str) -> Result<Option<Bundle>, CallError> {
     let reply = host

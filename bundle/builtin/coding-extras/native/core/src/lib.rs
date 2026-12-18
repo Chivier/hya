@@ -32,6 +32,9 @@ pub use service::{CodingExtrasConfig, CodingExtrasState};
 const LS: u64 = 1;
 const GLOB: u64 = 2;
 const FIND: u64 = 3;
+/// `apply_patch` is switched off for now: it is neither registered in
+/// `describe` nor listed in `bundle.yaml`, so no agent is offered it. The
+/// implementation and its tests stay for when it is switched back on.
 const PATCH: u64 = 4;
 const ASK: u64 = 5;
 const LSP: u64 = 6;
@@ -70,10 +73,6 @@ impl BundleAuthor for CodingExtras {
             (LS, fs_tools::LsTool.schema()),
             (GLOB, fs_tools::GlobTool.schema()),
             (FIND, fs_tools::FindTool.schema()),
-            (
-                PATCH,
-                apply_patch::ApplyPatchTool::new(Arc::clone(&self.state)).schema(),
-            ),
             (ASK, ask_user::AskUserTool.schema()),
             (
                 LSP,

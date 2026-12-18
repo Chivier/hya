@@ -22,6 +22,21 @@ fn fingerprint(items: &[String]) -> u64 {
     hasher.finish()
 }
 
+/// The directive of a later round. Each round runs in a fresh worker session,
+/// so the target is restated verbatim next to the planner's step for this
+/// round. Stall detection fingerprints the planner's step, not this text.
+fn round_directive(target: &str, step: &str, brief: &str) -> String {
+    let mut directive = format!(
+        "## TARGET\n{target}\n\n## THIS ROUND\n{step}\n\nThe target above defines what \
+         \"done\" means. This round's step is the next move toward it, not a replacement for it."
+    );
+    if !brief.trim().is_empty() {
+        directive.push_str("\n\n## CONTEXT\n");
+        directive.push_str(brief);
+    }
+    directive
+}
+
 #[derive(Default)]
 struct LoopState {
     history: Vec<String>,
@@ -78,7 +93,7 @@ impl IterationGate for LoopGate<'_> {
         cancel: &CancellationToken,
     ) -> Result<GateOutcome, CallError> {
         let judgment = async {
-            // The deterministic predicate outranks the model verdict: it alone
+            // The deterministic predicate outranks the verifier's verdict: it alone
             // decides stop-vs-continue, and a broken condition stops as a failure.
             if let Some(predicate) = &self.config.predicate {
                 match predicate.evaluate().await {
@@ -158,7 +173,7 @@ impl IterationGate for LoopGate<'_> {
             st.planner_notes = plan.planner_notes;
 
             Ok(GateOutcome::Continue {
-                directive: format!("{}\n\n{}", plan.directive, plan.continuity_brief),
+                directive: round_directive(&self.target, &plan.directive, &plan.continuity_brief),
             })
         };
         tokio::select! {

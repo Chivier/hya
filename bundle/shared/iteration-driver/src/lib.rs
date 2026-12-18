@@ -13,6 +13,9 @@ use hya_bus::wire::{self as w, host as h};
 use hya_bus::{CallContext, CallError, Packet, SessionId};
 use tokio_util::sync::CancellationToken;
 
+/// Runs started inside an open session, behind a bundle's slash command.
+pub mod session_runs;
+
 /// Terminal outcome of a goal or loop run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DriverRunOutcome {
@@ -51,6 +54,28 @@ pub enum DriverRunOutcome {
     },
     /// Cooperative cancellation was triggered.
     Cancelled,
+}
+
+impl DriverRunOutcome {
+    /// The outcome in one line, for a person reading a status message.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Achieved { iterations, reason } => {
+                format!("achieved after {iterations} iteration(s): {reason}")
+            }
+            Self::Capped { iterations, which } | Self::BudgetLimited { iterations, which } => {
+                format!("not achieved: {which} reached after {iterations} iteration(s)")
+            }
+            Self::Stalled { iterations } => {
+                format!("not achieved: no progress after {iterations} iteration(s)")
+            }
+            Self::InvalidCondition { reason, .. } => {
+                format!("not achieved: the condition is broken: {reason}")
+            }
+            Self::Cancelled => "stopped".to_owned(),
+        }
+    }
 }
 
 /// Default wall-clock safety cap in seconds (30 minutes).

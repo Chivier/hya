@@ -955,12 +955,18 @@ async fn drive_loop_stage(
                 )
                 .await?;
             }
+            // The worker's output is its own account of the work and may be cut
+            // short here, so the verifier is told to check the workspace itself.
             let judge_directive = format!(
-                "You are an independent verifier with no stake in the work. Judge ONLY \
-                 whether the condition below is satisfied by the latest worker output.\n\
-                 CONDITION: {verification_condition}\n\nLATEST WORKER OUTPUT:\n{}\n\n\
-                 Respond with ONLY a JSON object: {{\"met\": true|false, \"reason\": \"...\"}}. \
-                 If you cannot see evidence the condition holds, answer met=false.",
+                "You are an independent verifier with no stake in the work. Decide whether \
+                 the condition below holds now.\n\
+                 CONDITION: {verification_condition}\n\n\
+                 The worker's latest output follows. It is a claim, not evidence, and it may \
+                 be truncated. Inspect the workspace yourself and run the checks the condition \
+                 names. Do not modify anything.\n\nLATEST WORKER OUTPUT:\n{}\n\n\
+                 End your reply with one JSON object: {{\"met\": true|false, \"reason\": \"...\"}}. \
+                 Name in `reason` what you checked. If you could not confirm the condition, \
+                 answer met=false.",
                 clamp(latest_output.clone())
             );
             let outcome = members::activate(
@@ -1022,6 +1028,8 @@ async fn drive_loop_stage(
         );
     }
 
+    // The condition was never verified, so the stage did not succeed.
+    report.status = StageStatus::Failed;
     report.output = format!(
         "{}\n\n[loop capped after {max_iterations} iterations without verification]",
         clamp(latest_output)
@@ -1117,29 +1125,21 @@ struct Verdict {
 }
 
 fn parse_verdict(text: &str) -> Verdict {
-    let trimmed = text.trim();
-    let Some(start) = trimmed.find('{') else {
-        return Verdict {
-            met: false,
-            reason: "verifier returned malformed output".to_string(),
-        };
-    };
-    let Some(end) = trimmed.rfind('}') else {
-        return Verdict {
-            met: false,
-            reason: "verifier returned malformed output".to_string(),
-        };
-    };
-    match serde_json::from_str::<serde_json::Value>(&trimmed[start..=end]) {
-        Ok(value) => Verdict {
-            met: value.get("met").and_then(|v| v.as_bool()).unwrap_or(false),
+    let verdict = hya_bundle_native_v3::session::parse_final_verdict(text, |json| {
+        serde_json::from_str::<serde_json::Value>(json)
+            .ok()
+            .filter(|value| value.get("met").is_some_and(serde_json::Value::is_boolean))
+    });
+    match verdict {
+        Some(value) => Verdict {
+            met: value["met"].as_bool().unwrap_or(false),
             reason: value
                 .get("reason")
                 .and_then(|v| v.as_str())
                 .unwrap_or("no reason given")
                 .to_string(),
         },
-        Err(_) => Verdict {
+        None => Verdict {
             met: false,
             reason: "verifier returned malformed output".to_string(),
         },

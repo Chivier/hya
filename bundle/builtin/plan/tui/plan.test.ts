@@ -16,8 +16,16 @@ function flatten(node: RenderNode | null | undefined): string[] {
   return [];
 }
 
-async function open(context: ExtensionContext) {
-  const vm = await ExtensionVm.create(script);
+type ApiCall = { method?: unknown; path?: unknown; body?: unknown; sessionId?: unknown };
+
+async function open(context: ExtensionContext, reply: (call: ApiCall) => unknown = () => null) {
+  const apiCalls: ApiCall[] = [];
+  const vm = await ExtensionVm.create(script, {
+    hostCall: async (_method, params) => {
+      apiCalls.push(params as ApiCall);
+      return reply(params as ApiCall);
+    },
+  });
   let id = 0;
   const call = async <M extends TuiMethod>(method: M, params: TuiMethodMap[M]["params"]): Promise<TuiMethodMap[M]["result"]> => {
     id += 1;
@@ -32,10 +40,10 @@ async function open(context: ExtensionContext) {
     api_version: 2,
     sdk_version: "2.0.0",
     extension_id: "hya/plan",
-    permissions: ["tui.render", "tui.status_item", "tui.session.read", "tui.transcript.read"],
+    permissions: ["tui.render", "tui.status_item", "tui.session.read", "tui.transcript.read", "tui.action", "tui.bundle_api"],
   });
   const activated = await call("tui/activate", { context });
-  return { vm, call, contributions: activated.contributions };
+  return { vm, call, apiCalls, contributions: activated.contributions };
 }
 
 test("plan renders plan_exit tool cards, ignores unrelated tools, and shows Plan status badge on hya-plan", async () => {
@@ -61,11 +69,11 @@ test("plan renders plan_exit tool cards, ignores unrelated tools, and shows Plan
         tool: "plan_exit",
         status: "completed",
         summary: "Plan exit",
-        output: "User approved switching to build agent.",
+        output: "The user approved the plan.",
       } as unknown as JsonValue,
     });
-    expect(approved.card?.summary).toBe("Plan Mode Exit");
-    expect(approved.card?.statusChip).toBe("approved · switching to build agent");
+    expect(approved.card?.summary).toBe("Plan Approval");
+    expect(approved.card?.statusChip).toBe("approved");
 
     const rejected = await call("tui/render", {
       surface: { kind: "renderer", id: "plan-exit-card" },
@@ -99,6 +107,34 @@ test("plan renders plan_exit tool cards, ignores unrelated tools, and shows Plan
     });
     const noBadge = await call("tui/render", { surface: { kind: "status", id: "plan-mode" }, width: 40, height: 1, now: 0 });
     expect(noBadge.root).toBeNull();
+  } finally {
+    vm.dispose();
+  }
+});
+
+test("/plan starts, reads, and stops the plan run of the open session", async () => {
+  const ctx: ExtensionContext = {
+    terminal: { columns: 100, rows: 30 },
+    session: { id: "s1", agent: "hya-main", busy: false },
+  };
+  const { vm, call, apiCalls, contributions } = await open(ctx, (api) => {
+    if (api.path === "/start") return { status: "running", summary: "add a retry" };
+    if (api.path === "/state") return { status: "finished", outcome: "plan approved and implemented" };
+    if (api.path === "/stop") return { stopping: false };
+    return null;
+  });
+  const run = (args: string) => call("tui/command", { name: "plan", args, raw: `/plan ${args}`.trim() });
+  try {
+    expect(contributions.commands.map((c) => c.name)).toEqual(["plan"]);
+    expect((await run("add a retry")).notice).toBe("Planning: add a retry");
+    expect((await run("")).notice).toBe("Plan: plan approved and implemented");
+    expect((await run("stop")).notice).toBe("No plan run in this session");
+    expect(apiCalls.map((c) => [c.method, c.path, c.sessionId])).toEqual([
+      ["POST", "/start", "s1"],
+      ["GET", "/state", "s1"],
+      ["POST", "/stop", "s1"],
+    ]);
+    expect(apiCalls[0]!.body).toEqual({ request: "add a retry" });
   } finally {
     vm.dispose();
   }

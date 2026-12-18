@@ -617,7 +617,7 @@ flowchart TD
         json!({}),
         output("READY"),
         member(checker2),
-        output(r#"{"met":true,"reason":"verified READY"}"#),
+        output("I ran `grep -c READY {answer}`.\n{\"met\":true,\"reason\":\"verified READY\"}"),
         json!({}),
         json!({}),
         json!({}),
@@ -638,6 +638,94 @@ flowchart TD
     f.run(run, "answer").await.unwrap();
     let projection = historical_run(&f.host.events(f.session), run).unwrap();
     assert_eq!(projection.status, WorkflowRunStatus::Completed);
+    let links: Vec<_> = f
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            WorkflowEvent::WorkflowStageMemberLinked {
+                member,
+                role,
+                iteration,
+                ..
+            } => Some((member, role, iteration)),
+            _ => None,
+        })
+        .collect();
+    use crate::model::WorkflowMemberRole::{Verifier, Worker};
+    assert_eq!(
+        links,
+        [
+            (worker, Worker, 0),
+            (checker1, Verifier, 0),
+            (worker, Worker, 1),
+            (checker2, Verifier, 1)
+        ]
+    );
+    f.service.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn loop_stage_that_is_never_verified_fails() -> Result<(), CallError> {
+    let f = WorkflowHarness::new(
+        "loop-capped",
+        r#"---
+kind: Workflow
+name: demo
+description: Verify a worker before proceeding.
+inputs:
+  topic: Topic to process.
+nodes:
+  refine:
+    agent: worker
+    mode: loop
+    directive: "Refine {{input.topic}}"
+    verify:
+      agent: checker
+      until: Answer says READY.
+      max_iterations: 2
+---
+flowchart TD
+  refine
+"#,
+    );
+    let worker = MemberId::new();
+    let checker1 = MemberId::new();
+    let checker2 = MemberId::new();
+    let member = |member| json!({"session":SessionId::new(),"handle":"main/child","member":member});
+    let output = |text| json!({"status":"done","output_text":text,"route_outcomes":[]});
+    for response in [
+        json!({}),
+        json!({"id":"activity"}),
+        member(worker),
+        output("draft"),
+        member(checker1),
+        output(r#"{"met":false,"reason":"missing READY"}"#),
+        json!({}),
+        output("READY"),
+        member(checker2),
+        output(r#"Worker said {"met":true}. Still missing READY."#),
+        json!({}),
+        json!({}),
+        json!({}),
+    ] {
+        script_peer(&f.host, response)?;
+    }
+    f.recovery_sessions(vec![])?;
+    f.service.start(&f.host.context()).await?;
+    let run = WorkflowRunId::new();
+    f.fixture_scope()?;
+    f.terminal(run, WorkflowRunStatus::Failed)?;
+    f.authorize(2)?;
+    f.host.script(
+        busy_leases::ACQUIRE,
+        Ok(Packet::new(h::AcquireResponse { lease: 1 })),
+    )?;
+    f.host.script(busy_leases::RELEASE, Ok(Packet::default()))?;
+    // The worker's last answer is still "READY": only the verifier's word counts.
+    let _ = f.run(run, "answer").await;
+    let projection = historical_run(&f.host.events(f.session), run).unwrap();
+    assert_eq!(projection.status, WorkflowRunStatus::Failed);
     let links: Vec<_> = f
         .events()
         .into_iter()

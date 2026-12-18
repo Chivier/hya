@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/coding-extras
-  version: "0.2.7"
+  version: "0.2.8"
   publisher: hya
 namespace: coding-extras
 runtime:
@@ -27,8 +27,6 @@ resources:
       path: tools/glob.json
     - id: find
       path: tools/find.json
-    - id: apply_patch
-      path: tools/apply_patch.json
     - id: ask_user
       path: tools/ask_user.json
     - id: lsp

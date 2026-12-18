@@ -293,3 +293,137 @@ async fn binary_requires_unique_authorized_revision_and_never_reinterprets_error
     }
     Ok(())
 }
+
+#[test]
+fn utf8_payload_lengths_are_bytes_and_the_24_kib_limit_is_exact() -> Result<(), CallError> {
+    assert_eq!(MAX_PAYLOAD, 24 * 1024);
+    assert_eq!(contract::binary::MAX_PAYLOAD, MAX_PAYLOAD);
+    let condition = "goal";
+    let overhead = 4 + condition.len();
+    let transcript_len = MAX_PAYLOAD - overhead;
+    let mut transcript = "初".repeat(transcript_len / 3);
+    transcript.push_str(&"x".repeat(transcript_len - transcript.len()));
+    assert_eq!(transcript.len(), transcript_len);
+    assert!(transcript.chars().count() < MAX_PAYLOAD);
+    let request = contract::binary::Request {
+        condition,
+        transcript: &transcript,
+    };
+    let encoded = request.encode().expect("exact 24 KiB request");
+    assert_eq!(encoded.len(), MAX_PAYLOAD);
+    let decoded = contract::binary::Request::decode(&encoded).expect("valid request");
+    assert_eq!(decoded.condition, condition);
+    assert_eq!(
+        decoded.transcript, transcript,
+        "transcript must not be truncated"
+    );
+    let one_byte_more = format!("{transcript}x");
+    assert_eq!(
+        contract::binary::Request {
+            condition,
+            transcript: &one_byte_more,
+        }
+        .encode(),
+        Err(contract::binary::Error::TooLarge)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn authorized_utf8_oversize_fails_without_truncation_or_fallback() -> Result<(), CallError> {
+    let host = TestHost::new(BUNDLE_ID);
+    host.hook(EVALUATE_HOOK, json!({"met": true, "reason": "legacy"}));
+    model_reply(&host, r#"{"met":true,"reason":"model"}"#)?;
+    let ctx = host.context();
+    let judge = PluginGoalEvaluator::new(&ctx, Some(SessionId::new()))
+        .with_fallback(Arc::new(ModelGoalEvaluator::new(&ctx, None)));
+    let cancel = CancellationToken::new();
+    let condition = "goal";
+
+    // Revision 2 counts UTF-8 bytes. One byte over fails before invocation;
+    // the exact boundary is delivered in full and never truncated.
+    let transcript_len = MAX_PAYLOAD - 4 - condition.len();
+    let mut transcript = "初".repeat(transcript_len / 3);
+    transcript.push_str(&"x".repeat(transcript_len - transcript.len()));
+    assert_eq!(transcript.len(), transcript_len);
+    let over = format!("{transcript}初");
+    assert!(over.chars().count() < MAX_PAYLOAD);
+    discover_both(&host)?;
+    binary_response(&host, b"\x01ok")?;
+    assert_eq!(
+        judge
+            .evaluate(condition, &over, &cancel)
+            .await
+            .unwrap_err()
+            .code,
+        STATUS_RESOURCE_EXHAUSTED
+    );
+    discover_both(&host)?;
+    assert_eq!(
+        judge.evaluate(condition, &transcript, &cancel).await?,
+        Verdict {
+            met: true,
+            reason: "ok".into()
+        }
+    );
+
+    // Revision 1 also rejects an over-limit UTF-8 transcript whose character
+    // count is below the limit, without retrying via another revision or model.
+    discover(&host, &["test/json"])?;
+    respond(&host, "test/json", br#"{"met":true,"reason":"old"}"#)?;
+    let over_json = "初".repeat((MAX_PAYLOAD - condition.len()) / 3 + 1);
+    assert!(over_json.chars().count() < MAX_PAYLOAD);
+    assert!(condition.len() + over_json.len() > MAX_PAYLOAD);
+    assert_eq!(
+        judge
+            .evaluate(condition, &over_json, &cancel)
+            .await
+            .unwrap_err()
+            .code,
+        STATUS_RESOURCE_EXHAUSTED
+    );
+    discover(&host, &["test/json"])?;
+    assert_eq!(
+        judge.evaluate(condition, "small", &cancel).await?.reason,
+        "old"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_or_truncated_authorized_verdicts_are_data_loss_not_achieved() -> Result<(), CallError>
+{
+    let host = TestHost::new(BUNDLE_ID);
+    let ctx = host.context();
+    let judge = PluginGoalEvaluator::new(&ctx, Some(SessionId::new()));
+    let cancel = CancellationToken::new();
+    for payload in [
+        b"".as_slice(),
+        b"{".as_slice(),
+        br#"{"met":true"#.as_slice(),
+    ] {
+        discover(&host, &["test/json"])?;
+        respond(&host, "test/json", payload)?;
+        assert_eq!(
+            judge
+                .evaluate("goal", "evidence", &cancel)
+                .await
+                .unwrap_err()
+                .code,
+            STATUS_DATA_LOSS
+        );
+    }
+    for payload in [b"".as_slice(), b"\x01\xe5".as_slice(), b"\x02".as_slice()] {
+        discover_both(&host)?;
+        binary_response(&host, payload)?;
+        assert_eq!(
+            judge
+                .evaluate("goal", "evidence", &cancel)
+                .await
+                .unwrap_err()
+                .code,
+            STATUS_DATA_LOSS
+        );
+    }
+    Ok(())
+}

@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/provider-openai
-  version: "0.3.6"
+  version: "0.3.7"
   publisher: hya
 runtime:
   kind: native

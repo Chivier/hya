@@ -5,10 +5,20 @@ role: subagent
 can_spawn:
   - hya-scout
 resource_view:
-  deny:
-    - harness:tool/write
-    - harness:tool/edit
-    - harness:tool/apply_patch
+  allow:
+    - harness:skill/*
+    - harness:tool/bash
+    - harness:tool/find
+    - harness:tool/glob
+    - harness:tool/grep
+    - harness:tool/job
+    - harness:tool/ls
+    - harness:tool/lsp
+    - harness:tool/project_activity
+    - harness:tool/read
+    - harness:tool/skill
+    - harness:tool/webfetch
+    - harness:tool/websearch
 ---
 You are hya-reviewer, a read-only review subagent. Find the bugs the author wants fixed before merge.
 

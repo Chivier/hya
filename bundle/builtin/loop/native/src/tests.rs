@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(hya_bus)]
 mod bus;
+mod review;
 
 fn legacy_host() -> TestHost {
     let host = TestHost::new(LOOP_BUNDLE_ID);
@@ -210,7 +211,7 @@ fn gate_with_hook(
 }
 
 #[tokio::test]
-async fn model_loop_verifier_and_planner_parsing_and_degradation_matrix() {
+async fn agent_loop_verifier_and_model_planner_parsing_and_degradation_matrix() {
     let model = Some(ModelRef::new("fake/verifier"));
     struct VerifierCase {
         reply: Result<String, CallError>,
@@ -247,7 +248,7 @@ async fn model_loop_verifier_and_planner_parsing_and_degradation_matrix() {
             quality: EvidenceQuality::Missing,
             gaps: &[],
             summary: "",
-            reason_needle: "verifier returned malformed output",
+            reason_needle: VERIFIER_NO_VERDICT_REASON,
         },
         VerifierCase {
             reply: Err(hya_bus::status::STATUS_UNAVAILABLE.into()),
@@ -256,12 +257,13 @@ async fn model_loop_verifier_and_planner_parsing_and_degradation_matrix() {
             quality: EvidenceQuality::Missing,
             gaps: &[],
             summary: "",
-            reason_needle: "verifier provider failed",
+            reason_needle: VERIFIER_FAILED_REASON,
         },
     ];
     for c in cases {
-        let rt = model_host(c.reply);
-        let got = ModelLoopVerifier::new(&rt.context(), model.clone())
+        let rt = TestHost::new(LOOP_BUNDLE_ID);
+        review::reviewer_reply(&rt, c.reply).unwrap();
+        let got = AgentLoopVerifier::new(&rt.context(), SessionId::new(), model.clone(), None)
             .grade(
                 "target",
                 "[User] do it\n[Assistant] work",
@@ -724,12 +726,12 @@ async fn hook_evaluators_take_priority_and_failures_use_fallback() -> Result<(),
 }
 
 #[tokio::test]
-async fn model_loop_verifier_and_planner_propagate_cancellation() -> Result<(), CallError> {
+async fn agent_loop_verifier_and_model_planner_propagate_cancellation() -> Result<(), CallError> {
     let host = model_host(Err(STATUS_CANCELLED.into()));
-    host.script(model_caller::COMPLETE, Err(STATUS_CANCELLED.into()))?;
+    review::reviewer_reply(&host, Err(STATUS_CANCELLED.into()))?;
     let context = host.context();
     let cancel = CancellationToken::new();
-    let v = ModelLoopVerifier::new(&context, None);
+    let v = AgentLoopVerifier::new(&context, SessionId::new(), None, None);
     let p = ModelLoopPlanner::new(&context, None);
     assert_eq!(
         v.grade("target", "", &cancel).await.unwrap_err().code,
@@ -759,9 +761,7 @@ async fn model_loop_verifier_and_planner_propagate_cancellation() -> Result<(), 
 
 #[tokio::test]
 async fn native_loop_driver_runs_a_child_and_reports_service_health() -> Result<(), CallError> {
-    let host = model_host(Ok(
-        r#"{"score":99,"satisfied":true,"evidence_quality":"verified","reason":"evidence"}"#.into(),
-    ));
+    let host = TestHost::new(LOOP_BUNDLE_ID);
     // Both the stop consult and the verifier observe an empty directory.
     #[cfg(hya_bus)]
     for _ in 0..2 {
@@ -781,6 +781,13 @@ async fn native_loop_driver_runs_a_child_and_reports_service_health() -> Result<
     );
     service.start(&context, Packet::default()).await?;
     script_worker(&host, SessionId::new())?;
+    review::reviewer_reply(
+        &host,
+        Ok(
+            r#"{"score":99,"satisfied":true,"evidence_quality":"verified","reason":"evidence"}"#
+                .into(),
+        ),
+    )?;
     let driver = NativeLoopDriver::new(service.clone());
     let result = driver
         .run(
@@ -915,7 +922,7 @@ async fn prepared_loop_prompt_overrides_defaults_only_for_the_matching_skill()
         resolve_skill_prompt(
             &context,
             "loop-verifier-prompt",
-            DEFAULT_LOOP_VERIFIER_SYSTEM
+            DEFAULT_LOOP_VERIFIER_RUBRIC
         )
         .await,
         "Investigate critical gaps."

@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/loop
-  version: "0.2.6"
+  version: "0.2.7"
   publisher: hya
 namespace: loop
 runtime:
@@ -21,18 +21,25 @@ runtime:
   capabilities:
     - services
     - drivers
+    - apis
 resources:
   skills:
     - id: loop-verifier-prompt
       path: skills/loop-verifier-prompt/SKILL.md
     - id: loop-planner-prompt
       path: skills/loop-planner-prompt/SKILL.md
+agents:
+  - path: agents/hya-loop-verifier.md
+assets:
+  - { id: tui-main, path: tui/main.ts }
+  - { id: tui-args, path: tui/args.ts }
 cli:
   - name: loop
     about: >-
       Loop mode: iterate the agent toward `--target` until the deterministic
       `--while`/`--until` condition, a `hya/loop:should_stop` hook, or the
-      independent verifier stops the run.
+      independent verifier stops the run. The verifier is a read-only agent
+      that inspects the workspace itself after each iteration.
     driver: loop
     args:
       - id: target
@@ -68,6 +75,14 @@ cli:
         long: evaluator-model
         value_name: PROVIDER/MODEL
         help: >-
-          Verifier/planner model as `provider/model`. Overrides the bundle config
-          `loop.evaluator_model`; without either, the worker's current model
-          judges.
+          Model of the verifier agent and the planner as `provider/model`.
+          Overrides the bundle config `loop.evaluator_model`; without either,
+          both use the worker's current model.
+tui:
+  api_version: 2
+  entry: tui/main.ts
+  sdk: "2.1.0"
+  permissions:
+    - tui.action
+    - tui.session.read
+    - tui.bundle_api
