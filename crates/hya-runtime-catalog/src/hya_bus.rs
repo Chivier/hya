@@ -9,7 +9,8 @@ use tokio_util::sync::CancellationToken;
 pub const MAX_OFFERS: usize = 64;
 pub const MAX_ACCEPT: usize = 8;
 pub const MAX_MATCHES: usize = 32;
-pub const MAX_PAYLOAD: usize = 24 * 1024;
+/// Per-direction resource budget, independent of native control frame size.
+pub const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {

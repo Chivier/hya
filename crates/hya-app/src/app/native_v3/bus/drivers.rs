@@ -17,22 +17,27 @@ use hya_native_v3_wire::{
 use tokio_util::sync::CancellationToken;
 
 impl Directory {
+    /// `None` means the calling generation is retired. A pinned binding may
+    /// still use its ordinary Run, but no new bus route may start.
     async fn activate_driver(
         &self,
         peer: &Peer,
         ctx: &mut BusContext,
-    ) -> Result<(V3Client, u32), HostError> {
+    ) -> Result<Option<(V3Client, u32)>, HostError> {
         ctx.inherit_deadline();
+        ctx.check().map_err(driver_error)?;
         // A cached descriptor cannot attest a directory grant. The live
         // client checks it after activation, before entering the transform.
-        let caller = self.live_caller(ctx).map_err(driver_error)?;
+        let Some(caller) = self.caller.upgrade().filter(|c| !c.bus.closed()) else {
+            return Ok(None);
+        };
         // Keep the service START barrier, even for an already loaded plugin.
         // No native invocation exists yet, so resolution can be interrupted.
         let resolve = peer.resolve(true);
         tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => Err(HostError::Cancelled),
-            () = caller.bus.retiring() => Err(HostError::Unavailable("driver retired".into())),
+            () = caller.bus.retiring() => Ok(None),
             result = async {
                 if let Some(remaining) = ctx.remaining() {
                     tokio::time::timeout(remaining, resolve).await
@@ -40,7 +45,7 @@ impl Directory {
                 } else {
                     resolve.await
                 }
-            } => result,
+            } => result.map(Some),
         }
     }
 
@@ -56,7 +61,10 @@ impl Directory {
             deadline_mono_ns: 0,
             cancel: cancel.clone(),
         };
-        let (client, encoding) = self.activate_driver(peer, &mut ctx).await?;
+        // The projection is optional, so a retired caller falls back to Run.
+        let Some((client, encoding)) = self.activate_driver(peer, &mut ctx).await? else {
+            return Ok(None);
+        };
         let Some(stdout) = client
             .try_json_driver(handle, ctx, &mut request.args, self.clone())
             .await
@@ -112,7 +120,10 @@ impl Directory {
             deadline_mono_ns: request.deadline_mono_ns,
             cancel,
         };
-        let (client, _) = self.activate_driver(peer, &mut ctx).await?;
+        let (client, _) = self
+            .activate_driver(peer, &mut ctx)
+            .await?
+            .ok_or_else(|| HostError::Unavailable("driver retired".into()))?;
         let reply = client
             .run_binary_driver(
                 handle,

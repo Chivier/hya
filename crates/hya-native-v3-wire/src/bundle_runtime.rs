@@ -106,6 +106,9 @@ impl crate::codec::CodecAttachment for AttachmentData {
     fn bytes(&self) -> &[u8] {
         &self.bytes
     }
+    fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
 }
 
 /// One incoming call.

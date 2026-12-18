@@ -113,6 +113,9 @@ message DescribeResponse {
   repeated string declared_points = 10;
   Concurrency concurrency = 11;
   repeated CapabilityOffer capability_offers = 12;
+  // The provider accepts Execute payloads in a single opaque attachment.
+  // A host must not send an attached request to a legacy provider.
+  bool bus_attachments = 13;
 }
 
 // One row per supported revision. References an explicit Export of 112@1.

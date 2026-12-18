@@ -24,7 +24,7 @@ impl Outbound {
         payload: Vec<u8>,
         directory: Arc<dyn BusHost>,
     ) -> Result<InvokeCapabilityResponse, CallError> {
-        if payload.len() > BINARY_MAX_PAYLOAD {
+        if payload.len() > BUS_MAX_PAYLOAD {
             return Err(STATUS_RESOURCE_EXHAUSTED.into());
         }
         let step = self.table.binary_driver.ok_or(STATUS_UNIMPLEMENTED)?;
@@ -60,7 +60,7 @@ impl Lease {
         payload: Vec<u8>,
     ) -> Result<(Option<InvokeCapabilityRequest>, Vec<u8>), CallError> {
         ctx.check()?;
-        if payload.len() > BINARY_MAX_PAYLOAD {
+        if payload.len() > BUS_MAX_PAYLOAD {
             return Err(STATUS_RESOURCE_EXHAUSTED.into());
         }
         let phase = if provider.is_some() {
@@ -115,7 +115,7 @@ unsafe extern "C" fn emit(user: *mut c_void, route: Bytes, payload: Bytes) {
         if output.result.is_some() {
             return Err(STATUS_DATA_LOSS);
         }
-        if route.len > BINARY_MAX_ROUTE || payload.len > BINARY_MAX_PAYLOAD {
+        if route.len > BINARY_MAX_ROUTE || payload.len > BUS_MAX_PAYLOAD {
             return Err(STATUS_RESOURCE_EXHAUSTED);
         }
         let route = unsafe { slice(route.ptr, route.len) }.ok_or(STATUS_DATA_LOSS)?;

@@ -45,7 +45,7 @@ async fn json_defers_only_before_emitting_a_route() {
         assert_eq!(run(text).await.unwrap_err().code, code);
     }
     assert_eq!(
-        run(&"x".repeat(BINARY_MAX_PAYLOAD + 1))
+        run(&"x".repeat(BUS_MAX_PAYLOAD + 1))
             .await
             .unwrap_err()
             .code,
@@ -69,6 +69,30 @@ async fn json_defers_only_before_emitting_a_route() {
     assert_eq!(peer.calls.load(Ordering::Relaxed), 7);
     assert_eq!(loaded.shutdown().await.finish_status, Some(STATUS_OK));
     assert_eq!(run("after").await.unwrap_err().code, STATUS_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn json_can_format_a_large_reply_but_never_receives_an_oversized_one() {
+    let loaded = load::<false>(true);
+    let client = loaded.client();
+    let peer = Arc::new(Directory::default());
+    let mut args = json!({});
+    args["text"] = "a".repeat(BUS_MAX_PAYLOAD).into();
+    let stdout = client
+        .try_json_driver(42, context(), &mut args, peer.clone())
+        .await
+        .unwrap();
+    assert_eq!(stdout.as_deref(), Some("large"));
+    assert_eq!(args["text"], "");
+
+    args["text"] = "oversized-provider".into();
+    let error = client
+        .try_json_driver(42, context(), &mut args, peer.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, STATUS_RESOURCE_EXHAUSTED);
+    assert_eq!(peer.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(loaded.shutdown().await.finish_status, Some(STATUS_OK));
 }
 
 #[tokio::test]
@@ -97,7 +121,9 @@ async fn json_moves_only_the_accepted_entire_string_after_begin_returns() {
     let loaded = load::<false>(true);
     let client = loaded.client();
     let peer = Arc::new(Directory::default());
-    let long = "输入".repeat(512);
+    // The projected payload is independent of both the inline RPC threshold
+    // and the control message envelope. The fixture echoes it as stdout.
+    let long = "输入".repeat(16 * 1024);
     for prefix in ["", "first:", "sub:"] {
         let text = format!("{prefix}{long}");
         let mut args = json!({"text":text,"other":long});

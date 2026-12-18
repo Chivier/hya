@@ -65,7 +65,7 @@ impl<const BINARY: bool, const JSON: bool> BundleAuthor for Client<BINARY, JSON>
                 |input| match input {
                     b"panic" => panic!("contained"),
                     b"fail" => Err(STATUS_ABORTED.into()),
-                    b"big" => Ok(vec![0; BINARY_MAX_PAYLOAD + 1].into()),
+                    b"big" => Ok(vec![0; BUS_MAX_PAYLOAD + 1].into()),
                     other => Ok(other.into()),
                 },
                 |id, reply| {

@@ -136,7 +136,7 @@ fn appended_strings_match_json_including_escapes_and_long_utf8() {
         assert_eq!(out, format!("prefix:{}", serde_json::to_string(s).unwrap()));
     };
     check("");
-    check(&"😺".repeat(bus::MAX_PAYLOAD / 4));
+    check(&"😺".repeat(8 * 1024));
     for byte in 0..=127u8 {
         for offset in [0, 15, 16, 31, 32, 255, 256] {
             let mut input = "x".repeat(256);

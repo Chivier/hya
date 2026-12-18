@@ -226,7 +226,7 @@ Register only the hooks your plugin uses so Hya skips unnecessary process round-
 | `experimental.text.complete` | Enrich (fail-open) | Observe or adjust completed assistant text blocks. |
 | `compaction.before` / `compaction.after` | Observe | Notified in a 1:1 pair before and after automatic 80% context reductions and manual `/compact` runs. |
 | `session.start` / `session.end` / `event` | Observe | Track session lifecycle or receive streamed event envelopes. |
-| `<bundle-id>:<point>` | First non-`null` wins | Implement a hook point declared by another bundle—such as `hya/goal:evaluate`, `hya/loop:verifier`, `hya/loop:planner`, `hya/loop:should_stop`, or `hya/multi-agent:spawn` (see [Authoring Skills, Commands & Workflows](authoring-skills-and-workflows.md#customizing-goal--loop-evaluators)). |
+| `<bundle-id>:<point>` | First non-`null` wins | Implement a hook point declared by another bundle—such as `hya/loop:verifier`, `hya/loop:planner`, `hya/loop:should_stop`, or `hya/multi-agent:spawn` (see [Authoring Skills, Commands & Workflows](authoring-skills-and-workflows.md#customizing-goal--loop-evaluators)). |
 
 ### Filtering Tool Hooks with Matchers & Turn Grants
 

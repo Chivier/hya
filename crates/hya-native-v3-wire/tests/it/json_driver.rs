@@ -31,8 +31,9 @@ impl JsonDriver for Driver {
             1 => Ok(Some((b"route", text.as_bytes().into()))),
             2 => Ok(None),
             3 => Err(STATUS_UNIMPLEMENTED.into()),
-            4 => Ok(Some((b"route", vec![0; BINARY_MAX_PAYLOAD + 1].into()))),
+            4 => Ok(Some((b"route", vec![0; BUS_MAX_PAYLOAD + 1].into()))),
             5 => Ok(Some((&[0; BINARY_MAX_ROUTE + 1], b"".as_slice().into()))),
+            6 => Ok(Some((b"route", vec![0; BUS_MAX_PAYLOAD].into()))),
             _ => unreachable!(),
         }
     }
@@ -44,6 +45,7 @@ impl JsonDriver for Driver {
     ) -> Result<String, CallError> {
         match reply {
             Ok(("p", b"x")) => Ok("x".repeat(JSON_MAX_STDOUT + usize::from(handle == 2))),
+            Ok(("p", bytes)) if bytes.len() == BUS_MAX_PAYLOAD => Ok("large".into()),
             Err(STATUS_PERMISSION_DENIED) => Ok("denied".into()),
             _ => Err(STATUS_UNIMPLEMENTED.into()),
         }
@@ -160,6 +162,7 @@ fn only_unmatched_begin_declines_and_failures_never_emit() {
         (3, STATUS_INTERNAL),
         (4, STATUS_RESOURCE_EXHAUSTED),
         (5, STATUS_RESOURCE_EXHAUSTED),
+        (6, STATUS_OK),
     ] {
         assert_eq!(
             run(handle, JSON_BEGIN, STATUS_OK, b"", b"", Some(get)),
@@ -191,7 +194,25 @@ fn only_unmatched_begin_declines_and_failures_never_emit() {
     );
     assert_eq!(finish(1, STATUS_PERMISSION_DENIED, b"", b""), STATUS_OK);
     assert_eq!(finish(1, STATUS_UNIMPLEMENTED, b"", b""), STATUS_INTERNAL);
-    assert_eq!(sink, [(5, 3), (0, JSON_MAX_STDOUT), (0, 6)]);
+    let large = vec![0; BUS_MAX_PAYLOAD + 1];
+    assert_eq!(
+        finish(1, STATUS_OK, b"p", &large[..BUS_MAX_PAYLOAD]),
+        STATUS_OK
+    );
+    assert_eq!(
+        finish(1, STATUS_OK, b"p", &large),
+        STATUS_RESOURCE_EXHAUSTED
+    );
+    assert_eq!(
+        sink,
+        [
+            (5, 3),
+            (5, BUS_MAX_PAYLOAD),
+            (0, JSON_MAX_STDOUT),
+            (0, 6),
+            (0, 5)
+        ]
+    );
     // SAFETY: All calls have completed.
     assert_eq!(unsafe { table.finish.unwrap()(table.ctx) }, STATUS_OK);
 }
