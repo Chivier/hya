@@ -260,12 +260,19 @@ fn resolve_sdk<'a>(
     Ok((url.to_string(), SdkSrc::Registry(reg, url, lock)))
 }
 fn read_sdk_pin(root: &Path) -> anyhow::Result<Option<Version>> {
-    let path = root.join("abi-pin.json");
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    // The checkout is untrusted and read before the build prompt: a link must not leave it.
+    let path = match inside(root, "abi-pin.json") {
+        Ok(path) => path,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
     };
+    let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).with_context(|| format!("decode {}", path.display()))?;
     let object = value
@@ -747,6 +754,23 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::bundle_tooling::registry::RegistryEntry;
+    #[cfg(unix)]
+    #[test]
+    fn sdk_pin_is_read_only_inside_the_checkout() {
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(
+            outside.path().join("pin.json"),
+            br#"{"sdk_version":"9.9.9"}"#,
+        )
+        .unwrap();
+        for target in [outside.path().join("pin.json"), PathBuf::from("/dev/zero")] {
+            let checkout = tempfile::tempdir().unwrap();
+            let root = checkout.path().canonicalize().unwrap();
+            std::os::unix::fs::symlink(&target, root.join("abi-pin.json")).unwrap();
+            let error = read_sdk_pin(&root).unwrap_err();
+            assert!(error.to_string().contains("leaves checkout"), "{error:#}");
+        }
+    }
     #[tokio::test]
     async fn sdk_cache_sigstore_requirement_and_archive_limits() {
         let reg = |n: &str, u: &str| {
@@ -866,16 +890,14 @@ mod tests {
         assert!(lock.is_none());
 
         let tmp = tempfile::tempdir().unwrap();
-        let pin = tmp.path().join("abi-pin.json");
+        let root = tmp.path().canonicalize().unwrap();
+        let pin = root.join("abi-pin.json");
         fs::write(&pin, br#"{"sdk_version":"1.2.0"}"#).unwrap();
-        assert_eq!(
-            read_sdk_pin(tmp.path()).unwrap(),
-            Some(Version::new(1, 2, 0))
-        );
+        assert_eq!(read_sdk_pin(&root).unwrap(), Some(Version::new(1, 2, 0)));
         fs::write(&pin, br#"{"sdk_version":"0.1.0","hya_ref":"abc"}"#).unwrap();
-        assert_eq!(read_sdk_pin(tmp.path()).unwrap(), None);
+        assert_eq!(read_sdk_pin(&root).unwrap(), None);
         fs::remove_file(&pin).unwrap();
-        assert_eq!(read_sdk_pin(tmp.path()).unwrap(), None);
+        assert_eq!(read_sdk_pin(&root).unwrap(), None);
         let required = Version::parse("1.2.0").unwrap();
         assert!(check_override_sdk_version("1.2.0", &required).is_ok());
         assert!(check_override_sdk_version("1.9.9", &required).is_ok());
