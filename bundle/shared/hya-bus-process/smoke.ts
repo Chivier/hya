@@ -32,9 +32,9 @@ function exercise(name: string, argv: string[], frames: unknown[]) {
 const init = { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocol_version: 1 } };
 const stop = { jsonrpc: "2.0", id: 2, method: "shutdown", params: {} };
 for (const [name, ...argv] of entries) {
-  const replies = exercise(name, argv, [init, { jsonrpc: "2.0", method: "event" }, stop]);
+  const replies = exercise(name, argv, [{ ...init, id: "start" }, { jsonrpc: "2.0", method: "event" }, stop]);
   assert.equal(replies.length, 2);
-  assert.equal(replies[0].id, 1);
+  assert.equal(replies[0].id, "start");
   assert.equal(replies[0].result.protocol_version, 1);
   assert.equal(replies[0].result.plugin.id, name);
   assert.deepEqual(replies[1], { jsonrpc: "2.0", id: 2, result: {} });
@@ -57,3 +57,15 @@ assert.equal(reply.result.plugin.id, "token-summary");
 assert.equal(completed.id, 83);
 assert.deepEqual(completed.result, { status: 500, body: { error: "test error" } });
 console.log("interleaved reverse call PASS");
+
+const [call, failed] = exercise("token-summary", ["summary.ts"], [
+  { jsonrpc: "2.0", id: "usage", method: "api/request", params: {
+    api: "usage", method: "GET", query: { scope: "session" },
+    host_capability: "test", session: "s", call: "c",
+  } },
+  { jsonrpc: "2.0", id: 1, error: null },
+]);
+assert.equal(call.method, "host/capability");
+assert.equal(failed.id, "usage");
+assert.deepEqual(failed.result, { status: 500, body: { error: "Malformed host response" } });
+console.log("malformed reverse response PASS");

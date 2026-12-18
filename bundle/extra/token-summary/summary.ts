@@ -447,7 +447,7 @@ const INITIALIZE_RESULT = {
 
 async function handleRequest(message: Record<string, unknown>, cap: CapabilityClient): Promise<void> {
   const id = message.id;
-  const hasId = typeof id === "number";
+  const hasId = typeof id === "number" || typeof id === "string";
   const respond = (result: unknown, then?: () => void) => {
     if (hasId) sendFrame({ jsonrpc: "2.0", id, result }, then);
   };

@@ -248,7 +248,7 @@ async function readConfigFile(): Promise<string | undefined> {
   }
 }
 
-function reply(id: number, result: unknown): void {
+function reply(id: number | string, result: unknown): void {
   sendFrame({ jsonrpc: "2.0", id, result })
 }
 
@@ -259,7 +259,7 @@ async function main(): Promise<void> {
     request(request) {
       const id = request.id
       // Notifications (no id, e.g. `event`) never get a reply.
-      if (typeof id !== "number") {
+      if (id === undefined) {
         return
       }
       const method = request.method
