@@ -248,8 +248,10 @@ not started return `{"status":"skipped","reason":"steered"}`.
   ones and up to 256 recently finished ones, not those from before a restart. The
   session log records `hya.steer` extension events `detached`
   (`executionId`, `callId`), `finished` (`turnId`, `executionId`, `status`,
-  `tool`, `durationMs`, `artifact`, `notice`), and `delivered` (`turnId`,
-  `assistantId`, `executionId`).
+  `tool`, `durationMs`, `artifact`, `notice`), `delivered` (`turnId`,
+  `assistantId`, `executionId`), and `lost` (`executionId`, `callId`). Recovery
+  writes `lost` for a detached execution with no `finished` or `delivered` record
+  when its turn was interrupted, for example by a crash.
 
 ### When the hya process dies
 
