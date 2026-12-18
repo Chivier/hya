@@ -229,12 +229,30 @@ impl SessionEngine {
                     finish
                 });
             };
+            let next = MessageId::new();
+            // Leave the message lock free during the driver call.
+            let checkpoints = if self.visitor.is_some() {
+                Ok(Vec::new())
+            } else {
+                super::super::workspace::segment_checkpoints(
+                    &h.binding,
+                    session,
+                    scope.message,
+                    next,
+                    &cancel,
+                )
+                .await
+            };
             let guard = self.turn_gate.message_guard(session).await;
             if cancel.is_cancelled() {
                 batch.acknowledge(inbox.turn, Err(CoreError::Cancelled));
                 break Ok(FinishReason::Cancelled);
             }
-            let next = MessageId::new();
+            let checkpoints = checkpoints.unwrap_or_else(|e| {
+                // The segment must still switch. An unmatched start blocks restoration.
+                tracing::warn!(%session, "workspace checkpoint failed: {e}");
+                Vec::new()
+            });
             // A single journal transaction closes the prior segment, links
             // the inputs and opens its successor. Never splice a user item
             // between an assistant tool call and the corresponding result.
@@ -254,6 +272,7 @@ impl SessionEngine {
                 agent: Some(h.agent.name.clone()),
                 model: Some(h.model.clone()),
             });
+            events.extend(checkpoints);
             events.push(binding_recorded(
                 session,
                 next,

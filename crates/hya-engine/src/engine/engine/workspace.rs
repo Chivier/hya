@@ -129,6 +129,30 @@ pub(super) async fn checkpoint(
     }))
 }
 
+/// Close one assistant segment and open its successor at the same revision, so
+/// every segment of a steered turn carries its own before/after pair.
+pub(super) async fn segment_checkpoints(
+    binding: &TurnBinding,
+    session: SessionId,
+    closed: MessageId,
+    opened: MessageId,
+    cancel: &CancellationToken,
+) -> Result<Vec<Event>, CoreError> {
+    let Some(ws) = Workspace::bound(binding)? else {
+        return Ok(Vec::new());
+    };
+    let revision = ws.state(session, cancel).await?;
+    Ok([("after", closed), ("before", opened)]
+        .into_iter()
+        .map(|(kind, message)| Event::Extension {
+            session,
+            bundle: WORKSPACE.into(),
+            kind: kind.into(),
+            payload: json!({"owner":ws.owner, "message":message, "revision":revision}),
+        })
+        .collect())
+}
+
 struct Restore<'a> {
     owner: &'a str,
     expected: &'a str,

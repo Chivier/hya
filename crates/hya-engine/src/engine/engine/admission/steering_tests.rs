@@ -399,3 +399,104 @@ async fn steered_turn_ending_in_refusal_stops_its_detached_execution() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn steered_turn_keeps_a_restorable_workspace_history() {
+    use crate::engine::{RevertTarget, RuntimeSource, RuntimeSourceId, RuntimeSourceOwner};
+    use crate::tool::host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver};
+    use std::sync::Mutex;
+    #[derive(Default)]
+    struct Driver(Mutex<(usize, Vec<Value>)>);
+    impl NativeDriver for Driver {
+        fn name(&self) -> &str {
+            "hya.workspace.v1"
+        }
+        fn run<'a>(
+            &'a self,
+            r: DriverRequest,
+            _: CancellationToken,
+        ) -> futures::future::BoxFuture<'a, Result<DriverReport, HostError>> {
+            let mut state = self.0.lock().unwrap();
+            let revision = format!("rev{}", state.0);
+            state.0 += 1;
+            state.1.push(r.args);
+            Box::pin(async move {
+                Ok(DriverReport {
+                    stdout: revision,
+                    ..Default::default()
+                })
+            })
+        }
+    }
+    struct Owner(Vec<Arc<dyn NativeDriver>>);
+    impl RuntimeSourceOwner for Owner {
+        fn drivers(&self) -> &[Arc<dyn NativeDriver>] {
+            &self.0
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let driver = Arc::new(Driver::default());
+        let registry = runtime(stand_in_registry());
+        registry
+            .refresh(|cand| {
+                cand.upsert_sources(vec![RuntimeSource::new(
+                    RuntimeSourceId::bundle("acme/files"),
+                    [1; 32],
+                    Arc::new(Owner(vec![driver.clone()])),
+                    vec![],
+                )])
+            })
+            .unwrap();
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        let engine = SessionEngine::new(
+            crate::store::SessionStore::connect_memory().await.unwrap(),
+            Arc::new(ProviderRouter::new().with(Arc::new(HeldModel(tx)))),
+            registry,
+            PermissionPlane::new(PermissionPolicy::default()).0,
+            EventBus::default(),
+        )
+        .with_pure_context(true);
+        let agent = fixture::agent("resident", "fake", std::env::temp_dir());
+        let s = engine
+            .create(fixture::project(
+                None,
+                agent.name.clone(),
+                agent.model.clone(),
+                agent.workdir.to_string_lossy().into_owned(),
+            ))
+            .await
+            .unwrap();
+        let admitted = engine
+            .admit_turn::<CoreError>(s, TurnStart::IfIdle, &CancellationToken::new(), async {
+                engine.admit_user_prompt(s, "start".into()).await.map(Some)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        admitted.enable_steering();
+        let turn = admitted.prompt();
+        let run =
+            engine.run_admitted_turn(admitted, &agent, CancellationToken::new(), &[], None, None);
+        let steer = async {
+            requests.recv().await.unwrap();
+            engine
+                .steer_turn(s, turn, "redirect".into(), vec![], None)
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(run, steer);
+        assert_eq!(result.unwrap(), FinishReason::Stop);
+        engine
+            .revert_session(s, RevertTarget::Message(turn))
+            .await
+            .unwrap();
+        let calls = driver.0.lock().unwrap().1.clone();
+        let restore = calls.last().unwrap();
+        assert_eq!(
+            (&restore["action"], &restore["target"]),
+            (&json!("restore"), &json!("rev0"))
+        );
+    })
+    .await
+    .unwrap();
+}

@@ -403,7 +403,9 @@ request. A cancelled turn can lack an `after` checkpoint, preventing undo across
 
 The host records `before` and `after` alongside the assistant message boundaries as
 `hya.workspace.v1` extension events. Their payload contains `owner`, `message` and
-`revision`. Before undoing a turn with local file changes, the host
+`revision`. A steered turn has one assistant message per segment: at each segment
+switch the host records `after` for the closed segment and `before` for the next one
+at the same revision. Before undoing a turn with local file changes, the host
 persists the redo snapshots in a `restoring` event keyed by `operation_id`.
 Each successful restore records `operation_id`, `owner`, `target` and the resulting
 `revision` in a `restored` event in the same batch as the transcript change.
