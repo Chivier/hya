@@ -225,3 +225,36 @@ async fn stop_consult_fails_open_without_replaying_a_hook() -> Result<(), CallEr
     assert_eq!(call().await.as_deref(), Some("legacy"));
     Ok(())
 }
+
+#[tokio::test]
+async fn an_out_of_range_hook_score_is_not_a_verdict() -> Result<(), CallError> {
+    let host = TestHost::new(LOOP_BUNDLE_ID);
+    let ctx = host.context();
+    let stub = ScriptedLoop::constant(false);
+    let session = SessionId::new();
+    let verify = HookLoopVerifier::new(&ctx, session, stub.clone());
+    let plan = HookLoopPlanner::new(&ctx, session, stub.clone());
+    let token = CancellationToken::new();
+    host.script(directory::DISCOVER, Err(STATUS_NOT_FOUND.into()))?;
+    host.hook(
+        VERIFIER_HOOK,
+        json!({"score":150, "satisfied":false, "evidence_quality":"claim_only", "critical_gaps":["g"]}),
+    );
+    let last = verify.grade("target", "record", &token).await?;
+    assert_eq!(stub.v_calls.load(Ordering::Relaxed), 1);
+    assert!(last.score <= 100);
+
+    // A granted planner receives the verdict under its 0..=100 contract.
+    discover(&host, PLANNER)?;
+    let directive = contract::Directive {
+        directive: "investigate".into(),
+        continuity_brief: String::new(),
+        planner_notes: String::new(),
+        strategy_change: false,
+        change_note: String::new(),
+    };
+    respond(&host, PLANNER, directive.encode().unwrap())?;
+    let step = plan.plan_next("target", &[], &last, "", &token).await?;
+    assert_eq!(step.directive, "investigate");
+    Ok(())
+}

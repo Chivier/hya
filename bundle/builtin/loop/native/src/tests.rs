@@ -242,6 +242,15 @@ async fn agent_loop_verifier_and_model_planner_parsing_and_degradation_matrix() 
             reason_needle: "unfinished",
         },
         VerifierCase {
+            reply: Ok(r#"{"score": 150, "satisfied": true, "evidence_quality": "verified"}"#.into()),
+            satisfied: false,
+            score: 0,
+            quality: EvidenceQuality::Missing,
+            gaps: &[],
+            summary: "",
+            reason_needle: VERIFIER_NO_VERDICT_REASON,
+        },
+        VerifierCase {
             reply: Ok("I think it looks done!".into()),
             satisfied: false,
             score: 0,

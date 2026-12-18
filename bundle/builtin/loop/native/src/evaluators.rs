@@ -14,7 +14,8 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::types::{
-    EvidenceQuality, LoopPlanner, LoopShouldStopHook, LoopVerifier, PlannerOutput, VerifierVerdict,
+    EvidenceQuality, LoopPlanner, LoopShouldStopHook, LoopVerifier, PlannerOutput, VerdictWire,
+    VerifierVerdict,
 };
 
 /// The bundle's verifier agent (`agents/hya-loop-verifier.md`).
@@ -91,7 +92,8 @@ struct VerifierReplyJson {
 fn parse_verdict(reply: &str) -> Option<VerifierVerdict> {
     let reply_json = hya_bundle_native_v3::session::parse_final_verdict(reply, |text| {
         serde_json::from_str::<VerifierReplyJson>(text).ok()
-    })?;
+    })
+    .filter(|reply| reply.score.is_none_or(|score| score <= 100))?;
     Some(VerifierVerdict {
         score: reply_json.score.unwrap_or(0),
         satisfied: reply_json.satisfied.unwrap_or(false),
@@ -369,7 +371,12 @@ impl LoopVerifier for HookLoopVerifier<'_> {
                 serde_json::json!({ "target": target, "transcript": transcript }),
             ) => res,
         };
-        match hook_result.map(|reply| reply.and_then(|value| serde_json::from_value(value).ok())) {
+        // A score outside 0..=100 is not a verdict, as on the bus contract.
+        match hook_result.map(|reply| {
+            reply
+                .and_then(|value| serde_json::from_value::<VerdictWire>(value).ok())
+                .filter(|wire| wire.score <= 100)
+        }) {
             Ok(Some(wire)) => Ok(VerifierVerdict::from_wire(wire)),
             Ok(None) => self.fallback.grade(target, transcript, cancel).await,
             Err(err) if err.code == hya_bus::status::STATUS_CANCELLED => {
