@@ -77,6 +77,9 @@ Errors that are protocol-defined use JSON-RPC errors instead of an outcome:
   rejected by the active model.
 - `-32002` unknown session.
 - `-32601` steering is not supported by the bound daemon.
+- `-32011` before `startedNewTurn`: the session's editor MCP servers could not
+  be reattached to the current daemon, as for `session/prompt`. Nothing is
+  started.
 
 ## Idle, targeting, and ordering
 

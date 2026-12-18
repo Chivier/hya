@@ -2222,4 +2222,53 @@ return { local, localAgain: local, a, b };
         let _ = session_messages(&env.url, &session)?;
         Ok(())
     }
+
+    #[test]
+    fn acp_steer_new_turn_reattaches_editor_mcp_after_daemon_restart()
+    -> crate::common::TestResult {
+        let model = ModelServer::start(|request, responder| {
+            if request.is_title() {
+                responder.text("Steer test", None);
+            } else {
+                responder.text("OK", None);
+            }
+        })?;
+        let log = model.log.clone();
+        let mut env = Env::start("hya-acp-steer-mcp-restart", model, None)?;
+        let mcp = McpFixture::start(&env.work)?;
+        let session = env.session(json!([{
+            "type": "http",
+            "name": "gate",
+            "url": mcp.url(),
+            "headers": []
+        }]))?;
+        // The editor MCP lease ends with the daemon that served it.
+        let _ = env._server.child.kill();
+        let _ = env._server.child.wait();
+        let mut cmd = env._scratch.hya_with_runtime();
+        cmd.args(["server", "run", "--bind", "127.0.0.1:0", "--db"])
+            .arg(env._scratch.0.join("acp.sqlite"));
+        env._server = ForegroundServer::start(
+            cmd,
+            "hya server listening on ",
+            Some(&env._scratch.0.join("acp.sqlite.server.json")),
+        )?;
+        std::thread::sleep(Duration::from_secs(2));
+        let id = env.conv.request(
+            "_session/steering",
+            steer_text_params(&session, "AFTER-RESTART", None, None, None),
+        )?;
+        let response = env.conv.wait_response(id, Duration::from_secs(30))?;
+        assert_eq!(steer_outcome(&response), "startedNewTurn", "{response}");
+        let request = log.wait_scenario(
+            "model request of the steer-started turn",
+            Duration::from_secs(30),
+            |request| request.has_user_text("AFTER-RESTART"),
+        )?;
+        assert!(
+            request.raw.contains("mcp__gate__"),
+            "the steer-started turn lacks the editor MCP tools"
+        );
+        Ok(())
+    }
 }

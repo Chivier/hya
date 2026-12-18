@@ -1952,7 +1952,6 @@ async fn drive_new_turn(
 async fn start_new_turn(
     agent: &Arc<Agent>,
     s: &Arc<Session>,
-    sdk: &Sdk,
     prompt: pb::PromptTurn,
     client: Editor,
 ) -> Result<Value> {
@@ -1967,8 +1966,13 @@ async fn start_new_turn(
         }
         *active = Some(state.clone());
     }
+    // Like `session/prompt`, a new turn needs the editor MCP servers on the current daemon.
+    if let Err(e) = s.rebind(true, true).await {
+        release_active(s, &state);
+        return Err(e);
+    }
     let kind = pb::create_turn_request::Kind::Prompt(prompt);
-    let turn = match create_turn(s, sdk, kind).await {
+    let turn = match create_turn(s, &s.sdk(), kind).await {
         Ok(t) if !t.id.is_empty() => t,
         Ok(_) => {
             release_active(s, &state);
@@ -2067,7 +2071,7 @@ async fn steer_request(
                 if input.prompt_required {
                     return Ok(steer_prompt_required());
                 }
-                return start_new_turn(agent, &s, &sdk, prompt, client).await;
+                return start_new_turn(agent, &s, prompt, client).await;
             };
             if p.stopped() {
                 return Ok(steer_stopped(input.prompt_required, expected));
@@ -2085,7 +2089,7 @@ async fn steer_request(
                 if input.prompt_required {
                     return Ok(steer_prompt_required());
                 }
-                return start_new_turn(agent, &s, &sdk, prompt, client).await;
+                return start_new_turn(agent, &s, prompt, client).await;
             }
         },
     };
@@ -2124,7 +2128,7 @@ async fn steer_request(
             if s.active_prompt().is_some() {
                 return Ok(steer_failed("sessionBusy"));
             }
-            start_new_turn(agent, &s, &sdk, prompt, client).await
+            start_new_turn(agent, &s, prompt, client).await
         }
         "turnMismatch" => Ok(steer_failed("turnMismatch")),
         "notSteerable" => Ok(steer_failed("notSteerable")),
