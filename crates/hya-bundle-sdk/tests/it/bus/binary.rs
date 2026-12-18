@@ -109,12 +109,12 @@ fn binary_transforms_reject_malformed_inputs_and_contain_panics() {
     assert_eq!(begin(b"fail"), Err(STATUS_ABORTED));
     assert_eq!(begin(b"big"), Err(STATUS_RESOURCE_EXHAUSTED));
     assert_eq!(
-        begin(&vec![0; BINARY_MAX_PAYLOAD + 1]),
+        begin(&vec![0; BUS_MAX_PAYLOAD + 1]),
         Err(STATUS_RESOURCE_EXHAUSTED)
     );
     assert_eq!(
-        begin(&vec![0; BINARY_MAX_PAYLOAD]).unwrap().1.len(),
-        BINARY_MAX_PAYLOAD
+        begin(&vec![0; BUS_MAX_PAYLOAD]).unwrap().1.len(),
+        BUS_MAX_PAYLOAD
     );
     assert_eq!(unsafe { t.finish.unwrap()(t.ctx) }, STATUS_OK);
 }

@@ -851,6 +851,8 @@ service CapabilityProvider {
   }
 }
 
+// As for Invoke, an attached payload replaces the inline bytes. Requests
+// using this form require DescribeResponse.bus_attachments.
 message ExecuteCapabilityRequest {
   uint64 handle = 1;
   CapabilitySpec exact = 2;

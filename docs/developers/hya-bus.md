@@ -43,11 +43,7 @@ Installing, disabling or replacing a plugin updates the global catalog. An exist
 
 ### Opt in a headless driver
 
-A bundle command that launches a session driver can opt in with its own absolute `HYA_BUS_DRIVER_POLICY` path. Use the same JSON format as the server policy. For example, after installing a trusted evaluator and a bus-aware Goal consumer, run the command with a policy file that authorizes that exact pair.
-
-```sh
-HYA_BUS_DRIVER_POLICY="$PWD/goal-policy.json" hya goal "Check the release notes"
-```
+A bundle command that launches a session driver can opt in with its own absolute `HYA_BUS_DRIVER_POLICY` path. Use the same JSON format as the server policy. Prefix the driver command with `HYA_BUS_DRIVER_POLICY="$PWD/normalize-policy.json"` to apply the sample rule to a single launch.
 
 The scope is the driver launch. Set this variable for the intended command only. The server reads `HYA_BUS_POLICY` independently. A server policy alone never grants access to a CLI driver. A relative path, an unset variable or pure mode leaves the driver without a directory grant. An invalid file at an absolute path grants no routes. Offline database commands and ordinary CLI operations retain their previous interfaces. CLI service startup rules still apply, so a server-only service cannot supply a driver process.
 
@@ -85,7 +81,19 @@ async fn normalize(ctx: &CallContext<'_>, spec: Spec, text: &str)
 
 Discover accepts one to eight distinct revisions of one operation and major. It reports up to 32 compatible visible rows. If there are more, narrow the request to a provider. The highest compatible revision wins. When multiple providers tie, `selected()` returns `None`. Use `matches()` to present the choices, then select explicitly. A missing or hidden provider returns NOT_FOUND. Visible but incompatible contracts and ambiguous invocations return FAILED_PRECONDITION.
 
-If the caller already knows the exact revision it can invoke directly. Each invocation binds once and resolves afresh. Supplying a provider fixes its logical identity. Omitting it allows substitution only for the same exact revision and digest. No response contains a native handle. Inputs and outputs are limited to 24 KiB each without attachments. Each encoded control message must fit in 64 KiB. A provider cannot forward the Execute context to another host call. Cancellation propagates from the parent call.
+If the caller already knows the exact revision it can invoke directly. Each invocation binds once and resolves afresh. Supplying a provider fixes its logical identity. Omitting it allows substitution only for the same exact revision and digest. No response contains a native handle. A provider cannot forward the Execute context to another host call. Cancellation propagates from the parent call.
+
+### Payload sizes
+
+`bus::MAX_PAYLOAD` is **16 MiB per request or reply**. Pass the complete byte vector to `bus::invoke`. The SDK restores it before calling the provider and returns the complete reply to the consumer. Each direction chooses its representation independently, for both Protobuf and ProtoJSON.
+
+| Business payload | Ordinary Invoke and Execute RPCs |
+| --- | --- |
+| 0 through 24 KiB | Bytes in the message's `payload` field |
+| Over 24 KiB through 16 MiB | Empty `payload` field and one `MEDIA_OPAQUE` attachment containing all bytes |
+| Over 16 MiB | `RESOURCE_EXHAUSTED` |
+
+The encoded control message still has a 64 KiB limit. Keep routing metadata small. Leave attachment handling to the SDK. The provider's `bus::offer` sets `DescribeResponse.bus_attachments` (field 13). The host checks the live provider's declaration before sending an attached request. A provider without that flag can still serve inline requests. A larger request fails with `FAILED_PRECONDITION` before Execute. Older consumers can reject a large reply after execution, so upgrade both peers before relying on this feature and never replay a failed invocation.
 
 ### Repeated calls
 
@@ -122,7 +130,7 @@ router.binary_driver(
 );
 ```
 
-The third argument optionally pins a provider by name. The two functions run synchronously on the host task. They must be bounded, stateless and free of side effects. They can overlap across requests. Do not block, do I/O, use a runtime, or retain a borrowed slice. Return the entire original slice to keep its allocation, or supply an owned value for a transformation. Each direction accepts up to 24 KiB. The contract chooses the codec. Raw binary data need not be UTF-8.
+The third argument optionally pins a provider by name. The two functions run synchronously on the host task. They must be bounded, stateless and free of side effects. They can overlap across requests. Do not block, do I/O, use a runtime, or retain a borrowed slice. Return the entire original slice to keep its allocation, or supply an owned value for a transformation. Each step borrows up to 16 MiB directly. The host handles any attachment needed for Execute. The contract chooses the codec. Raw binary data need not be UTF-8.
 
 A Rust host that holds the session and driver binding opts in explicitly.
 
@@ -163,7 +171,7 @@ router.json_driver(
 
 The first function borrows top-level fields from the host's decoded object. It can distinguish a missing key from an explicit null. Returning `None` leaves the original arguments intact for Run. Returning bytes selects the registered contract. The host still checks the live generation, session binding and policy, invokes the provider once and passes its identity and bytes or a directory status to the formatter. A failed transform or invocation never triggers a second Run. Cancellation can skip the formatter. See the [ABI contract](native-abi.md) for callback lifetimes.
 
-Both functions must be synchronous, bounded and free of side effects. Different calls can overlap. Only accept inputs whose results are independent of the agent, model, workdir and other handler state. The formatter must reproduce the full stdout, including error reports, with empty stderr and exit code zero. Use `bus::push_json_string` for quoted UTF-8 fields. The 24 KiB limit applies to each business payload. The encoded Run response still has a 64 KiB limit after escaping.
+Both functions must be synchronous, bounded and free of side effects. Different calls can overlap. Only accept inputs whose results are independent of the agent, model, workdir and other handler state. The formatter must reproduce the full stdout, including error reports, with empty stderr and exit code zero. Use `bus::push_json_string` for quoted UTF-8 fields. The selected request and provider reply each allow up to 16 MiB. The encoded Run response still has a 64 KiB limit after escaping. For a large reply, validate or process it inside the driver and return a short result.
 
 ### Measuring a JSON driver call
 
@@ -186,9 +194,15 @@ Use `bus::watch(ctx, &accepted, preferred, interval).await?` and `watch.next_cha
 
 A cached service linked by a Hook registration's `health_service_handle` to an Observe interest loads during preparation. Its normal START runs before publication so that its conduit can receive the first event. Unbound observers and unrelated services keep their existing lazy loading behavior.
 
-The repository contains working examples in `crates/hya-abi-v3-conformance/tests/fixtures/bus` and the integration harness in `crates/hya-app/tests/fixtures/bus`. Run the integration test from a checkout with the same host toolchain.
+## Verify a large cross-plugin call
+
+Use the independent text normalizer to test transport. It exercises the bus without depending on any application workflow.
+
+The [integration test](../../crates/hya-app/tests/fixtures/bus/execute_bounds.rs) loads a [consumer](../../crates/hya-abi-v3-conformance/tests/fixtures/bus/client.rs) and a [provider](../../crates/hya-abi-v3-conformance/tests/fixtures/bus/b.rs) as separate libraries. Ordinary `Driver.Run` discovers revision 2 and calls `bus::invoke` with over 256 KiB of UTF-8 including a NUL. The provider trims the text and the consumer compares the full result before returning a short receipt. The test runs with both Protobuf and ProtoJSON and checks that switching to discovery-only access stops execution. Run these checks with a matching host toolchain.
 
 ```sh
 cargo build --locked -p hya-app -p hya-abi-v3-conformance --example test_v3_host_peer --example test_bus_client --example test_bus_a --example test_bus_b
 cargo test --locked -p hya-app --lib hya_bus_driver_discovers_then_invokes_across_refresh
+cargo test --locked -p hya-app --lib hya_bus_large_invoke_roundtrips_through_both_ordinary_rpc_encodings
+cargo test --locked -p hya-app --lib hya_bus_legacy_provider_receives_only_inline_requests
 ```

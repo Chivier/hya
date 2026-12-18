@@ -164,14 +164,10 @@ async fn hya_bus_driver_discovers_then_invokes_across_refresh() {
         let selected = run(json!({"text":text,"exact_v1":true})).await;
         let ordinary = run(json!({"text":text,"exact_v1":true,"provider":"test/bus-a"})).await;
         assert_eq!(selected, ordinary);
-        if text.len() <= 24 * 1024 {
-            assert_eq!(
-                selected,
-                json!({"provider":"test/bus-a","revision":1,"value":text.trim()})
-            );
-        } else {
-            assert_eq!(selected, json!({"error":STATUS_RESOURCE_EXHAUSTED}));
-        }
+        assert_eq!(
+            selected,
+            json!({"provider":"test/bus-a","revision":1,"value":text.trim()})
+        );
     }
     // A legal business payload may exceed the control envelope after
     // escaping. Projected Run must report exactly the ordinary RPC limit.
@@ -274,7 +270,12 @@ async fn check_binary_inputs(client: &dyn NativeDriver, input: &BinaryDriverRequ
         Err(HostError::Cancelled)
     );
     let mut request = input.clone();
-    for bytes in [vec![], b" a\0b ".to_vec(), vec![b'x'; 24 * 1024]] {
+    for bytes in [
+        vec![],
+        b" a\0b ".to_vec(),
+        vec![b'x'; 24 * 1024],
+        vec![b'x'; 128 * 1024],
+    ] {
         request.payload = bytes;
         let expected = std::str::from_utf8(&request.payload)
             .unwrap()
@@ -282,10 +283,11 @@ async fn check_binary_inputs(client: &dyn NativeDriver, input: &BinaryDriverRequ
             .as_bytes();
         assert_eq!(run(request.clone()).await.unwrap().payload, expected);
     }
-    for bytes in [vec![0xff], vec![0; 24 * 1024 + 1]] {
+    for bytes in [vec![0xff], vec![0; BUS_MAX_PAYLOAD + 1]] {
+        let mut request = input.clone();
         request.payload = bytes;
         assert!(matches!(
-            run(request.clone()).await,
+            run(request).await,
             Err(HostError::InvalidInput(_))
         ));
     }

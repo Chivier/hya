@@ -177,6 +177,7 @@ fn check_c_layout(include_dir: &Path, compiler: &str, lang: &str, std: &str) -> 
         ("BINARY_FINISH", BINARY_FINISH as usize),
         ("BINARY_MAX_ROUTE", BINARY_MAX_ROUTE),
         ("BINARY_MAX_PAYLOAD", BINARY_MAX_PAYLOAD),
+        ("BUS_MAX_PAYLOAD", BUS_MAX_PAYLOAD),
         ("JSON_BEGIN", JSON_BEGIN as usize),
         ("JSON_FINISH", JSON_FINISH as usize),
         ("JSON_MISSING", JSON_MISSING as usize),

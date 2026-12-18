@@ -1,4 +1,6 @@
 //! Immutable transforms and request headers prepared once per generation.
+//! The header contains no business bytes. Direct slots borrow the payload
+//! separately, even when ordinary RPC would need an attachment.
 use crate::support::Res;
 use hya_native_v3_wire::{
     bundle_runtime::JsonArgs,

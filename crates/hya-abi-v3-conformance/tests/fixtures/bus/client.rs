@@ -100,9 +100,13 @@ async fn normalize(ctx: &CallContext<'_>, args: &Value) -> Result<String, CallEr
     let text = args["text"].as_str().ok_or(STATUS_INVALID_ARGUMENT)?;
     let bytes = match exact.revision {
         1 => text.as_bytes().to_vec(),
-        2 => json!({"text": text, "locale": "en"})
-            .to_string()
-            .into_bytes(),
+        2 => {
+            let mut input = json!({"text": text, "locale": "en"});
+            if args["verify_large"] == true {
+                input["test_encoding"] = json!(ctx.encoding() as i32);
+            }
+            input.to_string().into_bytes()
+        }
         _ => return Err(STATUS_DATA_LOSS.into()),
     };
     let reply = bus::invoke(ctx, &exact, preferred, bytes).await?;
@@ -111,6 +115,20 @@ async fn normalize(ctx: &CallContext<'_>, args: &Value) -> Result<String, CallEr
     }
     let result = serde_json::from_slice::<Value>(&reply.payload).map_err(|_| STATUS_DATA_LOSS)?;
     let value = result["normalized"].as_str().ok_or(STATUS_DATA_LOSS)?;
+    if args["verify_large"] == true {
+        // Verify the entire reply here. RunResponse stdout is a control
+        // message and cannot carry the large echo back to the test process.
+        if value != text.trim() {
+            return Err(STATUS_DATA_LOSS.into());
+        }
+        return Ok(json!({
+            "provider": reply.served_by.provider,
+            "revision": exact.revision,
+            "encoding": ctx.encoding() as i32,
+            "bytes": value.len(),
+        })
+        .to_string());
+    }
     Ok(
         json!({"provider":reply.served_by.provider,"revision":exact.revision,"value":value})
             .to_string(),
