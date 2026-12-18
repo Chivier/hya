@@ -428,7 +428,7 @@ async fn payload_limit_applies_before_dispatch_and_after_response() {
     publish(&runtime, &echo, &prepend);
     let dir = tempfile::tempdir().unwrap();
     let id = engine.create(create_spec(None, dir.path())).await.unwrap();
-    let body = vec![0; 24 * 1024];
+    let body = vec![0; crate::engine::hya_bus::MAX_PAYLOAD];
     let (_, reply) = engine
         .invoke_bus(context(id), &contract(1), None, body.clone(), |_, _| true)
         .await
@@ -440,7 +440,7 @@ async fn payload_limit_applies_before_dispatch_and_after_response() {
                 context(id),
                 &contract(1),
                 None,
-                vec![0; 24 * 1024 + 1],
+                vec![0; body.len() + 1],
                 |_, _| true
             )
             .await,

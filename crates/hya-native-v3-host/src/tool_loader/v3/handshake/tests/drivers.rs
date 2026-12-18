@@ -209,6 +209,9 @@ unsafe extern "C" fn json_step(
                     emit(user, bytes(&[]), payload);
                 }
                 Some(b"decline-after") => return STATUS_UNIMPLEMENTED,
+                Some(reply) if reply.len() >= BUS_MAX_PAYLOAD => {
+                    emit(user, bytes(&[]), bytes(b"large"));
+                }
                 Some(b"oversize") => emit(user, bytes(&[]), bytes(&vec![1; JSON_MAX_STDOUT + 1])),
                 _ => emit(user, bytes(&[]), payload),
             }
@@ -296,7 +299,11 @@ impl BusHost for Directory {
                     .into(),
                     spec: req.exact,
                 }),
-                payload: req.payload,
+                payload: if req.payload == b"oversized-provider" {
+                    vec![0; BUS_MAX_PAYLOAD + 1]
+                } else {
+                    req.payload
+                },
             })
         })
     }

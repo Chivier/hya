@@ -145,6 +145,13 @@ impl AgentCatalog {
             Some(xs) => xs.iter().filter_map(|t| self.resolve(t.as_str())).collect(),
         })
     }
+    /// Whether `c` names `r` in its `can_spawn` list; `["*"]` names no agent.
+    pub fn names_in_can_spawn(&self, c: &str, r: &str) -> bool {
+        let (Ok(Some(xs)), Some(t)) = (self.spawn_scope(c), self.resolve(r)) else {
+            return false;
+        };
+        xs.iter().any(|i| i.as_str() == t.stable_id)
+    }
     fn resolve_run(&self, c: &str, r: &str, deny_priv: bool) -> R<AgentDefinition<'_>> {
         let (scope, t) = (self.spawn_scope(c)?, self.require(r)?);
         let ok = match scope {

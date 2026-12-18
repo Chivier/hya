@@ -339,7 +339,7 @@ See [Subagents & Workflows](../guide/subagents-and-workflows.md) for usage patte
 
 *(Internal private agents — `hya-title` in `hya/core-agents`, `hya-goal-guide` and `hya-goal-verifier` in `hya/goal`, `hya-loop-verifier` in `hya/loop`, and `hya-pir-*` in `hya/workflow` — run automatically behind session titling, `hya goal`, `hya loop`, and `plan-impl-review`.)*
 
-The restricted roles list the tools they may use, so a bundle installed later adds nothing to them. A subagent is also refused every tool its spawning session was refused: a `hya-scout` started by `hya-plan` cannot write, and neither can anything it starts. See [Agent tool views](../developers/bundles.md#agent-tool-views).
+The restricted roles list the tools they may use, so a bundle installed later adds nothing to them. A subagent is also refused what its spawning session was refused, and, unless the spawning agent names it in `can_spawn`, every tool that agent was not given: `hya-plan` names only `hya-scout`, so a `hya-task` started from `hya-plan` cannot write, and neither can anything it starts. See [Agent tool views](../developers/bundles.md#agent-tool-views).
 
 ---
 

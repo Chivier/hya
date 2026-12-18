@@ -45,7 +45,7 @@ async fn binary_checks_both_steps_and_reuses_unchanged_input() {
         STATUS_INVALID_ARGUMENT
     );
     assert_eq!(
-        run(SCHEMA, vec![0; BINARY_MAX_PAYLOAD + 1])
+        run(SCHEMA, vec![0; BUS_MAX_PAYLOAD + 1])
             .await
             .unwrap_err()
             .code,
@@ -58,11 +58,11 @@ async fn binary_checks_both_steps_and_reuses_unchanged_input() {
             STATUS_DATA_LOSS
         );
     }
-    let data = vec![0xff; BINARY_MAX_PAYLOAD];
+    let data = vec![0xff; BUS_MAX_PAYLOAD];
     let addr = data.as_ptr();
     let response = run(SCHEMA, data).await.unwrap();
     assert_eq!(response.payload.as_ptr(), addr);
-    assert_eq!(response.payload, vec![0xff; BINARY_MAX_PAYLOAD]);
+    assert_eq!(response.payload, vec![0xff; BUS_MAX_PAYLOAD]);
     assert_eq!(
         run(SCHEMA, b"transform".to_vec()).await.unwrap().payload,
         b"transformed"

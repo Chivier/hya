@@ -3,11 +3,12 @@ use crate::dispatch::host::capability_directory as directory;
 use crate::status::STATUS_DATA_LOSS;
 use crate::wire::handshake::{CapabilityOffer, DescribeResponse, Export, InterfaceRequirement};
 use crate::wire::host::{CapabilityMatch, DiscoverCapabilitiesRequest, InvokeCapabilityRequest};
-use crate::{CallContext, EXHAUSTED, INVALID, Packet, Res, UNIMPL, ok};
+use crate::{CallContext, INVALID, Packet, Res, UNIMPL, ok};
 
 use crate::wire::CapabilitySpec as Spec;
-/// Maximum inline request or response in bytes. Attachments are not supported.
-pub const MAX_PAYLOAD: usize = crate::ffi::BINARY_MAX_PAYLOAD;
+use hya_native_v3_wire::rpc::bus as transport;
+/// Maximum business payload per request or response, independent of encoding.
+pub const MAX_PAYLOAD: usize = crate::ffi::BUS_MAX_PAYLOAD;
 
 /// The reverse RPC requirement for the initial version of hya-bus.
 #[must_use]
@@ -35,6 +36,7 @@ pub fn offer(
     needs_start: bool,
     specs: impl IntoIterator<Item = Spec>,
 ) {
+    desc.bus_attachments = true;
     desc.exports.push(Export {
         interface: "hya.native.v3.bundle.CapabilityProvider".into(),
         interface_id: provider::ID,
@@ -160,27 +162,25 @@ pub async fn invoke(
     payload: Vec<u8>,
 ) -> Res<Reply> {
     ok(available(ctx), UNIMPL)?;
-    ok(payload.len() <= MAX_PAYLOAD, EXHAUSTED)?;
     let reply = ctx
         .host()
         .call(
             directory::INVOKE,
-            Packet::new(InvokeCapabilityRequest {
+            transport::pack(InvokeCapabilityRequest {
                 exact: Some(exact.clone()),
                 preferred_provider: preferred.map(str::to_owned),
                 payload,
-            }),
+            })?,
         )
         .await?;
-    ok(reply.attachments.is_empty(), STATUS_DATA_LOSS)?;
-    ok(reply.message.payload.len() <= MAX_PAYLOAD, EXHAUSTED)?;
+    let reply = transport::unpack(reply).map_err(|_| STATUS_DATA_LOSS)?;
     let served_by = checked(
-        reply.message.served_by.ok_or(STATUS_DATA_LOSS)?,
+        reply.served_by.ok_or(STATUS_DATA_LOSS)?,
         preferred,
         std::slice::from_ref(exact),
     )?;
     Ok(Reply {
         served_by,
-        payload: reply.message.payload,
+        payload: reply.payload,
     })
 }

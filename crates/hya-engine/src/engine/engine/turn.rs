@@ -183,10 +183,11 @@ impl SessionEngine {
             lease,
             prompt,
             step,
+            agent_override,
         }) = admitted
         {
             req = req.with_admitted_prompt(Some(prompt)).with_lease(lease);
-            req.step = step;
+            (req.step, req.agent_override) = (step, agent_override);
         }
         req.ran_known_tool = Some(ran_known_tool);
         self.run_turn_with_external_dirs_and_claim(s, agent, TurnActivation::Root, req)
@@ -215,6 +216,7 @@ impl SessionEngine {
             lease,
             prompt,
             step,
+            agent_override,
         }: AdmittedTurn,
         agent: &AgentSpec,
         c: CancellationToken,
@@ -234,7 +236,7 @@ impl SessionEngine {
         let mut req = TurnRequestContext::new(c, external_dirs, guidance, None, None)
             .with_admitted_prompt(Some(prompt))
             .with_lease(lease);
-        (req.explicit_model, req.step) = (explicit_model, step);
+        (req.explicit_model, req.step, req.agent_override) = (explicit_model, step, agent_override);
         self.run_turn_with_external_dirs_and_claim(s, agent, TurnActivation::Root, req)
             .await
     }
@@ -875,7 +877,7 @@ impl SessionEngine {
             let g_text = (!is_uc).then_some(guidance.as_deref()).flatten();
             // A spawned session never holds a tool its spawners were refused.
             let inherited = self
-                .inherited_tool_denials(proj.session.parent, &binding)
+                .inherited_tool_denials(proj.session.parent, bound_agent.as_str(), &binding)
                 .await?;
             let (live_agent, agents, resources) = match resolved {
                 Some((agents, policy, tools)) => {

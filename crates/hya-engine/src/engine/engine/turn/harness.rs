@@ -759,7 +759,7 @@ impl EngineHarness<'_> {
         let inherited = match self
             .tc
             .engine
-            .inherited_tool_denials(proj.session.parent, &fresh)
+            .inherited_tool_denials(proj.session.parent, sid, &fresh)
             .await
         {
             Ok(denied) => denied,

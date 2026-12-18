@@ -8,10 +8,12 @@ use crate::engine::hya_bus::{self as bus, CallContext, Endpoint, Error, Offer, S
 use crate::tool_loader::{BusContext, CallOptions, HOST_MESSAGE_BYTES};
 use futures::future::BoxFuture;
 use hya_native_v3_wire::{
-    dispatch::bundle::capability_provider, ffi::*, rpc::Packet,
+    dispatch::bundle::capability_provider, ffi::*, rpc::bus as transport,
     wire::bundle::ExecuteCapabilityRequest,
 };
 use std::sync::{Arc, Weak};
+
+const _: () = assert!(bus::MAX_PAYLOAD == BUS_MAX_PAYLOAD);
 
 /// Hold the complete generation during dispatch, without importing the bundle owner.
 pub(crate) trait Generation: Send + Sync + 'static {
@@ -92,11 +94,16 @@ impl<G: Generation> Endpoint for Provider<G> {
             };
             let method = capability_provider::EXECUTE;
             let encoding = loaded.encoding as u32;
-            let packet = Packet::new(ExecuteCapabilityRequest {
+            // A legacy handler would see an empty request and could execute it.
+            if payload.len() > BINARY_MAX_PAYLOAD && !loaded.description.bus_attachments {
+                return Err(Error::Incompatible);
+            }
+            let packet = transport::pack(ExecuteCapabilityRequest {
                 handle: self.handle,
                 exact: Some(write_spec(spec.clone())),
                 payload,
             })
+            .map_err(|_| Error::Limit)?
             .encode(encoding)
             .map_err(|_| Error::Invalid)?;
             if packet.message.len() > HOST_MESSAGE_BYTES {
@@ -134,10 +141,8 @@ impl<G: Generation> Endpoint for Provider<G> {
                 .invoke_for_session(ctx.session, opts, packet, None)
                 .map_err(|_| Error::Unavailable)?;
             let reply = Peer::wait_with(&client, call, Some(&ctx.cancel)).await;
-            if !reply.payload.attachments.is_empty() {
-                return Err(Error::Limit);
-            }
             let response = Peer::decode_reply_raw(encoding, method, reply)
+                .and_then(transport::unpack)
                 .map_err(|err| match err.code {
                     STATUS_CANCELLED => Error::Cancelled,
                     STATUS_DEADLINE_EXCEEDED => Error::Deadline,
@@ -146,8 +151,7 @@ impl<G: Generation> Endpoint for Provider<G> {
                     STATUS_PERMISSION_DENIED => Error::Denied,
                     STATUS_UNAVAILABLE => Error::Unavailable,
                     _ => Error::BadReply,
-                })?
-                .message;
+                })?;
             if response.exact.and_then(|raw| read_spec(raw).ok()).as_ref() != Some(spec) {
                 return Err(Error::BadReply);
             }
