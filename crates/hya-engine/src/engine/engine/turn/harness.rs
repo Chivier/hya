@@ -297,6 +297,14 @@ impl SessionEngine {
             h.s.transcript = RenderedTranscriptCache::default();
             h.s.request_bodies = RequestBodyCache::default();
         };
+        if let Some(inbox) = &h.tc.steering {
+            // No model round follows to receive their notices, so detached
+            // executions stop with the turn instead of outliving it.
+            if inbox.has_running() {
+                self.executions().cancel_session(session);
+            }
+            inbox.settle().await;
+        }
         if cancel.is_cancelled() {
             h.s.tool_state.shell_jobs.close();
             h.s.tool_state.shell_jobs.wait().await;

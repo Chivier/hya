@@ -85,6 +85,10 @@ impl Provider for HeldModel {
         let steps = match user_texts(&req).last().copied() {
             Some("run") => Some(FakeStep::tool_round("hold_unknown", json!({}))),
             Some("redirect" | "done") => Some(FakeStep::text_round("answer")),
+            Some("refuse") => Some(vec![
+                FakeStep::Text("no".into()),
+                FakeStep::Finish(FinishReason::Refusal),
+            ]),
             Some(text) if text.starts_with("[Execution updates]\n") => {
                 Some(FakeStep::text_round("complete"))
             }
@@ -334,4 +338,64 @@ async fn steer_unknown_tool_continues_and_delivers_exactly_one_readable_artifact
             assert_eq!(events.iter().filter(|e|matches!(&e.event,Event::Extension{bundle,kind,payload,..} if bundle==BUNDLE && kind==k && payload["executionId"]==id)).count(),1);
         }
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn steered_turn_ending_in_refusal_stops_its_detached_execution() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let dir = tempfile::tempdir().unwrap();
+        let held = Arc::new(UnknownTool::default());
+        let registry = stand_in_registry();
+        registry
+            .register_with_permission(held.clone(), ToolPermission::ReadOnly)
+            .unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let engine = SessionEngine::new(
+            crate::store::SessionStore::connect_memory().await.unwrap(),
+            Arc::new(ProviderRouter::new().with(Arc::new(HeldModel(tx)))),
+            runtime(registry),
+            PermissionPlane::new(PermissionPolicy::default()).0,
+            EventBus::default(),
+        )
+        .with_pure_context(true);
+        let agent = fixture::agent("resident", "fake", dir.path().to_path_buf());
+        let s = engine
+            .create(fixture::project(
+                None,
+                agent.name.clone(),
+                agent.model.clone(),
+                agent.workdir.to_string_lossy().into_owned(),
+            ))
+            .await
+            .unwrap();
+        let admitted = engine
+            .admit_turn::<CoreError>(s, TurnStart::IfIdle, &CancellationToken::new(), async {
+                engine.admit_user_prompt(s, "run".into()).await.map(Some)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        admitted.enable_steering();
+        let turn = admitted.prompt();
+        let run =
+            engine.run_admitted_turn(admitted, &agent, CancellationToken::new(), &[], None, None);
+        let control = async {
+            held.entered.notified().await;
+            assert!(matches!(
+                engine
+                    .steer_turn(s, turn, "refuse".into(), vec![], None)
+                    .await
+                    .unwrap(),
+                SteerOutcome::Injected { .. }
+            ));
+        };
+        let (result, ()) = tokio::join!(run, control);
+        assert_eq!(result.unwrap(), FinishReason::Refusal);
+        let controls = engine.job_hub().executions().unwrap();
+        let detached = controls.list_detached(s);
+        assert_eq!(detached.len(), 1);
+        assert_eq!(detached[0].status, "cancelled");
+    })
+    .await
+    .unwrap();
 }

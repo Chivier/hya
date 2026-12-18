@@ -140,6 +140,23 @@ impl Steering {
         }
     }
 
+    pub(super) fn has_running(&self) -> bool {
+        lock(&self.state).running > 0
+    }
+
+    /// Close the inbox and wait until every detached execution has reported.
+    /// For a turn that ends without another model round to receive notices.
+    pub(super) async fn settle(&self) {
+        self.close();
+        loop {
+            let changed = self.changed.notified();
+            if lock(&self.state).running == 0 {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     /// The writer guard stays with the caller until publication. An idempotent
     /// retry must see either the queued item or its committed receipt, never a gap.
     pub(super) async fn next(
