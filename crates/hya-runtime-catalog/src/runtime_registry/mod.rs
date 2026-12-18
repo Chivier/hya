@@ -2977,14 +2977,16 @@ impl TurnBinding {
             }
         }
         let (bid, view) = (policy.scope_label(), &policy.resource_view);
+        // Harness skills that only `harness:skill/*` selects.
+        let mut wildcard_harness_skills = BTreeSet::new();
         let mut sel: [BTreeSet<String>; 3] = if view.allow.is_empty() {
             std::array::from_fn(|k| by_kind[k].keys().cloned().collect())
         } else {
             let mut allow: [BTreeSet<String>; 3] = Default::default();
+            let mut all_skills = false;
             for r in &view.allow {
-                // Every skill: a skill is instructions and grants no tool.
                 if r == ALL_SKILLS {
-                    allow[1].extend(by_kind[1].keys().cloned());
+                    all_skills = true;
                     continue;
                 }
                 let (k, c) = match resolve_ref(policy, r, &by_kind) {
@@ -2998,6 +3000,14 @@ impl TurnBinding {
                     Err(e) => return Err(e),
                 };
                 allow[k].insert(c);
+            }
+            if all_skills {
+                wildcard_harness_skills = by_kind[1]
+                    .iter()
+                    .filter(|(id, c)| !c.local && !allow[1].contains(*id))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                allow[1].extend(by_kind[1].keys().cloned());
             }
             allow
         };
@@ -3056,6 +3066,11 @@ impl TurnBinding {
                 ));
             }
             sel[k].remove(&c);
+        }
+        // Harness skills are served by the skill tool. Without it the
+        // wildcard selects only the agent's own skills.
+        if !sel[0].contains("harness:tool/skill") {
+            sel[1].retain(|id| !wildcard_harness_skills.contains(id));
         }
         if !policy.spawn_rights {
             sel[0].retain(|id| {
