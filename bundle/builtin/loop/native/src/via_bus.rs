@@ -4,7 +4,7 @@
 use hya_bundle_loop_contract as contract;
 use hya_bus::status::{
     STATUS_DATA_LOSS, STATUS_FAILED_PRECONDITION, STATUS_INVALID_ARGUMENT, STATUS_NOT_FOUND,
-    STATUS_RESOURCE_EXHAUSTED,
+    STATUS_RESOURCE_EXHAUSTED, STATUS_UNAVAILABLE,
 };
 use hya_bus::{CallContext, CallError, bus};
 
@@ -38,8 +38,10 @@ async fn consult<T>(
     if !bus::available(runtime) {
         return Ok(None);
     }
+    // The host refuses discovery with UNAVAILABLE for a retired caller
+    // generation. No route was selected yet, so the original path still applies.
     let found = match bus::discover(runtime, &[spec(route)], None).await {
-        Err(err) if err.code == STATUS_NOT_FOUND => return Ok(None),
+        Err(err) if matches!(err.code, STATUS_NOT_FOUND | STATUS_UNAVAILABLE) => return Ok(None),
         result => result?,
     };
     let selected = found.selected().ok_or(STATUS_FAILED_PRECONDITION)?;

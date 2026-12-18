@@ -258,3 +258,38 @@ async fn an_out_of_range_hook_score_is_not_a_verdict() -> Result<(), CallError> 
     assert_eq!(step.directive, "investigate");
     Ok(())
 }
+
+// A retired caller generation is refused at discovery before any route is
+// selected, so the hook path still serves the run.
+#[tokio::test]
+async fn unavailable_discovery_keeps_the_legacy_path() -> Result<(), CallError> {
+    let host = TestHost::new(LOOP_BUNDLE_ID);
+    let ctx = host.context();
+    let stub = ScriptedLoop::constant(false);
+    let session = SessionId::new();
+    let verify = HookLoopVerifier::new(&ctx, session, stub.clone());
+    let plan = HookLoopPlanner::new(&ctx, session, stub.clone());
+    let stop = RuntimeShouldStopHook::new(&ctx, session);
+    let token = CancellationToken::new();
+    host.hook(
+        VERIFIER_HOOK,
+        json!({"score":90, "satisfied":true, "evidence_quality":"verified", "critical_gaps":[]}),
+    );
+    host.hook(PLANNER_HOOK, json!({"directive":"legacy"}));
+    host.hook(SHOULD_STOP_HOOK, json!({"stop":true,"reason":"legacy"}));
+
+    host.script(directory::DISCOVER, Err(STATUS_UNAVAILABLE.into()))?;
+    let last = verify.grade("target", "record", &token).await?;
+    assert_eq!(last.score, 90);
+    host.script(directory::DISCOVER, Err(STATUS_UNAVAILABLE.into()))?;
+    let step = plan.plan_next("target", &[], &last, "", &token).await?;
+    assert_eq!(step.directive, "legacy");
+    host.script(directory::DISCOVER, Err(STATUS_UNAVAILABLE.into()))?;
+    assert_eq!(
+        stop.should_stop("target", "record").await.as_deref(),
+        Some("legacy")
+    );
+    assert_eq!(stub.v_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(stub.p_calls.load(Ordering::Relaxed), 0);
+    Ok(())
+}
