@@ -47,6 +47,13 @@ class SdkGate(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sdk.metadata((after | {file: read(file)}).__getitem__)
 
+    def test_code_comments_stay_in_the_entry(self):
+        notes = 'Migration:\n\n```toml\n# Cargo.toml\nhya-bus = "1.3"\n```'
+        after = self.base | snapshot('1.3.0', 'minor', self.base[sdk.LOG])
+        after[sdk.LOG] = f'# 1.3.0 (minor)\n\n{notes}\n\n{self.base[sdk.LOG]}'
+        self.assertEqual(sdk.metadata(after.__getitem__)[2:], (notes, self.base[sdk.LOG]))
+        self.assertEqual(sdk.gate(self.base.__getitem__, after.__getitem__, set(after)), 'minor')
+
     def test_dependency_changes(self):
         def read(path):
             return (sdk.ROOT / path).read_text()

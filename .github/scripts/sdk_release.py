@@ -72,12 +72,14 @@ def metadata(read):
         if [p['version'] for p in locked if p['name'] == name and 'source' not in p] != [sdk]:
             raise ValueError(f'{name}: stale Cargo.lock')
     log = read(LOG)
-    entry, _, history = log.partition('\n# ')
+    # Split at the next release heading; other '# ' lines, such as code comments, are notes.
+    split = re.search(r'\n(?=# \d+\.\d+\.\d+ \((?:major|minor|patch)\)$)', log, re.M)
+    entry, history = (log[:split.start()], log[split.end():]) if split else (log, '')
     heading, _, notes = entry.partition('\n')
     m = re.fullmatch(r'# ' + re.escape(sdk) + r' \((major|minor|patch)\)', heading)
     if not m or not notes.strip():
         raise ValueError(f'{LOG} needs # {sdk} (major|minor|patch) and release notes')
-    return sdk, m[1], notes.strip(), ('# ' + history if history else '')
+    return sdk, m[1], notes.strip(), history
 
 
 def dependencies(read):
