@@ -89,7 +89,7 @@ The response `outcome` is one of:
 | `turnMismatch` | A turn is active, but its public id is not the requested target. |
 | `notSteerable` | The active turn is not a steerable user prompt (for example an exclusive command or direct shell turn). |
 
-An accepted steer is recorded as a regular user message preceded by an `Event::Extension` with bundle `hya.steer`, kind `applied`, and payload `{turnId, messageId, assistantId, clientMessageId, digest}`. Transcript replay keeps the steer message and its assistant segment attached to the origin `turnId`; `GetTurn`/`WaitTurn` accept the steer's `messageId` as an alias for that origin turn. Completion notices are recorded the same way with kind `delivered` and payload `{turnId, assistantId, executionId}`.
+An accepted steer is recorded as a regular user message preceded by an `Event::Extension` with bundle `hya.steer`, kind `applied`, and payload `{turnId, messageId, assistantId, clientMessageId, digest}`. Transcript replay keeps the steer message and its assistant segment attached to the origin `turnId`; `GetTurn`/`WaitTurn` accept the steer's `messageId` as an alias for that origin turn. A prompt that `CreateTurn` recorded under a `clientMessageId` is not a steer: it is preceded by kind `opened` with payload `{turnId, clientMessageId, digest}`, where `turnId` is the prompt's own message id. Completion notices are recorded the same way with kind `delivered` and payload `{turnId, assistantId, executionId}`.
 
 Probe support before exposing steering:
 

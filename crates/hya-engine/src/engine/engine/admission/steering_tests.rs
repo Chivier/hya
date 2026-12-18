@@ -500,3 +500,46 @@ async fn steered_turn_keeps_a_restorable_workspace_history() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn keyed_prompt_records_its_key_without_a_steer() {
+    let (engine, s, _agent, admitted, _requests) = fixture().await;
+    drop(admitted);
+    let n1 = MessageId::new();
+    let admitted = engine
+        .admit_turn::<CoreError>(s, TurnStart::IfIdle, &CancellationToken::new(), async {
+            engine
+                .admit_user_prompt_with_key(s, n1, "next".into(), vec![], "k1".into())
+                .await
+                .map(Some)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    admitted.enable_steering();
+    let proj = engine.read_projection_shared(s).await.unwrap();
+    let kinds: Vec<_> = proj.extensions[BUNDLE]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["kind"].clone(), e["payload"]["turnId"].clone()))
+        .collect();
+    assert_eq!(kinds, [(json!("opened"), json!(n1.to_string()))]);
+    drop(proj);
+    assert_eq!(
+        engine
+            .steer_turn(s, n1, "next".into(), vec![], Some("k1".into()))
+            .await
+            .unwrap(),
+        SteerOutcome::Injected {
+            turn: n1,
+            message: n1
+        }
+    );
+    assert!(
+        engine
+            .steer_turn(s, n1, "other".into(), vec![], Some("k1".into()))
+            .await
+            .is_err()
+    );
+}

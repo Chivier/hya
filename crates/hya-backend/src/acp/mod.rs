@@ -1958,7 +1958,10 @@ async fn recorded_steer_turn(sdk: &Sdk, session: &str, key: &str) -> SdkRes<Opti
     Ok(extensions["hya.steer"].as_array().and_then(|records| {
         records
             .iter()
-            .find(|r| r["kind"] == "applied" && r["payload"]["clientMessageId"] == key)
+            .find(|r| {
+                (r["kind"] == "applied" || r["kind"] == "opened")
+                    && r["payload"]["clientMessageId"] == key
+            })
             .and_then(|r| r["payload"]["turnId"].as_str())
             .map(str::to_owned)
     }))
@@ -4754,8 +4757,10 @@ mod tests {
         let mock = Arc::new(SteerMock::default());
         mock.health
             .store(true, std::sync::atomic::Ordering::Release);
-        let applied = |turn: &str, message: &str, key: &str| json!({"kind":"applied","payload":{"turnId":turn,"messageId":message,"clientMessageId":key}});
-        lock(&mock.recorded).extend([applied("U1", "U2", "C2"), applied("N1", "N1", "C3")]);
+        lock(&mock.recorded).extend([
+            json!({"kind":"applied","payload":{"turnId":"U1","messageId":"U2","clientMessageId":"C2"}}),
+            json!({"kind":"opened","payload":{"turnId":"N1","clientMessageId":"C3"}}),
+        ]);
         lock(&mock.replies).push_back(("injected".into(), "N1".into(), "N1".into()));
         let url = spawn_steer_mock(mock.clone()).await;
         let agent = steering_agent(url);

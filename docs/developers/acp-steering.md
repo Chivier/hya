@@ -147,6 +147,11 @@ steered user `messageStarted` in the same batch:
 `{"kind": ..., "payload": ...}` entries and includes the `applied` record.
 `clientMessageId` is present when the client supplied one.
 
+When the adapter answers `startedNewTurn` for a steer with `clientMessageId`,
+the new turn's own prompt `N1` is not a steer. The daemon records the key
+before `N1`'s `messageStarted` with kind `opened` and payload
+`{"turnId": "N1", "clientMessageId": "C3", "digest": "…"}`.
+
 Clients must attribute `U2` and the following `A2` to the original ACP
 prompt/turn `U1`, not treat the new user message as a new turn. Assistant
 segments have distinct message IDs (`A2` after `A1`); chunks and tool updates

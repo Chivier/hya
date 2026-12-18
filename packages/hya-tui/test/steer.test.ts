@@ -122,15 +122,20 @@ describe("Native steer", () => {
 
   test("transcriptViews marks only applied steer messages as steered", () => {
     const store = createAppStore()
-    store.openSession({ id: "s1", agent: "hya-main", workdir: "/w", lastSeq: "3", extensions: { "hya.steer": [{ kind: "applied", payload: { turnId: "U1", messageId: "U2", assistantId: "A2" } }] } })
+    const opened = { turnId: "N1", clientMessageId: "C3", digest: "d" }
+    store.openSession({ id: "s1", agent: "hya-main", workdir: "/w", lastSeq: "3", extensions: { "hya.steer": [{ kind: "applied", payload: { turnId: "U1", messageId: "U2", assistantId: "A2" } }, { kind: "opened", payload: opened }] } })
     store.setMessages("s1", [
       { id: "U1", role: "ROLE_USER", parts: [{ id: "p1", text: { text: "first" } }] },
       { id: "A1", role: "ROLE_ASSISTANT", parts: [] },
       { id: "U2", role: "ROLE_USER", parts: [{ id: "p2", text: { text: "correction" } }] },
+      { id: "N1", role: "ROLE_USER", parts: [{ id: "p3", text: { text: "keyed prompt" } }] },
     ])
+    store.applyEvent({ seq: "4", session: "s1", extensionEvent: { sessionId: "s1", bundle: "hya.steer", kind: "opened", payload: opened } })
     const views = transcriptViews(store.state)
     expect(views.find((v) => v.id === "U2")?.steered).toBe(true)
     expect(views.find((v) => v.id === "U1")?.steered).toBeUndefined()
+    // A prompt recorded under a clientMessageId opens its own turn.
+    expect(views.find((v) => v.id === "N1")?.steered).toBeUndefined()
   })
 
   test("outcome messages distinguish unapplied, mismatched, unsupported, and unknown results", () => {

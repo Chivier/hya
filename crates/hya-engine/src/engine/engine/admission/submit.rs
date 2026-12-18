@@ -21,15 +21,27 @@ impl Delivery {
         let mut blobs = Vec::new();
         for input in &self.inputs {
             let message = input.message;
-            events.push(event(
-                session,
-                "applied",
-                json!({
-                    "turnId":turn.to_string(), "messageId":message.to_string(),
-                    "assistantId":assistant.map(|a| a.to_string()), "clientMessageId":input.client,
-                    "digest":input.digest
-                }),
-            ));
+            // The prompt that opens its own turn is keyed, not steered.
+            events.push(if message == turn {
+                event(
+                    session,
+                    "opened",
+                    json!({
+                        "turnId":turn.to_string(), "clientMessageId":input.client,
+                        "digest":input.digest
+                    }),
+                )
+            } else {
+                event(
+                    session,
+                    "applied",
+                    json!({
+                        "turnId":turn.to_string(), "messageId":message.to_string(),
+                        "assistantId":assistant.map(|a| a.to_string()), "clientMessageId":input.client,
+                        "digest":input.digest
+                    }),
+                )
+            });
             let files = input
                 .attachments
                 .iter()
@@ -68,21 +80,26 @@ impl Delivery {
         blobs
     }
 }
-fn applied<'a>(proj: &'a Projection, client: &str) -> Option<&'a serde_json::Value> {
-    proj.extensions
-        .get(BUNDLE)?
-        .as_array()?
-        .iter()
-        .find(|e| e["kind"] == "applied" && e["payload"]["clientMessageId"] == client)
+/// The `applied` (steer) or `opened` (keyed prompt) record holding `client`.
+fn keyed<'a>(proj: &'a Projection, client: &str) -> Option<&'a serde_json::Value> {
+    proj.extensions.get(BUNDLE)?.as_array()?.iter().find(|e| {
+        (e["kind"] == "applied" || e["kind"] == "opened")
+            && e["payload"]["clientMessageId"] == client
+    })
 }
 fn recorded(proj: &Projection, turn: MessageId, client: &str, digest: &str) -> Option<Receipt> {
-    let data = &applied(proj, client)?["payload"];
+    let record = keyed(proj, client)?;
+    let data = &record["payload"];
     if data["turnId"] != turn.to_string() || data["digest"] != digest {
         return Some(Err(CoreError::Invalid(
             "clientMessageId already identifies another input".into(),
         )));
     }
-    let message = data["messageId"].as_str()?.parse().ok()?;
+    let message = if record["kind"] == "opened" {
+        turn
+    } else {
+        data["messageId"].as_str()?.parse().ok()?
+    };
     Some(Ok(SteerOutcome::Injected { turn, message }))
 }
 
@@ -114,7 +131,7 @@ impl SessionEngine {
     ) -> Result<MessageId, CoreError> {
         self.ensure_external_turn_allowed(s).await?;
         let digest = input_digest(&text, &mut attachments)?;
-        if applied(&*self.read_projection_shared(s).await?, &client_message_id).is_some() {
+        if keyed(&*self.read_projection_shared(s).await?, &client_message_id).is_some() {
             return Err(CoreError::Invalid(
                 "clientMessageId already identifies another input".into(),
             ));

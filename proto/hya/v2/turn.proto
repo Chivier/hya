@@ -126,7 +126,8 @@ message CreateTurnRequest {
   // `invalid_argument`.
   bool await_background_work = 5;
   // Prompt turns only. Optional `SteerTurn` idempotency key: the prompt is
-  // recorded as the steering input with this key, so a later `SteerTurn`
+  // recorded under this key (a `hya.steer` `opened` record, not a steer),
+  // so a later `SteerTurn`
   // with the same key returns this turn as its receipt (`injected`, with
   // `message_id` equal to `turn_id`) instead of delivering the input again.
   // A key the session already recorded fails with `invalid_argument`.
