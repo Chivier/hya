@@ -94,6 +94,19 @@ class SdkGate(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sdk.check_interfaces(old, broken, 'minor')
 
+    def test_minor_keeps_deprecated_proto_fields(self):
+        path = 'proto/hya/v2/rpc.proto'
+        fields = ['  string foo = 1;\n', '  string foo = 1 [deprecated = true];\n',
+                  '  string foo = 1 [deprecated = true];\n  string bar = 2;\n', '  string bar = 2;\n']
+        releases = [self.base | {path: f'message M {{\n{fields[0]}}}\n'}]
+        for version, body in [('1.3.0', fields[1]), ('1.4.0', fields[2]), ('1.5.0', fields[3])]:
+            before = releases[-1]
+            releases.append(snapshot(version, 'minor', before[sdk.LOG]) | {path: f'message M {{\n{body}}}\n'})
+        for before, after in zip(releases[:2], releases[1:3]):
+            self.assertEqual(sdk.gate(before.__getitem__, after.__getitem__, {path}), 'minor')
+        with self.assertRaisesRegex(ValueError, 'incompatible minor'):
+            sdk.gate(releases[2].__getitem__, releases[3].__getitem__, {path})
+
     @patch('sdk_release.verify_live_tag_sha')
     def test_immutable_independent_tag(self, verify):
         client = Mock()

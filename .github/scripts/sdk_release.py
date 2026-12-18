@@ -179,7 +179,9 @@ def gate(base, current, changed):
                 if kind == 'minor' and f.endswith('.proto'):
                     # The native drift gate owns descriptor compatibility. An additive
                     # method bumps the interface_revision option on the existing service.
-                    old = {line for line in old if not line.startswith('option (hya.native.v3.interface_revision)')}
+                    # Deprecation is allowed, so compare fields without the marker on either side.
+                    old = {line.replace(' [deprecated = true]', '') for line in old
+                           if not line.startswith('option (hya.native.v3.interface_revision)')}
                     new = {line.replace(' [deprecated = true]', '') for line in new}
                 if old - new or (kind == 'patch' and new != old):
                     raise ValueError(f'{f}: incompatible {kind} protocol change')
