@@ -1,8 +1,10 @@
 //! Shared session-tree and working-directory lookups.
 use super::SessionEngine;
 use crate::core_kernel::CoreError;
+use crate::engine::TurnBinding;
 use crate::engine::model_binding::AgentSpec;
 use hya_domain::domain::{Projection, SessionId};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 impl SessionEngine {
@@ -30,6 +32,29 @@ impl SessionEngine {
             depth = depth.saturating_add(1);
         }
         Ok((cur, depth))
+    }
+    /// Tools withheld from the sessions that spawned this one, nearest
+    /// parent first. Each ancestor counts with the agent it runs now.
+    pub(crate) async fn inherited_tool_denials(
+        &self,
+        mut parent: Option<SessionId>,
+        binding: &TurnBinding,
+    ) -> Result<BTreeSet<String>, CoreError> {
+        let mut denied = BTreeSet::new();
+        for _ in 0..1024 {
+            let Some(session) = parent else { break };
+            let projection = self.store.read_projection_core(session).await?;
+            let fallback = binding.agent_catalog().default_agent_id();
+            let recorded = projection.session.agent.as_ref().map(|a| a.as_str());
+            let policy = recorded
+                .and_then(|id| binding.agent_resource_policy(id).ok())
+                .or_else(|| binding.agent_resource_policy(fallback).ok());
+            if let Some(policy) = policy {
+                denied.extend(binding.withheld_tools(&policy).map_err(CoreError::bundle)?);
+            }
+            parent = projection.session.parent;
+        }
+        Ok(denied)
     }
     pub(super) async fn bundle_root(&self, s: SessionId) -> Result<SessionId, CoreError> {
         if let Some(r) = self.turn_gate.bundle_sessions.known_root(s) {

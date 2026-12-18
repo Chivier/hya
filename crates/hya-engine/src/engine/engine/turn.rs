@@ -76,6 +76,10 @@ pub struct DrivenTurn {
     pub agent: AgentSpec,
     pub binding: TurnBinding,
     pub resolved: Option<(Arc<[AgentDef]>, AgentResourcePolicy)>,
+    /// Run this turn as the named agent instead of the session's own. The
+    /// session keeps its agent. Ignored for a claimed turn, whose agent is
+    /// already in `resolved`.
+    pub agent_override: Option<AgentName>,
     pub claim: Option<ActorClaim>,
     pub guidance: Option<Arc<str>>,
     pub route: Option<ExplicitTurnRoute>,
@@ -104,6 +108,7 @@ pub(crate) struct TurnRequestContext<'a> {
     lease: Option<TurnLease>,
     admitted_prompt: Option<MessageId>,
     pub(super) user_call: Option<UserCall>,
+    agent_override: Option<AgentName>,
     step: Option<StepReservation>,
 }
 
@@ -126,6 +131,7 @@ impl<'a> TurnRequestContext<'a> {
             lease: None,
             admitted_prompt: None,
             user_call: None,
+            agent_override: None,
             step: None,
         }
     }
@@ -270,6 +276,7 @@ impl SessionEngine {
             agent,
             binding,
             resolved,
+            agent_override,
             claim,
             guidance,
             route,
@@ -294,6 +301,7 @@ impl SessionEngine {
             }
             let req = TurnRequestContext {
                 lease,
+                agent_override,
                 ..TurnRequestContext::new(cancel, &[], guidance, claim.as_ref(), route)
                     .with_admitted_prompt(admitted_prompt)
             };
@@ -746,6 +754,7 @@ impl SessionEngine {
             explicit_model,
             ran_known_tool,
             user_call,
+            agent_override,
             step,
             ..
         } = req;
@@ -769,7 +778,10 @@ impl SessionEngine {
             proj = self.store.read_projection_core(session).await?;
         }
         let (cat_gen, is_uc) = (self.catalog_input_generation(), user_call.is_some());
-        let user_ov = user_call.as_ref().and_then(|c| c.agent_override.clone());
+        let user_ov = user_call
+            .as_ref()
+            .and_then(|c| c.agent_override.clone())
+            .or(agent_override);
         let (binding, resolved, root_sc_tools, mut sc_handle, overlays) = match activation {
             TurnActivation::Root => {
                 let b = tokio::select! {
@@ -832,6 +844,7 @@ impl SessionEngine {
             .as_ref()
             .and_then(|h| h.hook_dispatcher())
             .map(restricted_sidecar_hooks);
+        let turn_agent = user_ov.clone();
         let bound_agent = user_ov
             .or_else(|| proj.session.agent.clone())
             .unwrap_or_else(|| agent.name.clone());
@@ -860,8 +873,13 @@ impl SessionEngine {
                     .await?;
             }
             let g_text = (!is_uc).then_some(guidance.as_deref()).flatten();
+            // A spawned session never holds a tool its spawners were refused.
+            let inherited = self
+                .inherited_tool_denials(proj.session.parent, &binding)
+                .await?;
             let (live_agent, agents, resources) = match resolved {
                 Some((agents, policy, tools)) => {
+                    let policy = policy.with_inherited_denials(inherited);
                     let res = binding
                         .compile_agent_resources_with_sidecar_tools(&policy, &tools)
                         .map_err(CoreError::bundle)?;
@@ -879,10 +897,11 @@ impl SessionEngine {
                             &binding,
                             g_text,
                             &root_sc_tools,
+                            &inherited,
                         )?;
                         Ok((a, agent_roster(&binding, bound_agent.as_str())?, res))
                     };
-                    if g_text.is_none() && root_sc_tools.is_empty() {
+                    if g_text.is_none() && root_sc_tools.is_empty() && inherited.is_empty() {
                         self.turn_caches
                             .agent(agent, bound_agent.as_str(), &binding, build)?
                     } else {
@@ -959,6 +978,7 @@ impl SessionEngine {
                 resources,
                 agents,
                 agent: live_agent.clone(),
+                agent_override: turn_agent,
                 external_dirs: external_dirs.into(),
                 workspace,
                 actor_claim: actor_claim.copied(),

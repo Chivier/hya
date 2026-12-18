@@ -117,6 +117,17 @@ my-bundle/
 | `cli` | Custom `hya` CLI subcommands (`name`, optional `parent: [...]`, `driver:` or `api:`, `database: false \| true \| read`, `args`). Displayed in `--help` with `[from: <publisher/name>]`. |
 | `tui` | `{ api_version: 2, entry: "tui/main.ts", sdk: "2.1.0", permissions: [...] }` ([guide](tui-extensions.md)). |
 
+### Agent tool views
+
+An agent's `resource_view` decides which tools, skills and MCP servers it is offered.
+
+- With no `allow` list the agent gets everything in its tool plane, including the tools of every bundle installed later. `deny` then removes entries.
+- With an `allow` list the agent gets only what the list names. Skills and MCP servers are left out unless listed. `harness:skill/*` selects every skill.
+- An `allow` entry `harness:tool/<name>` for a tool that is not installed selects nothing, so an agent can list tools from optional bundles. A `deny` entry is skipped only when a known bundle declares the tool; a name that no known bundle declares is an error, because a mistyped `deny` would remove nothing.
+- The harness adds its coordination tools on its own: `report` for subagents, `wait`, `send` and `list_channel`, plus `task` and `archive` for an agent with `can_spawn`. Do not list them.
+
+A spawned session is also refused every tool that the sessions above it were refused, through every generation. A read-only agent therefore cannot regain `write` by spawning a general worker. Two things are outside this rule: the coordination tools above, and tools the spawning agent could never have been offered, such as a tool private to the child's own bundle. Restrict an agent with `allow` when it must not hand work to stronger agents, and keep its `can_spawn` list short.
+
 ### Standardized Descriptor Examples
 
 Both JS and Native bundles declare tools, hooks, and MCP servers with the same static JSON/YAML descriptors so Hya can validate schemas and permissions before starting any code:

@@ -411,6 +411,9 @@ pub struct AgentResourcePolicy {
     selected_bundle_tool_ids: Arc<Vec<String>>,
     selected_bundle_skill_ids: Arc<Vec<String>>,
     canonical_hook_ids: Arc<[String]>,
+    /// Tools the sessions that spawned this agent were refused. See
+    /// [`TurnBinding::withheld_tools`].
+    inherited_denials: Option<Arc<BTreeSet<String>>>,
 }
 #[derive(Clone)]
 pub struct BoundAgentHook {
@@ -1937,6 +1940,16 @@ impl AgentResourcePolicy {
     fn scope_label(&self) -> &str {
         self.bundle_id.as_deref().unwrap_or("builtin")
     }
+    /// Refuse this agent the tools its spawning sessions were refused. An
+    /// empty set leaves the policy as it is.
+    #[must_use]
+    pub fn with_inherited_denials(mut self, denials: BTreeSet<String>) -> Self {
+        self.inherited_denials = (!denials.is_empty()).then(|| Arc::new(denials));
+        self
+    }
+    pub fn has_inherited_denials(&self) -> bool {
+        self.inherited_denials.is_some()
+    }
 }
 #[derive(Default)]
 pub struct BundleSelection(BTreeMap<String, SelectedBundle>);
@@ -2459,6 +2472,7 @@ impl TurnBinding {
             selected_bundle_tool_ids: Arc::default(),
             selected_bundle_skill_ids: Arc::default(),
             canonical_hook_ids: Arc::from(hooks),
+            inherited_denials: None,
         };
         let (by_kind, ids) = self.select_resources(&policy)?;
         let loc = |k: usize| {
@@ -2500,6 +2514,17 @@ impl TurnBinding {
                 fresh = self.select_resources(policy)?;
                 (&fresh.0, &fresh.1)
             }
+        };
+        let narrowed;
+        let ids = match policy.inherited_denials.as_deref() {
+            Some(denied) => {
+                narrowed = ids.clone().map(|mut kind| {
+                    kind.retain(|id| !denied.contains(id));
+                    kind
+                });
+                &narrowed
+            }
+            None => ids,
         };
         let mut valias: [SMap; 3] = Default::default();
         for (alias, target) in &policy.resource_view.aliases {
@@ -2677,6 +2702,43 @@ impl TurnBinding {
             skills: Arc::new(skills),
             skill_facade_selected: skill_facade,
         }))
+    }
+    /// The tools and MCP servers this agent could have been given and was
+    /// not, plus those withheld from the sessions that spawned it. An agent
+    /// it spawns is refused the same ones, so a child never holds a tool its
+    /// parent was denied. Tools the harness injects for coordination are
+    /// governed by spawn rights and stay out of the set, and so does
+    /// anything the parent could not have been offered at all, such as a
+    /// tool private to the child's own bundle.
+    pub fn withheld_tools(&self, policy: &AgentResourcePolicy) -> BRes<BTreeSet<String>> {
+        let cached = lock(&self.place.selections)
+            .get(&policy.agent_id)
+            .filter(|s| Arc::ptr_eq(&s.0.resource_view, &policy.resource_view))
+            .cloned();
+        let fresh;
+        let (by_kind, ids) = match cached.as_deref() {
+            Some(s) => (&s.1, &s.2),
+            None => {
+                fresh = self.select_resources(policy)?;
+                (&fresh.0, &fresh.1)
+            }
+        };
+        let mut withheld: BTreeSet<String> = policy
+            .inherited_denials
+            .as_deref()
+            .cloned()
+            .unwrap_or_default();
+        for k in [0, 2] {
+            withheld.extend(
+                by_kind[k]
+                    .iter()
+                    .filter(|(id, c)| {
+                        !ids[k].contains(*id) && (k != 0 || c.view().inject.is_none())
+                    })
+                    .map(|(id, _)| id.clone()),
+            );
+        }
+        Ok(withheld)
     }
     fn select_resources(
         &self,
@@ -2878,7 +2940,21 @@ impl TurnBinding {
         } else {
             let mut allow: [BTreeSet<String>; 3] = Default::default();
             for r in &view.allow {
-                let (k, c) = resolve_ref(policy, r, &by_kind)?;
+                // Every skill: a skill is instructions and grants no tool.
+                if r == ALL_SKILLS {
+                    allow[1].extend(by_kind[1].keys().cloned());
+                    continue;
+                }
+                let (k, c) = match resolve_ref(policy, r, &by_kind) {
+                    Ok(h) => h,
+                    // No such tool here, for one because the bundle that
+                    // provides it is not installed: there is nothing to
+                    // allow. Unlike a `deny`, skipping it grants nothing.
+                    Err(BE::UnknownResourceReference { .. }) if r.starts_with("harness:tool/") => {
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 allow[k].insert(c);
             }
             allow
@@ -3408,6 +3484,8 @@ fn skill_index<'a>(
         s
     })
 }
+/// `resource_view.allow` entry that selects every skill in the agent's plane.
+const ALL_SKILLS: &str = "harness:skill/*";
 fn ref_kind(r: &str) -> Option<usize> {
     let k = if let Some(rest) = r.strip_prefix("harness:") {
         rest.split_once('/')?.0

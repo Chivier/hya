@@ -1196,6 +1196,167 @@ async fn agent_resource_view_canonical_allow_deny_alias_and_mcp_dispatch() {
     assert_eq!(mcp_calls.load(Ordering::SeqCst), 1);
 }
 
+async fn agent_resource_view_optional_allow_inherited_denials_and_turn_agent() {
+    let dir = TestDir::new("resource-view-inherited");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let tools = support::stand_in_registry();
+    for name in ["alpha", "beta", "gamma"] {
+        tools
+            .register(Arc::new(CountingTool(name, calls.clone())))
+            .unwrap();
+    }
+    let agent = |id: &str, allow: &[&str], deny: &[&str]| {
+        let mut a = prep_agent(id);
+        a.prompt = Some(id.into());
+        a.resource_view.allow = allow.iter().map(|r| (*r).into()).collect();
+        a.resource_view.deny = deny.iter().map(|r| (*r).into()).collect();
+        a
+    };
+    // No tool named `later` is installed here.
+    let listed = agent(
+        "listed",
+        &[
+            "harness:skill/*",
+            "harness:tool/alpha",
+            "harness:tool/later",
+        ],
+        &[],
+    );
+    let sb = "hya/test-fixture-listed";
+    let mut bundles = vec![make_bundle(
+        sb,
+        listed,
+        vec![bundle_skill(sb, "notes", "embedded", "notes body")],
+    )];
+    for a in [
+        agent("open", &[], &[]),
+        agent("refuser", &[], &["harness:tool/beta"]),
+        agent("no-skills", &["harness:tool/alpha"], &[]),
+        agent(
+            "typo",
+            &["harness:tool/alpha"],
+            &["harness:tool/never_declared"],
+        ),
+    ] {
+        let id = format!("hya/test-fixture-{}", a.id.as_str());
+        bundles.push(make_bundle(&id, a, Vec::new()));
+    }
+    let runtime = Arc::new(local_runtime(tools, catalog_from_bundles(&bundles)));
+    let provider = RecordingProvider::new();
+    let engine = engine_with_router_and_runtime(
+        Arc::new(ProviderRouter::new().with(provider.clone())),
+        runtime.clone(),
+        allow_all(),
+    )
+    .await;
+
+    // An allow entry for a tool that is not installed selects nothing; a
+    // deny of a name no bundle declares still fails. `harness:skill/*`
+    // keeps skills.
+    let binding = runtime.bind_turn(dir.path()).unwrap();
+    let compiled = |id: &str| {
+        binding
+            .agent_resource_policy(id)
+            .and_then(|p| binding.compile_agent_resources(&p))
+    };
+    let view = compiled("listed").unwrap();
+    assert!(view.resolve_tool("alpha").is_some() && view.resolve_tool("beta").is_none());
+    assert!(view.skills().iter().any(|s| s.name == "notes"));
+    assert!(compiled("no-skills").unwrap().skills().is_empty());
+    assert!(matches!(
+        compiled("typo"),
+        Err(BundleError::UnknownResourceReference { ref reference, .. })
+            if reference == "harness:tool/never_declared"
+    ));
+
+    let child_of = |parent: SessionId, agent: &'static str| {
+        let (engine, workdir) = (&engine, dir.path().to_string_lossy().into_owned());
+        async move {
+            engine
+                .create(CreateSession {
+                    parent: Some(parent),
+                    agent: agent.into(),
+                    model: "fake".into(),
+                    workdir,
+                    project: None,
+                    kind: SessionKind::Project,
+                    additional_roots: Vec::new(),
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let offered = |agent: &'static str, sess: SessionId| {
+        let (engine, provider, dir) = (&engine, &provider, &dir);
+        async move {
+            prompt_turn(engine, sess, "go", &agent_spec(agent, "fake", dir.path()))
+                .await
+                .unwrap();
+            let names = req_tools(provider.requests().last().unwrap());
+            ["alpha", "beta", "gamma"].map(|n| names.iter().any(|x| x == n))
+        }
+    };
+
+    // A spawned session is refused what its spawners were refused, through
+    // every generation; an unrestricted spawner refuses nothing.
+    let listed_root = create_root_session(&engine, "listed", "fake", dir.path()).await;
+    assert_eq!(offered("listed", listed_root).await, [true, false, false]);
+    let child = child_of(listed_root, "open").await;
+    assert_eq!(offered("open", child).await, [true, false, false]);
+    let grandchild = child_of(child, "open").await;
+    assert_eq!(offered("open", grandchild).await, [true, false, false]);
+    let open_root = create_root_session(&engine, "open", "fake", dir.path()).await;
+    assert_eq!(offered("open", open_root).await, [true, true, true]);
+    let open_child = child_of(open_root, "open").await;
+    assert_eq!(offered("open", open_child).await, [true, true, true]);
+    let refuser_root = create_root_session(&engine, "refuser", "fake", dir.path()).await;
+    let refused_child = child_of(refuser_root, "open").await;
+    assert_eq!(offered("open", refused_child).await, [true, false, true]);
+    // The refusal survives a narrower agent in between.
+    let mixed = child_of(refused_child, "listed").await;
+    assert_eq!(offered("listed", mixed).await, [true, false, false]);
+
+    // A turn can run as another agent: that agent's view applies for the
+    // turn and the session keeps its own agent.
+    let admitted = engine
+        .admit_user_prompt(open_root, "as listed".into())
+        .await
+        .unwrap();
+    let binding = engine
+        .bind_session_runtime(open_root, dir.path())
+        .await
+        .unwrap();
+    engine
+        .run_driven_turn(
+            open_root,
+            hya_backend::engine::DrivenTurn {
+                agent: agent_spec("open", "fake", dir.path()),
+                binding,
+                resolved: None,
+                agent_override: Some(AgentName::new("listed")),
+                claim: None,
+                guidance: None,
+                route: None,
+                lease: None,
+                admitted_prompt: Some(admitted),
+            },
+            &hya_backend::engine::FencedSidecars::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let last = provider.requests().last().unwrap().clone();
+    let names = req_tools(&last);
+    assert!(names.iter().any(|n| n == "alpha") && !names.iter().any(|n| n == "beta"));
+    assert!(last.system.as_deref().is_some_and(|s| s.contains("listed")));
+    let recorded = engine.store().read_projection(open_root).await.unwrap();
+    assert_eq!(
+        recorded.session.agent.as_ref().map(AgentName::as_str),
+        Some("open")
+    );
+    assert_eq!(offered("open", open_root).await, [true, true, true]);
+}
+
 // ===========================================================================
 // Section 4: Agent Effort, Model Config, Preferences, Categories & Selection
 // ===========================================================================
@@ -4748,6 +4909,7 @@ async fn catalog_and_agents_suite_3() {
 #[tokio::test]
 async fn catalog_and_agents_suite_4() {
     agent_resource_view_canonical_allow_deny_alias_and_mcp_dispatch().await;
+    agent_resource_view_optional_allow_inherited_denials_and_turn_agent().await;
     agent_effort_precedence_between_round_updates_and_corrupt_propagation().await;
     #[cfg(target_os = "linux")]
     agent_effort_storage_fault_round_one_fail_vs_round_two_reuse().await;
