@@ -1097,7 +1097,12 @@ export function createAppStore() {
     steerSupersedes: (turnId: string, assistantId: string, session = state.selected?.id) => {
       const rows = state.steers.filter((r) => r.phase === "applied" && r.turnId === turnId && r.session === session && r.assistantId !== undefined)
       const latest = rows.at(-1)
-      return latest !== undefined && latest.assistantId !== assistantId
+      if (!latest || latest.assistantId === assistantId) return false
+      // A detached tool's delivery opens another assistant segment without a
+      // new user steer. A finish after the applied segment still ends the turn.
+      const messages = fold.messages(state.messages)
+      const applied = messages.findIndex((m) => m.id === latest.assistantId)
+      return applied < 0 || messages.findIndex((m) => m.id === assistantId) < applied
     },
     setQueuedState: (id: number, v: QueuedPrompt["state"]) => set("queued", state.queued.map((i) => i.id === id ? { ...i, state: v } : i)),
     dequeue: (id: number) => set("queued", state.queued.filter((i) => i.id !== id)),

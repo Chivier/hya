@@ -1307,12 +1307,14 @@ export function createController({ client, store, directory, remote: startedRemo
     const report = (message: string, restored = false) => status(restored ? `${message} · draft restored` : message)
     if (!turnActive(store.state)) { report(steerOutcomeStatus("noActiveTurn", ""), restore()); return }
     if (typeof client.steerTurn !== "function") { report(steerUnavailableStatus, restore()); return }
-    if (typeof client.health === "function") {
-      try { const caps = (await client.health())?.capabilities; if (Array.isArray(caps) && !caps.includes("steering")) { report(steerUnavailableStatus, restore()); return } } catch {}
-      if (store.state.selected?.id !== sel.id) return
-    }
+    // A queued prompt may take over this session while the health check runs.
     const turn = currentSteerTurnId()
     if (!turn) { report("Cannot steer: the active turn id is not known yet · message not sent", restore()); return }
+    if (typeof client.health === "function") {
+      const health = await client.health().catch(() => undefined)
+      if (store.state.selected?.id !== sel.id) return
+      if (!health?.capabilities?.includes("steering")) { report(steerUnavailableStatus, restore()); return }
+    }
     const clientMessageId = newSteerClientId()
     status("Steering…")
     try {
@@ -1321,8 +1323,10 @@ export function createController({ client, store, directory, remote: startedRemo
       const outcome = typeof res?.outcome === "string" ? res.outcome : undefined
       if (outcome === "injected") {
         const turnId = res?.turnId || res?.turn_id || turn, messageId = res?.messageId || res?.message_id || undefined
+        // The stream can deliver the correction and finish before the HTTP reply.
+        if (!turnActive(store.state) || currentSteerTurnId() !== turnId) return
         store.noteSteerAccepted({ session: sel.id, turnId, ...(messageId ? { messageId } : {}), clientMessageId })
-        status(`Steer accepted · ${messageId ? `message ${messageId} · ` : ""}applies at the next safe boundary · not applied yet · Esc still stops`)
+        status(`Steer accepted${messageId ? ` · message ${messageId}` : ""}`)
         return
       }
       report(steerOutcomeStatus(outcome, turn), restore())

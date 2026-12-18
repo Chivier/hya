@@ -2,10 +2,10 @@ import { describe, expect, test } from "bun:test"
 import { HyaClient, type MessageInfo, type SessionInfo } from "../src/client"
 import { createCommandRegistry } from "../src/commands"
 import { resolveGrpcOperation } from "../src/grpc_client"
-import { steerOutcomeStatus, steerUnavailableStatus } from "../src/app/controller"
+import { createTurnRunner, steerOutcomeStatus, steerUnavailableStatus } from "../src/app/controller"
 import { createAppStore, parseSteerExtensions, TranscriptOverlay, transcriptViews, workingLineText } from "../src/state/store"
 import { renderApp } from "./support/appHarness"
-import { errorResponse, jsonResponse } from "./support/mockBackend"
+import { jsonResponse } from "./support/mockBackend"
 
 describe("Native steer", () => {
   test("HyaClient.steerTurn posts the prompt and clientMessageId to the turn steer route", async () => {
@@ -83,6 +83,43 @@ describe("Native steer", () => {
     expect([...store.steerMessageIds("U0")]).toEqual(["U1", "U2"])
   })
 
+  test("a later execution update can finish the steered turn live and on replay", () => {
+    for (const live of [true, false]) {
+      const store = createAppStore()
+      const applied = { kind: "applied", payload: { turnId: "U1", messageId: "U2", assistantId: "A2" } }
+      const delivered = { kind: "delivered", payload: { turnId: "U1", executionId: "exec-1", assistantId: "A3" } }
+      store.openSession({ id: "s", agent: "main", workdir: "/w", lastSeq: "0", ...(!live ? { extensions: { "hya.steer": [applied, delivered] } } : {}) })
+      const runner = createTurnRunner({ store, client: {
+        cancelTurn: async () => {},
+        createTurn: async () => { throw new Error("unexpected turn") },
+        createShellTurn: async () => { throw new Error("unexpected shell") },
+      } })
+      store.beginTurn(); store.set("turnId", "U1")
+      const rows: MessageInfo[] = [
+        { id: "U1", role: "ROLE_USER", parts: [] },
+        { id: "A1", role: "ROLE_ASSISTANT", finish: "FINISH_REASON_TOOL_CALLS", parts: [] },
+        { id: "U2", role: "ROLE_USER", parts: [] },
+        { id: "A2", role: "ROLE_ASSISTANT", finish: "FINISH_REASON_TOOL_CALLS", parts: [] },
+        { id: "S1", role: "ROLE_SYSTEM", parts: [] },
+        { id: "A3", role: "ROLE_ASSISTANT", finish: "FINISH_REASON_STOP", parts: [] },
+      ]
+      if (live) {
+        let seq = 0
+        for (const row of rows) {
+          const receipt = row.id === "U2" ? applied : row.id === "S1" ? delivered : undefined
+          if (receipt) store.applyEvent({ session: "s", seq: String(++seq), extensionEvent: { sessionId: "s", bundle: "hya.steer", ...receipt } })
+          store.applyEvent({ session: "s", seq: String(++seq), messageStarted: { message: row.id, role: row.role } })
+          if (row.finish) runner.observe(store.applyEvent({ session: "s", seq: String(++seq), messageFinished: { message: row.id, finish: row.finish } }))
+        }
+      } else {
+        store.setMessages("s", rows)
+        runner.reconcileTurn()
+      }
+      expect(store.state.running).toBe(false)
+      expect(store.state.status).toBe("Ready")
+    }
+  })
+
   test("transcriptViews marks only applied steer messages as steered", () => {
     const store = createAppStore()
     store.openSession({ id: "s1", agent: "hya-main", workdir: "/w", lastSeq: "3", extensions: { "hya.steer": [{ kind: "applied", payload: { turnId: "U1", messageId: "U2", assistantId: "A2" } }] } })
@@ -107,12 +144,74 @@ describe("Native steer", () => {
 })
 
 describe("Steering from the TUI", () => {
+  test("a late steer receipt leaves the completed turn idle", async () => {
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    const app = await renderApp({
+      seed: {
+        sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", lastSeq: "5" }],
+        onRequest: async (_method, path) => {
+          if (path === "/v2/health") return jsonResponse({ ok: true, capabilities: ["steering"] })
+          if (path.endsWith("/steer")) {
+            started.resolve()
+            await release.promise
+            return jsonResponse({ outcome: "injected", turnId: "U1", messageId: "U2" })
+          }
+          return undefined
+        },
+      },
+    })
+    try {
+      app.store.beginTurn(); app.store.set("turnId", "U1")
+      const pending = app.controller.submit("/steer change course", "command")
+      await started.promise
+      app.store.endTurn(); app.store.set("status", "Ready")
+      release.resolve()
+      await pending
+      expect(app.store.state.status).toBe("Ready")
+      expect(app.store.state.steers).toEqual([])
+    } finally {
+      release.resolve()
+      await app.dispose()
+    }
+  })
+  test("/steer stays bound to the original turn while probing capabilities", async () => {
+    let startProbe = false
+    const probe = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    const app = await renderApp({
+      seed: {
+        sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", busy: true, lastSeq: "5" }],
+        onRequest: async (method, path) => {
+          if (startProbe && method === "GET" && path === "/v2/health") {
+            probe.resolve()
+            await release.promise
+            return jsonResponse({ ok: true, capabilities: ["steering"] })
+          }
+          if (path.endsWith("/steer")) return jsonResponse({ outcome: "turnMismatch" })
+          return undefined
+        },
+      },
+    })
+    try {
+      app.store.set("turnId", "U1")
+      startProbe = true
+      const pending = app.controller.submit("/steer change course", "command")
+      await probe.promise
+      app.store.set("turnId", "U3")
+      release.resolve()
+      await pending
+      expect(app.backend.calls.find((c) => c.path.endsWith("/steer"))?.path).toBe("/v2/sessions/s1/turns/U1/steer")
+    } finally {
+      release.resolve()
+      await app.dispose()
+    }
+  })
   test("/steer uses the dedicated endpoint, reports acceptance, and marks the applied history segment", async () => {
     const app = await renderApp({
       seed: {
         sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", busy: true, lastSeq: "5" }],
         messages: { s1: [{ id: "U1", role: "ROLE_USER", parts: [{ id: "u1p", text: { text: "first" } }], finish: "FINISH_REASON_STOP" }] },
         onRequest: (method, path, body) => {
+          if (path === "/v2/health") return jsonResponse({ ok: true, capabilities: ["steering"] })
           if (method === "POST" && path === "/v2/sessions/s1/turns/U1/steer") return jsonResponse({ outcome: "injected", turnId: "U1", messageId: "U2" })
           if (path.includes("/cancel")) throw new Error("steer must not cancel")
           return undefined
@@ -148,7 +247,7 @@ describe("Steering from the TUI", () => {
         sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", busy: true, lastSeq: "5" }],
         messages: { s1: [{ id: "U1", role: "ROLE_USER", parts: [{ id: "u1p", text: { text: "first" } }], finish: "FINISH_REASON_STOP" }] },
         onRequest: (method, path) => {
-          if (method === "POST" && path === "/v2/sessions/s1/turns/U1/steer") return errorResponse(404, "not_found", "unhandled fake route")
+          if (method === "POST" && path === "/v2/sessions/s1/turns/U1/steer") throw new Error("old daemons omit capabilities")
           if (path.includes("/cancel")) throw new Error("steer must not cancel")
           return undefined
         },
@@ -158,6 +257,7 @@ describe("Steering from the TUI", () => {
       await app.controller.submit("/steer keep going", "command")
       await app.waitFor(() => app.controller.ui.composerInput?.text === "keep going")
       expect(app.store.state.status).toContain("does not support native steering")
+      expect(app.backend.calls.some((c) => c.path.endsWith("/steer"))).toBe(false)
       expect(app.store.state.steers).toEqual([])
       expect(app.store.state.selected?.busy).toBe(true)
       expect(app.backend.calls.some((c) => c.path.includes("/cancel"))).toBe(false)
@@ -195,6 +295,7 @@ describe("Steering from the TUI", () => {
         sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", busy: true, lastSeq: "5" }],
         messages: { s1: [{ id: "U1", role: "ROLE_USER", parts: [{ id: "u1p", text: { text: "first" } }], finish: "FINISH_REASON_STOP" }] },
         onRequest: (method, path) => {
+          if (path === "/v2/health") return jsonResponse({ ok: true, capabilities: ["steering"] })
           if (method === "POST" && path === "/v2/sessions/s1/turns/U1/steer") return jsonResponse({ outcome: "turnMismatch", turnId: "U1" })
           if (path.includes("/cancel")) throw new Error("steer must not cancel")
           return undefined
