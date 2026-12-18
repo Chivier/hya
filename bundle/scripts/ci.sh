@@ -16,6 +16,7 @@ export CARGO_TARGET_DIR="$PWD/target"
 python3 scripts/test-bus-gates.py
 python3 scripts/test-catalog.py
 bash scripts/setup-abi-sdk.sh --host .. --xtask "$xtask" --target "$target" --out sdk
+cargo test -p hya-bundle-native-v3 --test tool_descriptors
 python3 scripts/package.py "$xtask" native dist .abi-sdk-v3/abi-manifest.json
 python3 scripts/package.py "$xtask" portable dist
 python3 scripts/check-bus.py dist

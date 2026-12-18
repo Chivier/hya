@@ -54,7 +54,7 @@ fn arrays_without_items(schema: &Value, at: &str, out: &mut Vec<String>) {
 
 #[test]
 fn tool_descriptor_arrays_declare_items() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bundles");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut files = Vec::new();
     descriptors(&root, &mut files);
     assert!(!files.is_empty(), "no tool descriptors under {root:?}");
