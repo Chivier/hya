@@ -273,7 +273,7 @@ bun run dev --terminal                       # run directly in your current term
 | `bun run dev` flag | Default | Purpose |
 | --- | --- | --- |
 | `--port N` / `--tui-port N` | `7680` / `7681` | Ports for the mock `hya.v2` server and `packages/hya-tui-web` browser host. |
-| `--bundles DIR` / `--bundle DIR` | sibling `hya-bundles/bundles` | Load all TUI bundles under `DIR`, or one repeatable bundle directory. |
+| `--bundles DIR` / `--bundle DIR` | in-repo `bundle/` | Load all TUI bundles under `DIR`, or one repeatable bundle directory. |
 | `--dir DIR` | `$PWD` | Mock Project directory passed to the TUI. |
 | `--seed FILE` | none | Seed `FakeBackend` with canned transcripts, `onTurn` handlers, and extension views. |
 
