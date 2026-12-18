@@ -652,6 +652,7 @@ class WorkflowTests(unittest.TestCase):
         build = jobs["build"]
         fallback = jobs["fallback-release"]
         self.assertEqual(fallback["concurrency"], expected_pub_conc)
+        self.assertEqual(jobs["sdk-publish"]["concurrency"], expected_pub_conc)
         self.assertEqual(fallback["needs"], ["fast-release", "await-donor", "build"])
         build_text = job_block(release_text, "build")
         self.assertNotIn("package-abi-v3-sdk", build_text)
