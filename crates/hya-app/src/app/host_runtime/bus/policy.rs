@@ -93,6 +93,31 @@ impl Rules {
     }
 }
 
+/// Far above any hand-written rule set, and small enough to read at startup.
+const MAX_POLICY_BYTES: u64 = 1024 * 1024;
+
+/// Reads a regular file of bounded size. Startup and reload call this
+/// synchronously, so a FIFO, a device or a huge file must not be read.
+fn read_bounded(path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read;
+
+    // Checked before opening: opening a FIFO blocks until a writer appears.
+    anyhow::ensure!(
+        std::fs::metadata(path)?.is_file(),
+        "expected a regular policy file"
+    );
+    let mut bytes = Vec::new();
+    // The file can grow after the check, so the read itself is bounded.
+    std::fs::File::open(path)?
+        .take(MAX_POLICY_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_POLICY_BYTES,
+        "policy file exceeds {MAX_POLICY_BYTES} bytes"
+    );
+    Ok(bytes)
+}
+
 pub(in crate::app) struct Policy {
     path: Option<PathBuf>,
     rules: ArcSwap<Rules>,
@@ -127,8 +152,7 @@ impl Policy {
         let Some(path) = &self.path else { return };
         let parsed = (|| -> anyhow::Result<Rules> {
             anyhow::ensure!(path.is_absolute(), "expected an absolute policy path");
-            let bytes = std::fs::read(path)?;
-            Rules::parse(&bytes)
+            Rules::parse(&read_bounded(path)?)
         })();
         let rules = parsed.unwrap_or_else(|_| {
             tracing::warn!("invalid or unreadable HYA_BUS_POLICY, all hya-bus routes disabled");
@@ -186,6 +210,34 @@ mod tests {
         policy.reload();
         assert!(!check(&policy.snapshot()));
         assert!(check(&initial));
+        Ok(())
+    }
+
+    #[test]
+    fn policy_reads_only_a_bounded_regular_file() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("policy.json");
+        let body = json!({"rules":[]}).to_string();
+        std::fs::write(&path, &body)?;
+        assert_eq!(read_bounded(&path)?, body.as_bytes());
+
+        // Valid JSON padded past the limit: only the size can reject it.
+        let padding = " ".repeat(MAX_POLICY_BYTES as usize - body.len());
+        std::fs::write(&path, format!("{body}{padding}"))?;
+        assert_eq!(read_bounded(&path)?.len() as u64, MAX_POLICY_BYTES);
+        std::fs::write(&path, format!("{body}{padding} "))?;
+        assert!(read_bounded(&path).is_err());
+
+        assert!(read_bounded(dir.path()).is_err());
+        #[cfg(unix)]
+        {
+            // Never opened: reading either would block or never end.
+            assert!(read_bounded(std::path::Path::new("/dev/zero")).is_err());
+            let fifo = dir.path().join("fifo");
+            let status = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+            anyhow::ensure!(status.success(), "mkfifo failed");
+            assert!(read_bounded(&fifo).is_err());
+        }
         Ok(())
     }
 }
