@@ -585,7 +585,8 @@ async fn spawn_turn_run(
         }
         let completion = run.admitted(prompt);
         let outcomes = st.engine.watch_turn_outcomes(session);
-        let (settlement, settlement_rx) = if follow {
+        // Following a command waits for its work, but must never reopen it as a prompt.
+        let (settlement, settlement_rx) = if follow && steerable {
             match st.runs.open_settlement(session, prompt) {
                 Some((control, rx)) => (Some(control), Some(rx)),
                 None => (None, None),

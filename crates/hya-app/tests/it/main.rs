@@ -435,6 +435,78 @@ async fn a_local_turn_replays_and_only_matching_cancellation_propagates() -> any
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follow_command_cannot_be_steered_while_settling() -> anyhow::Result<()> {
+    use hya_api::v2::{self as pb, create_turn_request::Kind};
+    use hya_app::app::{commands::CommandCatalog, runs::RunRegistry, turns::Turns};
+    let journal = Journal::default();
+    let mut app = PreparedServer::build(journal.clone(), runtime()).await?;
+    let engine = app.built.engine();
+    let dir = tempfile::tempdir()?;
+    let spec = fixtures::project(
+        None,
+        app.agent.name.clone(),
+        app.agent.model.clone(),
+        dir.path().to_string_lossy(),
+    );
+    let s = engine
+        .create_with_options(None, spec, None, false, None)
+        .await?;
+    let turns = Turns {
+        catalog: CommandCatalog {
+            engine: &engine,
+            trust_configured: false,
+            user_root: None,
+        },
+        agent: &app.agent,
+        queries: &journal,
+        runs: &RunRegistry::default(),
+    };
+    let cmd = Kind::Command(pb::CommandTurn {
+        command: "direction".into(),
+        text: "go east".into(),
+        ..Default::default()
+    });
+    // Keep the follow completion alive after the command's own engine lease ends.
+    let activity = engine.note_bundle_activity(s);
+    let started = turns
+        .create(s, Some(cmd), true)
+        .await
+        .unwrap()
+        .turn
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let released = engine.turn_released();
+            if !engine.turn_active(s) {
+                break;
+            }
+            released.await;
+        }
+    })
+    .await?;
+    let before = journal.replay(s).await?;
+    let reply = turns
+        .steer(
+            s,
+            &started.id,
+            Some(pb::PromptTurn {
+                text: "go west".into(),
+                ..Default::default()
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    drop(activity);
+    let done = turns.wait(s, &started.id, 10_000).await.unwrap();
+    assert_eq!(done.state, pb::TurnState::Finished as i32);
+    assert_eq!(reply.outcome, "noActiveTurn");
+    assert_eq!(journal.replay(s).await?, before);
+    app.built.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn discovery_and_admission_share_only_the_selected_command_root() -> anyhow::Result<()> {
     use hya_api::v2::{self as pb, create_turn_request::Kind};
     use hya_app::app::{
