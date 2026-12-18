@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import re
 from pathlib import Path
 import tarfile
 import tempfile
@@ -56,6 +57,13 @@ class SdkGate(unittest.TestCase):
             return read(path).replace('name = "serde_json"', 'name = "different"') if path == 'Cargo.lock' else read(path)
         with self.assertRaisesRegex(ValueError, 'workspace dependencies'):
             sdk.gate(read, shared, {'Cargo.lock'})
+
+        def client_test_dependency(path):
+            if path == 'Cargo.toml':
+                return re.sub(r'(?m)^axum = .*$', 'axum = "0.7"', read(path))
+            return read(path)
+        with self.assertRaisesRegex(ValueError, 'workspace dependencies'):
+            sdk.gate(read, client_test_dependency, {'Cargo.toml'})
 
     def test_no_patch_api_change(self):
         path = 'crates/hya-bus/src/lib.rs'

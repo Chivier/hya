@@ -101,7 +101,12 @@ def dependencies(read):
     keys = set()
     for crate in CRATES:
         manifest = tomllib.loads(read(f'crates/{crate}/Cargo.toml'))
-        for table in ('dependencies', 'build-dependencies'):
+        tables = ['dependencies', 'build-dependencies']
+        # The client archive includes its standalone integration tests and
+        # their workspace dependencies. Native archives strip dev-dependencies.
+        if crate in ('hya-api', 'hya-proto-build', 'hya-protojson'):
+            tables.append('dev-dependencies')
+        for table in tables:
             for key, spec in manifest.get(table, {}).items():
                 if isinstance(spec, dict) and spec.get('workspace'):
                     keys.add(key)
