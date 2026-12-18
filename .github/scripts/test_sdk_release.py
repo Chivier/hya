@@ -80,6 +80,16 @@ class SdkGate(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'at least minor'):
                 sdk.gate(self.base.__getitem__, after.__getitem__, set(after))
 
+    def test_patch_allows_block_comment_edits(self):
+        path = 'crates/hya-native-v3-wire/include/hya_bundle.h'
+        before = self.base | {path: '/**\n * Sends one frame.\n */\nint send(void); /* v1 */\n'}
+        after = snapshot('1.2.4', 'patch', before[sdk.LOG])
+        after[path] = '/**\n * Sends exactly one frame.\n * // not code\n */\nint send(void); /* v2 */\n'
+        self.assertEqual(sdk.gate(before.__getitem__, after.__getitem__, {path}), 'patch')
+        after[path] = '/**\n * Sends one frame.\n */\nint send(int flags);\n'
+        with self.assertRaisesRegex(ValueError, 'incompatible patch'):
+            sdk.gate(before.__getitem__, after.__getitem__, {path})
+
     def test_minor_can_add_and_deprecate_but_not_remove(self):
         send = dict(id=1, name='Send', revision=1)
         receive = dict(id=2, name='Receive', revision=2)

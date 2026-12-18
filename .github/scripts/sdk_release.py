@@ -163,6 +163,8 @@ def gate(base, current, changed):
             if f.endswith(('.proto', '.h', '.rs')):
                 # Existing ABI compatibility checks additionally validate field numbers and wire types.
                 def declarations(text):
+                    if not f.endswith('.rs'):  # Rust strings such as "src/**/*.rs" are not comments.
+                        text = re.sub(r'//[^\n]*|/\*.*?\*/', ' ', text, flags=re.S)
                     return {s.strip() for line in text.splitlines() if (s := line.split('//')[0]).strip()}
                 try:
                     old = declarations(base(f))
