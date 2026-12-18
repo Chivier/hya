@@ -433,3 +433,65 @@ async fn driver_wait_hands_off_queued_and_running_calls_even_on_early_terminal()
         }
     }
 }
+
+#[tokio::test]
+async fn advisory_cancel_ends_bus_work_but_keeps_the_running_tool_scope() {
+    use crate::tool::{PermissionPlane, PermissionPolicy, ToolCtx};
+    use crate::tool_loader::v3::scope::ToolScope;
+
+    let ep = Incoming::for_test(CallOptions::default()).endpoint;
+    let driver = Driver::default();
+    let table = ffi::BundleTable {
+        abi_major: 3,
+        struct_size: size_of::<ffi::BundleTable>() as u32,
+        ctx: ptr::from_ref(&driver).cast_mut().cast(),
+        bootstrap_encoding: ffi::ENCODING_PROTOBUF,
+        call: Some(run),
+        cancel: None,
+        conduit_notify: None,
+        grant: None,
+        release_handles: None,
+        finish: None,
+        invoke: None,
+        cancel_call: None,
+        binary_driver: None,
+        json_driver: None,
+    };
+    let out = Arc::new(Outbound::new(table, run, &ep));
+    let session = SessionId::new();
+    let mut ctx = ToolCtx::new(
+        std::env::temp_dir(),
+        PermissionPlane::new(PermissionPolicy::default()).0,
+        CancellationToken::new(),
+    );
+    ctx.session = Some(session);
+    let tool = Arc::new(ToolScope {
+        ctx,
+        name: "test".into(),
+        metadata: Default::default(),
+        expired: CancellationToken::new(),
+        reserve: None,
+        extend: None,
+        effects: Default::default(),
+        reverse_calls: Default::default(),
+        permit: Default::default(),
+    });
+    let bus = tool.bus_lifetime();
+    let scope = Scope {
+        session: Some(session),
+        tool: Some(tool.clone()),
+        bus_lifetime: Some(bus.clone()),
+        ..Default::default()
+    };
+    let opts = call_opts(driver::ID, driver::RUN.id.method, ffi::ENCODING_PROTOBUF);
+    let token = next_call_id().unwrap();
+    let call = out
+        .invoke_scoped(token, opts, Payload::default(), None, Some(scope), false)
+        .unwrap();
+    out.cancel(call.id());
+    assert!(bus.is_cancelled());
+    // The call has not reached its terminal callback and its session is live.
+    assert!(tool.check_active().is_ok());
+    driver.finish(&ep);
+    assert_eq!(tool.check_active().unwrap_err().code, ffi::STATUS_CANCELLED);
+}

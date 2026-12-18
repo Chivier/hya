@@ -112,6 +112,12 @@ pub(super) struct Reservation {
 }
 
 impl ToolScope {
+    /// The lifetime that reverse hya-bus work borrows from this call. A child:
+    /// an advisory cancel ends that work while the call itself stays active
+    /// until its terminal callback.
+    pub(super) fn bus_lifetime(&self) -> CancellationToken {
+        self.expired.child_token()
+    }
     pub(super) fn active(
         &self,
     ) -> Result<tokio_util::task::task_tracker::TaskTrackerToken, CallError> {
