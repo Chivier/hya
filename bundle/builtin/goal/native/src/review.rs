@@ -8,9 +8,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use hya_bundle_native_v3::session::turn_text;
 use hya_bundle_native_v3::{arguments, error};
 use hya_bus::dispatch::host::turn_runner;
-use hya_bus::status::{STATUS_FAILED_PRECONDITION, STATUS_INTERNAL, STATUS_INVALID_ARGUMENT};
+use hya_bus::status::{STATUS_FAILED_PRECONDITION, STATUS_INVALID_ARGUMENT};
 use hya_bus::tools::{Tool, ToolOutput, ToolRequest};
 use hya_bus::wire::{self as w, bundle as b, host as h};
 use hya_bus::{AttachmentData, CallContext, CallError, Packet, SessionId};
@@ -195,12 +196,22 @@ impl Tool for GoalComplete {
                 }),
             )
             .await
-            .and_then(|reply| match reply.message.error.clone() {
-                Some(message) => Err(error(STATUS_INTERNAL, message)),
-                None => Ok(reply.message),
+            .and_then(|mut reply| {
+                let session = std::mem::take(&mut reply.message.session);
+                let finish = reply.message.finish_reason();
+                // A reply over the inline limit arrives as an attachment.
+                let text = turn_text(reply)?;
+                let verdict = match finish {
+                    w::FinishReason::Stop | w::FinishReason::Unspecified => parse_verdict(&text),
+                    _ => Verdict {
+                        met: false,
+                        reason: NO_VERDICT_REASON.into(),
+                    },
+                };
+                Ok((session, verdict))
             });
-        let outcome = match spawned {
-            Ok(outcome) => outcome,
+        let (review_session, verdict) = match spawned {
+            Ok(decision) => decision,
             Err(failure) => {
                 // A report was made, so this round is not left to another judge.
                 self.0.record(
@@ -213,7 +224,6 @@ impl Tool for GoalComplete {
                 return Err(failure);
             }
         };
-        let verdict = parse_verdict(&outcome.output_text);
         let (title, output) = if verdict.met {
             (
                 "Goal confirmed",
@@ -238,7 +248,7 @@ impl Tool for GoalComplete {
             bytes: json!({
                 "title": title,
                 "output": output,
-                "metadata": { "met": met, "review_session": outcome.session },
+                "metadata": { "met": met, "review_session": review_session },
             })
             .to_string()
             .into_bytes(),

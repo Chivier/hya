@@ -137,6 +137,56 @@ async fn a_completion_report_starts_the_reviewer_and_returns_its_verdict() -> Re
     Ok(())
 }
 
+#[tokio::test]
+async fn a_review_sent_out_of_line_is_read() -> Result<(), CallError> {
+    let host = TestHost::new(BUNDLE_ID);
+    let goals = Arc::new(ActiveGoals::default());
+    let tool = GoalComplete(Arc::clone(&goals));
+    let session = SessionId::new();
+    let _active = goals.begin(session, "answer.txt holds 42");
+
+    // The host sends a reply over 1 KiB as an attachment, not as output_text.
+    let text = format!(
+        "{}\n{}",
+        "I read answer.txt and ran the checks. ".repeat(40),
+        r#"{"met": true, "reason": "answer.txt holds 42"}"#
+    );
+    assert!(text.len() > 1024);
+    let mut reply = Packet::new(h::TurnOutcome {
+        session: "review-session".into(),
+        ..Default::default()
+    });
+    reply.message.output_body = Some(reply.attach(hya_bus::AttachmentData {
+        media: 0,
+        bytes: text.into_bytes(),
+    })?);
+    host.script(turn_runner::SPAWN_SESSION_AND_RUN, Ok(reply))?;
+    let confirmed = report(&host, &tool, session).await?;
+    assert_eq!(confirmed["metadata"]["met"], true);
+    assert_eq!(confirmed["metadata"]["review_session"], "review-session");
+    assert!(goals.take_verdict(session).unwrap().met);
+
+    // A review cut short by its output limit gives no verdict, whatever it ends with.
+    host.script(
+        turn_runner::SPAWN_SESSION_AND_RUN,
+        Ok(Packet::new(h::TurnOutcome {
+            session: "review-session".into(),
+            output_text: r#"{"met": true, "reason": "done"}"#.into(),
+            finish_reason: w::FinishReason::Length as i32,
+            ..Default::default()
+        })),
+    )?;
+    assert_eq!(
+        report(&host, &tool, session).await?["metadata"]["met"],
+        false
+    );
+    assert_eq!(
+        goals.take_verdict(session).unwrap().reason,
+        NO_VERDICT_REASON
+    );
+    Ok(())
+}
+
 struct NeverAsked;
 
 #[async_trait]
