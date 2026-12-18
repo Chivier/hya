@@ -1,7 +1,8 @@
 //! The administrator admits concrete consumer/provider pairs. Publication alone
 //! never grants access. A reload replaces the whole immutable rule set.
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 
 use arc_swap::ArcSwap;
 use serde::Deserialize;
@@ -33,6 +34,33 @@ struct Rule {
 
 type SessionGrants = HashMap<Spec, HashSet<Option<SessionId>>>;
 type Providers = HashMap<String, SessionGrants>;
+
+const MAX_POLICY_BYTES: u64 = 1024 * 1024;
+
+fn read_policy(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // A FIFO or device must not block the reload or feed unbounded data.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    anyhow::ensure!(meta.is_file(), "policy path must be a regular file");
+    anyhow::ensure!(
+        meta.len() <= MAX_POLICY_BYTES,
+        "policy file exceeds {MAX_POLICY_BYTES} bytes"
+    );
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_POLICY_BYTES + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_POLICY_BYTES,
+        "policy file exceeds {MAX_POLICY_BYTES} bytes"
+    );
+    Ok(bytes)
+}
 
 #[derive(Default)]
 pub(in crate::app) struct Rules {
@@ -127,7 +155,7 @@ impl Policy {
         let Some(path) = &self.path else { return };
         let parsed = (|| -> anyhow::Result<Rules> {
             anyhow::ensure!(path.is_absolute(), "expected an absolute policy path");
-            let bytes = std::fs::read(path)?;
+            let bytes = read_policy(path)?;
             Rules::parse(&bytes)
         })();
         let rules = parsed.unwrap_or_else(|_| {
@@ -186,6 +214,40 @@ mod tests {
         policy.reload();
         assert!(!check(&policy.snapshot()));
         assert!(check(&initial));
+        Ok(())
+    }
+
+    #[test]
+    fn policy_rejects_non_regular_and_oversized_files() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let oversized = dir.path().join("oversized.json");
+        let file = std::fs::File::create(&oversized)?;
+        file.set_len(MAX_POLICY_BYTES)?;
+        assert_eq!(read_policy(&oversized)?.len() as u64, MAX_POLICY_BYTES);
+        file.set_len(MAX_POLICY_BYTES + 1)?;
+        assert!(read_policy(&oversized).is_err());
+        drop(file);
+        let policy = Policy {
+            path: Some(oversized),
+            rules: ArcSwap::default(),
+        };
+        policy.reload();
+        assert!(policy.snapshot().grants.is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let fifo = dir.path().join("policy.fifo");
+            let raw = std::ffi::CString::new(fifo.as_os_str().as_bytes())?;
+            // SAFETY: mkfifo reads the NUL-terminated path provided above.
+            assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+            let policy = Policy {
+                path: Some(fifo),
+                rules: ArcSwap::default(),
+            };
+            policy.reload();
+            assert!(policy.snapshot().grants.is_empty());
+        }
         Ok(())
     }
 }

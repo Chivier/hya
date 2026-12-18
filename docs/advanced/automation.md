@@ -146,7 +146,11 @@ See [Projects & Permissions](../guide/projects-and-permissions.md) for rule synt
 
 In a single turn, a model may stop early after fixing the first error it sees while leaving compilation or edge cases unfinished. **`hya goal`** solves premature completion by separating the **worker** from an independent **judge**.
 
-Provided by the official `hya/goal` bundle, `hya goal` runs iterative worker turns and hands the resulting transcript to a separate, tool-free evaluator (`hya-goal-verifier` or a registered `hya/goal:evaluate` hook) after each round. The worker does not grade its own homework: if the judge sees unmet requirements or unverified claims, it sends structured feedback back to the worker for another iteration until the goal is genuinely satisfied or `--max-iterations` (default `6`) is reached.
+Provided by the official `hya/goal` bundle, `hya goal` runs iterative worker turns. When the worker believes the goal is met, it calls the `goal_complete` tool with a short report. The bundle then starts its own reviewer agent, `hya-goal-verifier`, in a child session. The reviewer reads files and runs the goal's checks itself. It has no direct file editing tools. Its instructions limit shell use to inspection and verification. Its verdict returns to the worker as the tool result and decides whether the run ends. The worker does not grade its own homework: a refused report sends the worker back to work until the reviewer confirms the goal or `--max-iterations` (default `6`) is reached.
+
+A round in which the worker stops without calling `goal_complete` is still judged the earlier way: a tool-free evaluator (or a registered `hya/goal:evaluate` hook) reads the transcript. `--evaluator-model` selects the model of that evaluator.
+
+Inside the TUI, `/goal <condition>` starts the same run in the open session, `/goal` shows its state, and `/goal stop` stops it.
 
 ```sh
 hya goal "Add unit tests for src/billing.rs and ensure cargo test passes" \
@@ -195,9 +199,9 @@ EOF
 
 ## 3. Command-verified autopilot (`hya loop`)
 
-When a deterministic shell command—a test suite, typechecker, linter, or migration check—can tell you whether the job is done via its exit code, **`hya loop`** (from the `hya/loop` bundle) pairs that shell gate with an independent verifier.
+**`hya loop`** (from the `hya/loop` bundle) can use a shell command's exit code to decide when to stop. A passing command ends the run immediately. For rounds that need further evaluation, the default `hya-loop-verifier` agent inspects the workspace in its own child session. It has no direct file editing tools and is instructed to use the shell only for inspection and verification. Each round's worker starts in a fresh session and receives the target again together with the planner's step. Inside the TUI, `/loop <target> [--until <cmd>]` starts the same run from the open session.
 
-- **`--until "<cmd>"`** keeps iterating while `<cmd>` exits `1`, and stops once `<cmd>` exits `0` and the verifier confirms the `--target` is met.
+- **`--until "<cmd>"`** keeps iterating while `<cmd>` exits `1`, and stops once `<cmd>` exits `0`.
 - **`--while "<cmd>"`** inverts the check—continuing while `<cmd>` exits `0` and stopping when it exits `1`.
 - **`--max-iterations <N>`** (alias for `--budget <N>`, clamped to `1..=100`) bounds total iterations.
 

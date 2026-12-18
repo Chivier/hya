@@ -360,6 +360,7 @@ pub async fn run_fenced_child(
                 agent: agent.clone(),
                 binding,
                 resolved: Some((agents, resources)),
+                agent_override: None,
                 claim: Some(claim),
                 guidance: None,
                 route: None,

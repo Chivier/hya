@@ -118,10 +118,10 @@ impl SessionEngine {
                 text
             }
         };
-        let stable_id = proj
-            .session
-            .agent
+        let stable_id = tc
+            .agent_override
             .as_ref()
+            .or(proj.session.agent.as_ref())
             .unwrap_or(&tc.agent.name)
             .as_str()
             .to_string();
@@ -756,12 +756,25 @@ impl EngineHarness<'_> {
             }
         };
         let sid = self.stable_id.as_str();
+        let inherited = match self
+            .tc
+            .engine
+            .inherited_tool_denials(proj.session.parent, &fresh)
+            .await
+        {
+            Ok(denied) => denied,
+            Err(error) => {
+                tracing::warn!(%session, %error, "round rebind failed to read the spawning sessions; keeping the current runtime generation");
+                return Ok(false);
+            }
+        };
         let (mat, comp, roster) = match effective_agent_for_binding_with_sidecar_tools(
             base_agent,
             sid,
             &fresh,
             self.tc.guidance.as_deref(),
             sc_tools,
+            &inherited,
         )
         .and_then(|(m, c)| agent_roster(&fresh, sid).map(|r| (m, c, r)))
         {
@@ -995,10 +1008,11 @@ impl Harness for EngineHarness<'_> {
             if activation_hook_for(self.session).is_some_and(|h| !h.is_healthy()) {
                 return Err(CoreError::Cancelled);
             }
-            let sid = proj
-                .session
-                .agent
+            let tc = Arc::clone(&self.tc);
+            let sid = tc
+                .agent_override
                 .as_ref()
+                .or(proj.session.agent.as_ref())
                 .unwrap_or(&self.base_agent.name)
                 .as_str();
             let changed_agent = self.stable_id != sid;

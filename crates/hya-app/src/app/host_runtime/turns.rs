@@ -182,6 +182,7 @@ impl AppHostRuntime {
             agent: spec,
             binding: b,
             resolved: None,
+            agent_override: None,
             claim: None,
             guidance: None,
             route: None,
@@ -223,6 +224,9 @@ impl AppHostRuntime {
             .and_then(|m| m.workdir.as_deref())
             .filter(|w| !w.is_empty())
             .map_or_else(|| self.default_agent.workdir.clone(), PathBuf::from);
+        // Without a claim the named agent runs this one turn; the session
+        // keeps its own.
+        let agent_override = req.agent.clone().filter(|_| req.actor_claim.is_none());
         let agent = req
             .agent
             .or_else(|| meta.as_ref().and_then(|m| m.agent.clone()))
@@ -277,6 +281,11 @@ impl AppHostRuntime {
                 None => engine.bind_session_runtime(session, &wd).await,
             }
             .map_err(map_core)?;
+            if let Some(named) = &agent_override
+                && b.resolve_agent(named.as_str()).is_none()
+            {
+                return Err(bad(format!("unknown agent `{named}`")));
+            }
             let model = req
                 .model
                 .or_else(|| meta.as_ref().and_then(|m| m.model.clone()))
@@ -396,6 +405,7 @@ impl AppHostRuntime {
             agent: spec,
             binding,
             resolved,
+            agent_override,
             claim: req.actor_claim,
             guidance: req.guidance.map(Arc::from),
             route: route.clone(),

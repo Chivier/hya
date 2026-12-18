@@ -90,7 +90,10 @@ A command's result or error (for example `Error: Unknown command /x`) appears as
 | Command | Description |
 | --- | --- |
 | `/subagents` | Open subagent picker and live viewer (`Ctrl+A` archived, `s` steer, `Esc` interrupt; subcommands: `select`, `view`, `pin`, `follow`, `steer <id> <msg>`, `interrupt <id>`, `archive <id>`). Provided by `hya/multi-agent`. |
-| `/workflow ...` (`/workflows`) | `list`, `info <name>`, `select <name>` (`use`), `run [<name>] [k=v ...]`, `state`. Provided by `hya/workflow`. |
+| `/workflow ...` (`/workflows`) | `list`, `info <name>`, `select <name>` (`use`), `run [<name>] [k=v ...]`, `state`. Quote a value that contains spaces (`bug="button stays disabled"`). Provided by `hya/workflow`. |
+| `/goal <condition>` | Work on `<condition>` in the open session until the goal's independent reviewer confirms it. `/goal` or `/goal status` shows the run or its outcome; `/goal stop` stops it. One goal per session. Provided by `hya/goal`. |
+| `/loop <target> [--budget <n>] [--until <cmd> \| --while <cmd>]` | Run `hya loop` from the open session, with its agent, model, and working directory. `--until` and `--while` take the rest of the line as the shell command. `/loop status` and `/loop stop` read and stop the run. Provided by `hya/loop`. |
+| `/plan <request>` | Plan `<request>` with the read-only `hya-plan` agent in a child session. When you approve the plan, the open session's own agent implements it. `/plan status` and `/plan stop` read and stop the run. Provided by `hya/plan`. |
 | `/skills [<filter>]` | Browse discovered `SKILL.md` skills (`u` inserts `/skill:<name> ` into the composer). |
 | `/skill:<name> [<request>]` | Load and invoke `<name>` for this turn. |
 | `/mcp` | Open **MCP Servers** (`Enter` inspect tools, `c` connect, `x` disconnect, `a` OAuth login, `r` refresh). |

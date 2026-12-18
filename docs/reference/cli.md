@@ -283,7 +283,7 @@ leaves the timeout and retry policy unchanged.
 hya goal <GOAL> [--max-iterations <N>] [--evaluator-model <MODEL>]
 ```
 
-Runs iterative worker turns until an independent evaluator confirms `<GOAL>` is satisfied or `--max-iterations` (default `6`) is reached. Requires `hya/goal` enabled.
+Runs iterative worker turns until the goal's reviewer agent confirms `<GOAL>` is satisfied or `--max-iterations` (default `6`) is reached. The worker reports completion with the `goal_complete` tool, and the reviewer then checks the workspace itself. Requires `hya/goal` enabled.
 
 ### `hya loop` (`[from: hya/loop]`)
 

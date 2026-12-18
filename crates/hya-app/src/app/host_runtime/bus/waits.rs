@@ -1,5 +1,9 @@
 //! One short-lived wait graph per host, across sessions. Keys identify
 //! physical instances. No owner, payload or authorization is stored here.
+//!
+//! The graph is coarser than a call chain. An open A -> B edge rejects every
+//! call that leads from B back to A, including one from an unrelated session.
+//! Such a caller sees `Unavailable` until the opposite edge closes.
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -83,6 +87,11 @@ mod tests {
         drop(graph.enter(3, 1)?);
         drop(edge);
         assert!(graph.enter(1, 1).is_err());
+        // An unrelated opposite call is refused only while the edge is open.
+        let open = graph.enter(1, 2)?;
+        assert!(matches!(graph.enter(2, 1), Err(Error::Unavailable)));
+        drop(open);
+        drop(graph.enter(2, 1)?);
         assert!(lock(&graph.0).is_empty());
         Ok(())
     }
