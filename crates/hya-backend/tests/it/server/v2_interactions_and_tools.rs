@@ -1605,6 +1605,7 @@ async fn prompt_attachments_five_mib_image_matches_between_http_and_grpc() {
                 }],
             })),
             await_background_work: false,
+            client_message_id: None,
         })
         .await
         .unwrap()
@@ -1644,6 +1645,7 @@ async fn prompt_attachments_five_mib_image_matches_between_http_and_grpc() {
                         }],
                     })),
                     await_background_work: false,
+                    client_message_id: None,
                 })
                 .await
         ),

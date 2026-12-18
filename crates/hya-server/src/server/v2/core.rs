@@ -1022,7 +1022,12 @@ pub(super) async fn admit_turn(
 ) -> V2Res<pb::CreateTurnResponse> {
     Ok(Json(
         st.turns()
-            .create(session, req.kind, req.await_background_work)
+            .create(
+                session,
+                req.kind,
+                req.await_background_work,
+                req.client_message_id,
+            )
             .await?,
     ))
 }

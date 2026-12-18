@@ -109,6 +109,7 @@ impl Tx {
             session: s.into(),
             kind,
             await_background_work: false,
+            client_message_id: None,
         };
         let p = format!("/v2/sessions/{}/turns", enc(s));
         let r: pb::CreateTurnResponse =
@@ -567,7 +568,7 @@ impl Sdk {
         delete_project(p: &str) -> () : DELETE format!("/v2/projects/{}", enc(p)) => pb::DeleteProjectResponse, drop;
         resolve_project(p: &str) -> Option<pb::ProjectInfo> : GET "/v2/projects/resolve", q = Some(format!("path={}", enc(p))) => pb::ResolveProjectResponse, field.project;
         ensure_project_for_path(p: &str) -> pb::EnsureProjectForPathResponse : POST "/v2/projects/ensure", b = &pb::EnsureProjectForPathRequest { path: p.into() };
-        create_turn(id: &str, kind: pb::create_turn_request::Kind) -> pb::TurnInfo : POST format!("/v2/sessions/{}/turns", enc(id)), b = &pb::CreateTurnRequest { session: id.into(), kind: Some(kind), await_background_work: false } => pb::CreateTurnResponse, opt.turn;
+        create_turn(id: &str, kind: pb::create_turn_request::Kind) -> pb::TurnInfo : POST format!("/v2/sessions/{}/turns", enc(id)), b = &pb::CreateTurnRequest { session: id.into(), kind: Some(kind), await_background_work: false, client_message_id: None } => pb::CreateTurnResponse, opt.turn;
         create_turn_request(r: &pb::CreateTurnRequest) -> pb::TurnInfo : POST format!("/v2/sessions/{}/turns", enc(&r.session)), b = r => pb::CreateTurnResponse, opt.turn;
         list_messages(id: &str) -> pb::ListMessagesResponse : GET format!("/v2/sessions/{}/messages", enc(id));
         list_messages_page(id: &str, p: &pb::PageRequest) -> pb::ListMessagesResponse : GET format!("/v2/sessions/{}/messages", enc(id)), q = Some(pq(p));

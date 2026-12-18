@@ -78,7 +78,7 @@ curl -sS -X POST "$base/v2/sessions/$session/turns" \
 
 ### Steering an active turn
 
-`Turn.SteerTurn` (`POST /v2/sessions/{session}/turns/{turn}/steer`) delivers a validated user prompt and attachments into an existing prompt turn; the target `turn` is the public turn id returned by `CreateTurn` (the admitted user message id). It never starts a new turn. The path session and turn are authoritative; a conflicting value in the request body fails with `invalid_argument`. The optional `clientMessageId` is an idempotency key scoped to the session: repeating it returns the original receipt, while reusing it with different content or target fails with `invalid_argument`.
+`Turn.SteerTurn` (`POST /v2/sessions/{session}/turns/{turn}/steer`) delivers a validated user prompt and attachments into an existing prompt turn; the target `turn` is the public turn id returned by `CreateTurn` (the admitted user message id). It never starts a new turn. The path session and turn are authoritative; a conflicting value in the request body fails with `invalid_argument`. The optional `clientMessageId` is an idempotency key scoped to the session: repeating it returns the original receipt, while reusing it with different content or target fails with `invalid_argument`. A prompt `CreateTurn` can record its prompt under such a key with `CreateTurnRequest.clientMessageId` (a key the session already recorded fails with `invalid_argument`); a later `SteerTurn` with that key and the new turn as target returns `injected` with `messageId` equal to `turnId` and delivers nothing.
 
 The response `outcome` is one of:
 

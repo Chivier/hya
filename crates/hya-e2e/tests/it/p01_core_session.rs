@@ -374,6 +374,7 @@ async fn daemon_stop_start_restore_and_db_uri_rejection() {
                 ..Default::default()
             })),
             await_background_work: false,
+            client_message_id: None,
         })
         .await
         .unwrap();
@@ -397,6 +398,7 @@ async fn daemon_stop_start_restore_and_db_uri_rejection() {
                 ..Default::default()
             })),
             await_background_work: false,
+            client_message_id: None,
         })
         .await
         .unwrap();

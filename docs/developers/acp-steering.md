@@ -52,9 +52,12 @@ Fields:
     `"promptRequired"`. Any other value returns `-32602`.
   - `_meta.hya.expectedTurnId`: optional public target turn ID (the `turnId`
     returned by Hya, for example `U1`, which is the admitted user message ID).
-  - `_meta.hya.clientMessageId`: optional idempotency key forwarded to the
-    daemon; repeating the same key returns the original receipt, and reusing it
-    with different content or target is rejected.
+  - `_meta.hya.clientMessageId`: optional idempotency key, recorded by the
+    daemon with the input, also when the adapter starts a new turn with it.
+    Repeating the same key returns the original receipt (`injected` with the
+    same IDs, or `startedNewTurn`), even after that turn has ended, and
+    delivers nothing again. Reusing it with different content or another
+    `expectedTurnId` returns `-32602`.
 
 Responses are correlated by JSON-RPC request `id`; clients must tolerate
 responses arriving out of order. Commands, direct shell turns, and manual
@@ -99,7 +102,9 @@ Errors that are protocol-defined use JSON-RPC errors instead of an outcome:
   `expectedTurnId` that no longer matches an active turn is also `failed` /
   `turnMismatch` and never falls back to a new turn. Without a local active
   prompt but with an explicit `expectedTurnId`, the target is passed to the
-  daemon, which still validates it atomically.
+  daemon, which still validates it atomically. A `clientMessageId` that the
+  session already recorded targets the turn it was recorded in, before any of
+  these rules apply.
 - **FIFO:** steering requests for one session are processed in arrival order.
   Requests for different sessions are independent and proceed concurrently.
   Waiting requests do not block the ACP message loop, `session/cancel`, or

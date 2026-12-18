@@ -67,8 +67,14 @@ impl Turns<'_> {
         session: SessionId,
         kind: Option<Kind>,
         follow: bool,
+        client_message_id: Option<String>,
     ) -> Result<pb::CreateTurnResponse, ApiError> {
         require_session(self.catalog.engine, session).await?;
+        if client_message_id.is_some() && !matches!(kind, Some(Kind::Prompt(_))) {
+            return Err(ApiError::invalid_argument(
+                "clientMessageId applies to prompt turns only",
+            ));
+        }
         self.catalog
             .engine
             .ensure_external_turn_allowed(session)
@@ -94,6 +100,7 @@ impl Turns<'_> {
                         message,
                         text: p.text,
                         attachments: atts,
+                        client_message_id,
                     },
                 )
             }
@@ -436,6 +443,7 @@ enum Admission {
         message: MessageId,
         text: String,
         attachments: Vec<PromptAttachment>,
+        client_message_id: Option<String>,
     },
     Command {
         message: MessageId,
@@ -468,6 +476,7 @@ async fn admit(
             message,
             text,
             attachments,
+            client_message_id,
         } => {
             if !attachments.is_empty() {
                 let (model, caps) = st
@@ -481,9 +490,18 @@ async fn admit(
                 }
             }
             st.engine.unarchive_session(session).await?;
-            st.engine
-                .admit_user_prompt_with_attachments(session, message, text, attachments)
-                .await?
+            match client_message_id {
+                Some(key) => {
+                    st.engine
+                        .admit_user_prompt_with_key(session, message, text, attachments, key)
+                        .await?
+                }
+                None => {
+                    st.engine
+                        .admit_user_prompt_with_attachments(session, message, text, attachments)
+                        .await?
+                }
+            }
         }
         Admission::Command {
             message,

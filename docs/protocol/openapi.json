@@ -7354,6 +7354,9 @@
           },
           "awaitBackgroundWork": {
             "type": "boolean"
+          },
+          "clientMessageId": {
+            "type": "string"
           }
         }
       },

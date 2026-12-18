@@ -409,11 +409,13 @@ pub(crate) async fn create_turn_awaiting_work(
     sdk: &Sdk,
     session: &str,
     kind: pb::create_turn_request::Kind,
+    client_message_id: Option<String>,
 ) -> std::result::Result<Option<pb::TurnInfo>, SdkError> {
     let req = pb::CreateTurnRequest {
         session: session.into(),
         kind: Some(kind),
         await_background_work: true,
+        client_message_id,
     };
     match sdk.create_turn_request(&req).await {
         Err(SdkError::Api { code, message })
@@ -631,7 +633,7 @@ async fn routed_exec(
     // The server keeps the turn open until the jobs and subagents it starts
     // have reported, as `exec` waits for them in process; an older daemon
     // ends it with the model's reply.
-    let (turn, follow) = match create_turn_awaiting_work(&sdk, &id, kind.clone())
+    let (turn, follow) = match create_turn_awaiting_work(&sdk, &id, kind.clone(), None)
         .await
         .map_err(sdk_err)?
     {

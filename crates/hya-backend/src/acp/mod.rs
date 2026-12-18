@@ -1949,10 +1949,26 @@ async fn drive_new_turn(
     release_active(&s, &prompt);
 }
 
+/// The turn whose `hya.steer` record holds `key`, read from the session projection.
+async fn recorded_steer_turn(sdk: &Sdk, session: &str, key: &str) -> SdkRes<Option<String>> {
+    let info = sdk.get_session(session).await?;
+    let Some(Ok(extensions)) = info.extensions.as_ref().map(serde_json::to_value) else {
+        return Ok(None);
+    };
+    Ok(extensions["hya.steer"].as_array().and_then(|records| {
+        records
+            .iter()
+            .find(|r| r["kind"] == "applied" && r["payload"]["clientMessageId"] == key)
+            .and_then(|r| r["payload"]["turnId"].as_str())
+            .map(str::to_owned)
+    }))
+}
+
 async fn start_new_turn(
     agent: &Arc<Agent>,
     s: &Arc<Session>,
     prompt: pb::PromptTurn,
+    client_message_id: Option<String>,
     client: Editor,
 ) -> Result<Value> {
     // Confirm idle under the same admission slot a `session/prompt` checks,
@@ -1972,7 +1988,7 @@ async fn start_new_turn(
         return Err(e);
     }
     let kind = pb::create_turn_request::Kind::Prompt(prompt);
-    let turn = match create_turn(s, &s.sdk(), kind).await {
+    let turn = match create_turn(s, &s.sdk(), kind, client_message_id).await {
         Ok(t) if !t.id.is_empty() => t,
         Ok(_) => {
             release_active(s, &state);
@@ -2036,9 +2052,21 @@ async fn steer_request(
         pb::create_turn_request::Kind::Prompt(p) => p,
         _ => return Ok(steer_failed("notSteerable")),
     };
+    let recorded = match &input.client_message_id {
+        Some(key) => match recorded_steer_turn(&sdk, &s.id, key).await {
+            Ok(turn) => turn,
+            Err(SdkError::Api { code, .. }) if code == "session_not_found" => {
+                return Err(unk(&s.id));
+            }
+            Err(_) => return Ok(steer_failed("backendError")),
+        },
+        None => None,
+    };
     let expected = input.expected_turn_id.is_some();
-    let target = match &active {
-        Some(p) => {
+    let target = match (recorded, &active) {
+        // A retry: the daemon replays its receipt or rejects other content or target.
+        (Some(turn), _) => input.expected_turn_id.clone().unwrap_or(turn),
+        (None, Some(p)) => {
             if p.stopped() {
                 return Ok(steer_stopped(input.prompt_required, expected));
             }
@@ -2071,7 +2099,7 @@ async fn steer_request(
                 if input.prompt_required {
                     return Ok(steer_prompt_required());
                 }
-                return start_new_turn(agent, &s, prompt, client).await;
+                return start_new_turn(agent, &s, prompt, input.client_message_id, client).await;
             };
             if p.stopped() {
                 return Ok(steer_stopped(input.prompt_required, expected));
@@ -2083,13 +2111,13 @@ async fn steer_request(
             }
             turn
         }
-        None => match &input.expected_turn_id {
+        (None, None) => match &input.expected_turn_id {
             Some(expected) => expected.clone(),
             None => {
                 if input.prompt_required {
                     return Ok(steer_prompt_required());
                 }
-                return start_new_turn(agent, &s, prompt, client).await;
+                return start_new_turn(agent, &s, prompt, input.client_message_id, client).await;
             }
         },
     };
@@ -2097,7 +2125,7 @@ async fn steer_request(
         session: s.id.clone(),
         turn: target,
         prompt: Some(prompt.clone()),
-        client_message_id: input.client_message_id,
+        client_message_id: input.client_message_id.clone(),
     };
     let response = match sdk.steer_turn(&request).await {
         Ok(r) => r,
@@ -2110,6 +2138,10 @@ async fn steer_request(
         Err(_) => return Ok(steer_failed("backendError")),
     };
     match response.outcome.as_str() {
+        // The key was recorded by the new turn it started.
+        "injected" if response.turn_id == response.message_id => {
+            Ok(json!({"outcome": "startedNewTurn"}))
+        }
         "injected" => Ok(steer_injected(&response.turn_id, &response.message_id)),
         "noActiveTurn" => {
             // Stop can release the captured prompt while the daemon processes the steer.
@@ -2128,7 +2160,7 @@ async fn steer_request(
             if s.active_prompt().is_some() {
                 return Ok(steer_failed("sessionBusy"));
             }
-            start_new_turn(agent, &s, prompt, client).await
+            start_new_turn(agent, &s, prompt, input.client_message_id, client).await
         }
         "turnMismatch" => Ok(steer_failed("turnMismatch")),
         "notSteerable" => Ok(steer_failed("notSteerable")),
@@ -2157,7 +2189,7 @@ async fn run_turn(
             if cancel.is_cancelled() {
                 return cancelled();
             }
-            match create_turn(session, &sdk, kind.clone()).await {
+            match create_turn(session, &sdk, kind.clone(), None).await {
                 Ok(t) => break 'admit t,
                 Err(SdkError::Api { code, .. }) if code == "session_busy" => {
                     // Only the admitted prompt drives interactions. Check on each
@@ -2242,16 +2274,28 @@ async fn create_turn(
     session: &Session,
     sdk: &Sdk,
     kind: pb::create_turn_request::Kind,
+    client_message_id: Option<String>,
 ) -> SdkRes<pb::TurnInfo> {
     if !session.backend.no_follow.load(Relaxed) {
-        if let Some(t) =
-            crate::headless::create_turn_awaiting_work(sdk, &session.id, kind.clone()).await?
+        if let Some(t) = crate::headless::create_turn_awaiting_work(
+            sdk,
+            &session.id,
+            kind.clone(),
+            client_message_id.clone(),
+        )
+        .await?
         {
             return Ok(t);
         }
         session.backend.no_follow.store(true, Relaxed);
     }
-    sdk.create_turn(&session.id, kind).await
+    sdk.create_turn_request(&pb::CreateTurnRequest {
+        session: session.id.to_string(),
+        kind: Some(kind),
+        await_background_work: false,
+        client_message_id,
+    })
+    .await
 }
 
 async fn run_compact(
@@ -4346,6 +4390,7 @@ mod tests {
     struct SteerMock {
         calls: Mutex<Vec<(String, String, pb::SteerTurnRequest)>>,
         creates: Mutex<Vec<pb::CreateTurnRequest>>,
+        recorded: Mutex<Vec<Value>>,
         replies: Mutex<std::collections::VecDeque<(String, String, String)>>,
         failure: Mutex<Option<(u16, String, String)>>,
         health: AtomicBool,
@@ -4422,6 +4467,18 @@ mod tests {
                      RoutePath((session, turn)): RoutePath<(String, String)>,
                      Json(req): Json<pb::SteerTurnRequest>| async move {
                         m.steer(session, turn, req).await
+                    },
+                ),
+            )
+            .route(
+                "/v2/sessions/{session}",
+                get(
+                    |State(m): State<Arc<SteerMock>>,
+                     RoutePath(session): RoutePath<String>| async move {
+                        Json(json!({
+                            "id": session,
+                            "extensions": {"hya.steer": lock(&m.recorded).clone()},
+                        }))
                     },
                 ),
             )
@@ -4688,6 +4745,78 @@ mod tests {
         let wire = rpc_recv(&mut editor, 7).await;
         assert_eq!(wire["error"]["code"], -32002, "{wire}");
         assert!(mock.health.load(std::sync::atomic::Ordering::Acquire));
+        drop(editor);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn steering_retry_with_a_recorded_key_replays_its_receipt() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health
+            .store(true, std::sync::atomic::Ordering::Release);
+        let applied = |turn: &str, message: &str, key: &str| {
+            json!({"kind":"applied","payload":{"turnId":turn,"messageId":message,"clientMessageId":key}})
+        };
+        lock(&mock.recorded).extend([applied("U1", "U2", "C2"), applied("N1", "N1", "C3")]);
+        lock(&mock.replies).push_back(("injected".into(), "N1".into(), "N1".into()));
+        let url = spawn_steer_mock(mock.clone()).await;
+        let agent = steering_agent(url);
+        let later = bound_prompt(CancellationToken::new(), true, "U9");
+        lock(&agent.sessions).insert(SessionId::new("S"), steering_session(&agent, "S", None));
+        lock(&agent.sessions).insert(
+            SessionId::new("T"),
+            steering_session(&agent, "T", Some(later)),
+        );
+        let (mut editor, task) = start_rpc(agent).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+        // The key started N1: a retry during that turn is not injected into it.
+        rpc_send(
+            &editor,
+            Some(2),
+            "_session/steering",
+            steering_call("T", "x", json!({"hya":{"clientMessageId":"C3"}})),
+        );
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(wire["result"], json!({"outcome": "startedNewTurn"}), "{wire}");
+        // The key was injected into U1, which has ended: no new turn starts.
+        rpc_send(
+            &editor,
+            Some(3),
+            "_session/steering",
+            steering_call("S", "x", json!({"hya":{"clientMessageId":"C2"}})),
+        );
+        let wire = rpc_recv(&mut editor, 3).await;
+        assert_eq!(
+            wire["result"],
+            json!({"outcome": "injected", "_meta": {"hya": {"turnId": "U1", "messageId": "U2"}}}),
+            "{wire}"
+        );
+        let targets: Vec<_> = lock(&mock.calls)
+            .iter()
+            .map(|(_, turn, req)| (turn.clone(), req.client_message_id.clone()))
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                ("N1".to_owned(), Some("C3".to_owned())),
+                ("U1".to_owned(), Some("C2".to_owned()))
+            ]
+        );
+        assert!(lock(&mock.creates).is_empty());
+        // A new key is recorded by the turn it starts.
+        rpc_send(
+            &editor,
+            Some(4),
+            "_session/steering",
+            steering_call("S", "x", json!({"hya":{"clientMessageId":"C4"}})),
+        );
+        let wire = rpc_recv(&mut editor, 4).await;
+        assert_eq!(wire["result"]["outcome"], "startedNewTurn", "{wire}");
+        assert_eq!(
+            lock(&mock.creates)[0].client_message_id.as_deref(),
+            Some("C4")
+        );
         drop(editor);
         let _ = task.await;
     }

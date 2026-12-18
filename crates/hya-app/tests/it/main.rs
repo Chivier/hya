@@ -391,7 +391,7 @@ async fn a_local_turn_replays_and_only_matching_cancellation_propagates() -> any
     };
     let before = journal.replay(s).await?;
     assert_eq!(
-        turns.create(s, None, false).await.unwrap_err().code(),
+        turns.create(s, None, false, None).await.unwrap_err().code(),
         Code::InvalidArgument
     );
     assert_eq!(journal.replay(s).await?, before);
@@ -400,7 +400,7 @@ async fn a_local_turn_replays_and_only_matching_cancellation_propagates() -> any
         ..Default::default()
     });
     let started = turns
-        .create(s, Some(prompt), false)
+        .create(s, Some(prompt), false, None)
         .await
         .unwrap()
         .turn
@@ -469,7 +469,7 @@ async fn follow_command_cannot_be_steered_while_settling() -> anyhow::Result<()>
     // Keep the follow completion alive after the command's own engine lease ends.
     let activity = engine.note_bundle_activity(s);
     let started = turns
-        .create(s, Some(cmd), true)
+        .create(s, Some(cmd), true, None)
         .await
         .unwrap()
         .turn
@@ -564,7 +564,7 @@ async fn discovery_and_admission_share_only_the_selected_command_root() -> anyho
             ..Default::default()
         });
         let started = turns
-            .create(s, Some(cmd), false)
+            .create(s, Some(cmd), false, None)
             .await
             .unwrap()
             .turn

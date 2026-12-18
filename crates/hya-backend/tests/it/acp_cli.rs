@@ -2271,4 +2271,51 @@ return { local, localAgain: local, a, b };
         );
         Ok(())
     }
+
+    #[test]
+    fn acp_steer_retry_with_the_same_key_never_delivers_twice() -> crate::common::TestResult {
+        let command = gate_command("dup", "DUP-DONE");
+        let model = ModelServer::start(move |request, responder| {
+            if request.is_title() {
+                responder.text("Steer test", None);
+            } else if request.tool_results("call_gate").is_empty() {
+                responder.tool_call(
+                    "call_gate",
+                    "bash",
+                    &json!({"command": command.clone(), "background": false}),
+                    None,
+                );
+            } else {
+                responder.text("DUP-FINAL", None);
+            }
+        })?;
+        let mut env = Env::start("hya-acp-steer-retry-key", model, None)?;
+        let session = env.session(json!([]))?;
+        let steer = |env: &mut Env| -> ConvResult<Value> {
+            let id = env.conv.request(
+                "_session/steering",
+                steer_text_params(&session, "DUP-X", None, None, Some("C2")),
+            )?;
+            env.conv.wait_response(id, Duration::from_secs(30))
+        };
+        let first = steer(&mut env)?;
+        assert_eq!(steer_outcome(&first), "startedNewTurn", "{first}");
+        wait_file(&env.work.join("dup.starts"), Duration::from_secs(30))?;
+        let during = steer(&mut env)?;
+        assert_eq!(steer_outcome(&during), "startedNewTurn", "{during}");
+        std::fs::write(env.work.join("dup.release"), "open")?;
+        env.conv
+            .wait_frame("final reply", Duration::from_secs(30), |frame| {
+                is_agent_text(frame, &session, "DUP-FINAL")
+            })?;
+        env.conv.drain_for(Duration::from_millis(500))?;
+        let after = steer(&mut env)?;
+        assert_eq!(steer_outcome(&after), "startedNewTurn", "{after}");
+        let users = session_events(&env.url, &session)?
+            .iter()
+            .filter(|event| event["messageStarted"]["role"] == "ROLE_USER")
+            .count();
+        assert_eq!(users, 1, "a retried key must not deliver its input again");
+        Ok(())
+    }
 }

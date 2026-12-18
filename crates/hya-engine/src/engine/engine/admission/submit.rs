@@ -68,14 +68,15 @@ impl Delivery {
         blobs
     }
 }
-fn recorded(proj: &Projection, turn: MessageId, client: &str, digest: &str) -> Option<Receipt> {
-    let entry = proj
-        .extensions
+fn applied<'a>(proj: &'a Projection, client: &str) -> Option<&'a serde_json::Value> {
+    proj.extensions
         .get(BUNDLE)?
         .as_array()?
         .iter()
-        .find(|e| e["kind"] == "applied" && e["payload"]["clientMessageId"] == client)?;
-    let data = &entry["payload"];
+        .find(|e| e["kind"] == "applied" && e["payload"]["clientMessageId"] == client)
+}
+fn recorded(proj: &Projection, turn: MessageId, client: &str, digest: &str) -> Option<Receipt> {
+    let data = &applied(proj, client)?["payload"];
     if data["turnId"] != turn.to_string() || data["digest"] != digest {
         return Some(Err(CoreError::Invalid(
             "clientMessageId already identifies another input".into(),
@@ -101,6 +102,49 @@ fn input_digest(text: &str, attachments: &mut [PromptAttachment]) -> Result<Stri
 }
 
 impl SessionEngine {
+    /// Admit a prompt turn as the steering input `client_message_id`, so a
+    /// retried steer with that key replays this turn instead of injecting it.
+    pub async fn admit_user_prompt_with_key(
+        &self,
+        s: SessionId,
+        message: MessageId,
+        text: String,
+        mut attachments: Vec<PromptAttachment>,
+        client_message_id: String,
+    ) -> Result<MessageId, CoreError> {
+        self.ensure_external_turn_allowed(s).await?;
+        let digest = input_digest(&text, &mut attachments)?;
+        if applied(&*self.read_projection_shared(s).await?, &client_message_id).is_some() {
+            return Err(CoreError::Invalid(
+                "clientMessageId already identifies another input".into(),
+            ));
+        }
+        let (binding, agent) = self.admission_binding(s).await?;
+        let text = self.user_text_after_hooks(&binding, &agent, s, text).await;
+        let batch = Delivery {
+            inputs: vec![Input {
+                message,
+                client: Some(client_message_id),
+                digest,
+                text,
+                attachments,
+                replies: Vec::new(),
+            }],
+            notices: Vec::new(),
+        };
+        let mut events = Vec::new();
+        let blobs = batch.events(s, message, None, &mut events);
+        let envs = if blobs.is_empty() {
+            self.commit_events(None, s, events).await?
+        } else {
+            self.store
+                .append_events_with_blobs(s, &blobs, events)
+                .await?
+        };
+        self.emit_committed(envs).await;
+        Ok(message)
+    }
+
     /// Only the owner of a still-open follow completion calls this after its
     /// previous engine lease has settled. Never replace a competing turn.
     pub async fn resume_turn_steering(
