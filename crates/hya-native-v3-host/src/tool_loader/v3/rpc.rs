@@ -733,6 +733,13 @@ impl Inbound {
                 .unwrap_or_else(crate::tool::deadline::context);
             let reply = run
                 .scope(contain_future(&ep.bundle_id, async {
+                    // Refuse an over-budget borrowed buffer before copying it.
+                    if opts.interface_id == super::BUS_INTERFACE.1
+                        && !unsafe { bus_frame_fits(req.0, req.1) }
+                    {
+                        unsafe { discard(req.1, &ep.slabs) };
+                        return Reply::status(ffi::STATUS_RESOURCE_EXHAUSTED);
+                    }
                     let Some(p) = (unsafe { req.receive(&ep.slabs) }) else {
                         return Reply::status(ffi::STATUS_INVALID_ARGUMENT);
                     };
@@ -872,6 +879,7 @@ impl Call {
 
 struct OutboundCall {
     id: u64,
+    bus_execute: bool,
     request: EncodedPayload,
     result: CompletionSink,
     owner: Arc<Outbound>,
@@ -1039,6 +1047,8 @@ impl Outbound {
         };
         let call = Arc::new(OutboundCall {
             id,
+            bus_execute: opts.interface_id
+                == hya_native_v3_wire::dispatch::bundle::capability_provider::ID,
             request,
             result: sink,
             owner: Arc::clone(self),
@@ -1280,6 +1290,13 @@ unsafe extern "C" fn outbound_complete(
 ) {
     let call = unsafe { Arc::from_raw(user.cast::<OutboundCall>()) };
     let reply = contain(&call.owner.bundle_id, || {
+        if call.bus_execute {
+            let table = unsafe { attachment_table(attachments) };
+            if !unsafe { bus_frame_fits(message, table) } {
+                unsafe { discard(table, &call.owner.slabs) };
+                return Reply::status(ffi::STATUS_RESOURCE_EXHAUSTED);
+            }
+        }
         let payload = unsafe { receive(message, attachments, &call.owner.slabs) };
         if let Some(failure) = lock(&call.failure).take() {
             return Reply::internal(failure);
@@ -1329,11 +1346,25 @@ unsafe extern "C" fn outbound_complete(
     }
 }
 
-unsafe fn receive(msg: ffi::Bytes, att: *const ffi::Attachments, slabs: &Slabs) -> Option<Payload> {
-    let descs = unsafe { att.as_ref().copied() }.unwrap_or(ffi::Attachments {
+// SAFETY: the ABI lends the descriptor table for the duration of the call.
+unsafe fn bus_frame_fits(message: ffi::Bytes, table: ffi::Attachments) -> bool {
+    message.len <= HOST_MESSAGE_BYTES
+        && match table.len {
+            0 => true,
+            1 => unsafe { table.ptr.as_ref() }.is_some_and(|a| a.bytes.len <= ffi::BUS_MAX_PAYLOAD),
+            _ => false,
+        }
+}
+
+unsafe fn attachment_table(att: *const ffi::Attachments) -> ffi::Attachments {
+    unsafe { att.as_ref().copied() }.unwrap_or(ffi::Attachments {
         ptr: ptr::null(),
         len: 0,
-    });
+    })
+}
+
+unsafe fn receive(msg: ffi::Bytes, att: *const ffi::Attachments, slabs: &Slabs) -> Option<Payload> {
+    let descs = unsafe { attachment_table(att) };
     unsafe { super::payload::receive(msg, descs, slabs) }
 }
 

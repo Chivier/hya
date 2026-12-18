@@ -7,6 +7,7 @@ use hya_bus::wire::{
     handshake::{DescribeResponse, Export},
 };
 use hya_bus::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
+use hya_native_v3_wire::ffi::BINARY_MAX_PAYLOAD;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 #[path = "../../../../../tests/fixtures/bus_contract.rs"]
@@ -63,7 +64,7 @@ impl service::Handler<CallContext<'_>, AttachmentData> for Localized {
 impl provider::Handler<CallContext<'_>, AttachmentData> for Localized {
     async fn execute(
         &self,
-        _: &CallContext<'_>,
+        ctx: &CallContext<'_>,
         req: Packet<ExecuteCapabilityRequest, AttachmentData>,
     ) -> Result<Packet<ExecuteCapabilityResponse, AttachmentData>, CallError> {
         if !self.0.load(Ordering::SeqCst) {
@@ -75,7 +76,11 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Localized {
         }
         let input: Value =
             serde_json::from_slice(&msg.payload).map_err(|_| STATUS_INVALID_ARGUMENT)?;
-        if input["locale"] != "en" {
+        if input["locale"] != "en"
+            || input["test_encoding"]
+                .as_i64()
+                .is_some_and(|expected| expected != ctx.encoding() as i64)
+        {
             return Err(STATUS_INVALID_ARGUMENT.into());
         }
         // Explicit fault injection for the host's Execute boundary tests.
@@ -85,7 +90,8 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Localized {
                 payload: Vec::new(),
             });
             match mode {
-                "below" => reply.message.payload = vec![7; bus::MAX_PAYLOAD - 1],
+                "inline" => reply.message.payload = vec![7; BINARY_MAX_PAYLOAD],
+                "attached" => reply.message.payload = vec![7; BINARY_MAX_PAYLOAD + 1],
                 "at" => reply.message.payload = vec![7; bus::MAX_PAYLOAD],
                 "above" => reply.message.payload = vec![7; bus::MAX_PAYLOAD + 1],
                 "wrong-contract" => reply.message.exact = Some(contract::spec(1)),

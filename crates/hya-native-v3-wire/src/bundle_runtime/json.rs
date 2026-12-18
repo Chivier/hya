@@ -96,14 +96,14 @@ pub(super) unsafe extern "C" fn step(
                 if route.is_empty() {
                     return Err(STATUS_INTERNAL.into());
                 }
-                if route.len() > BINARY_MAX_ROUTE || input.len() > BINARY_MAX_PAYLOAD {
+                if route.len() > BINARY_MAX_ROUTE || input.len() > BUS_MAX_PAYLOAD {
                     return Err(STATUS_RESOURCE_EXHAUSTED.into());
                 }
                 // SAFETY: The host consumes the borrowed slices immediately.
                 unsafe { emit(user, bytes(route), bytes(&input)) };
             }
             (JSON_FINISH, None) => {
-                if provider.len > BINARY_MAX_ROUTE || payload.len > BINARY_MAX_PAYLOAD {
+                if provider.len > BINARY_MAX_ROUTE || payload.len > BUS_MAX_PAYLOAD {
                     return Err(STATUS_RESOURCE_EXHAUSTED.into());
                 }
                 let reply = match (status, provider.len, payload.len) {

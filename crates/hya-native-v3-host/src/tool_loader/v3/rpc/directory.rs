@@ -5,7 +5,7 @@ use std::sync::Arc;
 use hya_native_v3_wire::{
     dispatch::host::capability_directory as directory,
     ffi::*,
-    rpc::{CallError, Packet},
+    rpc::{CallError, Packet, bus},
     wire::host::{
         DiscoverCapabilitiesRequest, DiscoverCapabilitiesResponse, InvokeCapabilityRequest,
         InvokeCapabilityResponse,
@@ -34,21 +34,18 @@ impl directory::Handler<BusContext, Attachment> for Directory {
         ctx: &'a BusContext,
         req: Packet<InvokeCapabilityRequest, Attachment>,
     ) -> Result<Packet<InvokeCapabilityResponse, Attachment>, CallError> {
-        if req.message.payload.len() > BINARY_MAX_PAYLOAD {
-            return Err(STATUS_RESOURCE_EXHAUSTED.into());
-        }
         ctx.check()?;
-        let reply = self.0.invoke(ctx.clone(), req.message).await?;
-        if reply.payload.len() > BINARY_MAX_PAYLOAD {
-            return Err(STATUS_RESOURCE_EXHAUSTED.into());
-        }
-        Ok(Packet::new(reply))
+        let reply = self.0.invoke(ctx.clone(), bus::unpack(req)?).await?;
+        bus::pack(reply)
     }
 }
 
 impl Directory {
     async fn dispatch(self: Arc<Self>, call: Incoming, req: Payload) -> Result<Payload, CallError> {
-        if req.message.len() > HOST_MESSAGE_BYTES || !req.attachments.is_empty() {
+        if req.message.len() > HOST_MESSAGE_BYTES
+            || (!req.attachments.is_empty()
+                && call.options.method_id != directory::INVOKE.id.method)
+        {
             return Err(STATUS_RESOURCE_EXHAUSTED.into());
         }
         let ctx = call.bus_context()?;

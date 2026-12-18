@@ -311,6 +311,7 @@ See [Subagents & Workflows](../guide/subagents-and-workflows.md) for usage patte
 | Tool | Bundle | Default permission | What it does |
 | --- | --- | --- | --- |
 | `plan_exit` | `hya/plan` | Interactive *(alias `plan`)* | Submit a completed plan from `hya-plan` for user approval before editing files (auto-hidden in headless runs). |
+| `goal_complete` | `hya/goal` | Allow | Report that the active goal is complete. The goal's reviewer agent then checks the workspace and returns its verdict as the tool result. Fails when the session has no active goal. |
 | `webfetch` | `hya/network` | Ask *(alias `fetch`)* | Fetch an HTTP(S) URL as `markdown`, `text`, or `html` (5 MiB cap; blocks loopback and private IPs by default). |
 | `websearch` | `hya/network` | Ask *(alias `search`)* | Search the web via Exa (default) or Parallel. |
 | `workflow` | `hya/workflow` | Allow / Ask | Inspect or run multi-stage `*.hya.md` Workflow DAGs (`list`, `info`, `select`, `run`, `state`). |
@@ -356,7 +357,7 @@ Install any profile with `hya bundle install --profile <name> -y` (see [Profiles
 | `hya/agent-channels` | Native ABI v3 + static + TUI v2 | Team mailbox (`send`, `list_channel`), `channel://` URI handler, unread-mail steering hook, and mail status badge. |
 | `hya/network` | Native ABI v3 | `webfetch` and `websearch` tools with SSRF protection and Exa/Parallel search. |
 | `hya/plan` | Native ABI v3 + TUI v2 | Read-only `hya-plan` agent, `plan_exit` approval tool, and plan card renderer. |
-| `hya/goal` | Native ABI v3 | Autonomous `hya goal` driver, evaluator loop, and goal skills. |
+| `hya/goal` | Native ABI v3 + TUI v2 | Autonomous `hya goal` driver, `goal_complete` tool, `hya-goal-verifier` reviewer agent, `/goal` command, and goal skills. |
 | `hya/loop` | Native ABI v3 | Autonomous `hya loop` (`--until` / `--while`) verifier/planner driver. |
 | `hya/workflow` | Native ABI v3 + TUI v2 | Durable `*.hya.md` Workflow DAG engine, `workflow` tool, `hya workflow` CLI, `/workflow` TUI pane, and `plan-impl-review`. |
 | `hya/compaction` | Native ABI v3 | Automatic 80% context window `Rewriter` (`shake` + `remote` summarization) before kernel `Rewrite`. |

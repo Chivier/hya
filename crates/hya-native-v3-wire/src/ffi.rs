@@ -452,8 +452,10 @@ pub const BINARY_BEGIN: u32 = 1;
 pub const BINARY_FINISH: u32 = 2;
 /// Maximum encoded routing header, excluding the payload.
 pub const BINARY_MAX_ROUTE: usize = 4096;
-/// Maximum input or output of a binary driver step.
+/// Inline payload threshold for bus RPC, retained under its original ABI name.
 pub const BINARY_MAX_PAYLOAD: usize = 24 * 1024;
+/// Resource ceiling per hya-bus request or reply, including direct slots.
+pub const BUS_MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 
 /// C function pointer `hya_v3_binary_emit_fn`. Both slices expire on return.
 pub type BinaryEmitFn = unsafe extern "C" fn(user: *mut c_void, route: Bytes, payload: Bytes);

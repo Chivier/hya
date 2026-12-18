@@ -294,6 +294,10 @@ typedef struct hya_v3_host_table {
  * validates and executes the request with the current session and grants.
  * FINISH receives the selected UTF-8 provider and the service reply. Emit
  * an empty route and the transformed reply. All payloads use the same schema.
+ * Routes and provider names are bounded by HYA_V3_BINARY_MAX_ROUTE.
+ * Both steps borrow up to HYA_V3_BUS_MAX_PAYLOAD business bytes directly.
+ * HYA_V3_BINARY_MAX_PAYLOAD is the legacy inline RPC threshold. Earlier
+ * peers may reject larger inputs. Never replay a dispatched invocation.
  *
  * On success call emit exactly once before returning OK. On error return a
  * non-OK code without emitting. Inputs expire on step return. The two emit
@@ -302,7 +306,8 @@ enum {
     HYA_V3_BINARY_BEGIN = 1,
     HYA_V3_BINARY_FINISH = 2,
     HYA_V3_BINARY_MAX_ROUTE = 4096,
-    HYA_V3_BINARY_MAX_PAYLOAD = 24576
+    HYA_V3_BINARY_MAX_PAYLOAD = 24576,
+    HYA_V3_BUS_MAX_PAYLOAD = 16777216
 };
 
 typedef void (*hya_v3_binary_emit_fn)(void *user, hya_v3_bytes_t route,

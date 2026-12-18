@@ -38,7 +38,7 @@ pub(super) unsafe extern "C" fn step(
         if handle == 0 || schema.len != 32 {
             return Err(STATUS_INVALID_ARGUMENT.into());
         }
-        if provider.len > BINARY_MAX_ROUTE || payload.len > BINARY_MAX_PAYLOAD {
+        if provider.len > BINARY_MAX_ROUTE || payload.len > BUS_MAX_PAYLOAD {
             return Err(STATUS_RESOURCE_EXHAUSTED.into());
         }
         let read = |v: Bytes| unsafe { slice(v.ptr, v.len) }.ok_or(STATUS_INVALID_ARGUMENT);
@@ -53,7 +53,7 @@ pub(super) unsafe extern "C" fn step(
             _ => return Err(STATUS_INVALID_ARGUMENT.into()),
         };
         let (route, output) = driver.transform(handle, schema, provider, read(payload)?)?;
-        if route.len() > BINARY_MAX_ROUTE || output.len() > BINARY_MAX_PAYLOAD {
+        if route.len() > BINARY_MAX_ROUTE || output.len() > BUS_MAX_PAYLOAD {
             return Err(STATUS_RESOURCE_EXHAUSTED.into());
         }
         if route.is_empty() != provider.is_some() {

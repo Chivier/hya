@@ -144,30 +144,16 @@ See [Projects & Permissions](../guide/projects-and-permissions.md) for rule synt
 
 ## 2. Judge-verified autopilot (`hya goal`)
 
-In a single turn, a model may stop early after fixing the first error it sees while leaving compilation or edge cases unfinished. **`hya goal`** solves premature completion by separating the **worker** from an independent **judge**.
+The official `hya/goal` bundle gives the worker a `goal_complete` tool. When the worker believes it has met the goal, it submits a summary of up to 2,048 characters. The private `hya-goal-verifier` agent receives the goal and that report in a new session. It can read the actual files and run checks under the host's permissions.
 
-Provided by the official `hya/goal` bundle, `hya goal` runs iterative worker turns and hands the resulting transcript to a separate, tool-free evaluator (`hya-goal-verifier` or a registered `hya/goal:evaluate` hook) after each round. The worker does not grade its own homework: if the judge sees unmet requirements or unverified claims, it sends structured feedback back to the worker for another iteration until the goal is genuinely satisfied or `--max-iterations` (default `6`) is reached.
+Only an affirmative review completes the goal. When the worker ends a round without reporting, it gets a reminder. A rejection, failed review or missing verdict also leaves the goal open. None of these paths reads the worker's transcript to decide completion. The run can stop on repeated activity, cancellation, the time limit or the iteration cap (six by default).
 
 ```sh
 hya goal "Add unit tests for src/billing.rs and ensure cargo test passes" \
   --max-iterations 6
 ```
 
-You can assign a dedicated model to act as the judge—either per run with `--evaluator-model` or persistently in `~/.config/hya/config.toml`:
-
-```sh
-hya goal "Eliminate all compiler warnings across the workspace" \
-  --evaluator-model anthropic/claude-sonnet-4-6 \
-  --max-iterations 5
-```
-
-```toml
-#:schema https://hya.ed-aisys.com/schema/v3/config.json
-schema_version = 3
-
-[bundles."hya/goal".goal]
-evaluator_model = "anthropic/claude-sonnet-4-6"
-```
+Inside the TUI, `/goal <condition>` starts the same run in the open session, `/goal` shows its state, and `/goal stop` stops it.
 
 ### Structuring complex goals
 

@@ -90,7 +90,7 @@ impl Lease {
             {
                 return Err(STATUS_DATA_LOSS.into());
             }
-            if reply.payload.len() > BINARY_MAX_PAYLOAD {
+            if reply.payload.len() > BUS_MAX_PAYLOAD {
                 return Err(STATUS_RESOURCE_EXHAUSTED.into());
             }
         }
