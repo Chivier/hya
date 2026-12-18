@@ -259,12 +259,8 @@ impl RegistryConfig {
     }
     pub(crate) fn clients(&self, sel: Option<&str>) -> anyhow::Result<Vec<RegistryClient>> {
         if let Some(u) = sel.filter(|s| s.contains("://")) {
-            // The catalog's advisory feed is signed apart from the v2 registry's, so
-            // it keeps its own cache and rollback state.
             let name = if u.trim_end_matches('/') == OFFICIAL_REGISTRY_URL {
                 "official".into()
-            } else if u == OFFICIAL_CATALOG {
-                "official-catalog".into()
             } else {
                 format!(
                     "direct-{}",
@@ -304,9 +300,16 @@ impl RegistryClient {
                 a.follow()
             }
         });
+        // The catalog's advisory feed is signed apart from the v2 registry's, so it
+        // keeps its own cache and rollback state however it was selected.
+        let name = if root.as_str() == OFFICIAL_CATALOG {
+            "official-catalog".into()
+        } else {
+            entry.name
+        };
         Ok(Self {
             root,
-            name: entry.name,
+            name,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
                 .tcp_nodelay(true)
@@ -1944,6 +1947,20 @@ mod tests {
         assert!(catalog.is_official() && v2.is_official());
         // Their advisory feeds are signed apart, so neither may roll the other back.
         assert_ne!(catalog.cache_dir().unwrap(), v2.cache_dir().unwrap());
+        // The catalog configured as the official entry, as HYA_REGISTRY_URL does.
+        let cfg = RegistryConfig {
+            official_disabled: false,
+            registries: vec![RegistryEntry {
+                name: "official".into(),
+                url: OFFICIAL_CATALOG.into(),
+            }],
+        };
+        let configured = cfg.clients(None).unwrap().remove(0);
+        assert!(configured.is_official());
+        assert_eq!(
+            configured.cache_dir().unwrap(),
+            catalog.cache_dir().unwrap()
+        );
     }
 
     #[tokio::test]
