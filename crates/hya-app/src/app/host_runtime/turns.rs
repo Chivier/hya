@@ -167,10 +167,11 @@ impl AppHostRuntime {
         engine
             .capture_session_bundle_hooks(child, &b, req.agent.as_str())
             .await;
-        engine
+        let prompt = engine
             .admit_user_prompt_with_binding(None, child, req.prompt, &b, req.agent.as_str())
             .await
             .map_err(map_core)?;
+        lease.set_prompt(prompt);
         let spec = AgentSpec {
             name: req.agent,
             model,
