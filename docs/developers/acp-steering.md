@@ -64,7 +64,10 @@ responses arriving out of order. Commands, direct shell turns, and manual
 compaction are not executed as ordinary user steering; they return `failed`
 with `reason: "notSteerable"`, also when no turn is running. Text that starts
 with a command name is a command, including the TUI-only `/help`, `/model`,
-`/clear`, and `/sessions`, which `session/prompt` rejects with `-32602`.
+`/clear`, and `/sessions`, which `session/prompt` rejects with `-32602`. A
+request whose `clientMessageId` the session already recorded is answered by
+that record instead, whatever its text: the same content returns the original
+receipt and other content, such as a command, returns `-32602`.
 
 ## Outcomes
 
@@ -109,7 +112,10 @@ Errors that are protocol-defined use JSON-RPC errors instead of an outcome:
   prompt but with an explicit `expectedTurnId`, the target is passed to the
   daemon, which still validates it atomically. A `clientMessageId` that the
   session already recorded targets the turn it was recorded in, before any of
-  these rules apply.
+  these rules apply, and before the command rule above. Only answers that
+  do not depend on the session's prompt or on the kind of text come first:
+  invalid params, an unknown session, a daemon without steering, and a
+  failure to reach the daemon or to look the key up.
 - **FIFO:** steering requests for one session are processed in arrival order.
   Requests for different sessions are independent and proceed concurrently.
   Waiting requests do not block the ACP message loop, `session/cancel`, or

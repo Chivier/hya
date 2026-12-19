@@ -1773,6 +1773,15 @@ fn prompt_turn(
     blocks: Vec<ContentBlock>,
     cmds: &[String],
 ) -> Result<pb::create_turn_request::Kind> {
+    let prompt = prompt_content(blocks)?;
+    Ok(match prompt_command(&prompt, cmds) {
+        Some(cmd) => pb::create_turn_request::Kind::Command(cmd),
+        None => pb::create_turn_request::Kind::Prompt(prompt),
+    })
+}
+
+/// The text and attachments of ACP content blocks.
+fn prompt_content(blocks: Vec<ContentBlock>) -> Result<pb::PromptTurn> {
     let (mut text, mut atts) = (String::new(), Vec::new());
     let attach = |name, mime, data: &str, uri: Option<String>| -> Result<pb::PromptAttachment> {
         let data = base64::engine::general_purpose::STANDARD
@@ -1829,22 +1838,26 @@ fn prompt_turn(
             _ => return Err(inv("audio prompts are not supported")),
         }
     }
-    if atts.is_empty()
-        && let Some(rest) = text.trim_start().strip_prefix('/')
-    {
-        let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-        // A built-in TUI-only command is still a command; `prompt` rejects it
-        // unless a project or user command of that name is in `cmds`.
-        if cmds.iter().any(|c| c == name) || TUI_COMMANDS.contains(&name) {
-            let mut cmd = pb::CommandTurn::default();
-            (cmd.command, cmd.arguments) = (name.into(), args.trim().into());
-            return Ok(pb::create_turn_request::Kind::Command(cmd));
-        }
-    }
-    Ok(pb::create_turn_request::Kind::Prompt(pb::PromptTurn {
+    Ok(pb::PromptTurn {
         text,
         attachments: atts,
-    }))
+    })
+}
+
+/// The command `prompt` runs: text without attachments that starts with a
+/// command name in `cmds` or a built-in TUI-only command, which is still a
+/// command (`session/prompt` rejects it unless `cmds` names it).
+fn prompt_command(prompt: &pb::PromptTurn, cmds: &[String]) -> Option<pb::CommandTurn> {
+    let rest = prompt.text.trim_start().strip_prefix('/')?;
+    if !prompt.attachments.is_empty() {
+        return None;
+    }
+    let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    (cmds.iter().any(|c| c == name) || TUI_COMMANDS.contains(&name)).then(|| {
+        let mut cmd = pb::CommandTurn::default();
+        (cmd.command, cmd.arguments) = (name.into(), args.trim().into());
+        cmd
+    })
 }
 
 #[derive(Deserialize)]
@@ -2067,10 +2080,9 @@ async fn steer_request(
     if cancel.is_cancelled() {
         return Err(Error::request_cancelled());
     }
-    let prompt = match prompt_turn(input.prompt, &s.commands)? {
-        pb::create_turn_request::Kind::Prompt(p) => p,
-        _ => return Ok(steer_failed("notSteerable")),
-    };
+    // Only the content's static validation comes before a recorded key: the
+    // daemon answers a key it recorded, also for text that names a command.
+    let prompt = prompt_content(input.prompt)?;
     let recorded = match &input.client_message_id {
         Some(key) => match recorded_steer_turn(&sdk, &s.id, key).await {
             Ok(turn) => turn,
@@ -2081,6 +2093,9 @@ async fn steer_request(
         },
         None => None,
     };
+    if recorded.is_none() && prompt_command(&prompt, &s.commands).is_some() {
+        return Ok(steer_failed("notSteerable"));
+    }
     if cancel.is_cancelled() {
         return Err(Error::request_cancelled());
     }
@@ -4965,12 +4980,14 @@ mod tests {
     /// What `_session/steering` answers by the local prompt (none, a steerable
     /// or a non-steerable prompt bound to U1, or one being stopped), the
     /// request (`expectedTurnId` U1 or U0, `pr` for `idleBehavior:
-    /// "promptRequired"`, `key` for a `clientMessageId` recorded in U1), and the
-    /// daemon's `SteerTurn` reply ("-": nothing may be sent). `want` is the
-    /// outcome, the `failed` reason, or the JSON-RPC error code; `busy` is the
-    /// daemon's 409 `session_busy` while it deletes the session or shuts down.
-    /// The target is compared before steerability, and a recorded key goes to
-    /// the daemon, which replays its receipt.
+    /// "promptRequired"`, `key` for a `clientMessageId` recorded in U1, `cmd`
+    /// for the command-shaped text `/help check the pool`), and the daemon's
+    /// `SteerTurn` reply ("-": nothing may be sent). `want` is the outcome, the
+    /// `failed` reason, or the JSON-RPC error code; `busy` is the daemon's 409
+    /// `session_busy` while it deletes the session or shuts down. The target is
+    /// compared before steerability, and a recorded key goes to the daemon
+    /// before any local answer: it replays the receipt of the same content
+    /// (`injected`) and rejects other content (`invalid`).
     const ACP_STEER_ROWS: &[(&str, &str, &str, &str)] = &[
         ("none", "", "-", "startedNewTurn"),
         ("none", "pr", "-", "promptRequired"),
@@ -5004,6 +5021,28 @@ mod tests {
         ("stopped", "pr", "-", "promptRequired"),
         ("stopped", "U1", "-", "turnMismatch"),
         ("stopped", "key", "injected", "injected"),
+        // A recorded key against each local answer above and against a command.
+        ("none", "cmd", "-", "notSteerable"),
+        ("none", "key pr", "injected", "injected"),
+        ("none", "key pr", "invalid", "-32602"),
+        ("none", "key cmd", "injected", "injected"),
+        ("none", "key cmd", "invalid", "-32602"),
+        ("steerable", "cmd", "-", "notSteerable"),
+        ("steerable", "key U0", "invalid", "-32602"),
+        ("steerable", "key cmd", "invalid", "-32602"),
+        ("command", "cmd", "-", "notSteerable"),
+        ("command", "key", "invalid", "-32602"),
+        ("command", "key U1", "injected", "injected"),
+        ("command", "key U0", "invalid", "-32602"),
+        ("command", "key pr", "injected", "injected"),
+        ("command", "key cmd", "invalid", "-32602"),
+        ("stopped", "cmd", "-", "notSteerable"),
+        ("stopped", "key", "invalid", "-32602"),
+        ("stopped", "key pr", "injected", "injected"),
+        ("stopped", "key U1", "injected", "injected"),
+        ("stopped", "key U0", "invalid", "-32602"),
+        ("stopped", "key cmd", "injected", "injected"),
+        ("stopped", "key cmd", "invalid", "-32602"),
     ];
 
     #[tokio::test]
@@ -5020,6 +5059,11 @@ mod tests {
             let words: Vec<_> = request.split_whitespace().collect();
             let expected = words.iter().copied().find(|w| w.starts_with('U'));
             let (prompt_required, keyed) = (words.contains(&"pr"), words.contains(&"key"));
+            let text = if words.contains(&"cmd") {
+                "/help check the pool"
+            } else {
+                "x"
+            };
             let active = match local {
                 "none" => None,
                 "stopped" => {
@@ -5070,7 +5114,7 @@ mod tests {
                 &editor,
                 Some(id),
                 "_session/steering",
-                steering_call("S", "x", meta),
+                steering_call("S", text, meta),
             );
             let wire = rpc_recv(&mut editor, id).await;
             let got = match wire["result"]["outcome"].as_str() {
@@ -5080,11 +5124,11 @@ mod tests {
             };
             let sent: Vec<_> = lock(&mock.calls)[calls..]
                 .iter()
-                .map(|(_, turn, _)| turn.clone())
+                .map(|(_, turn, req)| (turn.clone(), req.prompt.clone().unwrap_or_default().text))
                 .collect();
             let want_sent = match reply {
                 "-" => Vec::new(),
-                _ => vec![expected.unwrap_or("U1").to_owned()],
+                _ => vec![(expected.unwrap_or("U1").to_owned(), text.to_owned())],
             };
             let created = lock(&mock.creates).len() - creates;
             if got != want || sent != want_sent || created != usize::from(want == "startedNewTurn")
