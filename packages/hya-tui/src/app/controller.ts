@@ -254,7 +254,7 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
       if (h.initialSession) {
         if (h.initialSessionCreated) markSessionCreated?.(h.initialSession.id)
         if (h.initialSessionCreated || h.initialSessionResumed) store.upsertSession(h.initialSession)
-        store.openSession(h.initialSession); store.setMessages(h.initialSession.id, h.initialMessages ?? [], { hasOlder: h.hasOlderMessages === true, olderCursor: h.olderMessagesCursor || undefined })
+        store.openSession(h.initialSession); store.setMessages(h.initialSession.id, h.initialMessages ?? [], { hasOlder: h.hasOlderMessages === true, olderCursor: h.olderMessagesCursor || undefined }); store.transcriptRead()
         if (h.initialTodos?.items) store.set("todos", h.initialTodos.items); if (h.initialSessionResumed) store.set("status", `Resumed ${h.initialSession.title || h.initialSession.id}`)
       }
     })
@@ -480,10 +480,10 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
 
 export function createSubscriptions({ client, store, backend, turns, status, notifyAsk, refreshProjects, refreshVcs, newSession, grantsChanged, refreshExtensions, refreshPinnedCatalog }: { client: HyaClient; store: AppStore; backend: Pick<ReturnType<typeof createBackendLifecycle>, "onStopping" | "onServerGenerationAvailable" | "serverLost" | "reconnectBusy" | "reconnectStopped" | "bridgeDown" | "refreshStaleCatalog">; turns: Pick<TurnRunner, "observe">; status: (t: string) => void; notifyAsk: (id: string, kind: "permission" | "question", detail: string) => void; refreshProjects: () => Promise<void>; refreshVcs: () => Promise<void>; newSession: () => Promise<void>; grantsChanged: (s?: string) => void; refreshExtensions: (sessionId?: string) => Promise<void>; refreshPinnedCatalog: (sessionId?: string) => Promise<void> }) {
   let streamAbort: AbortController | undefined, globalAbort: AbortController | undefined, flushTimer: ReturnType<typeof setTimeout> | undefined, streamReady: Promise<void> = Promise.resolve(), closing = false, readsStarted = 0, readApplied = 0, olderLoading = false, sessionDue = false, quietRefreshDue = false, overlayDirty = false
-  let messagesInFlight: Promise<void> | undefined, messagesRead: Promise<void> | undefined, messagesDirty = false, sessionInFlight: Promise<void> | undefined, sessionDirty = false, sessionsListInFlight: Promise<void> | undefined, sessionsListDirty = false
+  let messagesInFlight: Promise<void> | undefined, messagesDirty = false, sessionInFlight: Promise<void> | undefined, sessionDirty = false, sessionsListInFlight: Promise<void> | undefined, sessionsListDirty = false
   const activeTools = new Map<string, string>(), selfDeleting = new Set<string>(), pendingSessionPatches = new Map<string, SessionMetaPatch>(), dbOpts = { wait: 120, maxWait: 400 }, treeDbOpts = { wait: 250, maxWait: 1500 }
-  async function fetchMessagesOnce() {
-    const sel = store.state.selected; if (!sel) return; const ticket = ++readsStarted
+  async function fetchMessagesOnce(sel: SessionInfo) {
+    const ticket = ++readsStarted
     let rows: Awaited<ReturnType<HyaClient["listMessages"]>>, pagination: { hasOlder?: boolean; olderCursor?: string } | undefined
     if (typeof client.listMessagesTail === "function") {
       const keep = Math.max(50, Math.min(transcriptLimit, store.state.messages.length + 16))
@@ -503,14 +503,21 @@ export function createSubscriptions({ client, store, backend, turns, status, not
       pagination = { hasOlder: page.hasMore, olderCursor: page.nextCursor }
     } else rows = await client.listMessages(sel.id)
     if (ticket < readApplied) return; readApplied = ticket
-    if (store.setMessages(sel.id, rows, pagination)) for (const [part, mid] of activeTools) if (store.isProjectedFinished(mid)) activeTools.delete(part)
+    if (store.setMessages(sel.id, rows, pagination)) { store.transcriptRead(); for (const [part, mid] of activeTools) if (store.isProjectedFinished(mid)) activeTools.delete(part) }
     if (store.state.status === "Error · turn failed") { const failed = [...store.state.messages].reverse().find((m) => m.error); if (failed) status(turnEndStatus({ message: failed.id, role: failed.role, finish: failed.finish }, failed.error)) }
   }
   function refreshMessages(): Promise<void> {
     if (messagesInFlight) { messagesDirty = true; return messagesInFlight }
     messagesInFlight = (async () => {
-      try { do { messagesDirty = false; await (messagesRead = fetchMessagesOnce()) } while (messagesDirty && !closing) }
-      finally { messagesInFlight = messagesRead = undefined }
+      try {
+        do {
+          messagesDirty = false
+          const sel = store.state.selected
+          // A read queued behind a failed one still runs: it may be of the
+          // session opened since, whose opener waits for it.
+          if (sel) await fetchMessagesOnce(sel).catch((e: unknown) => { store.transcriptReadFailed(sel.id, e); if (!messagesDirty || closing) throw e })
+        } while (messagesDirty && !closing)
+      } finally { messagesInFlight = undefined }
     })()
     return messagesInFlight
   }
@@ -732,7 +739,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
       }
     })()
   }
-  return { refreshMessages, loadOlderMessages, scheduleRefresh: () => refreshLater.schedule(), startStream, startGlobalStream, stopSessionStream, stopGlobalStream: () => globalAbort?.abort(), deleteSession: async (id: string) => { selfDeleting.add(id); setTimeout(() => selfDeleting.delete(id), 20_000); await client.deleteSession(id) }, dispose: () => { closing = true; clearReconcileTimer(); stopSessionStream(); globalAbort?.abort(); refreshLater.cancel(); projectsRefreshLater.cancel(); catalogRefreshLater.cancel(); sessionListRefreshLater.cancel(); sessionRefreshLater.cancel(); vcsRefreshLater.cancel(); pendingSessionPatches.clear(); if (flushTimer) { clearTimeout(flushTimer); flushTimer = undefined } }, get closing() { return closing }, get streamReady() { return streamReady }, get messagesRead() { return messagesRead } }
+  return { refreshMessages, loadOlderMessages, scheduleRefresh: () => refreshLater.schedule(), startStream, startGlobalStream, stopSessionStream, stopGlobalStream: () => globalAbort?.abort(), deleteSession: async (id: string) => { selfDeleting.add(id); setTimeout(() => selfDeleting.delete(id), 20_000); await client.deleteSession(id) }, dispose: () => { closing = true; clearReconcileTimer(); stopSessionStream(); globalAbort?.abort(); refreshLater.cancel(); projectsRefreshLater.cancel(); catalogRefreshLater.cancel(); sessionListRefreshLater.cancel(); sessionRefreshLater.cancel(); vcsRefreshLater.cancel(); pendingSessionPatches.clear(); if (flushTimer) { clearTimeout(flushTimer); flushTimer = undefined } }, get closing() { return closing }, get streamReady() { return streamReady } }
 }
 
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`
@@ -972,7 +979,7 @@ export function createModeSwitcher({ store, client, preferredMode, saveMode }: {
 const busyText = "a turn is running · wait for it to finish or press Esc to cancel it"
 export function createRevertController({ store, client, composer, openSession, refresh, openPicker }: { store: AppStore; client: Pick<HyaClient, "revertSession" | "forkSession" | "listMessages">; composer(): ComposerAccess | undefined; openSession(id: string): Promise<boolean>; refresh(): Promise<void>; openPicker(spec: PickerSpec): void }) {
   let prefilled: string | undefined, forking = false
-  const status = (t: string) => store.set("status", t), reload = async (sid: string) => { store.setMessages(sid, await client.listMessages(sid)); store.followTranscript() }
+  const status = (t: string) => store.set("status", t), reload = async (sid: string) => { if (store.setMessages(sid, await client.listMessages(sid))) store.transcriptRead(); store.followTranscript() }
   const prefill = (text: string | undefined): "filled" | "kept" | "none" => { const inp = composer(); if (!text || !inp) return "none"; const cur = inp.text(); if (cur.trim() && cur !== prefilled) return "kept"; inp.setText(text); prefilled = text; return "filled" }
   const target = (verb: string) => { const sel = store.state.selected; if (!sel) { status(`Nothing to ${verb}: no session is open`); return undefined }; if (sel.parent) { status(readOnlyStatus); return undefined }; return sel }
   return {
@@ -1212,7 +1219,8 @@ export function createController({ client, store, directory, remote: startedRemo
     const keepTurn = store.state.selected?.id === opened.id && (store.state.running || store.state.queued.length > 0)
     if (keepTurn) { store.syncSession(opened); store.set("view", "chat") }
     else store.openSession(opened)
-    if (!o?.skipMessages) await refreshMessages()
+    // A session this TUI just created has no transcript to read yet.
+    if (o?.skipMessages) store.transcriptRead(); else await refreshMessages()
     // A newer selection may already have a live stream, including /new
     // which skips the transcript read. Never abort that stream on return.
     if (ticket !== selectedRequest || subscriptions.closing || store.state.selected?.id !== opened.id) return false
@@ -1339,10 +1347,9 @@ export function createController({ client, store, directory, remote: startedRemo
   // its own running prompt, until one shows or the session's start is reached.
   async function loadSteerTarget(session: string) {
     const found = () => !!store.state.turnId || store.state.mergedTranscript.some((m) => m.role === "ROLE_USER")
-    // A session just opened shows no rows until its transcript read lands, which
-    // is not its start: wait for the read pending now, not the reads events
-    // queue after it, instead of starting another.
-    if (!found()) await subscriptions.messagesRead
+    // A session just opened shows no rows until its transcript is read, which
+    // is not its start: wait for its first read, not for later ones.
+    if (!found()) await store.untilTranscriptRead(session)
     while (!found() && store.state.selected?.id === session && store.state.hasOlderMessages && store.state.olderMessagesCursor) {
       const before = store.state.olderMessagesCursor
       const page = await client.listMessagesTail(session, { before, limit: 50 })

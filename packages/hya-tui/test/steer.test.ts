@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import { HyaClient, type MessageInfo, type SessionInfo } from "../src/client"
 import { createCommandRegistry } from "../src/commands"
 import { resolveGrpcOperation } from "../src/grpc_client"
@@ -406,16 +406,21 @@ describe("Steering from the TUI", () => {
   // - only 405, 501 or a 404 without an API code from the health probe or
   //   SteerTurn mean the server lacks steering; a 404 session_not_found means
   //   the session is gone; only a sent steer can have an unknown delivery.
-  // A second dimension is s1's transcript when /steer runs: `loaded`, or s1 was
-  // just opened from s2 and its read is in flight. /steer waits for that read:
-  // one that loads goes on to the steps; one that loads an empty session,
-  // fails, or during which the user opens s2 exits as finding the target does
-  // when it reaches the start, fails, or the user left. In the last state s1 is
-  // open, its loaded tail names no target and a refresh is reading it, and a
-  // durable event arrives during each read and asks for another: /steer waits
-  // for the read pending when it started, not for the later ones.
+  // A second dimension is the state of the transcript reads when /steer runs.
+  // /steer waits only until the steered session's transcript has been read
+  // once since it was opened: a read of another session does not count, and
+  // later reads are not waited for. So s1 loaded, also with a read of it in
+  // flight (held until SteerTurn, or with a durable event asking for another
+  // read during each) or after a later read of it failed, goes on at once. s1 just opened from s2 with its read in
+  // flight, or queued behind a read of s2 that loads or fails, goes on once
+  // s1's read loads. A read of s1 that loads an empty session, fails (also
+  // before /steer runs, or because a server switch that reopens s1 aborts it),
+  // or during which the user opens s2 exits as finding the target does when it
+  // reaches the start, fails, or the user left; a session /new created has no
+  // rows to read and exits as reaching the start.
   type SteerStep = "target" | "health" | "steer"
   type Load = "loaded" | "loading then loaded" | "loading then loaded empty" | "loading then failed" | "loading then selection changed" | "loaded, events arrive during reads"
+    | "loaded, a read in flight" | "loaded, a later read failed" | "created by /new, never read" | "failed to load before /steer" | "queued behind s2's read" | "queued behind s2's failed read" | "loading then a server switch"
   const clientErrors = ["400 invalid_argument", "404 session_not_found", "404 without code", "405", "501", "409 session_busy", "500", "network failure", "timeout"]
   const stepResults: Record<SteerStep, string[]> = {
     target: ["found", "start reached", ...clientErrors],
@@ -423,10 +428,11 @@ describe("Steering from the TUI", () => {
     steer: ["injected", "noActiveTurn", "turnMismatch", "notSteerable", "unknown outcome", ...clientErrors],
   }
   const expectedSteerCell = (load: Load, step: SteerStep, result: string, left: boolean): { sent: boolean; draft: string; status: string[]; shown: boolean; steers: string[] } => {
-    if (load === "loading then loaded empty") return expectedSteerCell("loaded", "target", "start reached", false)
-    if (load === "loading then failed") return expectedSteerCell("loaded", "target", result, false)
+    if (load === "loading then loaded empty" || load === "created by /new, never read") return expectedSteerCell("loaded", "target", "start reached", false)
+    if (load === "loading then failed" || load === "failed to load before /steer" || load === "loading then a server switch") return expectedSteerCell("loaded", "target", result, false)
     if (load === "loading then selection changed") return expectedSteerCell("loaded", "target", "found", true)
-    if (load === "loaded, events arrive during reads") return expectedSteerCell("loaded", "target", "found", false)
+    // Each other state but `loaded` has s1's read load the target, or had it loaded.
+    if (load !== "loaded" && load !== "loading then loaded") return expectedSteerCell("loaded", "target", "found", false)
     const goesOn = result === "found" || result === "steering"
     const sent = step === "steer" || (goesOn && !left)
     const accepted = sent && (result === "injected" || goesOn)
@@ -460,42 +466,53 @@ describe("Steering from the TUI", () => {
     ...clientErrors.map((result) => ({ load: "loading then failed" as const, step: "target" as const, result, left: false })),
     { load: "loading then selection changed", step: "target", result: "", left: true },
     { load: "loaded, events arrive during reads", step: "target", result: "", left: false },
+    ...(["loaded, a read in flight", "loaded, a later read failed", "created by /new, never read", "queued behind s2's read", "queued behind s2's failed read"] as const).map((load) => ({ load, step: "target" as const, result: "", left: false })),
+    { load: "failed to load before /steer", step: "target", result: "500", left: false },
+    { load: "loading then a server switch", step: "target", result: "its read aborted", left: false },
   ]
   for (const { load, step, result, left } of tableRows) {
     const steps = load === "loaded" || load === "loading then loaded"
-    test(`/steer table · s1 ${load}${steps ? ` · ${step} returns ${result}${left ? " after the user left s1" : ""}` : result ? ` · ${result}` : ""}`, async () => {
+    test(`/steer table · ${load === "created by /new, never read" ? "" : "s1 "}${load}${steps ? ` · ${step} returns ${result}${left ? " after the user left s1" : ""}` : result ? ` · ${result}` : ""}`, async () => {
       const want = expectedSteerCell(load, step, result, left)
       const gate = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>(), read = Promise.withResolvers<void>(), reading = Promise.withResolvers<void>(), steered = Promise.withResolvers<void>()
-      const events = load === "loaded, events arrive during reads", reads = { started: 0, answered: 0 }
+      const events = load === "loaded, events arrive during reads", inFlight = events || load === "loaded, a read in flight", queued = load.startsWith("queued"), reads = { started: 0, answered: 0 }
       let armed = false, readsAtSteer: typeof reads | undefined
       const user = (id: string): MessageInfo => ({ id, role: "ROLE_USER", parts: [{ id: `${id}p`, text: { text: "first" } }], finish: "FINISH_REASON_STOP" })
       const loop = Array.from({ length: 120 }, (_, i): MessageInfo => ({ id: `A${i}`, role: "ROLE_ASSISTANT", parts: [], finish: "FINISH_REASON_TOOL_CALLS" }))
       // Finding the target awaits only when no user row is in the loaded tail.
-      const s1 = load === "loading then loaded empty" ? [] : events ? [user("U1"), ...loop] : !steps || step !== "target" ? [user("U1")] : result === "start reached" ? loop : [user("U1"), ...loop]
+      const s1 = load === "loading then loaded empty" ? [] : inFlight || load === "loaded, a later read failed" ? [user("U1"), ...loop] : !steps || step !== "target" ? [user("U1")] : result === "start reached" ? loop : [user("U1"), ...loop]
       const held = async (reply: () => Response | undefined) => { entered.resolve(); if (left) await gate.promise; return reply() }
       const app = await renderApp({
         startup: { continue: false, session: load.startsWith("loaded") ? "s1" : "s2" },
+        ...(load === "loading then a server switch" ? { reconnect: async () => ({ url: "http://127.0.0.1:9998", pid: 9998, started: true }) } : {}),
         seed: {
           sessions: ["s1", "s2"].map((id) => ({ id, agent: "hya-main", workdir: "/workspace", projectId: "prj_work", busy: true, lastSeq: "5" })),
           messages: { s1, s2: [user("B1")] },
           onRequest: async (method, path) => {
             if (!armed) return undefined
+            // The switch aborts s1's read from the old server; its own read of
+            // s1 is held until /steer has answered, since its notice ends the switch.
+            if (load === "loading then a server switch" && path.startsWith("/v2/sessions/s1/messages?tail=")) { reading.resolve(); await (++reads.started === 1 ? read.promise : steered.promise); return undefined }
             if (load.startsWith("loading") && path.startsWith("/v2/sessions/s1/messages?tail=")) { reading.resolve(); await read.promise; return load === "loading then failed" ? stepReply(result) : undefined }
-            if (events && path.startsWith("/v2/sessions/s1/messages?tail=")) {
-              // A durable event arrives during each of the first reads and asks
-              // for another; the first is held until /steer starts, later ones
-              // until SteerTurn is sent.
+            if ((load === "failed to load before /steer" || load === "loaded, a later read failed") && path.startsWith("/v2/sessions/s1/messages?tail=")) return stepReply("500")
+            // s2's read is held while s1 is opened, so s1's read queues behind it.
+            if (queued && path.startsWith("/v2/sessions/s2/messages?tail=")) { reading.resolve(); await read.promise; return load === "queued behind s2's failed read" ? stepReply("500") : undefined }
+            if (inFlight && path.startsWith("/v2/sessions/s1/messages?tail=")) {
+              // With events, a durable event arrives during each of the first
+              // reads and asks for another; the first is held until /steer
+              // starts. Every other read is held until SteerTurn is sent.
               const n = ++reads.started
               await Bun.sleep(0)
-              if (n <= 4) void app.controller.refreshMessages()
-              if (n === 1) { reading.resolve(); await read.promise } else await steered.promise
+              if (events && n <= 4) void app.controller.refreshMessages()
+              if (n === 1) reading.resolve()
+              await (events && n === 1 ? read.promise : steered.promise)
               reads.answered++
               return undefined
             }
             if (step === "target" && path.startsWith("/v2/sessions/s1/messages?before=")) return held(() => stepReply(result))
             if (path === "/v2/health") return step === "health" ? held(() => stepReply(result) ?? jsonResponse({ ok: true, capabilities: result === "steering" ? ["steering"] : [] })) : jsonResponse({ ok: true, capabilities: ["steering"] })
             if (method === "POST" && path === "/v2/sessions/s1/turns/U1/steer") {
-              if (events) { readsAtSteer = { ...reads }; steered.resolve() }
+              if (inFlight) { readsAtSteer = { ...reads }; steered.resolve() }
               if (step !== "steer") return jsonResponse({ outcome: "injected", turnId: "U1", messageId: "U2" })
               return held(() => stepReply(result) ?? jsonResponse(result === "unknown outcome" ? {} : { outcome: result, turnId: "U1", ...(result === "injected" ? { messageId: "U2" } : {}) }))
             }
@@ -506,11 +523,20 @@ describe("Steering from the TUI", () => {
       })
       try {
         armed = true
-        // s1 is opened from s2 and /steer runs while its transcript read is held.
-        const opening = load.startsWith("loaded") ? undefined : app.controller.openSession("s1").catch(() => false)
-        if (events) void app.controller.refreshMessages()
-        if (opening || events) await reading.promise
+        // Bring the reads to the row's state; /steer then runs while the held read is pending.
+        let opening: Promise<boolean> | undefined, serverSwitch: Promise<void> | undefined
+        if (load === "created by /new, never read") await app.controller.newSession()
+        else if (load === "failed to load before /steer") expect(await app.controller.openSession("s1").catch(() => false)).toBe(false)
+        else if (load === "loaded, a later read failed") expect(await app.controller.refreshMessages().then(() => "read", () => "failed")).toBe("failed")
+        else if (inFlight || queued) { void app.controller.refreshMessages(); await reading.promise }
+        if (queued) { opening = app.controller.openSession("s1").catch(() => false); await app.waitFor(() => app.store.state.selected?.id === "s1", "s1 opened behind s2's read") }
+        else if (load.startsWith("loading")) { opening = app.controller.openSession("s1").catch(() => false); await reading.promise }
         const pending = app.controller.submit("/steer use a shorter timeout", "command")
+        if (load === "loading then a server switch") {
+          const reopened = spyOn(app.store, "openSession")
+          serverSwitch = app.controller.reconnect()
+          await app.waitFor(() => reopened.mock.calls.length > 0, "the server switch reopens s1")
+        }
         if (load === "loading then selection changed") {
           const switching = app.controller.openSession("s2")
           await app.waitFor(() => app.store.state.selected?.id === "s2")
@@ -518,19 +544,21 @@ describe("Steering from the TUI", () => {
           expect(await switching).toBe(true)
         }
         read.resolve()
-        await opening
+        // The read the server switch reopens s1 with holds the first opening
+        // until /steer has answered.
+        if (!serverSwitch) await opening
         // A /steer that exits before its step never reaches it.
         if (steps && left && await Promise.race([entered.promise.then(() => true), pending.then(() => false)])) {
           expect(await app.controller.openSession("s2")).toBe(true)
           gate.resolve()
         }
-        // SteerTurn goes out once the read pending at /steer was answered,
-        // while the reads that events started after it are still pending.
-        if (events) await app.waitFor(() => readsAtSteer !== undefined, "SteerTurn while later reads are pending")
+        // SteerTurn goes out while the reads held until it are still pending;
+        // with events, the read pending at /steer was released when it started.
+        if (inFlight) await app.waitFor(() => readsAtSteer !== undefined, "SteerTurn while later reads are pending")
         await pending
-        if (events) {
-          await app.waitFor(() => reads.answered >= 5, "the reads events asked for")
-          expect(readsAtSteer?.answered).toBe(1)
+        if (inFlight) {
+          await app.waitFor(() => reads.answered >= (events ? 5 : 1), "the reads events asked for")
+          expect(readsAtSteer?.answered).toBe(events ? 1 : 0)
         }
         if (want.draft) await app.waitFor(() => app.controller.ui.composerInput?.text === want.draft, "draft restored").catch(() => undefined)
         const got = {
@@ -542,6 +570,8 @@ describe("Steering from the TUI", () => {
         }
         expect({ ...got, status: want.status.every((s) => got.status.includes(s)) && got.status !== "Steering…" ? want.status : got.status }).toEqual(want)
         expect(app.backend.calls.some((c) => c.path.includes("/cancel"))).toBe(false)
+        steered.resolve()
+        await Promise.all([opening, serverSwitch])
       } finally {
         gate.resolve(); read.resolve(); steered.resolve()
         await app.dispose()

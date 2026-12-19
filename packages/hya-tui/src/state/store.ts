@@ -1006,7 +1006,14 @@ export function createAppStore() {
     if (asked) upsertAsk({ ...asked, ...(asked.session ? {} : e.session ? { session: e.session } : {}), type: asked.type || (e.questionRequested ? "INTERACTION_TYPE_QUESTION" : "INTERACTION_TYPE_PERMISSION") })
     if (e.interactionResolved?.request) resolveInteraction(e.interactionResolved.request)
   }
+  // Whether the selected session's transcript was read since it was opened, so
+  // that /steer can tell rows not read yet from the session's start; `failed`
+  // holds the error of a read that failed before any was applied. Each change
+  // wakes the waiters.
+  let transcript = { read: false, failed: undefined as { error: unknown } | undefined, changed: Promise.withResolvers<void>() }
+  const setTranscript = (read: boolean, failed?: { error: unknown }) => { const prev = transcript; transcript = { read, failed, changed: Promise.withResolvers() }; prev.changed.resolve() }
   const resetSession = (session: SessionInfo | undefined) => {
+    setTranscript(false)
     fold.reset(session?.lastSeq ?? "0"); noticedMode = session?.permissionMode || defaultMode
     batch(() => {
       set("selected", session); set("view", "chat"); set("cursor", fold.lastSeq); set("messages", []); set("hasOlderMessages", false); set("olderMessagesCursor", undefined)
@@ -1060,6 +1067,16 @@ export function createAppStore() {
         flushOverlay()
       })
       return true
+    },
+    transcriptRead: () => { if (!transcript.read) setTranscript(true) },
+    transcriptReadFailed: (sid: string, error: unknown) => { if (state.selected?.id === sid && !transcript.read) setTranscript(false, { error }) },
+    // Resolves once the transcript of `sid` was read since it was opened, or
+    // when `sid` is no longer selected; throws the error of a read that failed first.
+    async untilTranscriptRead(sid: string) {
+      for (let t = transcript; state.selected?.id === sid && !t.read; t = transcript) {
+        if (t.failed) throw t.failed.error
+        await t.changed.promise
+      }
     },
     prependMessages: (sid: string, older: MessageInfo[], p: { readonly hasOlder: boolean; readonly olderCursor?: string }) => { if (state.selected?.id !== sid) return false; const seen = new Set(state.messages.map((r) => r.id)), fresh = older.filter((r) => !seen.has(r.id)), merged = fresh.length ? [...fresh, ...state.messages] : state.messages; fold.prune(merged); batch(() => { if (fresh.length) set("messages", merged); set("hasOlderMessages", p.hasOlder); set("olderMessagesCursor", p.olderCursor || undefined); if (fresh.length) flushOverlay() }); return true },
     applyEvent: (e: StreamEvent, opts?: { readonly deferCursor?: boolean }): OverlayEffect => {
