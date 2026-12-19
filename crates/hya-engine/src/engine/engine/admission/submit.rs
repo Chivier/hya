@@ -61,17 +61,18 @@ impl Delivery {
             ));
         }
         if !self.notices.is_empty() {
-            let mut text = String::from("[Execution updates]\n");
+            let (notice_id, mut text) = (MessageId::new(), String::from("[Execution updates]\n"));
             for (id, notice) in &self.notices {
                 events.push(event(session, "delivered", json!({
-                        "turnId": turn.to_string(), "assistantId":assistant.map(|a| a.to_string()), "executionId":id
+                        "turnId": turn.to_string(), "assistantId":assistant.map(|a| a.to_string()),
+                        "noticeId": notice_id.to_string(), "executionId":id
                 })));
                 text.push_str(notice);
                 text.push('\n');
             }
             events.extend(text_message_events(
                 session,
-                MessageId::new(),
+                notice_id,
                 Role::System,
                 text,
                 None,

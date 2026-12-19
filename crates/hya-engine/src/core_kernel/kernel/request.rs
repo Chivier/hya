@@ -251,14 +251,15 @@ pub(super) fn ends_with_transient_notice(messages: &[Message]) -> bool {
 }
 /// Messages of the turns the model refused: each refused assistant message and
 /// the user prompts it answered. In a steered turn that is its opening prompt,
-/// its steer messages and every segment answering them, but never a System row
-/// (such as the compaction marker) or a row of another turn in between. They
+/// its steer messages, every segment answering them and the execution notices
+/// delivered into it, but no other System row (such as the compaction marker)
+/// and no row of another turn in between. They
 /// stay in the transcript and leave model context, which is what ACP
 /// `stopReason: refusal` tells the client.
 pub(super) fn refused_turns(proj: &Projection) -> HashSet<MessageId> {
     let (msgs, mut out) = (&proj.session.messages, HashSet::new());
     // `hya.steer` records name the opening prompt (`turnId`) of the turn a
-    // steer message or a later assistant segment belongs to.
+    // steer message, a later assistant segment or an execution notice belongs to.
     let turn_of = |id: MessageId| -> Option<&str> {
         let id = id.to_string();
         let records = proj.extensions.get("hya.steer")?.as_array()?;
@@ -266,7 +267,7 @@ pub(super) fn refused_turns(proj: &Projection) -> HashSet<MessageId> {
             let p = &e["payload"];
             let linked = match e["kind"].as_str() {
                 Some("applied") => p["messageId"] == id || p["assistantId"] == id,
-                Some("delivered") => p["assistantId"] == id,
+                Some("delivered") => p["assistantId"] == id || p["noticeId"] == id,
                 _ => false,
             };
             linked.then(|| p["turnId"].as_str()).flatten()
@@ -298,7 +299,7 @@ pub(super) fn refused_turns(proj: &Projection) -> HashSet<MessageId> {
                         answers_turn
                     }
                     Role::Assistant => answers_turn || turn_of(p.id) == Some(turn),
-                    Role::System => false,
+                    Role::System => turn_of(p.id) == Some(turn),
                 };
                 if member {
                     out.insert(p.id);
@@ -891,6 +892,53 @@ mod tests {
         row(&mut p, u2, Role::User, FinishReason::Stop);
         row(&mut p, a2, Role::Assistant, FinishReason::Refusal);
         assert_eq!(refused_turns(&p), HashSet::from([u1, a1, u2, a2]));
+    }
+
+    #[test]
+    fn a_steered_refusal_drops_the_execution_notice_delivered_into_it() {
+        use crate::events::{extension, finished, started};
+        let s = SessionId::new();
+        let [u1, a1, u2, a2, n, a3] = [(); 6].map(|()| MessageId::new());
+        let record =
+            |kind: &str, payload: Value| extension(s, "hya.steer".into(), kind.into(), payload);
+        let row = |p: &mut Projection, id, role, finish| {
+            apply_ev(p, started(s, id, role));
+            apply_ev(p, finished(s, id, role, finish));
+        };
+        let rendered = |p: &Projection| {
+            projection_to_messages(
+                &AgentName::new(super::super::AGENT),
+                p,
+                &ModelRef::new("p/m"),
+                &AttachmentData::new(),
+            )
+        };
+        // The harness delivers the notice when it opens the segment `next`,
+        // with or without a steer applied before it.
+        for steered in [false, true] {
+            let mut p = Projection::default();
+            row(&mut p, u1, Role::User, FinishReason::Stop);
+            row(&mut p, a1, Role::Assistant, FinishReason::ToolCalls);
+            let next = if steered {
+                let applied = json!({"turnId": u1.to_string(), "messageId": u2.to_string(), "assistantId": a2.to_string()});
+                apply_ev(&mut p, record("applied", applied));
+                row(&mut p, u2, Role::User, FinishReason::Stop);
+                row(&mut p, a2, Role::Assistant, FinishReason::ToolCalls);
+                a3
+            } else {
+                a2
+            };
+            let delivered = json!({"turnId": u1.to_string(), "assistantId": next.to_string(), "noticeId": n.to_string(), "executionId": "x1"});
+            apply_ev(&mut p, record("delivered", delivered));
+            let notice = "[Execution updates]\nexecution x1 bash: succeeded\n".to_string();
+            for e in super::super::round::system_message_events(s, n, notice) {
+                apply_ev(&mut p, e);
+            }
+            assert!(matches!(rendered(&p).last(), Some(Message::User { id, .. }) if *id == n));
+            row(&mut p, next, Role::Assistant, FinishReason::Refusal);
+            assert!(refused_turns(&p).contains(&n));
+            assert!(rendered(&p).is_empty());
+        }
     }
 
     #[test]

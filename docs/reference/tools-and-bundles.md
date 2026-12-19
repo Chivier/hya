@@ -249,7 +249,9 @@ not started return `{"status":"skipped","reason":"steered"}`.
   session log records `hya.steer` extension events `detached`
   (`executionId`, `callId`), `finished` (`turnId`, `executionId`, `status`,
   `tool`, `durationMs`, `artifact`, `notice`), `delivered` (`turnId`,
-  `assistantId`, `executionId`), and `lost` (`executionId`, `callId`). Recovery
+  `assistantId`, `noticeId`, `executionId`; `noticeId` is the `[Execution
+  updates]` message that carried the notice), and `lost` (`executionId`,
+  `callId`). Recovery
   writes `lost` for a detached execution with no `finished` or `delivered` record
   when its turn was interrupted, for example by a crash.
 

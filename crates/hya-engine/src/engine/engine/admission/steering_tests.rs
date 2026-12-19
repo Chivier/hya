@@ -337,6 +337,14 @@ async fn steer_unknown_tool_continues_and_delivers_exactly_one_readable_artifact
         for k in ["detached","finished","delivered"] {
             assert_eq!(events.iter().filter(|e|matches!(&e.event,Event::Extension{bundle,kind,payload,..} if bundle==BUNDLE && kind==k && payload["executionId"]==id)).count(),1);
         }
+        // The record links the notice row to its turn, so a refusal can drop it.
+        let notice_id = events.iter().find_map(|e| match &e.event {
+            Event::Extension{bundle,kind,payload,..} if bundle==BUNDLE && kind=="delivered" => payload["noticeId"].as_str().map(str::to_owned),
+            _ => None,
+        }).unwrap();
+        let projected = engine.read_projection_shared(s).await.unwrap();
+        let row = projected.session.messages.iter().find(|m| m.id.to_string()==notice_id).unwrap();
+        assert_eq!(row.role, Role::System);
     }).await.unwrap();
 }
 
