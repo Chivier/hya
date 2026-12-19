@@ -2464,6 +2464,131 @@ return { local, localAgain: local, a, b };
         Ok(())
     }
 
+    /// What HTTP `SteerTurn` answers while the ACP follow prompt P settles,
+    /// while a background-job wake-up turn W holds the session, and after P
+    /// ends. X is an earlier prompt recorded under key `k1`, Z an id the
+    /// session never had.
+    const E2E_STEER_ROWS: &[(&str, &str, Option<&str>, &str)] = &[
+        ("settling", "X", None, "turnMismatch"),
+        ("settling", "Z", None, "turnMismatch"),
+        ("settling", "X", Some("k1"), "replayed"),
+        ("wake-up", "W", None, "notSteerable"),
+        ("wake-up", "X", None, "turnMismatch"),
+        ("wake-up", "Z", None, "turnMismatch"),
+        ("wake-up", "X", Some("k1"), "replayed"),
+        ("ended", "P", None, "noActiveTurn"),
+        ("ended", "X", None, "noActiveTurn"),
+        ("ended", "X", Some("k1"), "replayed"),
+    ];
+
+    #[test]
+    fn a_steer_is_answered_by_the_running_turn_and_its_target() -> crate::common::TestResult {
+        let command = gate_command("bg", "BG-RESULT-5512");
+        let wake_gate = Gate::new();
+        let wake_held = wake_gate.clone();
+        let model = ModelServer::start(move |request, responder| {
+            if request.is_title() {
+                responder.text("Steer test", None);
+            } else if has_runtime_notice(request) {
+                let _ = wake_held.wait(Duration::from_secs(30));
+                responder.text("WAKE-REPLY", None);
+            } else if !request.has_user_text("PROMPT-BG") {
+                responder.text("EARLIER-REPLY", None);
+            } else if request.tool_results("call_bg").is_empty() {
+                responder.tool_call(
+                    "call_bg",
+                    "bash",
+                    &json!({"command": command.clone(), "background": true}),
+                    None,
+                );
+            } else {
+                responder.text("Started background job.", None);
+            }
+        })?;
+        let log = model.log.clone();
+        let mut env = Env::start("hya-acp-steer-answer-table", model, None)?;
+        let session = env.session(json!([]))?;
+        let base = format!("/v2/sessions/{session}/turns");
+        let body = json!({"prompt": {"text": "EARLIER-X"}, "clientMessageId": "k1"});
+        let (status, created) = http_json(&env.url, "POST", &base, Some(&body))?;
+        assert_eq!(status, 200, "{created}");
+        let x = created["turn"]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let wait = format!("{base}/{x}/wait?timeoutMs=20000");
+        let (status, done) = http_json(&env.url, "POST", &wait, None)?;
+        assert_eq!(status, 200, "{done}");
+        let users = || -> ConvResult<Vec<String>> {
+            Ok(session_events(&env.url, &session)?
+                .iter()
+                .filter(|e| e["messageStarted"]["role"] == "ROLE_USER")
+                .filter_map(|e| e["messageStarted"]["message"].as_str().map(str::to_owned))
+                .collect())
+        };
+        let mut failed = Vec::new();
+        let mut check = |state: &str, turn: &str| -> ConvResult<()> {
+            for &(_, target, key, want) in E2E_STEER_ROWS.iter().filter(|r| r.0 == state) {
+                let id = match target {
+                    "X" => x.clone(),
+                    "Z" => "msg_00000000000000000000000000000000".to_owned(),
+                    _ => turn.to_owned(),
+                };
+                let text = if key.is_some() {
+                    "EARLIER-X"
+                } else {
+                    "REDIRECT"
+                };
+                let mut body = json!({"prompt": {"text": text}});
+                if let Some(key) = key {
+                    body["clientMessageId"] = json!(key);
+                }
+                let path = format!("{base}/{id}/steer");
+                let (status, reply) = http_json(&env.url, "POST", &path, Some(&body))?;
+                let got = match reply["outcome"].as_str().unwrap_or_default() {
+                    "injected" if reply["messageId"] == json!(x) => "replayed",
+                    other => other,
+                };
+                if (status, got) != (200, want) {
+                    failed.push(format!(
+                        "{state} {target} {key:?}: {status} {reply}, want {want}"
+                    ));
+                }
+            }
+            Ok(())
+        };
+        let prompt_id = env.conv.request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_blocks("PROMPT-BG start the gated job")}),
+        )?;
+        wait_file(&env.work.join("bg.starts"), Duration::from_secs(30))?;
+        let _ = env.conv.wait_frame(
+            "background job started reply",
+            Duration::from_secs(20),
+            |frame| is_agent_text(frame, &session, "Started background job."),
+        )?;
+        // The prompt's own run has ended; background work keeps it settling.
+        let _ = env.conv.drain_for(Duration::from_millis(800));
+        let p = users()?.last().cloned().unwrap_or_default();
+        check("settling", &p)?;
+        std::fs::write(env.work.join("bg.release"), "open")?;
+        let _ = log.wait_scenario(
+            "wake-up request",
+            Duration::from_secs(30),
+            has_runtime_notice,
+        )?;
+        let w = users()?.last().cloned().unwrap_or_default();
+        assert!(w != p && w != x, "the wake-up turn has its own prompt");
+        check("wake-up", &w)?;
+        wake_gate.open();
+        let response = env.conv.wait_response(prompt_id, Duration::from_secs(40))?;
+        assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+        check("ended", &p)?;
+        assert!(failed.is_empty(), "failing cells:\n{}", failed.join("\n"));
+        ensure_no_cancel(&env.conv);
+        Ok(())
+    }
+
     #[test]
     fn acp_steer_new_turn_reattaches_editor_mcp_after_daemon_restart() -> crate::common::TestResult
     {

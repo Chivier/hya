@@ -200,10 +200,16 @@ impl Turns<'_> {
         }
         let (mut text, mut attachments, mut client_message_id) =
             (prompt.text, attachments, client_message_id);
-        let settlement = self.runs.settlement(session, target);
+        // A turn whose completion is pending is the one clients observe as
+        // running: another target is a mismatch, and the pending turn answers
+        // by whether it takes input. The engine answers for the turn it runs
+        // and replays a recorded key first.
+        let pending = self.runs.pending_turn(session);
+        let own = pending.as_ref().filter(|p| p.turn == target);
+        let settlement = own.and_then(|p| p.settlement.clone());
         // Once the prompt's own run has ended, every steer goes through the
         // settlement queue, whose one consumer keeps them in accepted order.
-        if settlement.is_none() || self.runs.admitted_turn(session) == Some(target) {
+        if settlement.is_none() || own.is_some_and(|p| p.running) {
             let fallback = settlement
                 .as_ref()
                 .map(|_| (text.clone(), attachments.clone(), client_message_id.clone()));
@@ -212,9 +218,16 @@ impl Turns<'_> {
                 .engine
                 .steer_turn(session, target, text, attachments, client_message_id)
                 .await?;
-            if matches!(outcome, SteerOutcome::Injected { .. }) || settlement.is_none() {
-                return Ok(steer_response(target, outcome));
-            }
+            let outcome = match (outcome, own) {
+                (SteerOutcome::Injected { .. }, _) => return Ok(steer_response(target, outcome)),
+                (SteerOutcome::NoActiveTurn, None) if pending.is_some() => {
+                    SteerOutcome::TurnMismatch
+                }
+                (_, Some(p)) if !p.steerable => SteerOutcome::NotSteerable,
+                // A prompt whose run ended without a settlement takes no more input.
+                (_, Some(p)) if !p.running => SteerOutcome::NoActiveTurn,
+                (outcome, _) => outcome,
+            };
             let Some((t, a, c)) = fallback else {
                 return Ok(steer_response(target, outcome));
             };
@@ -227,13 +240,12 @@ impl Turns<'_> {
             .clone()
             .map(|key| (key, text.clone(), attachments.clone()));
         let (reply, received) = tokio::sync::oneshot::channel();
-        let outcome = if control.turn() != target
-            || !control.submit(SettlementInput {
-                text,
-                attachments,
-                client_message_id,
-                reply,
-            }) {
+        let outcome = if !control.submit(SettlementInput {
+            text,
+            attachments,
+            client_message_id,
+            reply,
+        }) {
             SteerOutcome::NoActiveTurn
         } else {
             match received.await {
@@ -618,7 +630,7 @@ async fn spawn_turn_run(
         if steerable {
             admitted_turn.enable_steering();
         }
-        let completion = run.admitted(prompt);
+        let completion = run.admitted(prompt, steerable);
         let outcomes = st.engine.watch_turn_outcomes(session);
         // Following a command waits for its work, but must never reopen it as a prompt.
         let (settlement, settlement_rx) = if follow && steerable {
@@ -1362,7 +1374,7 @@ async fn run_shell_turn(
         .session_runs()
         .start_run(session)
         .ok_or_else(ApiError::session_busy)?;
-    let (completion, task) = (run.admitted(message), st.runner());
+    let (completion, task) = (run.admitted(message, false), st.runner());
     tokio::spawn(async move {
         let outcome = async {
             check_not_stopping(&task)?;

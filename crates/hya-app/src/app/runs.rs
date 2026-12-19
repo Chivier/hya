@@ -44,8 +44,20 @@ struct PendingCompletion {
     /// it still waits for session work (`RunRegistry::cancel_completion`).
     cancel: CancellationToken,
     deferred: Option<TurnInfo>,
+    /// Whether the turn is a user prompt, which takes steers.
+    steerable: bool,
     /// Input acceptance point with the same lifetime as a follow completion.
     settlement: Option<Arc<SettlementControl>>,
+}
+
+/// The turn whose completion is pending on a session: the turn a client
+/// observes as running until its result is published.
+pub struct PendingTurn {
+    pub turn: MessageId,
+    pub steerable: bool,
+    /// Whether the turn's own run is still active.
+    pub running: bool,
+    pub settlement: Option<Arc<SettlementControl>>,
 }
 
 /// One steer queued for the settlement phase of a follow prompt.
@@ -65,15 +77,11 @@ struct SettlementState {
 
 /// Input acceptance point for a follow prompt whose engine run has settled.
 pub struct SettlementControl {
-    turn: MessageId,
     tx: mpsc::UnboundedSender<SettlementInput>,
     state: Mutex<SettlementState>,
 }
 
 impl SettlementControl {
-    pub fn turn(&self) -> MessageId {
-        self.turn
-    }
     pub fn submit(&self, input: SettlementInput) -> bool {
         let mut st = lock(&self.state);
         if st.closed {
@@ -226,19 +234,20 @@ impl RunRegistry {
         }
         let (tx, rx) = mpsc::unbounded_channel();
         let control = Arc::new(SettlementControl {
-            turn,
             tx,
             state: Mutex::default(),
         });
         p.settlement = Some(control.clone());
         Some((control, rx))
     }
-    pub fn settlement(&self, s: SessionId, turn: MessageId) -> Option<Arc<SettlementControl>> {
-        lock(&self.0.state)
-            .completions
-            .get(&s)
-            .filter(|p| p.turn == turn)
-            .and_then(|p| p.settlement.clone())
+    pub fn pending_turn(&self, s: SessionId) -> Option<PendingTurn> {
+        let st = lock(&self.0.state);
+        st.completions.get(&s).map(|p| PendingTurn {
+            turn: p.turn,
+            steerable: p.steerable,
+            running: st.runs.get(&s).is_some_and(|r| r.turn == Some(p.turn)),
+            settlement: p.settlement.clone(),
+        })
     }
     fn begin_delete(&self, sessions: Vec<SessionId>) -> Option<DeleteGuard> {
         let mut st = lock(&self.0.state);
@@ -321,7 +330,7 @@ impl RunRegistry {
     }
 }
 impl RunGuard {
-    pub fn admitted(&self, turn: MessageId) -> TurnCompletion {
+    pub fn admitted(&self, turn: MessageId, steerable: bool) -> TurnCompletion {
         let mut st = lock(&self.reg.0.state);
         if let Some(r) = st.runs.get_mut(&self.session) {
             r.turn = Some(turn);
@@ -333,6 +342,7 @@ impl RunGuard {
             deleted: deleted.clone(),
             cancel: cancel.clone(),
             deferred: None,
+            steerable,
             settlement: None,
         };
         st.completions.insert(self.session, entry);
@@ -608,7 +618,7 @@ mod tests {
         let turn = MessageId::new();
         let runs = RunRegistry::default();
         let run = runs.start_with(s, false).ok_or("admission open")?;
-        let completion = run.admitted(turn);
+        let completion = run.admitted(turn, true);
         let (control, mut rx) = runs.open_settlement(s, turn).ok_or("settlement open")?;
         let submit = |text: &str| {
             let (reply, _received) = oneshot::channel();
@@ -642,7 +652,7 @@ mod tests {
         for deleted in [false, true] {
             let run = runs.start_with(s, false).ok_or("admission open")?;
             let turn = MessageId::new();
-            let c = run.admitted(turn);
+            let c = run.admitted(turn, true);
             let wr = runs.subscribe_completion(s, turn).ok_or("admitted turn")?;
             let d = runs
                 .begin_delete(vec![s])
@@ -662,10 +672,10 @@ mod tests {
         }
         let (t1, t2) = (MessageId::new(), MessageId::new());
         let r1 = runs.start_with(s, false).ok_or("admission open")?;
-        r1.admitted(t1);
+        r1.admitted(t1, true);
         drop(r1);
         let r2 = runs.start_with(s, false).ok_or("admission open")?;
-        r2.admitted(t2);
+        r2.admitted(t2, true);
         assert!(!runs.cancel_matching(s, &t1.to_string(), || panic!("stale")));
         assert!(runs.cancel_matching(s, &t2.to_string(), || {}));
         assert!(r2.token().is_cancelled());
