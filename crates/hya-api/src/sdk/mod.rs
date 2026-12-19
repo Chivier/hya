@@ -109,6 +109,7 @@ impl Tx {
             session: s.into(),
             kind,
             await_background_work: false,
+            client_message_id: None,
         };
         let p = format!("/v2/sessions/{}/turns", enc(s));
         let r: pb::CreateTurnResponse =
@@ -121,6 +122,27 @@ impl Tx {
 
     async fn get<R: DeserializeOwned>(&self, p: &str, q: Option<&str>) -> CRes<R> {
         self.send(Method::GET, p, q, NB, false).await
+    }
+
+    async fn supports_steering(&self) -> bool {
+        self.get::<pb::GetHealthResponse>("/v2/health", None)
+            .await
+            .is_ok_and(|h| {
+                h.capabilities
+                    .iter()
+                    .any(|c| c == crate::CAPABILITY_STEERING)
+            })
+    }
+
+    async fn steer_turn_request(&self, r: &pb::SteerTurnRequest) -> CRes<pb::SteerTurnResponse> {
+        let p = format!(
+            "/v2/sessions/{}/turns/{}/steer",
+            enc(&r.session),
+            enc(&r.turn)
+        );
+        // The daemon answers once it applies the input, which can wait for a
+        // settling turn; a timeout would report an input as failed and apply it.
+        self.send(Method::POST, &p, None, Some(r), true).await
     }
 
     async fn respond(
@@ -264,6 +286,12 @@ impl Client {
             .await
     }
 
+    /// Whether the daemon advertises `Turn.SteerTurn`. Transport failures and
+    /// older daemons report `false`.
+    pub async fn supports_steering(&self) -> bool {
+        self.0.supports_steering().await
+    }
+
     pub async fn respond_interaction(
         &self,
         id: &str,
@@ -303,6 +331,7 @@ impl Client {
         create_turn_request(r: &pb::CreateTurnRequest) -> pb::CreateTurnResponse : POST format!("/v2/sessions/{}/turns", enc(&r.session)), b = r;
         get_turn(id: &str, turn: &str) -> pb::TurnInfo : GET format!("/v2/sessions/{}/turns/{}", enc(id), enc(turn));
         cancel_turn_request(r: &pb::CancelTurnRequest) -> pb::TurnInfo : POST format!("/v2/sessions/{}/turns/{}/cancel", enc(&r.session), enc(&r.turn)), b = r;
+        steer_turn_request(r: &pb::SteerTurnRequest) -> pb::SteerTurnResponse : POST format!("/v2/sessions/{}/turns/{}/steer", enc(&r.session), enc(&r.turn)), b = r;
         list_events_request(r: &pb::ListEventsRequest) -> pb::ListEventsResponse : GET format!("/v2/sessions/{}/events", enc(&r.session)), q = jq([(r.since_seq != 0).then(|| format!("sinceSeq={}", r.since_seq)), (r.limit != 0).then(|| format!("limit={}", r.limit)), r.include_raw.then(|| "includeRaw=true".into())]);
         list_session_grants_request(r: &pb::ListSessionGrantsRequest) -> pb::ListSessionGrantsResponse : GET "/v2/permissions/grants", q = jq([Some(format!("session={}", enc(&r.session))), r.page.as_ref().map(pq)]);
         revoke_session_grant_request(r: &pb::RevokeSessionGrantRequest) -> pb::RevokeSessionGrantResponse : DELETE format!("/v2/permissions/grants/{}", enc(&r.grant)), q = Some(format!("session={}", enc(&r.session)));
@@ -361,6 +390,22 @@ impl Sdk {
 
     pub async fn wait_turn(&self, id: &str, turn: &str, to: Duration) -> SRes<pb::TurnInfo> {
         Ok(self.1.wait_turn(id, turn, to.as_millis()).await?)
+    }
+
+    /// Whether the bound daemon advertises `Turn.SteerTurn` (capability
+    /// `steering` on `GetHealth`). Older daemons and transport failures report
+    /// `false`.
+    pub async fn supports_steering(&self) -> bool {
+        self.1.supports_steering().await
+    }
+
+    /// Deliver a user steer into the active target turn. Never creates a turn;
+    /// inspect `outcome` (`injected`, `noActiveTurn`, `turnMismatch`,
+    /// `notSteerable`) before waiting for updates. While the session is being
+    /// deleted or the daemon shuts down this fails with `session_busy`; a
+    /// recorded `client_message_id` still replays its receipt.
+    pub async fn steer_turn(&self, r: &pb::SteerTurnRequest) -> SRes<pb::SteerTurnResponse> {
+        Ok(self.1.steer_turn_request(r).await?)
     }
 
     pub async fn compact_session(&self, id: &str) -> SRes<pb::CompactSessionResponse> {
@@ -527,7 +572,7 @@ impl Sdk {
         delete_project(p: &str) -> () : DELETE format!("/v2/projects/{}", enc(p)) => pb::DeleteProjectResponse, drop;
         resolve_project(p: &str) -> Option<pb::ProjectInfo> : GET "/v2/projects/resolve", q = Some(format!("path={}", enc(p))) => pb::ResolveProjectResponse, field.project;
         ensure_project_for_path(p: &str) -> pb::EnsureProjectForPathResponse : POST "/v2/projects/ensure", b = &pb::EnsureProjectForPathRequest { path: p.into() };
-        create_turn(id: &str, kind: pb::create_turn_request::Kind) -> pb::TurnInfo : POST format!("/v2/sessions/{}/turns", enc(id)), b = &pb::CreateTurnRequest { session: id.into(), kind: Some(kind), await_background_work: false } => pb::CreateTurnResponse, opt.turn;
+        create_turn(id: &str, kind: pb::create_turn_request::Kind) -> pb::TurnInfo : POST format!("/v2/sessions/{}/turns", enc(id)), b = &pb::CreateTurnRequest { session: id.into(), kind: Some(kind), await_background_work: false, client_message_id: None } => pb::CreateTurnResponse, opt.turn;
         create_turn_request(r: &pb::CreateTurnRequest) -> pb::TurnInfo : POST format!("/v2/sessions/{}/turns", enc(&r.session)), b = r => pb::CreateTurnResponse, opt.turn;
         list_messages(id: &str) -> pb::ListMessagesResponse : GET format!("/v2/sessions/{}/messages", enc(id));
         list_messages_page(id: &str, p: &pb::PageRequest) -> pb::ListMessagesResponse : GET format!("/v2/sessions/{}/messages", enc(id)), q = Some(pq(p));

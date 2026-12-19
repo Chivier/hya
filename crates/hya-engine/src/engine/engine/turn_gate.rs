@@ -24,7 +24,13 @@ pub(super) struct ActiveTurn {
     pub(super) cancel: CancellationToken,
     pub(super) cause: Option<FinishCause>,
     pub(super) message: Option<MessageId>,
+    /// The public turn id clients name this turn by: its admitted user message.
+    pub(super) prompt: Option<MessageId>,
+    /// The `clientMessageId` the admission records `prompt` under, published
+    /// with it: from then on a steer with this key names the prompt.
+    pub(super) key: Option<String>,
     pub(super) answers_prompt: bool,
+    pub(super) steering: Option<Arc<super::steering::Steering>>,
     message_lock: Arc<tokio::sync::Mutex<()>>,
     pub(super) binding: Option<TurnBinding>,
     _bundle_work: super::bundle_sessions::BundleWork,
@@ -192,7 +198,10 @@ impl TurnGate {
                 cancel: CancellationToken::new(),
                 cause: None,
                 message: None,
+                prompt: None,
+                key: None,
                 answers_prompt: false,
+                steering: None,
                 message_lock: Arc::default(),
                 binding: None,
                 _bundle_work: self.bundle_sessions.start(s, true),
@@ -312,7 +321,11 @@ impl TurnGate {
             if st.active.get(&s).is_none_or(|t| t.id != id) {
                 return;
             }
-            st.active.remove(&s);
+            if let Some(t) = st.active.remove(&s)
+                && let Some(inbox) = t.steering
+            {
+                inbox.close();
+            }
             if st.released_at.len() >= RELEASED_PRUNE_AT {
                 st.released_at.retain(|_, t| t.elapsed() < RELEASED_KEEP);
             }
@@ -389,8 +402,33 @@ impl TurnLease {
     pub(crate) fn set_message(&self, m: MessageId, ap: bool) {
         self.edit(|t| (t.message, t.answers_prompt) = (Some(m), ap));
     }
+    /// Record the turn's public id, the user message it admitted. A steer that
+    /// names it is answered as not steerable unless the turn has an inbox.
+    pub fn set_prompt(&self, prompt: MessageId) {
+        self.edit(|t| t.prompt = Some(prompt));
+    }
+    /// [`Self::set_prompt`] for a prompt its admission records under `key`.
+    pub(super) fn set_keyed_prompt(&self, prompt: MessageId, key: Option<String>) {
+        self.edit(|t| (t.prompt, t.key) = (Some(prompt), key));
+    }
     pub(crate) fn set_binding(&self, b: TurnBinding) {
         self.edit(|t| t.binding = Some(b));
+    }
+    pub(super) fn enable_steering(&self, prompt: MessageId) {
+        self.edit(|t| {
+            t.steering
+                .get_or_insert_with(|| Arc::new(super::steering::Steering::new(prompt)));
+        });
+    }
+    pub(super) fn steering(&self) -> Option<Arc<super::steering::Steering>> {
+        let mut result = None;
+        self.edit(|t| result = t.steering.clone());
+        result
+    }
+    pub(super) fn current_message(&self) -> Option<MessageId> {
+        let mut result = None;
+        self.edit(|t| result = t.message);
+        result
     }
     pub(crate) fn session(&self) -> SessionId {
         self.hold.session

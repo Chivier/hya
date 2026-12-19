@@ -19,19 +19,17 @@ use crate::engine::hooks::{
 use crate::tool::{ToolError, effects::EffectClass};
 
 impl SessionEngine {
-    pub(super) fn open_staged_events(
-        &self,
-        s: SessionId,
-        call: ToolCallId,
-    ) -> StagedEventsGuard<'_> {
+    pub(super) fn open_staged_events(&self, s: SessionId, call: ToolCallId) -> StagedEventsGuard {
         let key = (s, call);
-        let mut evs = lock(&self.staged_events);
+        let events = Arc::clone(&self.staged_events);
+        let mut evs = lock(&events);
         let Entry::Vacant(slot) = evs.entry(key) else {
             unreachable!("tool call {call} already stages events");
         };
         slot.insert(Vec::new());
+        drop(evs);
         StagedEventsGuard {
-            events: &self.staged_events,
+            events,
             key,
             taken: false,
         }
@@ -54,26 +52,26 @@ impl SessionEngine {
     }
 }
 
-pub(super) struct StagedEventsGuard<'a> {
-    events: &'a StagedEvents,
+pub(super) struct StagedEventsGuard {
+    events: StagedEvents,
     key: (SessionId, StagedCallKey),
     taken: bool,
 }
 
-impl StagedEventsGuard<'_> {
+impl StagedEventsGuard {
     pub(super) async fn scope<T>(&self, fut: impl Future<Output = T>) -> T {
         ACTIVE_STAGED_CALL_KEY.scope(self.key, fut).await
     }
     pub(super) fn take(mut self) -> Vec<StagedEvent> {
         self.taken = true;
-        lock(self.events).remove(&self.key).unwrap_or_default()
+        lock(&self.events).remove(&self.key).unwrap_or_default()
     }
 }
 
-impl Drop for StagedEventsGuard<'_> {
+impl Drop for StagedEventsGuard {
     fn drop(&mut self) {
         if !self.taken {
-            lock(self.events).remove(&self.key);
+            lock(&self.events).remove(&self.key);
         }
     }
 }
@@ -111,7 +109,7 @@ impl ToolHookContext<'_> {
     pub(super) async fn after(
         &self,
         h: &HookChain,
-        staged: Option<&StagedEventsGuard<'_>>,
+        staged: Option<&StagedEventsGuard>,
         input: Value,
         res: &Result<Value, ToolError>,
         time_ms: u64,

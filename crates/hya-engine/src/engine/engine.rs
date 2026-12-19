@@ -5,6 +5,7 @@ pub(crate) mod bundle_sessions;
 #[cfg(test)]
 mod event_publication_tests;
 mod events;
+mod executions;
 #[cfg(test)]
 pub(crate) mod fixture;
 #[cfg(test)]
@@ -36,9 +37,15 @@ mod session_hooks;
 mod session_instructions_tests;
 pub(super) mod session_state;
 mod sidecars;
+#[cfg(test)]
+mod steer_answer_tests;
+#[cfg(test)]
+mod steer_key_tests;
 pub use handle::SessionEngine;
 pub use sidecars::{DrivenTurnEnd, FencedSidecars};
 pub(super) mod shell;
+mod steering;
+pub use steering::SteerOutcome;
 mod stream_governor;
 mod stream_round;
 mod summary;
@@ -165,6 +172,8 @@ impl SessionEngine {
             Arc::clone(&session_permissions.grants),
             bus.clone(),
         ));
+        let executions = Arc::new(executions::ExecutionSupervisor::default());
+        turn_gate.jobs.bind_executions(executions.clone());
         let providers = ProviderSnapshot::initial(providers);
         let hooks = Arc::new(HookChain::default());
         let model_categories = Arc::new(CategoryRegistry::default());
@@ -235,6 +244,7 @@ impl SessionEngine {
             fenced_sidecars: Arc::default(),
             runtime_owner: OwnerRunId::new(),
             turn_gate,
+            executions,
             stream_governor: Arc::default(),
             permission_mode_revisions: Default::default(),
             round_retry_waits: &crate::core_kernel::kernel::ROUND_RETRY_WAITS,

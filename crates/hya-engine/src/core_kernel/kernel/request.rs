@@ -195,13 +195,14 @@ fn render_projection(
                     continue;
                 }
                 let (dl, kn) = (bare && is_bare_transient(&text), is_kernel_notice(&text));
-                let transient = text.starts_with(CRITERIA_CHECKPOINT) || dl || kn;
+                let updates = text.starts_with("[Execution updates]\n");
+                let transient = !updates && (text.starts_with(CRITERIA_CHECKPOINT) || dl || kn);
                 let after_a = marker.is_none_or(|m| m.id < r.id)
                     && a_floor.is_some_and(|u| u < r.id.as_uuid());
                 if (kn && last_sup.is_some_and(|id| id > r.id)) || (transient && !after_a) {
                     continue;
                 }
-                if dl || kn {
+                if dl || kn || updates {
                     let mut parts = map_parts(&r.parts);
                     if split_batches && text.starts_with(TOOL_RECOVERY_NOTICE_PREFIX) {
                         super::recovery::recall(&mut parts, user_text);
@@ -249,19 +250,61 @@ pub(super) fn ends_with_transient_notice(messages: &[Message]) -> bool {
     }
 }
 /// Messages of the turns the model refused: each refused assistant message and
-/// the user prompts it answered. They stay in the transcript and leave model
-/// context, which is what ACP `stopReason: refusal` tells the client.
+/// the user prompts it answered. In a steered turn that is its opening prompt,
+/// its steer messages, every segment answering them and the execution notices
+/// delivered into it, but no other System row (such as the compaction marker)
+/// and no row of another turn in between. They
+/// stay in the transcript and leave model context, which is what ACP
+/// `stopReason: refusal` tells the client.
 pub(super) fn refused_turns(proj: &Projection) -> HashSet<MessageId> {
     let (msgs, mut out) = (&proj.session.messages, HashSet::new());
+    // `hya.steer` records name the opening prompt (`turnId`) of the turn a
+    // steer message, a later assistant segment or an execution notice belongs to.
+    let turn_of = |id: MessageId| -> Option<&str> {
+        let id = id.to_string();
+        let records = proj.extensions.get("hya.steer")?.as_array()?;
+        records.iter().find_map(|e| {
+            let p = &e["payload"];
+            let linked = match e["kind"].as_str() {
+                Some("applied") => p["messageId"] == id || p["assistantId"] == id,
+                Some("delivered") => p["assistantId"] == id || p["noticeId"] == id,
+                _ => false,
+            };
+            linked.then(|| p["turnId"].as_str()).flatten()
+        })
+    };
     for (i, m) in msgs.iter().enumerate() {
         if m.role == Role::Assistant && m.finish == Some(FinishReason::Refusal) {
-            out.insert(m.id);
-            let prompts = msgs[..i]
+            let prompts: Vec<_> = msgs[..i]
                 .iter()
                 .rev()
                 .take_while(|p| p.role != Role::Assistant)
-                .filter(|p| p.role == Role::User);
-            out.extend(prompts.map(|p| p.id));
+                .filter(|p| p.role == Role::User)
+                .map(|p| p.id)
+                .collect();
+            let Some(turn) = std::iter::once(m.id)
+                .chain(prompts.iter().copied())
+                .find_map(turn_of)
+            else {
+                out.insert(m.id);
+                out.extend(prompts);
+                continue;
+            };
+            // An assistant row answers the nearest User row before it.
+            let mut answers_turn = false;
+            for p in &msgs[..=i] {
+                let member = match p.role {
+                    Role::User => {
+                        answers_turn = p.id.to_string() == turn || turn_of(p.id) == Some(turn);
+                        answers_turn
+                    }
+                    Role::Assistant => answers_turn || turn_of(p.id) == Some(turn),
+                    Role::System => turn_of(p.id) == Some(turn),
+                };
+                if member {
+                    out.insert(p.id);
+                }
+            }
         }
     }
     out
@@ -750,6 +793,152 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    fn a_refusal_in_a_steered_segment_excludes_the_whole_prompt_turn() {
+        use crate::events::{extension, finished, started};
+        let s = SessionId::new();
+        let [u0, a0, u1, a1, u2, a2, u3] = [(); 7].map(|()| MessageId::new());
+        let steer = |assistant: Value| {
+            let payload = json!({"turnId": u1.to_string(), "messageId": u2.to_string(), "assistantId": assistant});
+            extension(s, "hya.steer".into(), "applied".into(), payload)
+        };
+        // The harness names the next segment; a settlement steer names none.
+        for record in [steer(json!(a2.to_string())), steer(Value::Null)] {
+            let mut p = Projection::default();
+            let rows = [
+                (u0, Role::User, FinishReason::Stop),
+                (a0, Role::Assistant, FinishReason::Stop),
+                (u1, Role::User, FinishReason::Stop),
+                (a1, Role::Assistant, FinishReason::ToolCalls),
+                (u2, Role::User, FinishReason::Stop),
+                (a2, Role::Assistant, FinishReason::Refusal),
+                (u3, Role::User, FinishReason::Stop),
+            ];
+            for (id, role, finish) in rows {
+                if id == u2 {
+                    apply_ev(&mut p, record.clone());
+                }
+                apply_ev(&mut p, started(s, id, role));
+                apply_ev(&mut p, finished(s, id, role, finish));
+            }
+            assert_eq!(refused_turns(&p), HashSet::from([u1, a1, u2, a2]));
+        }
+    }
+
+    #[test]
+    fn a_steered_refusal_keeps_the_compaction_marker_and_other_turns() {
+        use crate::events::{extension, finished, started};
+        let s = SessionId::new();
+        let [u0, a0, u1, a1, w, aw, mk, u2, a2] = [(); 9].map(|()| MessageId::new());
+        let applied = |assistant: Value| {
+            let payload = json!({"turnId": u1.to_string(), "messageId": u2.to_string(), "assistantId": assistant});
+            extension(s, "hya.steer".into(), "applied".into(), payload)
+        };
+        let row = |p: &mut Projection, id, role, finish| {
+            apply_ev(p, started(s, id, role));
+            apply_ev(p, finished(s, id, role, finish));
+        };
+        // A harness compaction during the steered segment puts its marker
+        // between the opener and the refusal.
+        let mut p = Projection::default();
+        row(&mut p, u0, Role::User, FinishReason::Stop);
+        row(&mut p, a0, Role::Assistant, FinishReason::Stop);
+        row(&mut p, u1, Role::User, FinishReason::Stop);
+        row(&mut p, a1, Role::Assistant, FinishReason::ToolCalls);
+        apply_ev(&mut p, applied(json!(a2.to_string())));
+        row(&mut p, u2, Role::User, FinishReason::Stop);
+        apply_ev(&mut p, started(s, a2, Role::Assistant));
+        let summary = format!("{COMPACT_CONTEXT_MARKER}summary");
+        for e in super::super::round::system_message_events(s, mk, summary) {
+            apply_ev(&mut p, e);
+        }
+        apply_ev(
+            &mut p,
+            Event::ContextCompacted {
+                session: s,
+                message: mk,
+                strategy: CompactionStrategy::Rewrite,
+                from_message: u0,
+                to_message: a1,
+                folded_count: 4,
+                input_tokens_est: 0,
+                threshold: 0,
+                step_cut: None,
+            },
+        );
+        apply_ev(
+            &mut p,
+            finished(s, a2, Role::Assistant, FinishReason::Refusal),
+        );
+        assert_eq!(refused_turns(&p), HashSet::from([u1, a1, u2, a2]));
+        let msgs = projection_to_messages(
+            &AgentName::new(super::super::AGENT),
+            &p,
+            &ModelRef::new("p/m"),
+            &AttachmentData::new(),
+        );
+        assert!(matches!(msgs.as_slice(), [Message::System { id, .. }] if *id == mk));
+
+        // A wake-up turn runs while the prompt settles; the settlement steer
+        // that resumes the prompt is appended after it.
+        let mut p = Projection::default();
+        row(&mut p, u1, Role::User, FinishReason::Stop);
+        row(&mut p, a1, Role::Assistant, FinishReason::Stop);
+        row(&mut p, w, Role::User, FinishReason::Stop);
+        row(&mut p, aw, Role::Assistant, FinishReason::Stop);
+        apply_ev(&mut p, applied(Value::Null));
+        row(&mut p, u2, Role::User, FinishReason::Stop);
+        row(&mut p, a2, Role::Assistant, FinishReason::Refusal);
+        assert_eq!(refused_turns(&p), HashSet::from([u1, a1, u2, a2]));
+    }
+
+    #[test]
+    fn a_steered_refusal_drops_the_execution_notice_delivered_into_it() {
+        use crate::events::{extension, finished, started};
+        let s = SessionId::new();
+        let [u1, a1, u2, a2, n, a3] = [(); 6].map(|()| MessageId::new());
+        let record =
+            |kind: &str, payload: Value| extension(s, "hya.steer".into(), kind.into(), payload);
+        let row = |p: &mut Projection, id, role, finish| {
+            apply_ev(p, started(s, id, role));
+            apply_ev(p, finished(s, id, role, finish));
+        };
+        let rendered = |p: &Projection| {
+            projection_to_messages(
+                &AgentName::new(super::super::AGENT),
+                p,
+                &ModelRef::new("p/m"),
+                &AttachmentData::new(),
+            )
+        };
+        // The harness delivers the notice when it opens the segment `next`,
+        // with or without a steer applied before it.
+        for steered in [false, true] {
+            let mut p = Projection::default();
+            row(&mut p, u1, Role::User, FinishReason::Stop);
+            row(&mut p, a1, Role::Assistant, FinishReason::ToolCalls);
+            let next = if steered {
+                let applied = json!({"turnId": u1.to_string(), "messageId": u2.to_string(), "assistantId": a2.to_string()});
+                apply_ev(&mut p, record("applied", applied));
+                row(&mut p, u2, Role::User, FinishReason::Stop);
+                row(&mut p, a2, Role::Assistant, FinishReason::ToolCalls);
+                a3
+            } else {
+                a2
+            };
+            let delivered = json!({"turnId": u1.to_string(), "assistantId": next.to_string(), "noticeId": n.to_string(), "executionId": "x1"});
+            apply_ev(&mut p, record("delivered", delivered));
+            let notice = "[Execution updates]\nexecution x1 bash: succeeded\n".to_string();
+            for e in super::super::round::system_message_events(s, n, notice) {
+                apply_ev(&mut p, e);
+            }
+            assert!(matches!(rendered(&p).last(), Some(Message::User { id, .. }) if *id == n));
+            row(&mut p, next, Role::Assistant, FinishReason::Refusal);
+            assert!(refused_turns(&p).contains(&n));
+            assert!(rendered(&p).is_empty());
+        }
     }
 
     #[test]
@@ -1519,5 +1708,42 @@ mod tests {
         );
         cache.reclaim_messages(req.messages);
         assert_eq!(cache.messages().len(), 2);
+    }
+
+    #[test]
+    fn execution_updates_system_record_is_delivered_as_nonprivileged_user_message() {
+        let session = SessionId::new();
+        let mut proj = Projection::default();
+        let (u1, up) = (MessageId::new(), PartId::new());
+        apply_ev(&mut proj, crate::events::started(session, u1, Role::User));
+        apply_ev(&mut proj, crate::events::text_start(session, u1, up));
+        apply_ev(
+            &mut proj,
+            crate::events::text_delta(session, u1, up, "hi".into()),
+        );
+        let (notice, np) = (MessageId::new(), PartId::new());
+        apply_ev(
+            &mut proj,
+            crate::events::started(session, notice, Role::System),
+        );
+        apply_ev(&mut proj, crate::events::text_start(session, notice, np));
+        apply_ev(
+            &mut proj,
+            crate::events::text_delta(
+                session,
+                notice,
+                np,
+                "[Execution updates]\nexecution E1 succeeded".into(),
+            ),
+        );
+        let msgs = projection_to_messages(
+            &AgentName::new(super::super::AGENT),
+            &proj,
+            &ModelRef::new("p/m"),
+            &AttachmentData::new(),
+        );
+        assert_eq!(msgs.len(), 2);
+        assert!(matches!(&msgs[1], Message::User { id, .. } if *id == notice));
+        assert!(!ends_with_transient_notice(&msgs));
     }
 }

@@ -44,6 +44,7 @@ use messages::binding_recorded;
 use routes::core_route_failure_class;
 pub use routes::{ExplicitModelRoute, ExplicitModelRouteCandidate, ExplicitTurnRoute};
 mod exec;
+pub(super) mod execution;
 mod invocation;
 mod nested_tools;
 use exec::{GateCtx, ToolState, TurnToolGate};
@@ -51,15 +52,17 @@ use invocation::TurnContext;
 
 fn spawn_child(
     parent: &TurnContext,
-    child: SessionId,
+    lease: TurnLease,
     spec: AgentSpec,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<Result<FinishReason, CoreError>> {
     let engine = parent.engine.clone();
-    let binding = parent.binding.clone();
+    let activation = TurnActivation::Bound(parent.binding.clone());
     tokio::spawn(deadline::inherit(async move {
+        let child = lease.session();
+        let req = TurnRequestContext::new(cancel, &[], None, None, None).with_lease(lease);
         engine
-            .run_bound_turn(child, &spec, binding, cancel, None)
+            .run_turn_with_external_dirs_and_claim(child, &spec, activation, req)
             .await
     }))
 }
@@ -287,7 +290,12 @@ impl SessionEngine {
                     .as_ref()
                     .map_or_else(|| cancel.clone(), |lease| lease.bind_cancel(&cancel));
                 match admit(admission_cancel).await? {
-                    Some(p) => admitted_prompt = Some(p),
+                    Some(p) => {
+                        if let Some(lease) = &lease {
+                            lease.set_prompt(p);
+                        }
+                        admitted_prompt = Some(p);
+                    }
                     None => return Ok(DrivenTurnEnd::Skipped),
                 }
             }
@@ -360,7 +368,10 @@ impl SessionEngine {
         }
         if let Some(admit) = admission {
             match admit(cancel.clone()).await {
-                Ok(Some(p)) => admitted_prompt = Some(p),
+                Ok(Some(p)) => {
+                    lease.set_prompt(p);
+                    admitted_prompt = Some(p);
+                }
                 Ok(None) => return Ok(DrivenTurnEnd::Skipped),
                 Err(e) => {
                     return self
@@ -551,6 +562,11 @@ impl SessionEngine {
         mut outcome: Result<FinishReason, CoreError>,
     ) -> Result<FinishReason, CoreError> {
         let session = lease.session();
+        // A steer can have opened a later assistant segment under this lease.
+        let message = lease.current_message().unwrap_or(message);
+        if let Some(inbox) = lease.steering() {
+            inbox.close();
+        }
         let cause = lock(&self.turn_gate.state)
             .active
             .get(&session)
@@ -953,6 +969,7 @@ impl SessionEngine {
             };
             let tc = Arc::new(TurnContext {
                 engine: self.clone(),
+                steering: lease.steering(),
                 spawn_child,
                 session,
                 message,

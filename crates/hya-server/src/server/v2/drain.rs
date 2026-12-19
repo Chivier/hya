@@ -60,6 +60,39 @@ pub(super) fn error(error: ClientError) -> V2Error {
     }
 }
 
+// A peer from before SteerTurn has no such route: its 404 without a hya code
+// means nothing was recorded, so answer as a daemon that shuts down does.
+pub(super) fn steer_error(e: ClientError) -> V2Error {
+    match e {
+        ClientError::Api { code, .. } if code == "404" => V2Error::new(
+            Code::SessionBusy,
+            "the daemon that owns this session during the handoff predates steering",
+        ),
+        e => error(e),
+    }
+}
+
+// A peer from before steering rejects a turn's `clientMessageId` as an unknown
+// field, so it recorded nothing: answer as for a steer it cannot take. A peer
+// that knows the key answers `invalid_argument` for a recorded one, which
+// passes through.
+pub(super) fn create_turn_error(e: ClientError) -> V2Error {
+    match e {
+        ClientError::Api { code, message }
+            if code == "invalid_argument"
+                && ["clientMessageId", "client_message_id"]
+                    .iter()
+                    .any(|f| message.contains(&format!("unknown field `{f}`"))) =>
+        {
+            V2Error::new(
+                Code::SessionBusy,
+                "the daemon that runs this session during the handoff predates steering",
+            )
+        }
+        e => error(e),
+    }
+}
+
 // A predecessor only finishes the turns it already admitted. It shares the
 // bundle registry, which the upgrade may have rewritten for this binary, so a
 // new turn there can fail to resolve its catalog. Take an idle session back
@@ -117,7 +150,7 @@ pub(super) async fn hand_off_turn(
     let turn = client(&url)?
         .create_turn_request(req)
         .await
-        .map_err(error)?;
+        .map_err(create_turn_error)?;
     let mut res = axum::Json(turn).into_response();
     if version < axum::http::Version::HTTP_2 {
         res.headers_mut().insert(

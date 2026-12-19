@@ -391,7 +391,7 @@ async fn a_local_turn_replays_and_only_matching_cancellation_propagates() -> any
     };
     let before = journal.replay(s).await?;
     assert_eq!(
-        turns.create(s, None, false).await.unwrap_err().code(),
+        turns.create(s, None, false, None).await.unwrap_err().code(),
         Code::InvalidArgument
     );
     assert_eq!(journal.replay(s).await?, before);
@@ -400,7 +400,7 @@ async fn a_local_turn_replays_and_only_matching_cancellation_propagates() -> any
         ..Default::default()
     });
     let started = turns
-        .create(s, Some(prompt), false)
+        .create(s, Some(prompt), false, None)
         .await
         .unwrap()
         .turn
@@ -422,7 +422,7 @@ async fn a_local_turn_replays_and_only_matching_cancellation_propagates() -> any
     // Hold the next admission open so cancellation can't race the offline provider.
     let run = runs.for_engine(&engine).start_run(s).unwrap();
     let current = MessageId::new();
-    let completion = run.admitted(current);
+    let completion = run.admitted(current, true);
     let stale = turns.begin_cancel(s, started.id, true).await.unwrap();
     assert!(stale.settle.is_none());
     assert!(!run.token().is_cancelled());
@@ -430,6 +430,170 @@ async fn a_local_turn_replays_and_only_matching_cancellation_propagates() -> any
     assert_eq!(stopped.state, pb::TurnState::Cancelled as i32);
     assert!(run.token().is_cancelled());
     drop((completion, run));
+    app.built.shutdown().await?;
+    Ok(())
+}
+
+/// What `Turns::steer` answers by the turn whose completion is pending on the
+/// session and the requested target. P is the pending turn, X an earlier
+/// prompt recorded under key `k1`, Z an id the session never had. A recorded
+/// key replays its receipt; a target other than P is `turnMismatch` while P
+/// is pending; P answers by whether it still takes input.
+const APP_STEER_ROWS: &[(&str, &str, Option<&str>, &str)] = &[
+    ("idle", "X", None, "noActiveTurn"),
+    ("idle", "Z", None, "noActiveTurn"),
+    ("idle", "X", Some("k1"), "replayed"),
+    // A follow command waits for background work after its own run.
+    ("command", "P", None, "notSteerable"),
+    ("command", "X", None, "turnMismatch"),
+    ("command", "Z", None, "turnMismatch"),
+    ("command", "X", Some("k1"), "replayed"),
+    // A follow prompt waits for background work with its settlement open.
+    ("settling", "X", None, "turnMismatch"),
+    ("settling", "Z", None, "turnMismatch"),
+    ("settling", "X", Some("k1"), "replayed"),
+    // A prompt whose run ended without a settlement, or whose settlement
+    // closed after a refusal or an error, takes no more input.
+    ("ended", "P", None, "noActiveTurn"),
+    ("ended", "X", None, "turnMismatch"),
+    ("closed", "P", None, "noActiveTurn"),
+    ("closed", "Z", None, "turnMismatch"),
+    ("closed", "X", Some("k1"), "replayed"),
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_steer_is_answered_by_the_pending_turn_and_its_target() -> anyhow::Result<()> {
+    use hya_api::v2::{self as pb, create_turn_request::Kind};
+    use hya_app::app::{commands::CommandCatalog, runs::RunRegistry, turns::Turns};
+    use hya_domain::domain::MessageId;
+    let journal = Journal::default();
+    let mut app = PreparedServer::build(journal.clone(), runtime()).await?;
+    let engine = app.built.engine();
+    let dir = tempfile::tempdir()?;
+    let spec = fixtures::project(
+        None,
+        app.agent.name.clone(),
+        app.agent.model.clone(),
+        dir.path().to_string_lossy(),
+    );
+    let s = engine
+        .create_with_options(None, spec, None, false, None)
+        .await?;
+    let runs = RunRegistry::default();
+    let turns = Turns {
+        catalog: CommandCatalog {
+            engine: &engine,
+            trust_configured: false,
+            user_root: None,
+        },
+        agent: &app.agent,
+        queries: &journal,
+        runs: &runs,
+    };
+    let prompt = |text: &str| {
+        Kind::Prompt(pb::PromptTurn {
+            text: text.into(),
+            ..Default::default()
+        })
+    };
+    let earlier = turns
+        .create(s, Some(prompt("earlier")), false, Some("k1".into()))
+        .await
+        .unwrap()
+        .turn
+        .unwrap();
+    turns.wait(s, &earlier.id, 10_000).await.unwrap();
+    let (x, z) = (earlier.id.parse::<MessageId>()?, MessageId::new());
+    // The pending turn's own run has ended.
+    let run_ended = || async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while engine.turn_active(s) || runs.is_busy(s) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+    };
+    let mut failed = Vec::new();
+    let mut check = async |state: &str, p: Option<MessageId>| -> anyhow::Result<()> {
+        for &(_, target, key, want) in APP_STEER_ROWS.iter().filter(|r| r.0 == state) {
+            let id = match target {
+                "P" => p.unwrap(),
+                "X" => x,
+                _ => z,
+            };
+            let before = journal.replay(s).await?.len();
+            let text = if key.is_some() { "earlier" } else { "redirect" };
+            let reply = turns
+                .steer(
+                    s,
+                    &id.to_string(),
+                    Some(pb::PromptTurn {
+                        text: text.into(),
+                        ..Default::default()
+                    }),
+                    key.map(Into::into),
+                )
+                .await
+                .unwrap();
+            let got = match reply.outcome.as_str() {
+                "injected" if reply.message_id == x.to_string() => "replayed",
+                other => other,
+            };
+            if got != want || journal.replay(s).await?.len() != before {
+                failed.push(format!("{state} {target} {key:?}: {got}, want {want}"));
+            }
+        }
+        Ok(())
+    };
+    check("idle", None).await?;
+
+    let activity = engine.note_bundle_activity(s);
+    let cmd = Kind::Command(pb::CommandTurn {
+        command: "direction".into(),
+        text: "go east".into(),
+        ..Default::default()
+    });
+    let command = turns
+        .create(s, Some(cmd), true, None)
+        .await
+        .unwrap()
+        .turn
+        .unwrap();
+    run_ended().await?;
+    check("command", Some(command.id.parse()?)).await?;
+    drop(activity);
+    let done = turns.wait(s, &command.id, 10_000).await.unwrap();
+    assert_eq!(done.state, pb::TurnState::Finished as i32);
+
+    let activity = engine.note_bundle_activity(s);
+    let settling = turns
+        .create(s, Some(prompt("settle")), true, None)
+        .await
+        .unwrap()
+        .turn
+        .unwrap();
+    run_ended().await?;
+    check("settling", Some(settling.id.parse()?)).await?;
+    drop(activity);
+    let done = turns.wait(s, &settling.id, 10_000).await.unwrap();
+    assert_eq!(done.state, pb::TurnState::Finished as i32);
+
+    let p = MessageId::new();
+    let run = runs.for_engine(&engine).start_run(s).unwrap();
+    let ended = run.admitted(p, true);
+    drop(run);
+    check("ended", Some(p)).await?;
+    drop(ended);
+
+    let run = runs.for_engine(&engine).start_run(s).unwrap();
+    let closed = run.admitted(p, true);
+    let (control, _inputs) = runs.open_settlement(s, p).unwrap();
+    control.close();
+    drop(run);
+    check("closed", Some(p)).await?;
+    drop(closed);
+
+    assert!(failed.is_empty(), "failing cells:\n{}", failed.join("\n"));
     app.built.shutdown().await?;
     Ok(())
 }
@@ -492,7 +656,7 @@ async fn discovery_and_admission_share_only_the_selected_command_root() -> anyho
             ..Default::default()
         });
         let started = turns
-            .create(s, Some(cmd), false)
+            .create(s, Some(cmd), false, None)
             .await
             .unwrap()
             .turn

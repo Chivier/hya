@@ -7,13 +7,15 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use hya_domain::domain::event::FileStamp;
 use hya_domain::domain::{
-    AgentName, FinishReason, ModelRef, PartProjection, Role, SessionKind, ToolCallId, ToolSchema,
+    AgentName, FinishReason, MessageId, ModelRef, PartProjection, Role, SessionKind, ToolCallId,
+    ToolSchema,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use super::super::executions::{ExecutionSupervisor, FootprintGuard};
 use super::super::locks::lock;
 use super::super::stream_governor::Permit;
 use super::super::{AgentSpec, authorize_tool_call, session_state::CreateSession};
@@ -209,6 +211,8 @@ pub(super) struct TurnNestedTools {
     pub(super) stamps: Arc<Mutex<BTreeMap<String, FileStamp>>>,
     pub(super) base: ToolCtx,
     pub(super) visibility: ToolVisibilityOutcome,
+    pub(super) supervisor: Arc<ExecutionSupervisor>,
+    pub(super) execution_owner: String,
 }
 
 impl Deref for TurnNestedTools {
@@ -309,6 +313,7 @@ impl TurnNestedTools {
         let staged_guard = self.engine.open_staged_events(self.session, call);
         let started = std::time::Instant::now();
         let exec = ExecutionContext::default();
+        let mut footprint_guard: Option<FootprintGuard> = None;
         let (result, mut capture) = loop {
             let (slot, cap, queried) =
                 prepare_capture(&self.binding, &resolved, &input, &ctx, reported.as_deref())
@@ -317,12 +322,42 @@ impl TurnNestedTools {
             let run_in = (*input).clone();
             if let Some(r) = perm
                 .dispatch(gen_id, async {
-                    let _p = self.engine.stream_governor.leaf(
-                        &resolved,
-                        self.session,
-                        self.depth,
-                        true,
-                    )?;
+                    let _p = if resolved.controls_executions(&run_in) {
+                        None
+                    } else {
+                        let mut changes = self.supervisor.changes();
+                        let footprint = loop {
+                            if self.base.cancel.is_cancelled() {
+                                return Err(ToolError::Cancelled);
+                            }
+                            if let Some(fp) = self.supervisor.try_footprint(
+                                self.execution_owner.clone(),
+                                self.session,
+                                self.wd(),
+                                Some(ef.clone()),
+                                Some(ef.clone()),
+                            ) {
+                                break fp;
+                            }
+                            tokio::select! {
+                                biased;
+                                () = self.base.cancel.cancelled() => {
+                                    return Err(ToolError::Cancelled);
+                                }
+                                _ = changes.changed() => {}
+                            }
+                        };
+                        if self.base.cancel.is_cancelled() {
+                            return Err(ToolError::Cancelled);
+                        }
+                        footprint_guard = Some(footprint);
+                        self.engine.stream_governor.leaf(
+                            &resolved,
+                            self.session,
+                            self.depth,
+                            true,
+                        )?
+                    };
                     staged_guard
                         .scope(execute_body(
                             &self.tc,
@@ -424,6 +459,7 @@ impl TurnNestedTools {
             .lock()
             .await
             .extend(stamps.into_iter().map(|f| (f.path.clone(), f)));
+        drop(footprint_guard.take());
         result
     }
 
@@ -520,22 +556,41 @@ impl TurnNestedTools {
             })
             .await
             .map_err(core_err)?;
-        self.engine
-            .capture_session_bundle_hooks(child, &self.binding, &sid)
-            .await;
-        self.engine
-            .admit_user_prompt_with_binding(None, child, req.prompt, &self.binding, &sid)
-            .await
-            .map_err(core_err)?;
-        let child_cancel = self.base.cancel.child_token();
-        let _guard = child_cancel.clone().drop_guard();
-        let handle = (self.spawn_child)(&self.tc, child, spec, child_cancel.clone());
         let out = |status: &str, report: String| NestedAgentRunOutcome {
             handle: child.to_string(),
             session: child.to_string(),
             status: status.into(),
             report,
         };
+        // The child's turn holds the session, with its prompt as public id,
+        // from before the prompt is visible.
+        let lease = match self.engine.try_begin_session_turn(child).await {
+            Ok(lease) => lease,
+            Err(e) if overloaded(&e) => return Err(self.refused(e)),
+            Err(_) if self.base.cancel.is_cancelled() => {
+                return Ok(out("cancelled", String::new()));
+            }
+            Err(e) => return Ok(out("failed", e.to_string())),
+        };
+        let prompt = MessageId::new();
+        lease.set_prompt(prompt);
+        self.engine
+            .capture_session_bundle_hooks(child, &self.binding, &sid)
+            .await;
+        self.engine
+            .admit_user_prompt_with_id_and_binding(
+                None,
+                child,
+                prompt,
+                req.prompt,
+                &self.binding,
+                &sid,
+            )
+            .await
+            .map_err(core_err)?;
+        let child_cancel = self.base.cancel.child_token();
+        let _guard = child_cancel.clone().drop_guard();
+        let handle = (self.spawn_child)(&self.tc, lease, spec, child_cancel.clone());
         let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(600).min(1800));
         let res = match tokio::time::timeout(timeout, handle).await {
             Ok(Ok(r)) => r,
@@ -549,9 +604,8 @@ impl TurnNestedTools {
             return Ok(out("cancelled", String::new()));
         }
         if let Err(e) = res {
-            if matches!(&e, CoreError::Tool(t) if matches!(&**t, ToolError::Overloaded(_))) {
-                self.overloaded.store(true, Ordering::Relaxed);
-                return Err(core_err(e));
+            if overloaded(&e) {
+                return Err(self.refused(e));
             }
             return Ok(out("failed", e.to_string()));
         }
@@ -586,6 +640,21 @@ impl TurnNestedTools {
         }
         Ok(out(status, report))
     }
+}
+
+impl TurnNestedTools {
+    /// A child refused for capacity also tells the parent turn, whose tool may
+    /// absorb this error (code mode), so the turn backs off.
+    fn refused(&self, e: CoreError) -> ToolError {
+        if overloaded(&e) {
+            self.overloaded.store(true, Ordering::Relaxed);
+        }
+        core_err(e)
+    }
+}
+
+fn overloaded(e: &CoreError) -> bool {
+    matches!(e, CoreError::Tool(t) if matches!(&**t, ToolError::Overloaded(_)))
 }
 
 fn non_empty(s: &str) -> Option<&str> {

@@ -1392,6 +1392,17 @@
         "x-server-streaming": false
       }
     },
+    "/v2/sessions/{session}/turns/{turn}/steer": {
+      "post": {
+        "operationId": "Turn.SteerTurn",
+        "summary": "Deliver a user steer into one active prompt turn, or report why it cannot",
+        "tags": [
+          "Turn"
+        ],
+        "x-grpc-method": "hya.v2.Turn.SteerTurn",
+        "x-server-streaming": false
+      }
+    },
     "/v2/sessions/{session}/turns/{turn}/wait": {
       "post": {
         "operationId": "Turn.WaitTurn",
@@ -5224,6 +5235,12 @@
           },
           "draining": {
             "type": "boolean"
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
@@ -7337,6 +7354,9 @@
           },
           "awaitBackgroundWork": {
             "type": "boolean"
+          },
+          "clientMessageId": {
+            "type": "string"
           }
         }
       },
@@ -7412,6 +7432,39 @@
             "type": "string"
           },
           "turn": {
+            "type": "string"
+          }
+        }
+      },
+      "SteerTurnRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "turn": {
+            "type": "string"
+          },
+          "prompt": {
+            "$ref": "#/components/schemas/PromptTurn"
+          },
+          "clientMessageId": {
+            "type": "string"
+          }
+        }
+      },
+      "SteerTurnResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "outcome": {
+            "type": "string"
+          },
+          "turnId": {
+            "type": "string"
+          },
+          "messageId": {
             "type": "string"
           }
         }

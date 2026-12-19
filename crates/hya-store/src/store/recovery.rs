@@ -70,6 +70,12 @@ pub(crate) fn open_turn_terminal_events(
             cause,
         });
     }
+    if cause == Some(FinishCause::Interrupted) && !events.is_empty() {
+        // A running receipt already sealed the tool part. A dead owner cannot
+        // finish that process or safely repeat its side effects. Keep the
+        // original receipt, never synthesize a second ToolResult.
+        events.extend(projection.interrupted_executions(session));
+    }
     events
 }
 
@@ -278,6 +284,51 @@ mod tests {
             !plan.contains("SCAN grant_row") && !plan.contains("SCAN terminal"),
             "{plan}"
         );
+    }
+
+    #[tokio::test]
+    async fn steer_recovery_marks_only_unfinished_executions_lost_once() {
+        let store = SessionStore::connect_memory().await.unwrap();
+        let owner = OwnerRunId::new();
+        store.claim_runtime_owner(owner).unwrap();
+        let session = SessionId::new();
+        let execution = |kind: &str, id: &str| Event::Extension {
+            session,
+            bundle: "hya.steer".into(),
+            kind: kind.into(),
+            payload: serde_json::json!({"executionId": id}),
+        };
+        store
+            .append_events(
+                session,
+                vec![
+                    crate::events::project_session(session, None, "build", "fake", "."),
+                    crate::events::started(
+                        session,
+                        hya_domain::domain::MessageId::new(),
+                        Role::Assistant,
+                    ),
+                    execution("detached", "exec-one"),
+                    execution("detached", "exec-two"),
+                    execution("finished", "exec-two"),
+                ],
+            )
+            .await
+            .unwrap();
+        let first = store.recover_interrupted_turns(owner).await.unwrap();
+        assert_eq!((first.messages, first.events), (1, 2));
+        assert_eq!(
+            store.recover_interrupted_turns(owner).await.unwrap().events,
+            0
+        );
+        let proj = store.read_projection_core(session).await.unwrap();
+        let last = proj.extensions["hya.steer"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(last["kind"], "lost");
+        assert_eq!(last["payload"]["executionId"], "exec-one");
     }
 
     #[tokio::test]

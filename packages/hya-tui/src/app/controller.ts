@@ -3,7 +3,7 @@ import { homedir } from "node:os"
 import { basename, resolve } from "node:path"
 import { batch, createRoot } from "solid-js"
 import { containsRelayLink, parseConnectRemote, redactRelayLinks, type Bridge, type BridgeFlags, probeHealth } from "../cli"
-import { HttpError, type CommandSummary, HyaClient, type HydrateTuiRequest, type HydrateTuiResponse, type Interaction, type ProjectInfo, type ProjectTrustInfo, type PromptAttachment, type ServerGenerationAvailable, type SessionInfo, type SkillListing, type StreamEvent, type StreamFrame } from "../client"
+import { HttpError, type CommandSummary, type HealthInfo, HyaClient, type HydrateTuiRequest, type HydrateTuiResponse, type Interaction, type MessageInfo, type ProjectInfo, type ProjectTrustInfo, type PromptAttachment, type ServerGenerationAvailable, type SessionInfo, type SkillListing, type SteerTurnResponse, type StreamEvent, type StreamFrame } from "../client"
 import { completeCommand, createCommandRegistry, helpPickerHint, helpPickerRows, mergeCommandEntries, openModelPicker, selectAgent, toBackground, type AppActions, type CommandEntry, type CommandRegistry, type ReloadOptions } from "../commands"
 import { attachmentName, ChipTable, editText, exceedsTurnBudget, findPattern, imageMentionPaths, inSshSession, inside, isPastedImagePath, looksLikeText, maxAttachmentBytes, maxTurnAttachmentBytes, mimeForPath, prepareImage, quoteMentionPath, rankPaths, readClipboard, shellCommand, spacedImageError, spacedImageMentions, sshPathHint, validateAttachmentBytes, type AttachmentPreview, type Chip, type ClipboardPaste, fileHistory, InputHistory, promptHistoryPath, type PastedPath } from "../composer/input"
 import { printable } from "../composer/text"
@@ -14,7 +14,7 @@ import { isJson, resolveBundleApiRequest, type HostCommand, type JsonValue, type
 import { customKeybindings, setCustomKeybindings, type KeyLike } from "../keyBindings"
 import type { ExitMetadata, ReloadReason } from "../reload"
 import { chatPaneLayout, closeExtensionPane, defaultPaneLayout, focusExtensionPane, openExtensionPane, paneLeaves, pinExtensionPane, projectsSidebarVisible, type PaneLayout } from "../state/panes"
-import { activeProject, askFrameRoute, askSessionLabel, assistantRole, canonicalMode, confirmKey, createAppStore, createPicker, currentModel, defaultMode, effectiveMode, endsRoundRetry, errorLine, forkHeadId, forkRows, formatUpdateProgress, globalAskRoute, hasBusyDescendant, isQuestion, isSessionPinnedToOlderGeneration, modeCycle, modeDisplay, modelReference, newestTopLevelSession, nextMode, noProjectStatus, otherAskNotice, pickerHighlighted, pickerKey as pickerKeyOutcome, projectScope, promptQueue, requestMode, resumeRows, revertSummary, roundRetryOf, sessionPlacement, sessionRow, stripTerminalControls, toolCallsFinish, transcriptLimit, transcriptViews, treeSessionIds, truncate, turnActive, webNotice, type AppState, type AppStore, type FinishedInfo, type OverlayEffect, type PickerRow, type PickerSpec, type PromptChoice, type QueuedPrompt, type ReloadOutcome, type ReloadTarget, type SessionMetaPatch } from "../state/store"
+import { activeProject, askFrameRoute, askSessionLabel, assistantRole, canonicalMode, confirmKey, createAppStore, createPicker, currentModel, defaultMode, effectiveMode, endsRoundRetry, errorLine, forkHeadId, forkRows, formatUpdateProgress, globalAskRoute, hasBusyDescendant, isQuestion, isSessionPinnedToOlderGeneration, modeCycle, modeDisplay, modelReference, newestTopLevelSession, nextMode, noProjectStatus, otherAskNotice, pickerHighlighted, pickerKey as pickerKeyOutcome, projectScope, promptQueue, requestMode, resumeRows, revertSummary, roundRetryOf, sessionPlacement, sessionRow, shellMarker, stripTerminalControls, toolCallsFinish, transcriptLimit, transcriptViews, treeSessionIds, truncate, turnActive, webNotice, type AppState, type AppStore, type FinishedInfo, type OverlayEffect, type PickerRow, type PickerSpec, type PromptChoice, type QueuedPrompt, type ReloadOutcome, type ReloadTarget, type SessionMetaPatch } from "../state/store"
 import { autoThemeSetting, resolveThemeSetting, setThemeSetting, themeSetting } from "../theme"
 import { backendVersionError } from "../version"
 import { createViewsController } from "../views/controller"
@@ -254,7 +254,7 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
       if (h.initialSession) {
         if (h.initialSessionCreated) markSessionCreated?.(h.initialSession.id)
         if (h.initialSessionCreated || h.initialSessionResumed) store.upsertSession(h.initialSession)
-        store.openSession(h.initialSession); store.setMessages(h.initialSession.id, h.initialMessages ?? [], { hasOlder: h.hasOlderMessages === true, olderCursor: h.olderMessagesCursor || undefined })
+        store.openSession(h.initialSession); store.setMessages(h.initialSession.id, h.initialMessages ?? [], { hasOlder: h.hasOlderMessages === true, olderCursor: h.olderMessagesCursor || undefined }); store.transcriptRead()
         if (h.initialTodos?.items) store.set("todos", h.initialTodos.items); if (h.initialSessionResumed) store.set("status", `Resumed ${h.initialSession.title || h.initialSession.id}`)
       }
     })
@@ -482,8 +482,8 @@ export function createSubscriptions({ client, store, backend, turns, status, not
   let streamAbort: AbortController | undefined, globalAbort: AbortController | undefined, flushTimer: ReturnType<typeof setTimeout> | undefined, streamReady: Promise<void> = Promise.resolve(), closing = false, readsStarted = 0, readApplied = 0, olderLoading = false, sessionDue = false, quietRefreshDue = false, overlayDirty = false
   let messagesInFlight: Promise<void> | undefined, messagesDirty = false, sessionInFlight: Promise<void> | undefined, sessionDirty = false, sessionsListInFlight: Promise<void> | undefined, sessionsListDirty = false
   const activeTools = new Map<string, string>(), selfDeleting = new Set<string>(), pendingSessionPatches = new Map<string, SessionMetaPatch>(), dbOpts = { wait: 120, maxWait: 400 }, treeDbOpts = { wait: 250, maxWait: 1500 }
-  async function fetchMessagesOnce() {
-    const sel = store.state.selected; if (!sel) return; const ticket = ++readsStarted
+  async function fetchMessagesOnce(sel: SessionInfo) {
+    const ticket = ++readsStarted
     let rows: Awaited<ReturnType<HyaClient["listMessages"]>>, pagination: { hasOlder?: boolean; olderCursor?: string } | undefined
     if (typeof client.listMessagesTail === "function") {
       const keep = Math.max(50, Math.min(transcriptLimit, store.state.messages.length + 16))
@@ -503,14 +503,21 @@ export function createSubscriptions({ client, store, backend, turns, status, not
       pagination = { hasOlder: page.hasMore, olderCursor: page.nextCursor }
     } else rows = await client.listMessages(sel.id)
     if (ticket < readApplied) return; readApplied = ticket
-    if (store.setMessages(sel.id, rows, pagination)) for (const [part, mid] of activeTools) if (store.isProjectedFinished(mid)) activeTools.delete(part)
+    if (store.setMessages(sel.id, rows, pagination)) { store.transcriptRead(); for (const [part, mid] of activeTools) if (store.isProjectedFinished(mid)) activeTools.delete(part) }
     if (store.state.status === "Error · turn failed") { const failed = [...store.state.messages].reverse().find((m) => m.error); if (failed) status(turnEndStatus({ message: failed.id, role: failed.role, finish: failed.finish }, failed.error)) }
   }
   function refreshMessages(): Promise<void> {
     if (messagesInFlight) { messagesDirty = true; return messagesInFlight }
     messagesInFlight = (async () => {
-      try { do { messagesDirty = false; await fetchMessagesOnce() } while (messagesDirty && !closing) }
-      finally { messagesInFlight = undefined }
+      try {
+        do {
+          messagesDirty = false
+          const sel = store.state.selected
+          // A read queued behind a failed one still runs: it may be of the
+          // session opened since, whose opener waits for it.
+          if (sel) await fetchMessagesOnce(sel).catch((e: unknown) => { store.transcriptReadFailed(sel.id, e); if (!messagesDirty || closing) throw e })
+        } while (messagesDirty && !closing)
+      } finally { messagesInFlight = undefined }
     })()
     return messagesInFlight
   }
@@ -854,8 +861,8 @@ export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms),
   function reconcileTurn() {
     const id = store.state.turnId
     if (!id) return
-    const end = store.fold.turnEnd(id, store.state.messages)
-    if (end) complete(end)
+    const end = store.fold.turnEnd(id, store.state.messages, { steeredMessageIds: store.steerMessageIds(id) })
+    if (end && !store.steerSupersedes(id, end.message)) complete(end)
   }
   function failedSubmission(error: unknown, shell: boolean) {
     const detail = String(error)
@@ -872,7 +879,7 @@ export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms),
     store.beginTurn(); store.setQueuedState(item.id, "sending"); cancelRequested = false
     if (item.shell) {
       const sel = store.state.selected; if (!sel || sel.id !== item.session) return true
-      status(`Running shell · ${item.text}`); store.set("pendingShell", item.text)
+      status(`Running shell · ${item.text}`); store.set("pendingShell", { session: item.session, text: item.text })
       try {
         // A visitor's allowed Bash turn runs with the host's sandbox and
         // cannot override the model.
@@ -884,21 +891,25 @@ export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms),
         batch(() => { store.rememberShell(turn.id, item.text); store.set("pendingShell", undefined) })
         complete({ message: turn.id, role: assistantRole, finish: turn.finish ?? "FINISH_REASON_STOP" })
       }
-      catch (e) { if (store.state.selected?.id !== item.session) return true; store.set("pendingShell", undefined); store.dequeue(item.id); store.endTurn(); if (cancelRequested) status("Cancelled · Ready"); else failedSubmission(e, true); cancelRequested = false }
+      catch (e) { if (store.state.selected?.id !== item.session) return true; store.dequeue(item.id); store.endTurn(); if (cancelRequested) status("Cancelled · Ready"); else failedSubmission(e, true); cancelRequested = false }
+      // The shell is this TUI's work in its session until its request returns, whichever session is shown then.
+      finally { store.set("pendingShell", undefined) }
       return true
     }
-    status("Sending prompt…")
-    for (let attempt = 0; ; attempt++) {
-      if (store.state.selected?.id !== item.session) return true
-      try { const turn = await client.createTurn(item.session, item.text, item.attachments); if (store.state.selected?.id !== item.session) return true; store.dequeue(item.id); store.set("turnId", turn.id); reconcileTurn(); if (store.state.running) status(runningStatus()); return true }
-      catch (e) {
+    status("Sending prompt…"); store.set("sendingPrompt", item.session)
+    try {
+      for (let attempt = 0; ; attempt++) {
         if (store.state.selected?.id !== item.session) return true
-        if (!isSessionBusy(e)) { store.dequeue(item.id); store.endTurn(); failedSubmission(e, false); return true }
-        store.setQueuedState(item.id, "queued"); const delay = backoffMs[attempt]
-        if (delay === undefined) { store.endTurn(); const n = waiting().length; status(`Session busy · ${n} queued prompt${n === 1 ? "" : "s"} wait${n === 1 ? "s" : ""} for the running turn`); return false }
-        status(`Session busy · retrying (${attempt + 1})`); await pause(delay); store.setQueuedState(item.id, "sending")
+        try { const turn = await client.createTurn(item.session, item.text, item.attachments); if (store.state.selected?.id !== item.session) return true; store.dequeue(item.id); store.set("turnId", turn.id); reconcileTurn(); if (store.state.running) status(runningStatus()); return true }
+        catch (e) {
+          if (store.state.selected?.id !== item.session) return true
+          if (!isSessionBusy(e)) { store.dequeue(item.id); store.endTurn(); failedSubmission(e, false); return true }
+          store.setQueuedState(item.id, "queued"); const delay = backoffMs[attempt]
+          if (delay === undefined) { store.endTurn(); const n = waiting().length; status(`Session busy · ${n} queued prompt${n === 1 ? "" : "s"} wait${n === 1 ? "s" : ""} for the running turn`); return false }
+          status(`Session busy · retrying (${attempt + 1})`); await pause(delay); store.setQueuedState(item.id, "sending")
+        }
       }
-    }
+    } finally { store.set("sendingPrompt", undefined) }
   }
   const drain = () => { if (active || holdDrainForHandoff) return; active = true; draining = (async () => { try { while (!store.state.running && !holdDrainForHandoff) { const next = waiting()[0]; if (!next || !(await send(next))) return } } finally { active = false } })() }
   return {
@@ -925,7 +936,8 @@ export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms),
       if (tid) {
         // A replayed finish may belong to a turn already completed by a refresh.
         if (store.isProjectedFinished(fin.message)) return reconcileTurn()
-        const end = store.fold.knows(tid) ? store.fold.turnEnd(tid) : fin
+        const end = store.fold.knows(tid) ? store.fold.turnEnd(tid, undefined, { steeredMessageIds: store.steerMessageIds(tid) }) : fin
+        if (end && store.steerSupersedes(tid, end.message)) return
         if (end) complete(end)
         return
       }
@@ -967,7 +979,7 @@ export function createModeSwitcher({ store, client, preferredMode, saveMode }: {
 const busyText = "a turn is running · wait for it to finish or press Esc to cancel it"
 export function createRevertController({ store, client, composer, openSession, refresh, openPicker }: { store: AppStore; client: Pick<HyaClient, "revertSession" | "forkSession" | "listMessages">; composer(): ComposerAccess | undefined; openSession(id: string): Promise<boolean>; refresh(): Promise<void>; openPicker(spec: PickerSpec): void }) {
   let prefilled: string | undefined, forking = false
-  const status = (t: string) => store.set("status", t), reload = async (sid: string) => { store.setMessages(sid, await client.listMessages(sid)); store.followTranscript() }
+  const status = (t: string) => store.set("status", t), reload = async (sid: string) => { if (store.setMessages(sid, await client.listMessages(sid))) store.transcriptRead(); store.followTranscript() }
   const prefill = (text: string | undefined): "filled" | "kept" | "none" => { const inp = composer(); if (!text || !inp) return "none"; const cur = inp.text(); if (cur.trim() && cur !== prefilled) return "kept"; inp.setText(text); prefilled = text; return "filled" }
   const target = (verb: string) => { const sel = store.state.selected; if (!sel) { status(`Nothing to ${verb}: no session is open`); return undefined }; if (sel.parent) { status(readOnlyStatus); return undefined }; return sel }
   return {
@@ -1103,6 +1115,32 @@ type FileRead = { size: number; data?: string } | { error: string }
 export const fileSuggestionLimit = 8
 export class NoProjectError extends Error { constructor() { super(noProjectStatus); this.name = "NoProjectError" } }
 export const secretEntryHint = "paste or type the relay link (hidden) · Enter connects · Esc cancels", relayLinkRefusedStatus = "Not sent · the input holds a relay link, which is a secret · /connect-remote takes it", bridgeDownPromptStatus = "Not sent · the relay bridge exited · /connect-remote <link> connects again", stoppedPromptStatus = "Not sent · the backend is stopped (hya server stop) · /reconnect starts it again"
+export const steerUnavailableStatus = "Steer unavailable: this server does not support native steering · message not sent · press Enter to queue"
+export const steerWhileSendingStatus = "Cannot steer: your prompt is still being sent · message not sent · press Enter to queue"
+export const steerNoTurnStatus = "No turn to steer yet · message not sent · press Enter to send it as a prompt"
+export const steerBusyStatus = "Cannot steer: the session is being deleted or the server is shutting down · message not applied"
+const steerGoneStatus = "Cannot steer: the session no longer exists · message not applied"
+// What /steer says when its answer arrives after the user left the steered session.
+const steerLeftStatus = "Steer for the other session not applied", steerLeftUnknownStatus = "Steer for the other session: delivery unknown · not retried", steerLeftAcceptedStatus = "Steer for the other session accepted"
+const steerOutcomes = ["noActiveTurn", "turnMismatch", "notSteerable"]
+export const steerOutcomeStatus = (outcome: string | undefined, turnId: string) => outcome === "noActiveTurn" ? "No active turn to steer · message not sent · press Enter to send it as a prompt"
+  : outcome === "turnMismatch" ? `Turn ${turnId || "unknown"} is no longer active · steer not applied to another turn · press Enter to queue`
+  : outcome === "notSteerable" ? "The active turn cannot accept a steer right now · message not applied · press Enter to queue"
+  : `Steer outcome unknown (${outcome || "missing"}) · delivery not confirmed · not retried`
+// What /steer says when one of its requests fails. Only the health probe and
+// SteerTurn tell whether the server steers, by a route it lacks (no API error
+// code), and only SteerTurn can have delivered the message.
+const steerErrorStatus = (e: unknown, step: "target" | "health" | "steer") => {
+  const http = e instanceof HttpError ? e : undefined, code = http && /^([a-z_]+)(?::|$)/.exec(http.detail)?.[1]
+  if (http?.status === 404 && code === "session_not_found") return steerGoneStatus
+  // The daemon refuses with session_busy only while it deletes the session or shuts down.
+  if (isSessionBusy(e)) return steerBusyStatus
+  if (step !== "target" && (http?.status === 405 || http?.status === 501 || (http?.status === 404 && !code))) return steerUnavailableStatus
+  if (step !== "steer") return `Steer failed: ${errorLine(e)} · message not sent`
+  return steerMayHaveApplied(e) ? `Steer failed: ${errorLine(e)} · delivery unknown · not retried` : `Steer rejected: ${errorLine(e)} · message not applied · press Enter to queue`
+}
+// A failed SteerTurn may still have applied the steer when the server did not answer or failed inside it.
+const steerMayHaveApplied = (e: unknown) => !(e instanceof HttpError) || (e.status >= 500 && e.status !== 501)
 
 export function createController({ client, store, directory, remote: startedRemote = false, registry = createCommandRegistry(), quit = () => undefined, startup = { continue: false }, connectionHint = "run hya server start", preferencesPath, stateDir, preferredPermissionMode, terminal, env = process.env, reconnect, find, onRestarted, refreshExtensions, probe, bridge: startRemoteBridge, home, onScopeChanged, waitForServer, knownExtensions, loadPreloadedExtensions, interceptSubmit, structure, reloadTui }: ControllerOptions) {
   const sessionViews = new SessionViews(client), notifiedAsks = new Set<string>(), secret = new SecretEntry(), ui: UiHandles = {}, localPastes = new Set<string>(), chips = new ChipTable(), remotePreviews = new Map<string, Promise<FileRead | undefined>>()
@@ -1181,7 +1219,8 @@ export function createController({ client, store, directory, remote: startedRemo
     const keepTurn = store.state.selected?.id === opened.id && (store.state.running || store.state.queued.length > 0)
     if (keepTurn) { store.syncSession(opened); store.set("view", "chat") }
     else store.openSession(opened)
-    if (!o?.skipMessages) await refreshMessages()
+    // A session this TUI just created has no transcript to read yet.
+    if (o?.skipMessages) store.transcriptRead(); else await refreshMessages()
     // A newer selection may already have a live stream, including /new
     // which skips the transcript read. Never abort that stream on return.
     if (ticket !== selectedRequest || subscriptions.closing || store.state.selected?.id !== opened.id) return false
@@ -1271,6 +1310,101 @@ export function createController({ client, store, directory, remote: startedRemo
   const resumer = createResumer({ store, openSession, openPicker, client: { listSessions: (o) => client.listSessions(o), setArchived: (id, a) => client.setArchived(id, a) }, refresh: async () => { store.setSessions(await client.listSessions()) } })
   async function reviewPending() { const p = store.state.interactions.find((i) => i.session && !treeSessionIds(store.state.selected?.id ?? "", store.state.sessions).has(i.session)); if (!p?.session) { status("No pending request in another session"); return }; await resumer.resume(await keeper.rootOf(await client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(p.session)}`))) }
   function savePreferencesPatch(patch: Partial<TuiPreferences>) { if (!preferencesPath) return; const next = "paneLayout" in patch && !store.state.structure.sidebar.enabled ? (({ paneLayout: _c, ...rest }) => rest)(patch) : patch; if (Object.keys(next).length) savePreferences(preferencesPath, next) }
+  let steerSeq = 0
+  const newSteerClientId = () => {
+    try { const c = globalThis.crypto; if (c && typeof c.randomUUID === "function") return c.randomUUID() } catch {}
+    return `tui-steer-${Date.now().toString(36)}-${++steerSeq}`
+  }
+  const restoreSteerDraft = (text: string) => {
+    if (!composer || composer.text().trim()) return false
+    composer.setText(text); return true
+  }
+  const isShellNote = (m: MessageInfo | undefined) => m?.parts?.map((p) => p.text?.text ?? "").join("") === shellMarker
+  // The turn /steer targets: the TUI's own turn, else the last turn the
+  // transcript shows. A `!` shell's public id is the row after its note, so it
+  // is unknown until that row arrives.
+  const currentSteerTurnId = () => {
+    const sel = store.state.selected
+    if (!sel) return undefined
+    if (store.state.turnId) return store.state.turnId
+    const rows = store.state.mergedTranscript, i = rows.findLastIndex((m) => m.role === "ROLE_USER"), m = rows[i]
+    if (!m) return undefined
+    if (isShellNote(m)) return rows[i + 1]?.id
+    const applied = [...store.state.steers].reverse().find((r) => r.phase === "applied" && r.session === sel.id && r.messageId === m.id)
+    return applied?.turnId ?? m.id
+  }
+  // The TUI answers only for work it owns in the steered session, until that
+  // work's request returns: its `!` shell, its manual compactions, or its
+  // prompt until CreateTurn returns the turn id, busy retries included.
+  // Mirrored state such as `busy` is the daemon's to answer.
+  const localSteerAnswer = (session: string) => {
+    const s = store.state
+    if (s.pendingShell?.session === session || s.ownCompaction.includes(session)) return steerOutcomeStatus("notSteerable", "")
+    if (s.sendingPrompt === session) return steerWhileSendingStatus
+    return undefined
+  }
+  // With no user row loaded, /steer reads earlier pages as the TUI does for
+  // its own running prompt, until one shows or the session's start is reached.
+  async function loadSteerTarget(session: string) {
+    const found = () => !!store.state.turnId || store.state.mergedTranscript.some((m) => m.role === "ROLE_USER")
+    // A session just opened shows no rows until its transcript is read, which
+    // is not its start: wait for its first read, not for later ones.
+    if (!found()) await store.untilTranscriptRead(session)
+    while (!found() && store.state.selected?.id === session && store.state.hasOlderMessages && store.state.olderMessagesCursor) {
+      const before = store.state.olderMessagesCursor
+      const page = await client.listMessagesTail(session, { before, limit: 50 })
+      if (!store.prependMessages(session, page.messages, { hasOlder: page.hasMore, olderCursor: page.nextCursor }) || !page.messages.length || page.nextCursor === before) return
+    }
+  }
+  async function steerActiveTurn(text: string) {
+    const sel = store.state.selected
+    if (!sel) throw new Error("No session is open")
+    if (sel.parent) { status(readOnlyStatus); return }
+    const restore = () => restoreSteerDraft(text)
+    const report = (message: string, restored = false) => status(restored ? `${message} · draft restored` : message)
+    // After an await the user may have left the steered session: SteerTurn is
+    // then not sent, and an answer only says what became of the steer. The
+    // draft then comes back in the session now shown, so the notice goes there.
+    const left = () => store.state.selected?.id !== sel.id
+    const end = (message: string, unknown = false) => {
+      if (!left()) { report(message, restore()); return }
+      report(unknown ? steerLeftUnknownStatus : steerLeftStatus, restore()); store.addTranscriptNotice(store.state.status)
+    }
+    const local = localSteerAnswer(sel.id)
+    if (local) { report(local, restore()); return }
+    if (typeof client.steerTurn !== "function") { report(steerUnavailableStatus, restore()); return }
+    try { await loadSteerTarget(sel.id) } catch (e) { end(steerErrorStatus(e, "target")); return }
+    if (left()) { end(steerLeftStatus); return }
+    // A queued prompt may take over this session while the health check runs.
+    const turn = currentSteerTurnId(), own = turn === store.state.turnId
+    if (!turn) {
+      // Another client's `!` shell whose row has not arrived: its id is not
+      // known yet, but a shell never takes a steer, which is the daemon's answer.
+      const shell = isShellNote(store.state.mergedTranscript.findLast((m) => m.role === "ROLE_USER"))
+      report(shell ? steerOutcomeStatus("notSteerable", "") : steerNoTurnStatus, restore()); return
+    }
+    if (typeof client.health === "function") {
+      let health: HealthInfo
+      try { health = await client.health() } catch (e) { end(steerErrorStatus(e, "health")); return }
+      if (left()) { end(steerLeftStatus); return }
+      if (!health.capabilities?.includes("steering")) { report(steerUnavailableStatus, restore()); return }
+    }
+    const clientMessageId = newSteerClientId()
+    status("Steering…")
+    let res: SteerTurnResponse
+    try { res = await client.steerTurn(sel.id, turn, text, undefined, clientMessageId) } catch (e) {
+      end(steerErrorStatus(e, "steer"), steerMayHaveApplied(e)); return
+    }
+    const outcome = typeof res?.outcome === "string" ? res.outcome : undefined
+    if (outcome === "injected") {
+      const turnId = res?.turnId || res?.turn_id || turn, messageId = res?.messageId || res?.message_id || undefined
+      // The stream can deliver the correction and end our own turn before the HTTP reply.
+      if (!left() && (own ? store.state.turnId === turnId : currentSteerTurnId() === turnId)) store.noteSteerAccepted({ session: sel.id, turnId, ...(messageId ? { messageId } : {}), clientMessageId })
+      status(left() ? steerLeftAcceptedStatus : `Steer accepted${messageId ? ` · message ${messageId}` : ""}`)
+      return
+    }
+    end(steerOutcomeStatus(outcome, turn), !steerOutcomes.includes(outcome ?? ""))
+  }
   const actions: AppActions = {
     reviewPending, refresh, refreshMessages, openSession, newSession, scheduleRefresh, sessionUsed: (id: string) => keeper.used(id), openHelp, openEditor, switchProject, refreshProjects, deleteSession, openPicker, quit, structure,
     newTemporarySession: (a, m) => newSession(a, m, { temporary: true }), openProviders: () => views.open("providers"), openDiff: () => views.open("diff"), openMcp: () => views.open("mcp"),
@@ -1278,7 +1412,7 @@ export function createController({ client, store, directory, remote: startedRemo
     projectTrust: (a) => trust.command(activeProject(store.state)?.roots[0] ?? client.directory, a), copyText: (t) => terminal?.copy(t) ?? false,
     undo: () => revert.undo(), redo: () => revert.redo(), fork: () => revert.fork(), reconnect: () => backend.reconnectNow(), disconnectRemote: () => backend.disconnectRemote(),
     connectRemote: async (args) => { const { link, flags } = parseConnectRemote(args); if (link === undefined) { secret.clear(); secretFlags = flags; store.set("secretEntry", { title: "Relay link", length: 0, hint: secretEntryHint }); status("") } else await backend.connectRemote(link, flags) },
-    cancelTurn: () => turns.cancel(), sendPrompt: (t) => submit(t, "message"), reload: (t, o) => reloader.run(t, o), resume: (id) => resumer.resume(id),
+    cancelTurn: () => turns.cancel(), steer: (text) => steerActiveTurn(text), sendPrompt: (t) => submit(t, "message"), reload: (t, o) => reloader.run(t, o), resume: (id) => resumer.resume(id),
     requestPermissionMode: (m) => modes.request(m), savePreferences: savePreferencesPatch, expandChip: (i) => ui.expandChip?.(i) ?? false, pasteClipboard: (r) => ui.pasteClipboard?.(r) ?? Promise.resolve(false),
     paneBounds: () => new Map([...(ui.paneBounds ?? [])].map(([id, read]) => [id, read()])), loadPaneLayout: () => { if (!preferencesPath) throw new Error("No TUI preferences path configured"); return { layout: loadPaneLayout(preferencesPath), path: preferencesPath } },
   }

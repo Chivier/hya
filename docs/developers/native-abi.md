@@ -56,10 +56,10 @@ Steps from separate calls may overlap. Within each step, use the callbacks seria
 
 ### 1. Get `hya-bundle-sdk`
 
-Select an exact [SDK release](https://github.com/chrono-foundry/hya/releases/tag/sdk-v1.0.0), not a host tag. Each `sdk-vX.Y.Z` publishes `sdk-manifest.json`, `SHA256SUMS`, and a `.sigstore.json` proof for each file. Verify the selection before extracting it. For example, with Cosign and the GitHub CLI:
+Select an exact [SDK release](https://github.com/chrono-foundry/hya/releases/tag/sdk-v2.0.0), not a host tag. Each `sdk-vX.Y.Z` publishes `sdk-manifest.json`, `SHA256SUMS`, and a `.sigstore.json` proof for each file. Verify the selection before extracting it. For example, with Cosign and the GitHub CLI:
 
 ```sh
-version=1.0.0
+version=2.0.0
 tag=sdk-v$version
 target=$(rustc -vV | awk '/^host: /{print $2}')
 archive=hya-abi-v3-sdk-$version-$target.tar.gz
@@ -127,7 +127,7 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-hya-bundle-sdk = { version = "1", path = "../sdk/crates/hya-bundle-sdk" }
+hya-bundle-sdk = { version = "2", path = "../sdk/crates/hya-bundle-sdk" }
 ```
 
 Implement `BundleAuthor` and a managed `tools::Tool` in `src/lib.rs`:
@@ -456,7 +456,9 @@ request. A cancelled turn can lack an `after` checkpoint, preventing undo across
 
 The host records `before` and `after` alongside the assistant message boundaries as
 `hya.workspace.v1` extension events. Their payload contains `owner`, `message` and
-`revision`. Before undoing a turn with local file changes, the host
+`revision`. A steered turn has one assistant message per segment: at each segment
+switch the host records `after` for the closed segment and `before` for the next one
+at the same revision. Before undoing a turn with local file changes, the host
 persists the redo snapshots in a `restoring` event keyed by `operation_id`.
 Each successful restore records `operation_id`, `owner`, `target` and the resulting
 `revision` in a `restored` event in the same batch as the transcript change.

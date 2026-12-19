@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks"
-import { batch, createMemo, createSignal, type Accessor, type Setter } from "solid-js"
+import { batch, createMemo, createSignal, untrack, type Accessor, type Setter } from "solid-js"
 import { stripTerminalControls, type WebInfo } from "../cli"
 import { type PermissionModeInfo, type RespondBody, type GroupResponse, type AgentModelState, type BackgroundJob, type AgentSummary, type AttachmentPart, type Bootstrap, type BundleSummary, type CatalogDiagnostic, type CommandSummary, type ForkSource, type Interaction, type McpServerStatus, type MessageError, type MessageInfo, type MessagePart, type ModelSummary, type PermissionGroupMember, type ProjectInfo, type PromptAttachment, type ProviderSummary, type RevertedFile, type SavedRule, type ServerGenerationAvailable, type SessionInfo, type SkillDiagnostic, type SkillListing, type SkillSummary, type StreamEvent, type TodoItem, type TokenUsage, type ToolCallPart, type UpdateProgress, type VcsStatus, type SessionPlacement, type SessionRevert } from "../client"
 import { apiOperationNames, operations } from "../apiOperations"
@@ -518,13 +518,18 @@ export class TranscriptOverlay {
     return base
   }
   markLiveLost() { for (const m of this.byId.values()) for (const p of m.parts.values()) if (!p.durable) p.liveLost = true }
-  turnEnd(userMessage: string, projection?: MessageInfo[]): FinishedInfo | undefined {
-    let after = false
-    for (const m of projection ? this.messages(projection) : this.byId.values()) {
+  turnEnd(userMessage: string, projection?: MessageInfo[], opts?: { readonly steeredMessageIds?: ReadonlySet<string> }): FinishedInfo | undefined {
+    const rows = projection ? this.messages(projection) : [...this.byId.values()], steered = opts?.steeredMessageIds
+    let after = false, lastSteer = -1
+    if (steered?.size) rows.forEach((m, i) => { if (steered.has(m.id)) lastSteer = i })
+    for (let i = 0; i < rows.length; i++) {
+      const m = rows[i]!
       if (m.id === userMessage) { after = true; continue }
       if (!after) continue
-      if (m.role === "ROLE_USER") return
+      if (m.role === "ROLE_USER") { if (steered?.has(m.id)) continue; return }
       if (m.role === assistantRole && m.finish && m.finish !== toolCallsFinish) {
+        // A steer recorded after this assistant segment superseded it; the turn ends with the later segment.
+        if (i < lastSteer) continue
         const cause = this.byId.get(m.id)?.cause
         return { message: m.id, role: m.role, finish: m.finish, ...(cause ? { cause } : {}) }
       }
@@ -637,9 +642,9 @@ export class ScrollFollow {
 export const compactedMarker = "HYA_COMPACTED_CONTEXT", shellMarker = "The following tool was executed by the user", transcriptLimit = 200
 export type Role = "user" | "assistant" | "system" | "tool" | "unknown" | "divider"
 export type Block = { kind: "text"; id: string; text: string } | { kind: "reasoning"; id: string; text: string; words: number; active: boolean } | { kind: "tool"; id: string; callId?: string; card: ToolCardView; shell?: boolean } | { kind: "attachment"; id: string; name: string; mime?: string; size?: string }
-export interface MessageView { id: string; role: Role; agent: string; model: string; blocks: Block[]; notice?: { kind: "error" | "cancelled" | "length" | "refusal"; text: string }; streaming: boolean; queued: boolean; compaction?: true; handoffGeneration?: string; tone?: "warning" }
+export interface MessageView { id: string; role: Role; agent: string; model: string; blocks: Block[]; notice?: { kind: "error" | "cancelled" | "length" | "refusal"; text: string }; streaming: boolean; queued: boolean; steered?: boolean; compaction?: true; handoffGeneration?: string; tone?: "warning" }
 const roleMap: Record<string, Role> = { ROLE_USER: "user", ROLE_ASSISTANT: "assistant", ROLE_SYSTEM: "system", ROLE_TOOL: "tool" }
-const toolBlocks = new WeakMap<MessagePart, Block>(), viewsCache = new WeakMap<MessageInfo, { key: string; view: MessageView }>(), userWrapCache = new WeakMap<MessageView, { key: string; view: MessageView }>(), queuedViews = new WeakMap<QueuedPrompt, MessageView>()
+const toolBlocks = new WeakMap<MessagePart, Block>(), viewsCache = new WeakMap<MessageInfo, { key: string; view: MessageView }>(), userWrapCache = new WeakMap<MessageView, { key: string; view: MessageView }>(), queuedViews = new WeakMap<QueuedPrompt, MessageView>(), steeredViews = new WeakMap<MessageView, MessageView>()
 
 export const finishNotice = (m: MessageInfo) => m.error ? { kind: "error" as const, text: `✗ ${m.error.code ? `${m.error.code}: ` : ""}${m.error.message}` } : m.finish === "FINISH_REASON_ERROR" ? { kind: "error" as const, text: "✗ Turn failed" } : m.finish === "FINISH_REASON_CANCELLED" ? { kind: "cancelled" as const, text: "! Cancelled" } : m.finish === "FINISH_REASON_LENGTH" ? { kind: "length" as const, text: "! Reply stopped at the output length limit" } : m.finish === "FINISH_REASON_REFUSAL" ? { kind: "refusal" as const, text: "! The model refused to answer" } : undefined
 function countWords(text: string): number {
@@ -686,10 +691,11 @@ export const sameRun = (view: MessageView, next: MessageView) => { const out = (
 export function transcriptViews(state: AppState): MessageView[] {
   const session = state.selected, fallback = { agent: session?.agent ?? "", model: session ? modelReference(session) : "" }
   const messages = state.mergedTranscript
-  const hasShell = state.shellCommands.size > 0 || state.pendingShell !== undefined, hasCmdDisplay = state.commandDisplay.size > 0
+  const pendingShell = state.pendingShell?.session === session?.id ? state.pendingShell?.text : undefined
+  const hasShell = state.shellCommands.size > 0 || pendingShell !== undefined, hasCmdDisplay = state.commandDisplay.size > 0
   const commands = hasShell ? new Map(state.shellCommands) : state.shellCommands
   let pendingUser = -1
-  if (state.pendingShell !== undefined) { const last = messages.findLastIndex((m) => roleMap[m.role] === "user"), reply = messages[last + 1]; if (messages[last]?.parts?.map((p) => p.text?.text ?? "").join("") === shellMarker && !(reply && commands.has(reply.id))) { pendingUser = last; if (reply) (commands as Map<string, string>).set(reply.id, state.pendingShell) } }
+  if (pendingShell !== undefined) { const last = messages.findLastIndex((m) => roleMap[m.role] === "user"), reply = messages[last + 1]; if (messages[last]?.parts?.map((p) => p.text?.text ?? "").join("") === shellMarker && !(reply && commands.has(reply.id))) { pendingUser = last; if (reply) (commands as Map<string, string>).set(reply.id, pendingShell) } }
   const markerAt = (i: number) => { const m = messages[i]; return m !== undefined && roleMap[m.role] === "user" && m.parts?.map((p) => p.text?.text ?? "").join("") === shellMarker }
   const views = new Array<MessageView>(messages.length)
   let hasHistoryMarker = false, hasUser = false
@@ -701,19 +707,24 @@ export function transcriptViews(state: AppState): MessageView[] {
   }
   const shown = hasUser && (hasShell || hasCmdDisplay || messages.some((m) => roleMap[m.role] === "user" && m.parts?.[0]?.text?.text === shellMarker)) ? views.map((v, i) => {
     if (v.role !== "user") return v
-    const inv = state.commandDisplay.get(v.id), next = messages[i + 1], known = i === pendingUser ? state.pendingShell : next ? commands.get(next.id) : undefined
+    const inv = state.commandDisplay.get(v.id), next = messages[i + 1], known = i === pendingUser ? pendingShell : next ? commands.get(next.id) : undefined
     const text = v.blocks.length === 1 && v.blocks[0]!.kind === "text" ? v.blocks[0]!.text : undefined, nextTool = views[i + 1]?.role === "assistant" ? views[i + 1]!.blocks.find((b) => b.kind === "tool") : undefined
     const replace = inv ?? ((known ?? (text === shellMarker && nextTool?.kind === "tool" ? nextTool.card.command : undefined)) !== undefined ? `!${known ?? (nextTool as Extract<Block, { kind: "tool" }>).card.command}` : undefined)
     if (replace === undefined) return v; const c = userWrapCache.get(v); if (c?.key === replace) return c.view
     const r = { ...v, blocks: [{ kind: "text" as const, id: v.blocks[0]?.id ?? v.id, text: replace }] }; userWrapCache.set(v, { key: replace, view: r }); return r
   }) : views
-  if (!hasHistoryMarker && !state.dividers.length && !session?.revert && !state.queued.length) return shown
+  const steeredIds = new Set(state.steers.filter((r) => r.phase === "applied" && r.messageId && r.session === session?.id).map((r) => r.messageId!))
+  const withSteers = (list: MessageView[]) => steeredIds.size ? list.map((v) => {
+    if (v.role !== "user" || !steeredIds.has(v.id)) return v
+    let sv = steeredViews.get(v); if (!sv) steeredViews.set(v, sv = { ...v, steered: true }); return sv
+  }) : list
+  if (!hasHistoryMarker && !state.dividers.length && !session?.revert && !state.queued.length) return withSteers(shown)
   const anchored = state.dividers.length ? new Set(state.dividers.flatMap((d) => d.beforeMessageId ? [d.beforeMessageId] : [])) : emptySet
   const history = hasHistoryMarker ? shown.filter((v) => (v.compaction || v.handoffGeneration !== undefined) && !anchored.has(v.id)).map((v) => ({ id: `${v.compaction ? "compaction" : "handoff"}-${v.id}`, text: v.handoffGeneration !== undefined ? `resumed from handoff (generation ${v.handoffGeneration})` : historyCompactionText, beforeMessageId: v.id })) : []
   const divs: readonly { id: string; text: string; afterMessageId?: string; beforeMessageId?: string }[] = history.length ? [...history, ...state.dividers] : state.dividers
   const result = divs.length ? [...shown] : shown, after = new Map<unknown, string>(); let leading = 0
   for (const d of divs) { const dv = dividerView(d), before = d.beforeMessageId ? result.findIndex((c) => c.id === d.beforeMessageId) : -1; if (before >= 0) result.splice(before, 0, dv); else if (d.afterMessageId === "") result.splice(leading++, 0, dv); else { let at = d.afterMessageId ? result.findIndex((c) => c.id === d.afterMessageId) : -1; if (at < 0) { result.push(dv); continue }; while (after.get(result[at + 1]) === d.afterMessageId) at++; after.set(dv, d.afterMessageId!); result.splice(at + 1, 0, dv) } }
-  return [...result, ...(session?.revert ? [{ ...dividerView({ id: revertIndicatorId, text: revertIndicator(session.revert) }), tone: "warning" as const }] : []), ...state.queued.filter((q) => q.state === "queued").map(queuedView)]
+  return withSteers([...result, ...(session?.revert ? [{ ...dividerView({ id: revertIndicatorId, text: revertIndicator(session.revert) }), tone: "warning" as const }] : []), ...state.queued.filter((q) => q.state === "queued").map(queuedView)])
 }
 export const toolExpanded = (s: Pick<AppState, "tools" | "toolToggles">, b: Extract<Block, { kind: "tool" }>, def = false) => s.toolToggles.get(b.id) ?? s.tools ?? (def || b.shell === true)
 export const reasoningExpanded = (s: Pick<AppState, "thinking" | "reasoningToggles">, id: string) => s.reasoningToggles.get(id) ?? s.thinking
@@ -794,10 +805,51 @@ export function sessionUpdateBanner(s: Pick<AppState, "running" | "selected" | "
   }
   return undefined
 }
-export const workingLineText = (s: AppState, now: number) => { if (s.compacting) return "Compacting context…"; if (!turnActive(s)) return undefined; const r = s.roundRetry, act = r && r.session === s.selected?.id && !currentPrompt(s) ? retryText(r, now) : activityText(s); if (!act) return undefined; const q = s.queued.filter((x) => x.state === "queued").length; return `${formatElapsed(now - (s.turnStartedAt ?? now))} · ${act}${q ? ` · Queued ${q}` : ""} · Esc to interrupt` }
+export const workingLineText = (s: AppState, now: number) => { if (s.compacting) return "Compacting context…"; if (!turnActive(s)) return undefined; const r = s.roundRetry, act = r && r.session === s.selected?.id && !currentPrompt(s) ? retryText(r, now) : activityText(s); if (!act) return undefined; const q = s.queued.filter((x) => x.state === "queued").length, p = s.steers.filter((x) => x.phase === "accepted" && (!s.selected || x.session === s.selected.id)).length; return `${formatElapsed(now - (s.turnStartedAt ?? now))} · ${act}${q ? ` · Queued ${q}` : ""}${p ? ` · Steer accepted${p > 1 ? ` ${p}` : ""}` : ""} · Esc to interrupt` }
 
 export type View = "chat" | "models" | "interactions" | "api" | "todos" | "jobs" | "status" | "config"
 export interface QueuedPrompt { id: number; session: string; text: string; shell?: boolean; attachments?: PromptAttachment[]; state: "queued" | "sending" }
+export type SteerPhase = "accepted" | "applied"
+export interface SteerRecord { id: string; session: string; turnId: string; phase: SteerPhase; messageId?: string; assistantId?: string; clientMessageId?: string; digest?: string }
+const field = (v: unknown) => typeof v === "string" && v.length > 0 ? v : undefined
+const steerApplied = (session: string, payload: unknown): SteerRecord | undefined => {
+  const p = rec(payload), turnId = field(p.turnId) ?? field(p.turn_id), messageId = field(p.messageId) ?? field(p.message_id)
+  if (!turnId || !messageId) return undefined
+  const assistantId = field(p.assistantId) ?? field(p.assistant_id), clientMessageId = field(p.clientMessageId) ?? field(p.client_message_id), digest = field(p.digest)
+  return { id: `applied:${messageId}`, session, turnId, messageId, phase: "applied", ...(assistantId ? { assistantId } : {}), ...(clientMessageId ? { clientMessageId } : {}), ...(digest ? { digest } : {}) }
+}
+export function parseSteerExtensions(session: string, extensions: Record<string, unknown> | undefined): SteerRecord[] {
+  const raw = extensions?.["hya.steer"]
+  if (!Array.isArray(raw)) return []
+  const out: SteerRecord[] = [], seen = new Set<string>()
+  for (const item of raw) { const e = rec(item); if (e.kind !== "applied") continue; const r = steerApplied(session, e.payload); if (r && !seen.has(r.id)) { seen.add(r.id); out.push(r) } }
+  return out
+}
+export function parseSteerAppliedEvent(session: string, bundle: string | undefined, kind: string | undefined, payload: unknown): SteerRecord | undefined {
+  return bundle === "hya.steer" && kind === "applied" ? steerApplied(session, payload) : undefined
+}
+const mergeSteerRecord = (rows: readonly SteerRecord[], next: SteerRecord): SteerRecord[] => {
+  // A single assistant segment can consume several distinct FIFO inputs.
+  const same = (r: SteerRecord) => r.session === next.session && ((next.messageId !== undefined && r.messageId === next.messageId) || (next.clientMessageId !== undefined && r.clientMessageId === next.clientMessageId))
+  const i = rows.findIndex(same)
+  if (i < 0) return [...rows, next]
+  const prev = rows[i]!
+  if (prev.phase === "applied" && next.phase === "accepted") return [...rows]
+  const merged: SteerRecord = { ...prev, ...next, phase: next.phase === "applied" || prev.phase === "applied" ? "applied" : "accepted" }
+  const copy = [...rows]; copy[i] = merged; return copy
+}
+const reconcileSteerRecords = (rows: readonly SteerRecord[], session: SessionInfo): SteerRecord[] => {
+  if (!session.extensions || !Object.hasOwn(session.extensions, "hya.steer")) return [...rows]
+  const incoming = parseSteerExtensions(session.id, session.extensions), keys = new Set(incoming.map((r) => r.messageId))
+  let next = [...incoming]
+  for (const r of rows) {
+    if (r.session !== session.id) continue
+    if (r.messageId && keys.has(r.messageId)) continue
+    if (r.phase === "applied") continue
+    next = mergeSteerRecord(next, r)
+  }
+  return next
+}
 export interface LiveRound { message: string; model: string; usage: TokenUsage }
 export interface BackendInfo { pid?: number; db?: string; startedAt?: number; explicit?: boolean; remoteBridge?: boolean }
 export interface SecretEntryState { title: string; length: number; hint: string }
@@ -808,7 +860,7 @@ export const startupStatus = "Enter prompt · /help commands · /refresh · Ctrl
 const initialState = () => ({
   ready: false, sessions: [] as SessionInfo[], messages: [] as MessageInfo[], hasOlderMessages: false, olderMessagesCursor: undefined as string | undefined,
   interactions: [] as Interaction[], descendantIds: [] as readonly string[], agents: [] as AgentSummary[], models: [] as ModelSummary[], providers: [] as ProviderSummary[], backendCommands: [] as CommandSummary[],
-  selected: undefined as SessionInfo | undefined, queued: [] as QueuedPrompt[], running: false, compacting: undefined as { manual: boolean } | undefined, turnId: "", turnStartedAt: undefined as number | undefined, cursor: "0",
+  selected: undefined as SessionInfo | undefined, queued: [] as QueuedPrompt[], steers: [] as readonly SteerRecord[], running: false, compacting: undefined as { manual: boolean } | undefined, ownCompaction: [] as readonly string[], sendingPrompt: undefined as string | undefined, turnId: "", turnStartedAt: undefined as number | undefined, cursor: "0",
   view: "chat" as View, paneLayout: defaultPaneLayout() as PaneLayout, structure: builtinPreset("workspace") as TuiStructure, startupNotices: [] as readonly string[],
   skills: [] as readonly SkillSummary[], skillDiagnostics: [] as readonly SkillDiagnostic[], commandDiagnostics: [] as readonly CatalogDiagnostic[],
   contextFiles: undefined as NonNullable<Bootstrap["contextFiles"]> | undefined, startupReady: false,
@@ -816,7 +868,7 @@ const initialState = () => ({
   activeView: undefined as ActiveView | undefined, bundles: [] as BundleSummary[], mcpServers: [] as McpServerStatus[], savedRules: [] as SavedRule[], agentModelRows: [] as AgentModelState[],
   sidebar: "auto" as SidebarMode, columns: 80, thinking: false, vim: false, vimMode: "insert" as VimMode, vimPending: "", notifications: true, focused: true, unseenOutcome: undefined as "finished" | "failed" | undefined,
   reasoningToggles: new Map<string, boolean>() as ReadonlyMap<string, boolean>, tools: undefined as boolean | undefined, toolToggles: new Map<string, boolean>() as ReadonlyMap<string, boolean>, followTick: 0,
-  shellCommands: new Map<string, string>() as ReadonlyMap<string, string>, pendingShell: undefined as string | undefined, commandDisplay: new Map<string, string>() as ReadonlyMap<string, string>,
+  shellCommands: new Map<string, string>() as ReadonlyMap<string, string>, pendingShell: undefined as { session: string; text: string } | undefined, commandDisplay: new Map<string, string>() as ReadonlyMap<string, string>,
   serverVersion: "", serverPid: undefined as number | undefined, serverUrl: "", serverLabel: undefined as string | undefined, secretEntry: undefined as SecretEntryState | undefined,
   serverGeneration: "", serverInstanceId: "", serverDraining: false, tuiBuildId: "", tuiWebBuildId: "", pendingServerUpdate: undefined as ServerGenerationAvailable | undefined, updateProgress: undefined as UpdateProgress | undefined, updateProgressSeq: 0,
   todos: [] as TodoItem[], jobs: [] as BackgroundJob[], statusText: "", promptMemberPage: undefined as PromptMemberPage | undefined, promptSelection: undefined as { id: string; index: number } | undefined, questionAnswers: {} as QuestionAnswers, draft: false,
@@ -878,7 +930,17 @@ const writeSinks = new AsyncLocalStorage<WriteSink>()
 export function createAppStore() {
   const initial = initialState(), signals = Object.fromEntries(Object.entries(initial).map(([k, v]) => [k, createSignal(v, { equals: (a, b) => (a === null || typeof a !== "object") && Object.is(a, b) })])) as unknown as Signals
   const fold = new TranscriptOverlay(), [overlayRev, setOverlayRev] = createSignal(0)
-  const set = <K extends keyof StateFields>(k: K, v: StateFields[K]) => { writeSinks.getStore()?.(k, v); (signals[k][1] as (val: StateFields[K]) => void)(v) }
+  // Whether the selected session's transcript was read since it was opened, so
+  // that /steer can tell rows not read yet from the session's start; `failed`
+  // holds the error of a read that failed before any was applied. Each change
+  // wakes the waiters; selecting another session or none, by any writer, clears it.
+  let transcript = { read: false, failed: undefined as { error: unknown } | undefined, changed: Promise.withResolvers<void>() }
+  const setTranscript = (read: boolean, failed?: { error: unknown }) => { const prev = transcript; transcript = { read, failed, changed: Promise.withResolvers() }; prev.changed.resolve() }
+  const set = <K extends keyof StateFields>(k: K, v: StateFields[K]) => {
+    writeSinks.getStore()?.(k, v)
+    if (k === "selected" && (v as SessionInfo | undefined)?.id !== untrack(signals.selected[0])?.id) setTranscript(false)
+    ;(signals[k][1] as (val: StateFields[K]) => void)(v)
+  }
   const flushOverlay = () => batch(() => { set("cursor", fold.lastSeq); setOverlayRev((r) => r + 1) })
   const mergedTranscript = createMemo(() => { overlayRev(); return fold.messages(signals.messages[0]()) }), finishedMessages = createMemo(() => new Set(signals.messages[0]().filter((m) => m.finish).map((m) => m.id)))
   const waitingCallIds = createMemo<ReadonlySet<string>>(() => {
@@ -955,10 +1017,11 @@ export function createAppStore() {
     if (e.interactionResolved?.request) resolveInteraction(e.interactionResolved.request)
   }
   const resetSession = (session: SessionInfo | undefined) => {
+    setTranscript(false)
     fold.reset(session?.lastSeq ?? "0"); noticedMode = session?.permissionMode || defaultMode
     batch(() => {
       set("selected", session); set("view", "chat"); set("cursor", fold.lastSeq); set("messages", []); set("hasOlderMessages", false); set("olderMessagesCursor", undefined)
-      set("descendantIds", []); flushOverlay(); set("queued", []); set("running", false); set("turnId", ""); set("turnStartedAt", undefined); set("dividers", []); set("liveRound", undefined); set("compacting", undefined)
+      set("descendantIds", []); flushOverlay(); set("queued", []); set("steers", session ? parseSteerExtensions(session.id, session.extensions) : []); set("running", false); set("turnId", ""); set("turnStartedAt", undefined); set("dividers", []); set("liveRound", undefined); set("compacting", undefined)
       set("jobs", session?.jobs ?? [])
       if (!session) set("todos", []); else mapRow(session.id, (r) => sessionRow(r, session))
     })
@@ -975,13 +1038,13 @@ export function createAppStore() {
         "remoteVisitor", "projects", "activeProjectId", "projectsError", "sessions", "mcpServers", "bundles", "savedRules",
         "agentModelRows", "agents", "models", "providers", "backendCommands", "permissionModes", "contextFiles",
         "skills", "skillDiagnostics", "commandDiagnostics", "vcs", "gitBranch", "serverGeneration", "serverInstanceId",
-        "pendingServerUpdate", "updateProgress", "updateProgressSeq",
+        "pendingServerUpdate", "updateProgress", "updateProgressSeq", "steers",
       ] as const) set(key, initial[key])
     }),
     state, fold, set, flushOverlay, applyPermissionMode, applyAsk, applyArchived, patchSessionRows, dropSessionRow, waitingCallIds,
     inSelectedTree: (sid: string) => selectedTreeIds().has(sid),
     applyBootstrap: (b: Bootstrap, interactionSnapshot?: number) => batch(() => { set("agents", b.agents ?? []); set("models", b.models ?? []); setInteractions(b.interactions ?? [], interactionSnapshot); set("serverVersion", b.location?.version ?? ""); set("serverPid", b.location?.pid || undefined); if (b.location?.generation) set("serverGeneration", b.location.generation); if (b.location?.instanceId) set("serverInstanceId", b.location.instanceId); set("serverDraining", b.location?.draining === true); if (b.location?.tuiBuildId && !state.tuiBuildId) set("tuiBuildId", b.location.tuiBuildId); if (b.location?.tuiWebBuildId && !state.tuiWebBuildId) set("tuiWebBuildId", b.location.tuiWebBuildId); if (b.skills) set("skills", b.skills); set("contextFiles", b.contextFiles ?? []) }),
-    applyCatalog: (c: Catalog, interactionSnapshot?: number) => batch(() => { set("sessions", c.sessions); setInteractions(c.interactions, interactionSnapshot); set("models", c.models); if (c.agents) set("agents", c.agents); set("providers", c.providers); set("backendCommands", c.commands); if (c.permissionModes) set("permissionModes", c.permissionModes); if (c.projects) set("projects", c.projects); const sel = state.selected, row = sel && c.sessions.find((r) => r.id === sel.id); if (row) set("selected", sessionRow(sel, row)); set("ready", true) }),
+    applyCatalog: (c: Catalog, interactionSnapshot?: number) => batch(() => { set("sessions", c.sessions); setInteractions(c.interactions, interactionSnapshot); set("models", c.models); if (c.agents) set("agents", c.agents); set("providers", c.providers); set("backendCommands", c.commands); if (c.permissionModes) set("permissionModes", c.permissionModes); if (c.projects) set("projects", c.projects); const sel = state.selected, row = sel && c.sessions.find((r) => r.id === sel.id); if (row) { set("selected", sessionRow(sel, row)); set("steers", reconcileSteerRecords(state.steers, row)) } set("ready", true) }),
     openSession: (s: SessionInfo) => resetSession(s), closeSession: () => resetSession(undefined),
     applyRevert: (s: SessionInfo) => { const sel = state.selected; if (sel?.id !== s.id) return; fold.reset(fold.lastSeq); batch(() => { set("selected", sessionRow(sel, s)); flushOverlay(); mapRow(s.id, (r) => sessionRow(r, s)) }) },
     clearRevert: (s: SessionInfo) => {
@@ -993,8 +1056,8 @@ export function createAppStore() {
       })
     },
     updatePicker: (n: PickerState) => { if (state.picker) set("picker", { ...state.picker, ...n }) },
-    setSessions: (rows: SessionInfo[]) => batch(() => { set("sessions", rows); const sel = state.selected, row = sel && rows.find((c) => c.id === sel.id); if (row) set("selected", sessionRow(sel, row)) }),
-    syncSession: (row: SessionInfo) => batch(() => { if (state.selected?.id === row.id) { set("selected", sessionRow(state.selected, row)); if (row.jobs) set("jobs", row.jobs) } mapRow(row.id, (r) => sessionRow(r, row)) }),
+    setSessions: (rows: SessionInfo[]) => batch(() => { set("sessions", rows); const sel = state.selected, row = sel && rows.find((c) => c.id === sel.id); if (row) { set("selected", sessionRow(sel, row)); set("steers", reconcileSteerRecords(state.steers, row)) } }),
+    syncSession: (row: SessionInfo) => batch(() => { if (state.selected?.id === row.id) { set("selected", sessionRow(state.selected, row)); if (row.jobs) set("jobs", row.jobs); set("steers", reconcileSteerRecords(state.steers, row)) } mapRow(row.id, (r) => sessionRow(r, row)) }),
     upsertSession(row: SessionInfo) { this.setSessions([row, ...state.sessions.filter((c) => c.id !== row.id)]) },
     setMessages: (sid: string, rows: MessageInfo[], p?: { readonly hasOlder?: boolean; readonly olderCursor?: string }) => {
       if (state.selected?.id !== sid) return false
@@ -1009,9 +1072,21 @@ export function createAppStore() {
       })
       return true
     },
+    transcriptRead: () => { if (!transcript.read) setTranscript(true) },
+    transcriptReadFailed: (sid: string, error: unknown) => { if (state.selected?.id === sid && !transcript.read) setTranscript(false, { error }) },
+    // Resolves once the transcript of `sid` was read since it was opened, or
+    // when `sid` is no longer selected; throws the error of a read that failed first.
+    async untilTranscriptRead(sid: string) {
+      for (let t = transcript; state.selected?.id === sid && !t.read; t = transcript) {
+        if (t.failed) throw t.failed.error
+        await t.changed.promise
+      }
+    },
     prependMessages: (sid: string, older: MessageInfo[], p: { readonly hasOlder: boolean; readonly olderCursor?: string }) => { if (state.selected?.id !== sid) return false; const seen = new Set(state.messages.map((r) => r.id)), fresh = older.filter((r) => !seen.has(r.id)), merged = fresh.length ? [...fresh, ...state.messages] : state.messages; fold.prune(merged); batch(() => { if (fresh.length) set("messages", merged); set("hasOlderMessages", p.hasOlder); set("olderMessagesCursor", p.olderCursor || undefined); if (fresh.length) flushOverlay() }); return true },
     applyEvent: (e: StreamEvent, opts?: { readonly deferCursor?: boolean }): OverlayEffect => {
       const eff = fold.apply(e); if (eff.durable && !opts?.deferCursor) set("cursor", fold.lastSeq); applyAsk(e)
+      const x = e.extensionEvent, xsid = e.session ?? x?.sessionId ?? state.selected?.id
+      if (x && xsid && state.selected?.id === xsid) { const applied = parseSteerAppliedEvent(xsid, x.bundle, x.kind, x.payload); if (applied) set("steers", mergeSteerRecord(state.steers, applied)) }
       if (e.sessionReverted && eff.durable) { fold.reset(fold.lastSeq); flushOverlay() }
       const sel = state.selected
       if (e.messageStarted && eff.durable && sel?.revert && (!e.session || e.session === sel.id)) { const { revert: _r, ...rest } = sel; set("selected", rest) }
@@ -1031,6 +1106,26 @@ export function createAppStore() {
     },
     isProjectedFinished: (id: string) => finishedMessages().has(id), markLiveLost: () => { fold.markLiveLost(); set("compacting", undefined) },
     enqueue: (text: string, session: string, shell = false, attachments?: PromptAttachment[]): QueuedPrompt => { const item: QueuedPrompt = { id: ++queueIds, session, text, ...(shell ? { shell: true } : {}), ...(attachments?.length ? { attachments } : {}), state: "queued" }; set("queued", [...state.queued, item]); return item },
+    noteSteerAccepted: (r: { session: string; turnId: string; messageId?: string; clientMessageId?: string }) => {
+      if (state.selected?.id !== r.session) return
+      const record: SteerRecord = { id: r.messageId ? `accepted:${r.messageId}` : `accepted:${r.clientMessageId ?? ++noticeIds}`, ...r, phase: "accepted" }
+      set("steers", mergeSteerRecord(state.steers, record))
+    },
+    steerMessageIds: (turnId: string, session = state.selected?.id): ReadonlySet<string> => {
+      const ids = new Set<string>()
+      for (const r of state.steers) if (r.phase === "applied" && r.turnId === turnId && r.session === session && r.messageId) ids.add(r.messageId)
+      return ids
+    },
+    steerSupersedes: (turnId: string, assistantId: string, session = state.selected?.id) => {
+      const rows = state.steers.filter((r) => r.phase === "applied" && r.turnId === turnId && r.session === session && r.assistantId !== undefined)
+      const latest = rows.at(-1)
+      if (!latest || latest.assistantId === assistantId) return false
+      // A detached tool's delivery opens another assistant segment without a
+      // new user steer. A finish after the applied segment still ends the turn.
+      const messages = fold.messages(state.messages)
+      const applied = messages.findIndex((m) => m.id === latest.assistantId)
+      return applied < 0 || messages.findIndex((m) => m.id === assistantId) < applied
+    },
     setQueuedState: (id: number, v: QueuedPrompt["state"]) => set("queued", state.queued.map((i) => i.id === id ? { ...i, state: v } : i)),
     dequeue: (id: number) => set("queued", state.queued.filter((i) => i.id !== id)),
     setInteractions, beginInteractionSnapshot,
@@ -1068,7 +1163,7 @@ export function createAppStore() {
     // Calls onWrite for every field write made in run's async context (awaits and timers included), whoever else writes meanwhile.
     observeWrites: <T,>(onWrite: WriteSink, run: () => T): T => writeSinks.run(onWrite, run),
     followTranscript: () => batch(() => { set("view", "chat"); set("followTick", state.followTick + 1) }),
-    beginTurn: () => batch(() => { set("running", true); set("turnId", ""); set("turnStartedAt", Date.now()) }), endTurn: () => batch(() => { set("running", false); set("compacting", undefined); set("turnId", ""); set("turnStartedAt", undefined) }),
+    beginTurn: () => batch(() => { set("running", true); set("turnId", ""); set("turnStartedAt", Date.now()) }), endTurn: () => batch(() => { set("running", false); set("compacting", undefined); set("turnId", ""); set("turnStartedAt", undefined); set("steers", state.steers.filter((r) => r.phase === "applied")) }),
     setProviderCatalog: (p: ProviderSummary[], m: ModelSummary[]) => batch(() => { set("providers", p); set("models", m) }), setSkills: (l: SkillListing) => batch(() => { set("skills", l.skills); set("skillDiagnostics", l.diagnostics) }),
     setProjects: (v: ProjectInfo[]) => { set("projects", v); set("projectsError", undefined) },
     setProjectsFocus: (focus: boolean) => { const ls = paneLeaves(state.paneLayout.root), act = ls.find((p) => p.id === state.paneLayout.active), target = focus ? ls.find((p) => p.kind === "projects") : act?.kind === "projects" ? ls.find((p) => p.kind === "composer") : undefined; if (target) set("paneLayout", { ...state.paneLayout, active: target.id }) },

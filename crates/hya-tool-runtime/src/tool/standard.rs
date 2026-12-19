@@ -84,7 +84,7 @@ impl StandardTool {
             ),
             Self::Job => closed(
                 JOB,
-                "Manage this session's background Bash jobs. `list`: ids, status, service tags, logs. `wait`: return on finish, notify match, or timeout. Without `ids`, watch finite jobs, services with `notify`, and pending notices. Notices arrive automatically. `stop`: kill named jobs. `input`: type `text` into one `tty` job and return new output (\"\\n\" is Enter).",
+                "Manage this session's background Bash jobs and detached tool calls. `list`: ids, status, service tags, logs. Use exec- IDs separately for detached calls with `wait` or `stop`; their results arrive as artifact notices. `wait`: return on finish, notify match, or timeout. Without `ids`, watch finite jobs, services with `notify`, and pending notices. Notices arrive automatically. `stop`: request cancellation of named jobs. `input`: type `text` into one `tty` job and return new output (\"\\n\" is Enter).",
                 json!({"op": {"type": "string", "enum": ["list", "wait", "stop", "input"], "description": "list, wait, stop, or input"}, "ids": {"type": "array", "items": {"type": "string"}, "description": "Job ids; required for stop, one for input"}, "timeout": {"type": "integer", "minimum": 1, "maximum": MAX_WAIT_SECS, "description": format!("Seconds `wait` blocks (default {}) or `input` waits for output (default {})", DEFAULT_WAIT_SECS, DEFAULT_INPUT_SECS)}, "text": {"type": "string", "description": "Text for `input`"}}),
                 &["op"],
             ),

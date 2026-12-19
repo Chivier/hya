@@ -28,6 +28,7 @@ impl SessionEngine {
         (active.into_iter().collect(), true)
     }
     pub async fn cancel_service_work(&self, s: SessionId) -> bool {
+        self.executions.cancel_session(s);
         let mut c = self.cancel_admitted_scope_work(s);
         let services = self
             .generation_for_session(Some(s))

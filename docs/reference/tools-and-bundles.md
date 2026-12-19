@@ -14,7 +14,7 @@ These tools live in the core runtime and are available even under `hya --bare` (
 | `write` | Ask | Create or overwrite a file on disk, `local://<name>`, or a writable custom URI scheme. |
 | `edit` | Ask | Exact text replacement on an existing file using `old` and `new`. |
 | `bash` | Ask *(alias `shell`)* | Run a shell command (`command`, optional `cwd`, `timeout`, `background`, `service`, `tty`, `notify`), enforcing output caps and `--time-budget` supervision. With `background: true` it starts a background job and returns at once. Use `service: true` to keep it running after headless exit. |
-| `job` | Allow; Ask for `input` | List, wait for, stop, or type into the session's background jobs (`op`: `list`, `wait`, `stop`, `input`; optional `ids`, `timeout`, `text`). `list` identifies services. |
+| `job` | Allow; Ask for `input` | List, wait for, stop, or type into the session's background jobs, and list, wait for, or stop its [detached tool executions](#detached-tool-executions) (`op`: `list`, `wait`, `stop`, `input`; optional `ids`, `timeout`, `text`). `list` identifies services. |
 | `grep` | Allow | Bounded regex or literal search across permitted files (`pattern`, optional `path`, `glob`, `literal`, `ignoreCase`, `context` `0..=5`, `limit` `1..=200`). |
 | `todo` | Allow | Update the session's ordered checklist (`pending`, `in_progress`, `completed`, `blocked`). Kernel-exclusive; cannot be overridden. |
 | `rewrite` | Allow | Fold earlier steps of the current turn behind a clean summary marker while keeping user messages and todos. Kernel-exclusive; cannot be overridden. |
@@ -39,9 +39,15 @@ writes separately from shell commands.
 Hya orders conflicting declared targets, including reads after writes to the same file.
 It does not infer paths from shell command text. Submit dependent commands in separate
 steps, for example finishing an edit before building the edited file. Exclusive calls,
-unresolved effects and session-control calls run alone in their batch. Other sessions
-schedule their own calls independently. Nested calls
-from one Code Mode program or native tool call follow the same dependency rules.
+unresolved effects and session-control calls run alone in their batch, and only their
+own session waits for them. Conflicting declared targets are ordered across sessions and
+workspace roots too: a call waits for another session's call to end when their targets
+overlap and either one writes. A call that cannot start, because its tool is unknown,
+its input is rejected before the tool starts, a hook blocks it or permission is refused,
+returns its error without waiting for other calls; it waits only for a free slot when its
+batch already runs as many calls at once as the configured
+[concurrency limits](../advanced/tuning.md#default-admission-pools-by-session-depth) allow.
+Nested calls from one Code Mode program or native tool call follow the same dependency rules.
 
 A background job can continue after its shell call returns. If a post-write
 normalizer rewrites an existing file while a job is running in that session,
@@ -214,6 +220,50 @@ The environment variable `HYA_JOB_ID` holds the job id.
 - **ACP.** Under `hya acp`, `session/prompt` stays open while a finite job runs and ends
   after the turn that reports it; cancelling the prompt stops the job. See
   [Background work in editors](../guide/editor-integration.md#background-work-and-the-end-of-a-prompt).
+
+### Detached tool executions
+
+A steer (TUI `/steer`, ACP `_session/steering`, or `Turn.SteerTurn`) never stops a
+tool call that has started. If it arrives while a foreground call runs, Hya
+detaches the call: the model gets the tool result
+`{"status":"running","executionId":"exec-…","notification":"automatic"}` and
+answers the steer while the call keeps running. Calls of the same batch that had
+not started return `{"status":"skipped","reason":"steered"}`.
+
+- **Completion notice.** When a detached execution ends, Hya stores its whole
+  result as an artifact and adds one `[Execution updates]` system message to the
+  same turn, with a line
+  `execution <id> <tool>: <status> in <ms>ms; <media type>, <bytes> bytes; artifact://…`
+  (`artifact_unavailable: <reason>` when the result could not be stored, and
+  `; error: <summary>` for a failure). A `lost` execution's line is
+  `<id> lost: execution owner stopped; do not retry automatically`. The model
+  reads the result with `read`. The turn stays open until every detached
+  execution has reported. If the turn is stopped or ends with a refusal or an
+  error instead, its detached executions are stopped with it and no notice is
+  delivered.
+- **Status.** `running`, `succeeded`, `failed`, `cancelled`, or `lost` (it ended
+  without reporting a result, for example in a crash; a stopped turn cancels
+  its executions instead).
+- **`job` tool.** `list` adds one `<id>  <status>  <tool>` line per execution and
+  `metadata.executions` (`id`, `status`, `tool`, `running`).
+  `{"op":"wait","ids":["exec-…"]}` returns when one of them ends or the timeout
+  elapses, with the title `execution wait` and `metadata.executions`; without
+  `ids`, `wait` watches bash jobs only. `{"op":"stop","ids":["exec-…"]}` only
+  requests cancellation and returns the title `execution stop requested` with
+  `metadata.requested` and `metadata.executions`; the result still arrives as a
+  notice. `input` accepts bash jobs only, and one call cannot mix `exec-` IDs
+  with bash job IDs.
+- **Record.** The server process keeps executions in memory: `list` shows this
+  session's detached executions that are running or among the 256 most recently
+  finished ones, a limit all sessions share, and not those from before a restart. The
+  session log records `hya.steer` extension events `detached`
+  (`executionId`, `callId`), `finished` (`turnId`, `executionId`, `status`,
+  `tool`, `durationMs`, `artifact`, `notice`), `delivered` (`turnId`,
+  `assistantId`, `noticeId`, `executionId`; `noticeId` is the `[Execution
+  updates]` message that carried the notice), and `lost` (`executionId`,
+  `callId`). Recovery
+  writes `lost` for a detached execution with no `finished` or `delivered` record
+  when its turn was interrupted, for example by a crash.
 
 ### When the hya process dies
 

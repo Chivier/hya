@@ -21,6 +21,7 @@ use hya_engine::engine::SessionEngine;
 use hya_server::server::{
     ACP_SESSION_DEFAULTS_PATH, AcpSessionDefaultsRequest, AcpSessionDefaultsResponse,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -599,6 +600,83 @@ impl Backend {
     async fn sdk(&self, dir: &str) -> Result<Sdk> {
         Sdk::for_local_daemon(self.live(true).await?, dir).map_err(Error::into_internal_error)
     }
+    /// Only the bound daemon's advertised capability counts: an older daemon
+    /// (404 or no `steering` capability) or an unreachable one is unsupported.
+    async fn supports_steering(&self) -> bool {
+        let Ok(url) = self.live(false).await else {
+            return false;
+        };
+        if url.is_empty() {
+            return false;
+        }
+        let Ok(sdk) = Sdk::for_local_daemon(&url, "") else {
+            return false;
+        };
+        sdk.supports_steering().await
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum SteerTarget {
+    Pending,
+    Bound(String),
+    Closed,
+}
+
+/// One admitted ACP prompt, shared with `_session/steering` requests so they
+/// bind to the public turn id the prompt actually received.
+struct ActivePrompt {
+    cancel: CancellationToken,
+    stopping: AtomicBool,
+    steerable: bool,
+    target: tokio::sync::watch::Sender<SteerTarget>,
+}
+impl ActivePrompt {
+    fn new(cancel: CancellationToken, steerable: bool) -> Arc<Self> {
+        let (target, _) = tokio::sync::watch::channel(SteerTarget::Pending);
+        Arc::new(Self {
+            cancel,
+            stopping: AtomicBool::default(),
+            steerable,
+            target,
+        })
+    }
+    fn bind(&self, turn: &str) {
+        if !turn.is_empty() {
+            self.target
+                .send_replace(SteerTarget::Bound(turn.to_owned()));
+        }
+    }
+    fn close(&self) {
+        self.target.send_replace(SteerTarget::Closed);
+    }
+    fn stopped(&self) -> bool {
+        self.stopping.load(Relaxed) || self.cancel.is_cancelled()
+    }
+}
+
+#[derive(Default)]
+struct SteerOrder {
+    next: u64,
+    serving: u64,
+    skipped: HashSet<u64>,
+}
+
+/// Advances one ticket in the session's arrival-order steering queue.
+struct SteerSlot<'a>(&'a Session);
+impl Drop for SteerSlot<'_> {
+    fn drop(&mut self) {
+        let mut order = lock(&self.0.steer_order);
+        order.serving += 1;
+        let SteerOrder {
+            serving, skipped, ..
+        } = &mut *order;
+        while skipped.remove(serving) {
+            *serving += 1;
+        }
+        drop(order);
+        self.0.steer_wake.notify_waiters();
+    }
 }
 
 /// Editor MCP servers attached to a session, kept to reattach them on a new daemon.
@@ -616,7 +694,12 @@ struct Session {
     id: String,
     workdir: PathBuf,
     observed: Mutex<(SessionMirror, Updates)>,
-    active: Mutex<Option<CancellationToken>>,
+    active: Mutex<Option<Arc<ActivePrompt>>>,
+    /// Written and read under `active`: set once a handler has removed this
+    /// session from `Agent::sessions`. No prompt starts on it afterwards.
+    closed: AtomicBool,
+    steer_order: Mutex<SteerOrder>,
+    steer_wake: Notify,
     idle: Arc<Notify>,
     seen: AtomicU64,
     plan_operations: bool,
@@ -677,7 +760,68 @@ impl Session {
     }
     fn cancel(&self) {
         if let Some(t) = lock(&self.active).as_ref() {
-            t.cancel();
+            t.stopping.store(true, Relaxed);
+            t.cancel.cancel();
+        }
+    }
+    /// For a handler that removed this session from `Agent::sessions`: a
+    /// request that would start a prompt on it from now on finds it unknown.
+    fn close(&self) {
+        let active = lock(&self.active);
+        self.closed.store(true, Relaxed);
+        drop(active);
+        self.cancel();
+    }
+    fn is_closed(&self) -> bool {
+        let _active = lock(&self.active);
+        self.closed.load(Relaxed)
+    }
+    /// Makes `prompt` the session's prompt unless one is active (`false`).
+    fn install(&self, prompt: &Arc<ActivePrompt>) -> Result<bool> {
+        let mut active = lock(&self.active);
+        if self.closed.load(Relaxed) {
+            return Err(unk(&self.id));
+        }
+        if active.is_some() {
+            return Ok(false);
+        }
+        *active = Some(prompt.clone());
+        Ok(true)
+    }
+    fn active_prompt(&self) -> Option<Arc<ActivePrompt>> {
+        lock(&self.active).clone()
+    }
+    fn next_steer_ticket(&self) -> u64 {
+        let mut order = lock(&self.steer_order);
+        let ticket = order.next;
+        order.next += 1;
+        ticket
+    }
+    async fn begin_steer<'a>(
+        &'a self,
+        ticket: u64,
+        cancel: &CancellationToken,
+    ) -> Result<SteerSlot<'a>> {
+        loop {
+            let notified = self.steer_wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if lock(&self.steer_order).serving == ticket {
+                return Ok(SteerSlot(self));
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    let mut order = lock(&self.steer_order);
+                    if order.serving == ticket {
+                        return Ok(SteerSlot(self));
+                    }
+                    order.skipped.insert(ticket);
+                    self.steer_wake.notify_waiters();
+                    return Err(Error::request_cancelled());
+                }
+                () = &mut notified => {}
+            }
         }
     }
     // Idle streaming and pre-prompt catch-up continue the same load replay.
@@ -930,10 +1074,16 @@ impl Agent {
         } else {
             Vec::new()
         };
-        Ok(InitializeResponse::new(ProtocolVersion::V1)
+        let response = InitializeResponse::new(ProtocolVersion::V1)
             .agent_info(info)
             .agent_capabilities(caps)
-            .auth_methods(methods))
+            .auth_methods(methods);
+        if self.backend.supports_steering().await {
+            let mut meta = serde_json::Map::new();
+            meta.insert("steering".into(), json!({"supported": true}));
+            return Ok(response.meta(meta));
+        }
+        Ok(response)
     }
     async fn prompt(
         self: &Arc<Self>,
@@ -944,19 +1094,24 @@ impl Agent {
         let prep: Result<_> = async {
             let s = self.opened_root(&req.session_id).await?;
             let kind = prompt_turn(req.prompt, &s.commands)?;
+            if let pb::create_turn_request::Kind::Command(c) = &kind
+                && !s.commands.contains(&c.command)
+            {
+                return Err(inv(format!("/{} is only available in the TUI", c.command)));
+            }
             let (wants, cancel) = (
                 self.ready().map_or(0, wants_of),
                 self.shutdown.child_token(),
             );
-            let mut a = lock(&s.active);
-            if a.is_some() {
+            let steerable = matches!(kind, pb::create_turn_request::Kind::Prompt(_));
+            let prompt = ActivePrompt::new(cancel.clone(), steerable);
+            if !s.install(&prompt)? {
                 return Err(Error::new(-32010, "Session is busy"));
             }
-            *a = Some(cancel.clone());
-            Ok((s.clone(), kind, wants, cancel))
+            Ok((s, kind, wants, cancel, prompt))
         }
         .await;
-        let (s, kind, wants, cancel) = match prep {
+        let (s, kind, wants, cancel, prompt) = match prep {
             Ok(v) => v,
             Err(e) => return rp.respond_with_error(e),
         };
@@ -964,8 +1119,13 @@ impl Agent {
         self.work.spawn(async move {
             let rc = rp.cancellation();
             let run = async {
-                s.rebind(true, true).await?;
-                run_turn(&s, c.clone(), kind, wants, &cancel).await
+                // Reattaching editor MCP servers waits for the daemon to start them.
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Ok(PromptResponse::new(StopReason::Cancelled)),
+                    r = s.rebind(true, true) => r?,
+                }
+                run_turn(&s, c.clone(), kind, wants, &cancel, &prompt).await
             };
             tokio::pin!(run);
             let r = tokio::select! { r = &mut run => r, () = rc.cancelled() => { cancel.cancel(); run.await } };
@@ -974,8 +1134,46 @@ impl Agent {
             }
             let mut a = lock(&s.active);
             let _ = rp.respond_with_result(r);
-            a.take();
+            if let Some(p) = a.take() {
+                p.close();
+            }
             s.idle.notify_waiters();
+        });
+        Ok(())
+    }
+    fn steering(
+        self: &Arc<Self>,
+        params: Value,
+        rp: Responder<Value>,
+        client: Editor,
+    ) -> Result<()> {
+        let input = match self.ready().and_then(|_| steer_params(&params)) {
+            Ok(input) => input,
+            Err(e) => return rp.respond_with_error(e),
+        };
+        let s = match self.session(&input.session) {
+            Ok(s) => s,
+            Err(e) => {
+                // A child session gets the same rejection as other session methods.
+                let agent = self.clone();
+                self.work.spawn(async move {
+                    let e = agent.opened_root(&input.session).await.err().unwrap_or(e);
+                    let _ = rp.respond_with_error(e);
+                });
+                return Ok(());
+            }
+        };
+        // Bind the prompt identity when the request arrives, not after waiting
+        // in the FIFO or probing the daemon: a later prompt must not inherit it.
+        let active = s.active_prompt();
+        let ticket = s.next_steer_ticket();
+        let (agent, cancel) = (self.clone(), self.shutdown.child_token());
+        self.work.spawn(async move {
+            let rc = rp.cancellation();
+            let run = steer_request(&agent, s, ticket, input, active, client, &cancel);
+            tokio::pin!(run);
+            let result = tokio::select! { biased; () = rc.cancelled() => { cancel.cancel(); run.await } r = &mut run => r };
+            let _ = rp.respond_with_result(result);
         });
         Ok(())
     }
@@ -1026,10 +1224,13 @@ impl Agent {
         let weak = Arc::downgrade(&sess);
         {
             let mut sessions = lock(&self.sessions);
-            rp.respond(mk(sess.id.clone(), modes, opts))?;
-            if let Some(p) = sessions.insert(SessionId::new(sess.id.clone()), sess.clone()) {
-                p.cancel();
+            let id = SessionId::new(sess.id.clone());
+            // The session object this one replaces takes no prompt once this answers.
+            if let Some(p) = sessions.get(&id) {
+                p.close();
             }
+            rp.respond(mk(sess.id.clone(), modes, opts))?;
+            sessions.insert(id, sess.clone());
         }
         sess.send(
             &c,
@@ -1278,6 +1479,9 @@ impl Agent {
                 sdk: Mutex::new((url.clone(), sdk.clone())),
                 id: id.clone(),
                 active: Mutex::default(),
+                closed: AtomicBool::default(),
+                steer_order: Mutex::default(),
+                steer_wake: Notify::new(),
                 idle: Arc::default(),
                 seen: AtomicU64::new(if do_replay { since } else { info.last_seq }),
                 plan_operations,
@@ -1375,7 +1579,7 @@ impl Agent {
         let sdk = self.backend.sdk("").await?;
         root_session(&sdk, &id.0).await?;
         if archived && let Some(s) = lock(&self.sessions).remove(id) {
-            s.cancel();
+            s.close();
         }
         sok(
             &id.0,
@@ -1605,6 +1809,15 @@ fn prompt_turn(
     blocks: Vec<ContentBlock>,
     cmds: &[String],
 ) -> Result<pb::create_turn_request::Kind> {
+    let prompt = prompt_content(blocks)?;
+    Ok(match prompt_command(&prompt, cmds) {
+        Some(cmd) => pb::create_turn_request::Kind::Command(cmd),
+        None => pb::create_turn_request::Kind::Prompt(prompt),
+    })
+}
+
+/// The text and attachments of ACP content blocks.
+fn prompt_content(blocks: Vec<ContentBlock>) -> Result<pb::PromptTurn> {
     let (mut text, mut atts) = (String::new(), Vec::new());
     let attach = |name, mime, data: &str, uri: Option<String>| -> Result<pb::PromptAttachment> {
         let data = base64::engine::general_purpose::STANDARD
@@ -1661,24 +1874,401 @@ fn prompt_turn(
             _ => return Err(inv("audio prompts are not supported")),
         }
     }
-    if atts.is_empty()
-        && let Some(rest) = text.trim_start().strip_prefix('/')
-    {
-        let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-        if cmds.iter().any(|c| c == name) {
-            let mut cmd = pb::CommandTurn::default();
-            (cmd.command, cmd.arguments) = (name.into(), args.trim().into());
-            return Ok(pb::create_turn_request::Kind::Command(cmd));
-        }
-        // A project or user command with the same name takes precedence above.
-        if TUI_COMMANDS.contains(&name) {
-            return Err(inv(format!("/{name} is only available in the TUI")));
-        }
-    }
-    Ok(pb::create_turn_request::Kind::Prompt(pb::PromptTurn {
+    Ok(pb::PromptTurn {
         text,
         attachments: atts,
+    })
+}
+
+/// The command `prompt` runs: text without attachments that starts with a
+/// command name in `cmds` or a built-in TUI-only command, which is still a
+/// command (`session/prompt` rejects it unless `cmds` names it).
+fn prompt_command(prompt: &pb::PromptTurn, cmds: &[String]) -> Option<pb::CommandTurn> {
+    let rest = prompt.text.trim_start().strip_prefix('/')?;
+    if !prompt.attachments.is_empty() {
+        return None;
+    }
+    let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    (cmds.iter().any(|c| c == name) || TUI_COMMANDS.contains(&name)).then(|| {
+        let mut cmd = pb::CommandTurn::default();
+        (cmd.command, cmd.arguments) = (name.into(), args.trim().into());
+        cmd
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SteerParams {
+    session_id: SessionId,
+    prompt: Vec<ContentBlock>,
+    #[serde(rename = "_meta", default)]
+    meta: Option<SteerMeta>,
+}
+#[derive(Deserialize, Default)]
+struct SteerMeta {
+    #[serde(default)]
+    steering: Option<SteerBehavior>,
+    #[serde(default)]
+    hya: Option<SteerHya>,
+}
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SteerBehavior {
+    #[serde(default)]
+    idle_behavior: Option<String>,
+}
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SteerHya {
+    #[serde(default)]
+    expected_turn_id: Option<String>,
+    #[serde(default)]
+    client_message_id: Option<String>,
+}
+struct SteerInput {
+    session: SessionId,
+    prompt: Vec<ContentBlock>,
+    prompt_required: bool,
+    expected_turn_id: Option<String>,
+    client_message_id: Option<String>,
+}
+fn steer_params(params: &Value) -> Result<SteerInput> {
+    let p: SteerParams = serde_json::from_value(params.clone())
+        .map_err(|e| inv(format!("invalid steering params: {e}")))?;
+    let meta = p.meta.unwrap_or_default();
+    let prompt_required = match meta.steering.and_then(|s| s.idle_behavior) {
+        None => false,
+        Some(idle) if idle == "promptRequired" => true,
+        Some(idle) => return Err(inv(format!("unknown idleBehavior `{idle}`"))),
+    };
+    let hya = meta.hya.unwrap_or_default();
+    Ok(SteerInput {
+        session: p.session_id,
+        prompt: p.prompt,
+        prompt_required,
+        expected_turn_id: hya.expected_turn_id.filter(|id| !id.is_empty()),
+        client_message_id: hya.client_message_id.filter(|id| !id.is_empty()),
+    })
+}
+fn steer_injected(turn: &str, message: &str) -> Value {
+    json!({
+        "outcome": "injected",
+        "_meta": {"hya": {"turnId": turn, "messageId": message}}
+    })
+}
+fn steer_prompt_required() -> Value {
+    json!({"outcome": "promptRequired", "reason": "noRunningTurn"})
+}
+fn steer_failed(reason: &str) -> Value {
+    json!({"outcome": "failed", "reason": reason})
+}
+fn steer_unsupported() -> Error {
+    Error::method_not_found().data("the bound hya daemon does not support session steering")
+}
+fn steer_stopped(prompt_required: bool, has_expected: bool) -> Value {
+    if has_expected {
+        steer_failed("turnMismatch")
+    } else if prompt_required {
+        steer_prompt_required()
+    } else {
+        steer_failed("stopped")
+    }
+}
+fn release_active(s: &Session, state: &Arc<ActivePrompt>) {
+    let mut a = lock(&s.active);
+    if a.as_ref().is_some_and(|p| Arc::ptr_eq(p, state)) {
+        a.take();
+    }
+    drop(a);
+    state.close();
+    s.idle.notify_waiters();
+}
+
+async fn drive_new_turn(
+    s: Arc<Session>,
+    client: Editor,
+    turn: String,
+    cancel: CancellationToken,
+    prompt: Arc<ActivePrompt>,
+    wants: u8,
+) {
+    let sdk = s.sdk();
+    let wm = s.wm();
+    let res: Result<()> = async {
+        let live = ok(read_during_turn(|| sdk.stream_session(&s.id, wm)).await)?;
+        let mut out = Output::new(&s, client, turn.clone(), wm, wants);
+        out.16 = !s.backend.no_follow.load(Relaxed);
+        out.replay_before_turn().await?;
+        out.drive(live, &cancel).await?;
+        Ok(())
+    }
+    .await;
+    if res.is_err() {
+        let _ = sdk.cancel_matching_turn(&s.id, &turn).await;
+    }
+    release_active(&s, &prompt);
+}
+
+/// The turn whose `hya.steer` record holds `key`, read from the session projection.
+async fn recorded_steer_turn(sdk: &Sdk, session: &str, key: &str) -> SdkRes<Option<String>> {
+    let info = sdk.get_session(session).await?;
+    let Some(Ok(extensions)) = info.extensions.as_ref().map(serde_json::to_value) else {
+        return Ok(None);
+    };
+    Ok(extensions["hya.steer"].as_array().and_then(|records| {
+        records
+            .iter()
+            .find(|r| {
+                (r["kind"] == "applied" || r["kind"] == "opened")
+                    && r["payload"]["clientMessageId"] == key
+            })
+            .and_then(|r| r["payload"]["turnId"].as_str())
+            .map(str::to_owned)
     }))
+}
+
+async fn start_new_turn(
+    agent: &Arc<Agent>,
+    s: &Arc<Session>,
+    prompt: pb::PromptTurn,
+    client_message_id: Option<String>,
+    client: Editor,
+    stop: &CancellationToken,
+) -> Result<Value> {
+    // Confirm idle under the same admission slot a `session/prompt` checks,
+    // so a racing prompt cannot run a parallel turn.
+    let cancel = agent.shutdown.child_token();
+    let state = ActivePrompt::new(cancel.clone(), true);
+    if !s.install(&state)? {
+        return Ok(steer_failed("sessionBusy"));
+    }
+    // Like `session/prompt`, a new turn needs the editor MCP servers on the current daemon.
+    let rebound = tokio::select! {
+        biased;
+        () = stop.cancelled() => Err(Error::request_cancelled()),
+        r = s.rebind(true, true) => r,
+    };
+    if let Err(e) = rebound {
+        release_active(s, &state);
+        return Err(e);
+    }
+    if stop.is_cancelled() {
+        release_active(s, &state);
+        return Err(Error::request_cancelled());
+    }
+    // The session was closed while the editor MCP servers were reattached.
+    if s.is_closed() {
+        release_active(s, &state);
+        return Err(unk(&s.id));
+    }
+    let kind = pb::create_turn_request::Kind::Prompt(prompt);
+    let turn = match create_turn(s, &s.sdk(), kind, client_message_id).await {
+        Ok(t) if !t.id.is_empty() => t,
+        Ok(_) => {
+            release_active(s, &state);
+            return Ok(steer_failed("backendError"));
+        }
+        Err(SdkError::Api { code, .. }) if code == "session_busy" => {
+            release_active(s, &state);
+            return Ok(steer_failed("sessionBusy"));
+        }
+        Err(SdkError::Api { code, message }) if code == "invalid_argument" => {
+            release_active(s, &state);
+            return Err(inv(message));
+        }
+        Err(SdkError::Api { code, .. }) if code == "session_not_found" => {
+            release_active(s, &state);
+            return Err(unk(&s.id));
+        }
+        Err(_) => {
+            release_active(s, &state);
+            return Ok(steer_failed("backendError"));
+        }
+    };
+    state.bind(&turn.id);
+    let wants = agent.ready().map_or(0, wants_of);
+    agent.work.spawn(drive_new_turn(
+        s.clone(),
+        client,
+        turn.id,
+        cancel,
+        state,
+        wants,
+    ));
+    Ok(json!({"outcome": "startedNewTurn"}))
+}
+
+/// `cancel` fires when the editor cancels the request or the agent shuts down.
+#[allow(clippy::too_many_arguments)]
+async fn steer_request(
+    agent: &Arc<Agent>,
+    s: Arc<Session>,
+    ticket: u64,
+    input: SteerInput,
+    active: Option<Arc<ActivePrompt>>,
+    client: Editor,
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    let _slot = s.begin_steer(ticket, cancel).await?;
+    if cancel.is_cancelled() {
+        return Err(Error::request_cancelled());
+    }
+    if s.rebind(true, false).await.is_err() {
+        return Ok(steer_failed("backendError"));
+    }
+    let sdk = s.sdk();
+    if !sdk.supports_steering().await {
+        return Err(steer_unsupported());
+    }
+    if cancel.is_cancelled() {
+        return Err(Error::request_cancelled());
+    }
+    // Only the content's static validation comes before a recorded key: the
+    // daemon answers a key it recorded, also for text that names a command.
+    let prompt = prompt_content(input.prompt)?;
+    let recorded = match &input.client_message_id {
+        Some(key) => match recorded_steer_turn(&sdk, &s.id, key).await {
+            Ok(turn) => turn,
+            Err(SdkError::Api { code, .. }) if code == "session_not_found" => {
+                return Err(unk(&s.id));
+            }
+            Err(_) => return Ok(steer_failed("backendError")),
+        },
+        None => None,
+    };
+    if recorded.is_none() && prompt_command(&prompt, &s.commands).is_some() {
+        return Ok(steer_failed("notSteerable"));
+    }
+    if cancel.is_cancelled() {
+        return Err(Error::request_cancelled());
+    }
+    let expected = input.expected_turn_id.is_some();
+    let target = match (recorded, &active) {
+        // A retry: the daemon replays its receipt or rejects other content or target.
+        (Some(turn), _) => input.expected_turn_id.clone().unwrap_or(turn),
+        (None, Some(p)) => {
+            if p.stopped() {
+                return Ok(steer_stopped(input.prompt_required, expected));
+            }
+            if !p.steerable {
+                // The target is compared first: only a steer for this prompt's turn is notSteerable.
+                let named = match (&input.expected_turn_id, &*p.target.borrow()) {
+                    (None, _) => true,
+                    (Some(expected), SteerTarget::Bound(turn)) => expected == turn,
+                    (Some(_), _) => false,
+                };
+                return Ok(steer_failed(if named {
+                    "notSteerable"
+                } else {
+                    "turnMismatch"
+                }));
+            }
+            let mut rx = p.target.subscribe();
+            let mut state = rx.borrow().clone();
+            while matches!(state, SteerTarget::Pending) {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(Error::request_cancelled()),
+                    () = p.cancel.cancelled() => return Ok(steer_stopped(input.prompt_required, expected)),
+                    next = rx.wait_for(|t| !matches!(t, SteerTarget::Pending)) => {
+                        state = match next {
+                            Ok(t) => t.clone(),
+                            Err(_) => SteerTarget::Closed,
+                        };
+                    }
+                }
+            }
+            let SteerTarget::Bound(turn) = state else {
+                // The captured prompt ended before it received a public turn id.
+                if p.stopped() {
+                    return Ok(steer_stopped(input.prompt_required, expected));
+                }
+                if expected {
+                    return Ok(steer_failed("turnMismatch"));
+                }
+                if input.prompt_required {
+                    return Ok(steer_prompt_required());
+                }
+                return start_new_turn(agent, &s, prompt, input.client_message_id, client, cancel)
+                    .await;
+            };
+            if p.stopped() {
+                return Ok(steer_stopped(input.prompt_required, expected));
+            }
+            if let Some(expected) = &input.expected_turn_id
+                && expected != &turn
+            {
+                return Ok(steer_failed("turnMismatch"));
+            }
+            turn
+        }
+        (None, None) => match &input.expected_turn_id {
+            Some(expected) => expected.clone(),
+            None => {
+                if input.prompt_required {
+                    return Ok(steer_prompt_required());
+                }
+                return start_new_turn(agent, &s, prompt, input.client_message_id, client, cancel)
+                    .await;
+            }
+        },
+    };
+    let request = pb::SteerTurnRequest {
+        session: s.id.clone(),
+        turn: target,
+        prompt: Some(prompt.clone()),
+        client_message_id: input.client_message_id.clone(),
+    };
+    // The daemon can hold a steer without bound. A cancelled request still gets
+    // its outcome; after shutdown nobody is left to answer.
+    let sent = tokio::select! {
+        biased;
+        () = agent.shutdown.cancelled() => return Err(Error::request_cancelled()),
+        r = sdk.steer_turn(&request) => r,
+    };
+    let response = match sent {
+        Ok(r) => r,
+        Err(SdkError::Api { code, .. }) if code == "session_not_found" => {
+            return Err(unk(&s.id));
+        }
+        Err(SdkError::Api { code, message }) if code == "invalid_argument" => {
+            return Err(inv(message));
+        }
+        // The daemon refuses a steer while it deletes the session or shuts down.
+        Err(SdkError::Api { code, .. }) if code == "session_busy" => {
+            return Ok(steer_failed("sessionBusy"));
+        }
+        Err(_) => return Ok(steer_failed("backendError")),
+    };
+    match response.outcome.as_str() {
+        // The key was recorded by the new turn it started.
+        "injected" if response.turn_id == response.message_id => {
+            Ok(json!({"outcome": "startedNewTurn"}))
+        }
+        "injected" => Ok(steer_injected(&response.turn_id, &response.message_id)),
+        "noActiveTurn" => {
+            // Stop can release the captured prompt while the daemon processes the steer.
+            if cancel.is_cancelled() {
+                return Err(Error::request_cancelled());
+            }
+            if active.as_ref().is_some_and(|p| p.stopped()) {
+                return Ok(steer_stopped(input.prompt_required, expected));
+            }
+            if expected {
+                return Ok(steer_failed("turnMismatch"));
+            }
+            if input.prompt_required {
+                return Ok(steer_prompt_required());
+            }
+            if s.active_prompt().is_some() {
+                return Ok(steer_failed("sessionBusy"));
+            }
+            start_new_turn(agent, &s, prompt, input.client_message_id, client, cancel).await
+        }
+        "turnMismatch" => Ok(steer_failed("turnMismatch")),
+        "notSteerable" => Ok(steer_failed("notSteerable")),
+        _ => Ok(steer_failed("backendError")),
+    }
 }
 
 async fn run_turn(
@@ -1687,6 +2277,7 @@ async fn run_turn(
     kind: pb::create_turn_request::Kind,
     wants: u8,
     cancel: &CancellationToken,
+    prompt: &ActivePrompt,
 ) -> Result<PromptResponse> {
     let cancelled = || Ok(PromptResponse::new(StopReason::Cancelled));
     if matches!(&kind, pb::create_turn_request::Kind::Command(c) if c.command == "compact") {
@@ -1701,7 +2292,7 @@ async fn run_turn(
             if cancel.is_cancelled() {
                 return cancelled();
             }
-            match create_turn(session, &sdk, kind.clone()).await {
+            match create_turn(session, &sdk, kind.clone(), None).await {
                 Ok(t) => break 'admit t,
                 Err(SdkError::Api { code, .. }) if code == "session_busy" => {
                     // Only the admitted prompt drives interactions. Check on each
@@ -1754,6 +2345,7 @@ async fn run_turn(
             }
         }
     };
+    prompt.bind(&turn.id);
     let mut out = Output::new(session, client, turn.id.clone(), wm, wants);
     out.16 = !session.backend.no_follow.load(Relaxed);
     let res = async {
@@ -1785,16 +2377,28 @@ async fn create_turn(
     session: &Session,
     sdk: &Sdk,
     kind: pb::create_turn_request::Kind,
+    client_message_id: Option<String>,
 ) -> SdkRes<pb::TurnInfo> {
     if !session.backend.no_follow.load(Relaxed) {
-        if let Some(t) =
-            crate::headless::create_turn_awaiting_work(sdk, &session.id, kind.clone()).await?
+        if let Some(t) = crate::headless::create_turn_awaiting_work(
+            sdk,
+            &session.id,
+            kind.clone(),
+            client_message_id.clone(),
+        )
+        .await?
         {
             return Ok(t);
         }
         session.backend.no_follow.store(true, Relaxed);
     }
-    sdk.create_turn(&session.id, kind).await
+    sdk.create_turn_request(&pb::CreateTurnRequest {
+        session: session.id.to_string(),
+        kind: Some(kind),
+        await_background_work: false,
+        client_message_id,
+    })
+    .await
 }
 
 async fn run_compact(
@@ -1904,6 +2508,24 @@ fn record_turn_usage(sum: &mut Option<Usage>, turn: &str, event: &pb::TokensReco
     }
 }
 
+/// A persisted steer receipt (`hya.steer` / `applied`) precedes the steered
+/// user message (`messageId`) in the same batch. It marks a segment boundary
+/// inside the owning ACP prompt rather than a new turn.
+fn steer_applied_message(x: &pb::ExtensionEvent, turn: &str) -> Option<String> {
+    if x.bundle != "hya.steer" || x.kind != "applied" {
+        return None;
+    }
+    let payload = serde_json::to_value(x.payload.as_ref()?).ok()?;
+    if payload.get("turnId")?.as_str()? != turn {
+        return None;
+    }
+    payload
+        .get("messageId")?
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
 struct Output<'a>(
     &'a Session,
     Editor,
@@ -1922,6 +2544,7 @@ struct Output<'a>(
     Option<UsageUpdate>,  // Latest context usage sent this turn; refreshed with cost at the end.
     HashSet<String>,      // Assistant messages of this turn, wake-up turns included.
     bool,                 // The turn awaits background work: wake-up turns belong to this prompt.
+    HashSet<String>,      // Steered user message IDs (`hya.steer` applied) inside this turn.
 );
 impl<'a> Output<'a> {
     fn new(session: &'a Session, client: Editor, turn: String, wm: u64, wants: u8) -> Self {
@@ -1943,6 +2566,7 @@ impl<'a> Output<'a> {
             None,
             HashSet::new(),
             false,
+            HashSet::new(),
         )
     }
 
@@ -2149,12 +2773,16 @@ impl<'a> Output<'a> {
                 }
             }
             Some(P::MessageStarted(m)) if own && m.message == self.2 => self.3 = true,
-            // A later user message starts another turn. With `await_background_work`
-            // the session admits no other prompt until this one ends, so it is a
-            // wake-up turn reporting background work (a job notice, subagent mail):
-            // its output belongs to this prompt.
+            // A later user message starts another turn unless it is a steer
+            // already attributed to this turn by `hya.steer` applied, or a
+            // wake-up turn under `await_background_work` (a job notice or
+            // subagent mail), whose output also belongs to this prompt.
             Some(P::MessageStarted(m))
-                if own && !manual && !self.16 && m.role == Role::User as i32 =>
+                if own
+                    && !manual
+                    && !self.16
+                    && !self.17.contains(&m.message)
+                    && m.role == Role::User as i32 =>
             {
                 self.3 = false
             }
@@ -2180,8 +2808,16 @@ impl<'a> Output<'a> {
                 self.7.insert(r.request.clone());
                 self.8.remove(&r.request);
             }
-            Some(P::ExtensionEvent(x)) if own && self.3 && self.6 & 4 != 0 => {
-                if let Some(n) = retry_notice(x) {
+            Some(P::ExtensionEvent(x)) if own => {
+                // The applied receipt carries the steered message ID and must be
+                // seen even before `self.3` flips back for a replayed turn.
+                if let Some(mid) = steer_applied_message(x, &self.2) {
+                    self.17.insert(mid);
+                }
+                if self.3
+                    && self.6 & 4 != 0
+                    && let Some(n) = retry_notice(x)
+                {
                     self.0.send(&self.1, SessionUpdate::Notice(n))?;
                 }
             }
@@ -2955,7 +3591,7 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
             root_session(&sdk, &r.session_id.0).await?;
             let session = lock(&a.sessions).remove(&r.session_id);
             if let Some(s) = session {
-                s.cancel();
+                s.close();
                 // The prompt still needs the daemon session to observe the cancelled turn.
                 when_idle(&Arc::downgrade(&s), |_| ()).await;
             }
@@ -2984,10 +3620,25 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
     let b = on!(b, a, |r: CloseSessionRequest, rp, _| {
         let res = a.opened_root(&r.session_id).await.map(|s| {
             lock(&a.sessions).remove(&r.session_id);
-            s.cancel();
+            s.close();
             CloseSessionResponse::new()
         });
         rp.respond_with_result(res)
+    });
+    // Catch-all for extension methods (any method starting with `_`). It is
+    // registered last so every standard request hits its specific handler.
+    let b = on!(b, a, |r: AgentRequest, rp, c| {
+        match r {
+            AgentRequest::ExtMethodRequest(ext) if ext.method.as_ref() == "_session/steering" => {
+                let params = serde_json::from_str::<Value>(ext.params.get())
+                    .map_err(|e| inv(format!("invalid steering params: {e}")));
+                match params {
+                    Ok(params) => a.steering(params, rp, c),
+                    Err(e) => rp.respond_with_error(e),
+                }
+            }
+            _ => rp.respond_with_error(Error::method_not_found()),
+        }
     });
     let a = agent.clone();
     b.on_receive_notification(
@@ -3637,7 +4288,10 @@ mod tests {
                     SessionMirror::default(),
                     Updates("/w".into(), HashMap::new(), HashMap::new()),
                 )),
-                active: Mutex::new(Some(cancel.clone())),
+                active: Mutex::new(Some(ActivePrompt::new(cancel.clone(), true))),
+                closed: AtomicBool::default(),
+                steer_order: Mutex::default(),
+                steer_wake: Notify::new(),
                 idle: Arc::default(),
                 seen: AtomicU64::default(),
                 plan_operations: false,
@@ -3760,9 +4414,14 @@ mod tests {
         }
         send(None, "session/cancel", json!({"sessionId":id.0}));
         send(Some(12), "session/list", json!({}));
+        send(
+            Some(13),
+            "_session/steering",
+            json!({"sessionId":id.0, "prompt":[{"type":"text","text":"x"}]}),
+        );
         drop(tx);
         let mut by_id = HashMap::new();
-        for _ in 0..11 {
+        for _ in 0..12 {
             let Some(TransportFrame::Single(frame)) =
                 tokio::time::timeout(Duration::from_secs(10), editor.rx.next())
                     .await
@@ -3773,7 +4432,7 @@ mod tests {
             let wire = serde_json::to_value(frame).unwrap();
             by_id.insert(wire["id"].as_u64().unwrap(), wire);
         }
-        for n in 2..=11 {
+        for n in (2..=11).chain([13]) {
             let wire = &by_id[&n];
             assert_eq!(wire["error"]["code"], -32602, "{wire}");
             assert_eq!(
@@ -3834,6 +4493,1281 @@ mod tests {
         assert_eq!(serde_json::to_value(m).unwrap()["error"]["code"], -32601);
         drop(editor);
         let _ = task.await;
+    }
+
+    #[derive(Default)]
+    struct SteerMock {
+        calls: Mutex<Vec<(String, String, pb::SteerTurnRequest)>>,
+        creates: Mutex<Vec<pb::CreateTurnRequest>>,
+        recorded: Mutex<Vec<Value>>,
+        replies: Mutex<std::collections::VecDeque<(String, String, String)>>,
+        failure: Mutex<Option<(u16, String, String)>>,
+        health: AtomicBool,
+        block_health: AtomicBool,
+        block_session: AtomicBool,
+        block_first: AtomicBool,
+        /// The `CreateTurnRequest` fields of an older daemon.
+        create_fields: Mutex<Option<&'static [&'static str]>>,
+        started: Notify,
+        gate: Notify,
+    }
+    impl SteerMock {
+        async fn steer(
+            self: Arc<Self>,
+            session: String,
+            turn: String,
+            req: pb::SteerTurnRequest,
+        ) -> std::result::Result<
+            axum::Json<pb::SteerTurnResponse>,
+            (axum::http::StatusCode, axum::Json<Value>),
+        > {
+            lock(&self.calls).push((session, turn.clone(), req));
+            if self
+                .block_first
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                self.started.notify_one();
+                self.gate.notified().await;
+            }
+            if let Some((status, code, message)) = lock(&self.failure).take() {
+                let status = axum::http::StatusCode::from_u16(status).unwrap();
+                return Err((
+                    status,
+                    axum::Json(json!({"error":{"code":code,"message":message}})),
+                ));
+            }
+            let (outcome, turn_id, message_id) = lock(&self.replies)
+                .pop_front()
+                .unwrap_or_else(|| ("injected".into(), turn, "U2".into()));
+            Ok(axum::Json(pb::SteerTurnResponse {
+                outcome,
+                turn_id,
+                message_id,
+            }))
+        }
+    }
+    async fn spawn_steer_mock(mock: Arc<SteerMock>) -> String {
+        use axum::{
+            Json, Router,
+            extract::{Path as RoutePath, State},
+            routing::{get, post},
+        };
+        let app = Router::new()
+            .route(
+                "/v2/health",
+                get(|State(m): State<Arc<SteerMock>>| async move {
+                    if m.block_health.swap(false, Relaxed) {
+                        m.started.notify_one();
+                        m.gate.notified().await;
+                    }
+                    Json(pb::GetHealthResponse {
+                        ok: true,
+                        version: "0.68.0".into(),
+                        capabilities: if m.health.load(std::sync::atomic::Ordering::Acquire) {
+                            vec!["steering".into()]
+                        } else {
+                            Vec::new()
+                        },
+                        ..Default::default()
+                    })
+                }),
+            )
+            .route(
+                "/v2/sessions/{session}/turns/{turn}/steer",
+                post(
+                    |State(m): State<Arc<SteerMock>>,
+                     RoutePath((session, turn)): RoutePath<(String, String)>,
+                     Json(req): Json<pb::SteerTurnRequest>| async move {
+                        m.steer(session, turn, req).await
+                    },
+                ),
+            )
+            .route(
+                "/v2/sessions/{session}",
+                get(
+                    |State(m): State<Arc<SteerMock>>,
+                     RoutePath(session): RoutePath<String>| async move {
+                        if m.block_session.swap(false, Relaxed) {
+                            m.started.notify_one();
+                            m.gate.notified().await;
+                        }
+                        Json(json!({
+                            "id": session,
+                            "extensions": {"hya.steer": lock(&m.recorded).clone()},
+                        }))
+                    },
+                )
+                .delete(|| async { Json(json!({})) })
+                .patch(|RoutePath(session): RoutePath<String>| async move {
+                    Json(json!({"id": session}))
+                }),
+            )
+            .route(
+                "/v2/sessions/{session}/turns",
+                post(
+                    |State(m): State<Arc<SteerMock>>,
+                     RoutePath(session): RoutePath<String>,
+                     Json(body): Json<serde_json::Map<String, Value>>| async move {
+                        // An older daemon rejects the first field it does not know.
+                        let unknown = lock(&m.create_fields).and_then(|known| {
+                            let field = body.keys().find(|k| !known.contains(&k.as_str()))?;
+                            Some(<serde_json::Error as serde::de::Error>::unknown_field(
+                                field, known,
+                            ))
+                        });
+                        lock(&m.creates).push(serde_json::from_value(Value::Object(body)).unwrap());
+                        if let Some(e) = unknown {
+                            let message = format!(
+                                "invalid request body: Failed to deserialize the JSON body into the target type: {e}"
+                            );
+                            return Err((
+                                axum::http::StatusCode::BAD_REQUEST,
+                                Json(json!({"error":{"code":"invalid_argument","message":message}})),
+                            ));
+                        }
+                        Ok(Json(pb::CreateTurnResponse {
+                            turn: Some(pb::TurnInfo {
+                                id: "N1".into(),
+                                session,
+                                ..Default::default()
+                            }),
+                        }))
+                    },
+                ),
+            )
+            .with_state(mock);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+    fn steering_agent(url: String) -> Arc<Agent> {
+        Arc::new(Agent {
+            backend: Arc::new(Backend {
+                spec: None,
+                url: Mutex::new(url),
+                no_follow: AtomicBool::new(true),
+            }),
+            ..Default::default()
+        })
+    }
+    fn steering_session(
+        agent: &Agent,
+        id: &str,
+        active: Option<Arc<ActivePrompt>>,
+    ) -> Arc<Session> {
+        let url = lock(&agent.backend.url).clone();
+        let sdk = Arc::new(Sdk::for_local_daemon(url.clone(), "").unwrap());
+        Arc::new(Session {
+            backend: agent.backend.clone(),
+            sdk: Mutex::new((url, sdk)),
+            id: id.into(),
+            workdir: "/w".into(),
+            observed: Mutex::new((
+                SessionMirror::default(),
+                Updates("/w".into(), HashMap::new(), HashMap::new()),
+            )),
+            active: Mutex::new(active),
+            closed: AtomicBool::default(),
+            steer_order: Mutex::default(),
+            steer_wake: Notify::new(),
+            idle: Arc::default(),
+            seen: AtomicU64::default(),
+            plan_operations: false,
+            stopping: AtomicBool::default(),
+            peers: None,
+            config: Mutex::default(),
+            commands: Vec::new(),
+            _watch: CancellationToken::new().drop_guard(),
+        })
+    }
+    fn bound_prompt(cancel: CancellationToken, steerable: bool, turn: &str) -> Arc<ActivePrompt> {
+        let prompt = ActivePrompt::new(cancel, steerable);
+        prompt.bind(turn);
+        prompt
+    }
+    fn rpc_send(editor: &Channel, id: Option<u64>, method: &str, params: Value) {
+        let mut msg = json!({"jsonrpc":"2.0","method":method,"params":params});
+        if let Some(id) = id {
+            msg["id"] = json!(id);
+        }
+        editor
+            .tx
+            .unbounded_send(TransportFrame::Single(serde_json::from_value(msg).unwrap()))
+            .unwrap();
+    }
+    async fn rpc_recv(editor: &mut Channel, id: u64) -> Value {
+        loop {
+            let Some(TransportFrame::Single(frame)) =
+                tokio::time::timeout(Duration::from_secs(5), editor.rx.next())
+                    .await
+                    .unwrap()
+            else {
+                panic!("channel closed");
+            };
+            let wire = serde_json::to_value(frame).unwrap();
+            if wire["id"] == json!(id) {
+                return wire;
+            }
+        }
+    }
+    async fn start_rpc(agent: Arc<Agent>) -> (Channel, tokio::task::JoinHandle<Result<()>>) {
+        let (editor, adapter) = Channel::duplex();
+        let task = tokio::spawn(endpoint(&agent).connect_to(adapter));
+        (editor, task)
+    }
+    fn steering_call(session: &str, text: &str, meta: Value) -> Value {
+        json!({
+            "sessionId": session,
+            "prompt": [{"type":"text","text":text}],
+            "_meta": meta,
+        })
+    }
+
+    #[tokio::test]
+    async fn initialize_advertises_steering_only_when_the_daemon_supports_it() {
+        for (health, expected) in [(true, true), (false, false)] {
+            let mock = Arc::new(SteerMock::default());
+            mock.health
+                .store(health, std::sync::atomic::Ordering::Release);
+            let url = spawn_steer_mock(mock).await;
+            let agent = Agent {
+                backend: Arc::new(Backend {
+                    spec: None,
+                    url: Mutex::new(url),
+                    no_follow: AtomicBool::default(),
+                }),
+                ..Default::default()
+            };
+            let wire = serde_json::to_value(
+                agent
+                    .initialize(InitializeRequest::new(ProtocolVersion::V1))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            if expected {
+                assert_eq!(wire["_meta"]["steering"]["supported"], true, "{wire}");
+            } else {
+                assert!(wire.get("_meta").is_none(), "{wire}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn steering_routes_to_the_bind_target_with_content_and_attachments() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health
+            .store(true, std::sync::atomic::Ordering::Release);
+        let url = spawn_steer_mock(mock.clone()).await;
+        let agent = steering_agent(url);
+        let active = bound_prompt(CancellationToken::new(), true, "U1");
+        lock(&agent.sessions).insert(
+            SessionId::new("S"),
+            steering_session(&agent, "S", Some(active.clone())),
+        );
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        assert_eq!(
+            rpc_recv(&mut editor, 1).await["result"]["protocolVersion"],
+            1
+        );
+        let params = json!({
+            "sessionId": "S",
+            "prompt": [
+                {"type":"text","text":"adjust the plan"},
+                {"type":"image","data":"aGk=","mimeType":"image/png"},
+            ],
+            "_meta": {
+                "steering": {"idleBehavior": "promptRequired"},
+                "hya": {"expectedTurnId": "U1", "clientMessageId": "C2"},
+            },
+        });
+        rpc_send(&editor, Some(2), "_session/steering", params);
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(
+            wire["result"],
+            json!({
+                "outcome": "injected",
+                "_meta": {"hya": {"turnId": "U1", "messageId": "U2"}}
+            }),
+            "{wire}"
+        );
+        let calls = lock(&mock.calls).clone();
+        assert_eq!(calls.len(), 1);
+        let (session, turn, req) = &calls[0];
+        assert_eq!((session.as_str(), turn.as_str()), ("S", "U1"));
+        assert_eq!(req.session, "S");
+        assert_eq!(req.turn, "U1");
+        assert_eq!(req.client_message_id.as_deref(), Some("C2"));
+        let prompt = req.prompt.as_ref().unwrap();
+        assert_eq!(prompt.text, "adjust the plan");
+        assert_eq!(prompt.attachments.len(), 1);
+        assert_eq!(prompt.attachments[0].name, "image-1");
+        assert_eq!(prompt.attachments[0].mime, "image/png");
+        assert_eq!(prompt.attachments[0].data, b"hi");
+        assert!(!active.cancel.is_cancelled());
+        drop(editor);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn steering_maps_api_errors() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health
+            .store(true, std::sync::atomic::Ordering::Release);
+        let url = spawn_steer_mock(mock.clone()).await;
+        let agent = steering_agent(url);
+        let active = bound_prompt(CancellationToken::new(), true, "U1");
+        lock(&agent.sessions).insert(
+            SessionId::new("S"),
+            steering_session(&agent, "S", Some(active)),
+        );
+        let (mut editor, task) = start_rpc(agent).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+        lock(&mock.failure).replace((400, "invalid_argument".into(), "bad image".into()));
+        rpc_send(
+            &editor,
+            Some(6),
+            "_session/steering",
+            steering_call("S", "steer", json!({})),
+        );
+        let wire = rpc_recv(&mut editor, 6).await;
+        assert_eq!(wire["error"]["code"], -32602, "{wire}");
+        assert_eq!(wire["error"]["data"], "bad image");
+        lock(&mock.failure).replace((404, "session_not_found".into(), "missing".into()));
+        rpc_send(
+            &editor,
+            Some(7),
+            "_session/steering",
+            steering_call("S", "steer", json!({})),
+        );
+        let wire = rpc_recv(&mut editor, 7).await;
+        assert_eq!(wire["error"]["code"], -32002, "{wire}");
+        assert!(mock.health.load(std::sync::atomic::Ordering::Acquire));
+        drop(editor);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn steering_retry_with_a_recorded_key_replays_its_receipt() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health
+            .store(true, std::sync::atomic::Ordering::Release);
+        lock(&mock.recorded).extend([
+            json!({"kind":"applied","payload":{"turnId":"U1","messageId":"U2","clientMessageId":"C2"}}),
+            json!({"kind":"opened","payload":{"turnId":"N1","clientMessageId":"C3"}}),
+        ]);
+        lock(&mock.replies).push_back(("injected".into(), "N1".into(), "N1".into()));
+        let url = spawn_steer_mock(mock.clone()).await;
+        let agent = steering_agent(url);
+        let later = bound_prompt(CancellationToken::new(), true, "U9");
+        lock(&agent.sessions).insert(SessionId::new("S"), steering_session(&agent, "S", None));
+        lock(&agent.sessions).insert(
+            SessionId::new("T"),
+            steering_session(&agent, "T", Some(later)),
+        );
+        let (mut editor, task) = start_rpc(agent).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+        // The key started N1: a retry during that turn is not injected into it.
+        rpc_send(
+            &editor,
+            Some(2),
+            "_session/steering",
+            steering_call("T", "x", json!({"hya":{"clientMessageId":"C3"}})),
+        );
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(
+            wire["result"],
+            json!({"outcome": "startedNewTurn"}),
+            "{wire}"
+        );
+        // The key was injected into U1, which has ended: no new turn starts.
+        rpc_send(
+            &editor,
+            Some(3),
+            "_session/steering",
+            steering_call("S", "x", json!({"hya":{"clientMessageId":"C2"}})),
+        );
+        let wire = rpc_recv(&mut editor, 3).await;
+        assert_eq!(
+            wire["result"],
+            json!({"outcome": "injected", "_meta": {"hya": {"turnId": "U1", "messageId": "U2"}}}),
+            "{wire}"
+        );
+        let targets: Vec<_> = lock(&mock.calls)
+            .iter()
+            .map(|(_, turn, req)| (turn.clone(), req.client_message_id.clone()))
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                ("N1".to_owned(), Some("C3".to_owned())),
+                ("U1".to_owned(), Some("C2".to_owned()))
+            ]
+        );
+        assert!(lock(&mock.creates).is_empty());
+        // A new key is recorded by the turn it starts.
+        rpc_send(
+            &editor,
+            Some(4),
+            "_session/steering",
+            steering_call("S", "x", json!({"hya":{"clientMessageId":"C4"}})),
+        );
+        let wire = rpc_recv(&mut editor, 4).await;
+        assert_eq!(wire["result"]["outcome"], "startedNewTurn", "{wire}");
+        assert_eq!(
+            lock(&mock.creates)[0].client_message_id.as_deref(),
+            Some("C4")
+        );
+        drop(editor);
+        let _ = task.await;
+    }
+
+    /// Only a daemon that names `awaitBackgroundWork` as an unknown field
+    /// predates it. One that cannot take the key, such as a handoff peer from
+    /// before steering, refuses only the key: later prompts still await their
+    /// background work.
+    #[tokio::test]
+    async fn only_an_unknown_await_background_work_field_turns_it_off() {
+        const BEFORE_KEYS: &[&str] = &[
+            "session",
+            "await_background_work",
+            "awaitBackgroundWork",
+            "prompt",
+            "command",
+            "shell",
+        ];
+        const BEFORE_BOTH: &[&str] = &["session", "prompt", "command", "shell"];
+        // (daemon fields, key, whether it is refused, awaitBackgroundWork of
+        // each create it sends, and of a later unkeyed create)
+        for (fields, key, refused, sent, later) in [
+            (BEFORE_KEYS, Some("k"), true, &[true][..], true),
+            (BEFORE_BOTH, None, false, &[true, false], false),
+            (BEFORE_BOTH, Some("k"), true, &[true, false], false),
+        ] {
+            let row = format!("{fields:?} {key:?}");
+            let mock = Arc::new(SteerMock::default());
+            mock.health
+                .store(true, std::sync::atomic::Ordering::Release);
+            lock(&mock.create_fields).replace(fields);
+            let agent = Arc::new(Agent {
+                backend: Arc::new(Backend {
+                    spec: None,
+                    url: Mutex::new(spawn_steer_mock(mock.clone()).await),
+                    no_follow: AtomicBool::default(),
+                }),
+                ..Default::default()
+            });
+            for id in ["idle", "other"] {
+                lock(&agent.sessions)
+                    .insert(SessionId::new(id), steering_session(&agent, id, None));
+            }
+            let (mut editor, task) = start_rpc(agent.clone()).await;
+            rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+            let _ = rpc_recv(&mut editor, 1).await;
+            let meta = key.map_or(json!({}), |k| json!({"hya": {"clientMessageId": k}}));
+            rpc_send(
+                &editor,
+                Some(2),
+                "_session/steering",
+                steering_call("idle", "x", meta),
+            );
+            let wire = rpc_recv(&mut editor, 2).await;
+            if refused {
+                assert_eq!(wire["error"]["code"], -32602, "{row}: {wire}");
+                let data = wire["error"]["data"].as_str().unwrap_or_default();
+                assert!(
+                    data.contains("unknown field `clientMessageId`"),
+                    "{row}: {wire}"
+                );
+            } else {
+                assert_eq!(wire["result"]["outcome"], "startedNewTurn", "{row}: {wire}");
+            }
+            let creates: Vec<_> = lock(&mock.creates)
+                .drain(..)
+                .map(|c| (c.await_background_work, c.client_message_id))
+                .collect();
+            let want: Vec<_> = sent.iter().map(|&a| (a, key.map(str::to_owned))).collect();
+            assert_eq!(creates, want, "{row}");
+            rpc_send(
+                &editor,
+                Some(3),
+                "_session/steering",
+                steering_call("other", "y", json!({})),
+            );
+            let wire = rpc_recv(&mut editor, 3).await;
+            assert_eq!(wire["result"]["outcome"], "startedNewTurn", "{row}: {wire}");
+            let last = lock(&mock.creates).last().map(|c| c.await_background_work);
+            assert_eq!(last, Some(later), "{row}");
+            assert_eq!(agent.backend.no_follow.load(Relaxed), !later, "{row}");
+            drop(editor);
+            let _ = task.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn steering_idle_mismatch_and_non_steerable_do_not_write() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health
+            .store(true, std::sync::atomic::Ordering::Release);
+        let url = spawn_steer_mock(mock.clone()).await;
+        let agent = steering_agent(url);
+        let mismatch = bound_prompt(CancellationToken::new(), true, "U1");
+        let command = bound_prompt(CancellationToken::new(), false, "");
+        for (id, active) in [
+            ("idle", None),
+            ("mismatch", Some(mismatch)),
+            ("command", Some(command)),
+        ] {
+            lock(&agent.sessions).insert(SessionId::new(id), steering_session(&agent, id, active));
+        }
+        let (mut editor, task) = start_rpc(agent).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        rpc_send(
+            &editor,
+            Some(2),
+            "_session/steering",
+            steering_call(
+                "idle",
+                "x",
+                json!({"steering":{"idleBehavior":"promptRequired"}}),
+            ),
+        );
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(wire["result"]["outcome"], "promptRequired", "{wire}");
+        assert_eq!(wire["result"]["reason"], "noRunningTurn");
+        assert!(lock(&mock.calls).is_empty());
+        assert!(lock(&mock.creates).is_empty());
+        rpc_send(
+            &editor,
+            Some(3),
+            "_session/steering",
+            steering_call("idle", "x", json!({})),
+        );
+        let wire = rpc_recv(&mut editor, 3).await;
+        assert_eq!(wire["result"]["outcome"], "startedNewTurn", "{wire}");
+        {
+            let creates = lock(&mock.creates);
+            assert_eq!(creates.len(), 1);
+            assert_eq!(creates[0].session, "idle");
+            let Some(pb::create_turn_request::Kind::Prompt(p)) = &creates[0].kind else {
+                panic!("expected prompt turn");
+            };
+            assert_eq!(p.text, "x");
+        }
+        rpc_send(
+            &editor,
+            Some(4),
+            "_session/steering",
+            steering_call("idle", "x", json!({"steering":{"idleBehavior":"queue"}})),
+        );
+        assert_eq!(rpc_recv(&mut editor, 4).await["error"]["code"], -32602);
+        rpc_send(
+            &editor,
+            Some(5),
+            "_session/steering",
+            steering_call("mismatch", "x", json!({"hya":{"expectedTurnId":"U9"}})),
+        );
+        let wire = rpc_recv(&mut editor, 5).await;
+        assert_eq!(wire["result"]["outcome"], "failed", "{wire}");
+        assert_eq!(wire["result"]["reason"], "turnMismatch");
+        rpc_send(
+            &editor,
+            Some(6),
+            "_session/steering",
+            steering_call("command", "/review src", json!({})),
+        );
+        let wire = rpc_recv(&mut editor, 6).await;
+        assert_eq!(wire["result"]["outcome"], "failed", "{wire}");
+        assert_eq!(wire["result"]["reason"], "notSteerable");
+        // A command still being admitted has no turn an explicit target can match.
+        rpc_send(
+            &editor,
+            Some(11),
+            "_session/steering",
+            steering_call("command", "x", json!({"hya":{"expectedTurnId":"U9"}})),
+        );
+        let wire = rpc_recv(&mut editor, 11).await;
+        assert_eq!(wire["result"]["outcome"], "failed", "{wire}");
+        assert_eq!(wire["result"]["reason"], "turnMismatch");
+        rpc_send(
+            &editor,
+            Some(7),
+            "_session/steering",
+            steering_call("missing", "x", json!({})),
+        );
+        assert_eq!(rpc_recv(&mut editor, 7).await["error"]["code"], -32002);
+        // A TUI-only command is reported like other commands, also when idle,
+        // while `session/prompt` still rejects it as invalid params.
+        for (id, session) in [(8, "command"), (9, "idle")] {
+            rpc_send(
+                &editor,
+                Some(id),
+                "_session/steering",
+                steering_call(session, "/help check the pool", json!({})),
+            );
+            let wire = rpc_recv(&mut editor, id).await;
+            assert_eq!(wire["result"]["outcome"], "failed", "{wire}");
+            assert_eq!(wire["result"]["reason"], "notSteerable");
+        }
+        rpc_send(
+            &editor,
+            Some(10),
+            "session/prompt",
+            json!({"sessionId":"idle","prompt":[{"type":"text","text":"/help"}]}),
+        );
+        let wire = rpc_recv(&mut editor, 10).await;
+        assert_eq!(wire["error"]["code"], -32602, "{wire}");
+        assert_eq!(wire["error"]["data"], "/help is only available in the TUI");
+        assert_eq!(lock(&mock.creates).len(), 1);
+        assert!(
+            lock(&mock.calls).is_empty(),
+            "unconsumed steers must not call the daemon"
+        );
+        drop(editor);
+        let _ = task.await;
+    }
+
+    /// What `_session/steering` answers by the local prompt (none, a steerable
+    /// or a non-steerable prompt bound to U1, or one being stopped), the
+    /// request (`expectedTurnId` U1 or U0, `pr` for `idleBehavior:
+    /// "promptRequired"`, `key` for a `clientMessageId` recorded in U1, `cmd`
+    /// for the command-shaped text `/help check the pool`), and the daemon's
+    /// `SteerTurn` reply ("-": nothing may be sent). `want` is the outcome, the
+    /// `failed` reason, or the JSON-RPC error code; `busy` is the daemon's 409
+    /// `session_busy` while it deletes the session or shuts down. The target is
+    /// compared before steerability, and a recorded key goes to the daemon
+    /// before any local answer: it replays the receipt of the same content
+    /// (`injected`) and rejects other content (`invalid`).
+    const ACP_STEER_ROWS: &[(&str, &str, &str, &str)] = &[
+        ("none", "", "-", "startedNewTurn"),
+        ("none", "pr", "-", "promptRequired"),
+        ("none", "U1", "injected", "injected"),
+        ("none", "U0", "noActiveTurn", "turnMismatch"),
+        ("none", "U0 pr", "noActiveTurn", "turnMismatch"),
+        ("none", "U0", "turnMismatch", "turnMismatch"),
+        ("none", "U0", "notSteerable", "notSteerable"),
+        ("none", "key", "injected", "injected"),
+        ("none", "key", "invalid", "-32602"),
+        ("none", "U1", "busy", "sessionBusy"),
+        ("none", "U1 pr", "busy", "sessionBusy"),
+        ("steerable", "", "injected", "injected"),
+        ("steerable", "U1", "injected", "injected"),
+        ("steerable", "U0", "-", "turnMismatch"),
+        ("steerable", "", "noActiveTurn", "sessionBusy"),
+        ("steerable", "pr", "noActiveTurn", "promptRequired"),
+        ("steerable", "U1", "noActiveTurn", "turnMismatch"),
+        ("steerable", "", "turnMismatch", "turnMismatch"),
+        ("steerable", "U1", "notSteerable", "notSteerable"),
+        ("steerable", "key", "injected", "injected"),
+        ("steerable", "", "busy", "sessionBusy"),
+        ("steerable", "U1", "busy", "sessionBusy"),
+        ("steerable", "pr", "busy", "sessionBusy"),
+        ("command", "", "-", "notSteerable"),
+        ("command", "U1", "-", "notSteerable"),
+        ("command", "U0", "-", "turnMismatch"),
+        ("command", "pr", "-", "notSteerable"),
+        ("command", "key", "injected", "injected"),
+        ("stopped", "", "-", "stopped"),
+        ("stopped", "pr", "-", "promptRequired"),
+        ("stopped", "U1", "-", "turnMismatch"),
+        ("stopped", "key", "injected", "injected"),
+        // A recorded key against each local answer above and against a command.
+        ("none", "cmd", "-", "notSteerable"),
+        ("none", "key pr", "injected", "injected"),
+        ("none", "key pr", "invalid", "-32602"),
+        ("none", "key cmd", "injected", "injected"),
+        ("none", "key cmd", "invalid", "-32602"),
+        ("steerable", "cmd", "-", "notSteerable"),
+        ("steerable", "key U0", "invalid", "-32602"),
+        ("steerable", "key cmd", "invalid", "-32602"),
+        ("command", "cmd", "-", "notSteerable"),
+        ("command", "key", "invalid", "-32602"),
+        ("command", "key U1", "injected", "injected"),
+        ("command", "key U0", "invalid", "-32602"),
+        ("command", "key pr", "injected", "injected"),
+        ("command", "key cmd", "invalid", "-32602"),
+        ("stopped", "cmd", "-", "notSteerable"),
+        ("stopped", "key", "invalid", "-32602"),
+        ("stopped", "key pr", "injected", "injected"),
+        ("stopped", "key U1", "injected", "injected"),
+        ("stopped", "key U0", "invalid", "-32602"),
+        ("stopped", "key cmd", "injected", "injected"),
+        ("stopped", "key cmd", "invalid", "-32602"),
+    ];
+
+    #[tokio::test]
+    async fn steering_answers_by_the_local_prompt_the_target_and_the_daemon() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health.store(true, Relaxed);
+        lock(&mock.recorded).push(json!({"kind":"applied","payload":{"turnId":"U1","messageId":"U2","clientMessageId":"C2"}}));
+        let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+        let mut failed = Vec::new();
+        for (id, &(local, request, reply, want)) in (2..).zip(ACP_STEER_ROWS) {
+            let words: Vec<_> = request.split_whitespace().collect();
+            let expected = words.iter().copied().find(|w| w.starts_with('U'));
+            let (prompt_required, keyed) = (words.contains(&"pr"), words.contains(&"key"));
+            let text = if words.contains(&"cmd") {
+                "/help check the pool"
+            } else {
+                "x"
+            };
+            let active = match local {
+                "none" => None,
+                "stopped" => {
+                    let cancel = CancellationToken::new();
+                    cancel.cancel();
+                    Some(bound_prompt(cancel, true, "U1"))
+                }
+                _ => Some(bound_prompt(
+                    CancellationToken::new(),
+                    local == "steerable",
+                    "U1",
+                )),
+            };
+            lock(&agent.sessions)
+                .insert(SessionId::new("S"), steering_session(&agent, "S", active));
+            lock(&mock.replies).clear();
+            lock(&mock.failure).take();
+            match reply {
+                "-" => {}
+                "invalid" => {
+                    let error = "clientMessageId already identifies another input";
+                    lock(&mock.failure).replace((400, "invalid_argument".into(), error.into()));
+                }
+                "busy" => {
+                    lock(&mock.failure).replace((
+                        409,
+                        "session_busy".into(),
+                        "session busy".into(),
+                    ));
+                }
+                outcome => {
+                    let message = if outcome == "injected" { "U2" } else { "" };
+                    lock(&mock.replies).push_back((outcome.into(), "U1".into(), message.into()));
+                }
+            }
+            let (calls, creates) = (lock(&mock.calls).len(), lock(&mock.creates).len());
+            let mut meta = json!({"hya": {}});
+            if let Some(expected) = expected {
+                meta["hya"]["expectedTurnId"] = json!(expected);
+            }
+            if keyed {
+                meta["hya"]["clientMessageId"] = json!("C2");
+            }
+            if prompt_required {
+                meta["steering"] = json!({"idleBehavior": "promptRequired"});
+            }
+            rpc_send(
+                &editor,
+                Some(id),
+                "_session/steering",
+                steering_call("S", text, meta),
+            );
+            let wire = rpc_recv(&mut editor, id).await;
+            let got = match wire["result"]["outcome"].as_str() {
+                Some("failed") => wire["result"]["reason"].as_str().unwrap_or("").to_owned(),
+                Some(outcome) => outcome.to_owned(),
+                None => wire["error"]["code"].to_string(),
+            };
+            let sent: Vec<_> = lock(&mock.calls)[calls..]
+                .iter()
+                .map(|(_, turn, req)| (turn.clone(), req.prompt.clone().unwrap_or_default().text))
+                .collect();
+            let want_sent = match reply {
+                "-" => Vec::new(),
+                _ => vec![(expected.unwrap_or("U1").to_owned(), text.to_owned())],
+            };
+            let created = lock(&mock.creates).len() - creates;
+            if got != want || sent != want_sent || created != usize::from(want == "startedNewTurn")
+            {
+                failed.push(format!(
+                    "{local} [{request}] reply={reply}: {got}, sent {sent:?}, created {created}; want {want}"
+                ));
+            }
+        }
+        assert!(failed.is_empty(), "failing cells:\n{}", failed.join("\n"));
+        drop(editor);
+        let _ = task.await;
+    }
+
+    /// A keyed steer cancelled while its key is looked up is withdrawn, with
+    /// a bound prompt (no SteerTurn) or without one (no new turn).
+    #[tokio::test]
+    async fn steering_cancelled_during_the_key_lookup_is_never_dispatched() {
+        for active in [
+            Some(bound_prompt(CancellationToken::new(), true, "U1")),
+            None,
+        ] {
+            let mock = Arc::new(SteerMock::default());
+            mock.health.store(true, Relaxed);
+            let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+            lock(&agent.sessions)
+                .insert(SessionId::new("S"), steering_session(&agent, "S", active));
+            let (mut editor, task) = start_rpc(agent).await;
+            rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+            let _ = rpc_recv(&mut editor, 1).await;
+            mock.block_session.store(true, Relaxed);
+            rpc_send(
+                &editor,
+                Some(2),
+                "_session/steering",
+                steering_call("S", "withdrawn", json!({"hya":{"clientMessageId":"C9"}})),
+            );
+            tokio::time::timeout(Duration::from_secs(5), mock.started.notified())
+                .await
+                .unwrap();
+            rpc_send(&editor, None, "$/cancel_request", json!({"requestId":2}));
+            rpc_send(&editor, Some(3), "_unknown", json!({}));
+            let _ = rpc_recv(&mut editor, 3).await;
+            mock.gate.notify_one();
+            let wire = rpc_recv(&mut editor, 2).await;
+            assert_eq!(wire["error"]["code"], -32800, "{wire}");
+            assert!(lock(&mock.calls).is_empty());
+            assert!(lock(&mock.creates).is_empty());
+            drop(editor);
+            let _ = task.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn steering_is_not_advertised_or_accepted_by_an_old_daemon() {
+        let mock = Arc::new(SteerMock::default());
+        let url = spawn_steer_mock(mock.clone()).await;
+        let agent = steering_agent(url);
+        let cancel = CancellationToken::new();
+        let active = bound_prompt(cancel.clone(), true, "U1");
+        lock(&agent.sessions).insert(
+            SessionId::new("S"),
+            steering_session(&agent, "S", Some(active)),
+        );
+        let (mut editor, task) = start_rpc(agent).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let init = rpc_recv(&mut editor, 1).await;
+        assert!(init["result"].get("_meta").is_none(), "{init}");
+        rpc_send(
+            &editor,
+            Some(2),
+            "_session/steering",
+            steering_call("S", "x", json!({})),
+        );
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(wire["error"]["code"], -32601, "{wire}");
+        assert!(lock(&mock.calls).is_empty());
+        assert!(
+            !cancel.is_cancelled(),
+            "old daemon must not cancel the active prompt"
+        );
+        drop(editor);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn steering_cancelled_during_health_probe_is_never_dispatched() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health.store(true, Relaxed);
+        let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+        let active = bound_prompt(CancellationToken::new(), true, "U1");
+        lock(&agent.sessions).insert(
+            SessionId::new("S"),
+            steering_session(&agent, "S", Some(active.clone())),
+        );
+        let (mut editor, task) = start_rpc(agent).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+        mock.block_health.store(true, Relaxed);
+        rpc_send(
+            &editor,
+            Some(2),
+            "_session/steering",
+            steering_call("S", "withdrawn", json!({})),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.started.notified())
+            .await
+            .unwrap();
+        rpc_send(&editor, None, "$/cancel_request", json!({"requestId":2}));
+        // The adapter has read the notification once it responds to the next RPC.
+        rpc_send(&editor, Some(3), "_unknown", json!({}));
+        let _ = rpc_recv(&mut editor, 3).await;
+        mock.gate.notify_one();
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(wire["error"]["code"], -32800, "{wire}");
+        assert!(lock(&mock.calls).is_empty());
+        assert!(lock(&mock.creates).is_empty());
+        assert!(!active.cancel.is_cancelled());
+        drop(editor);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn steering_no_active_reply_after_stop_does_not_restart_the_prompt() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health.store(true, Relaxed);
+        mock.block_first.store(true, Relaxed);
+        lock(&mock.replies).push_back(("noActiveTurn".into(), "U1".into(), String::new()));
+        let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+        let active = bound_prompt(CancellationToken::new(), true, "U1");
+        let session = steering_session(&agent, "S", Some(active.clone()));
+        lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+        let (mut editor, task) = start_rpc(agent).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+        rpc_send(
+            &editor,
+            Some(2),
+            "_session/steering",
+            steering_call("S", "correction", json!({})),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.started.notified())
+            .await
+            .unwrap();
+        rpc_send(&editor, None, "session/cancel", json!({"sessionId":"S"}));
+        tokio::time::timeout(Duration::from_secs(5), active.cancel.cancelled())
+            .await
+            .unwrap();
+        release_active(&session, &active);
+        mock.gate.notify_one();
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(
+            wire["result"],
+            json!({"outcome":"failed","reason":"stopped"})
+        );
+        assert!(lock(&mock.creates).is_empty());
+        drop(editor);
+        let _ = task.await;
+    }
+
+    /// `hya acp` exits after the editor leaves although the daemon still holds
+    /// a steer for a turn that another client started. The steer queued behind
+    /// it ends too, without reaching the daemon or starting a turn.
+    #[tokio::test]
+    async fn shutdown_does_not_wait_for_a_steer_the_daemon_holds() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health.store(true, Relaxed);
+        mock.block_first.store(true, Relaxed);
+        let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+        lock(&agent.sessions).insert(SessionId::new("S"), steering_session(&agent, "S", None));
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+        rpc_send(
+            &editor,
+            Some(2),
+            "_session/steering",
+            steering_call("S", "held", json!({"hya":{"expectedTurnId":"U1"}})),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.started.notified())
+            .await
+            .unwrap();
+        rpc_send(
+            &editor,
+            Some(3),
+            "_session/steering",
+            steering_call("S", "queued", json!({})),
+        );
+        // The adapter has read the queued steer once it answers the next RPC.
+        rpc_send(&editor, Some(4), "_unknown", json!({}));
+        let _ = rpc_recv(&mut editor, 4).await;
+        drop(editor);
+        let _ = task.await;
+        // The shutdown sequence of `run`.
+        agent.shutdown.cancel();
+        agent.work.close();
+        let ended = tokio::time::timeout(Duration::from_secs(2), agent.work.wait()).await;
+        mock.gate.notify_one();
+        assert!(ended.is_ok(), "shutdown waited for the held steer");
+        assert_eq!(lock(&mock.calls).len(), 1);
+        assert!(lock(&mock.creates).is_empty());
+    }
+
+    /// Each handler that removes a session: a steer queued behind one the
+    /// daemon holds starts no turn once the handler answered. It is answered
+    /// as a request that came later; the held steer keeps the daemon's answer.
+    #[tokio::test]
+    async fn a_steer_queued_before_its_session_is_removed_starts_no_turn() {
+        for method in ["session/close", "session/delete", "session/archive"] {
+            let mock = Arc::new(SteerMock::default());
+            mock.health.store(true, Relaxed);
+            mock.block_first.store(true, Relaxed);
+            let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+            lock(&agent.sessions).insert(SessionId::new("S"), steering_session(&agent, "S", None));
+            let (mut editor, task) = start_rpc(agent).await;
+            rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+            let _ = rpc_recv(&mut editor, 1).await;
+            rpc_send(
+                &editor,
+                Some(2),
+                "_session/steering",
+                steering_call("S", "held", json!({"hya":{"expectedTurnId":"U1"}})),
+            );
+            tokio::time::timeout(Duration::from_secs(5), mock.started.notified())
+                .await
+                .unwrap();
+            rpc_send(
+                &editor,
+                Some(3),
+                "_session/steering",
+                steering_call("S", "queued", json!({})),
+            );
+            rpc_send(&editor, Some(4), method, json!({"sessionId":"S"}));
+            let removed = rpc_recv(&mut editor, 4).await;
+            assert!(removed.get("result").is_some(), "{method}: {removed}");
+            mock.gate.notify_one();
+            let held = rpc_recv(&mut editor, 2).await;
+            assert_eq!(held["result"]["outcome"], "injected", "{method}: {held}");
+            let queued = rpc_recv(&mut editor, 3).await;
+            assert_eq!(
+                queued["error"],
+                json!({"code":-32002,"message":"Unknown session","data":{"sessionId":"S"}}),
+                "{method}: {queued}"
+            );
+            assert!(lock(&mock.creates).is_empty(), "{method}");
+            drop(editor);
+            let _ = task.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn steering_is_fifo_per_session_and_does_not_block_other_sessions_or_stop() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health
+            .store(true, std::sync::atomic::Ordering::Release);
+        mock.block_first
+            .store(true, std::sync::atomic::Ordering::Release);
+        let url = spawn_steer_mock(mock.clone()).await;
+        let agent = steering_agent(url);
+        let cancel_s = CancellationToken::new();
+        let cancel_t = CancellationToken::new();
+        lock(&agent.sessions).insert(
+            SessionId::new("S"),
+            steering_session(
+                &agent,
+                "S",
+                Some(bound_prompt(cancel_s.clone(), true, "U1")),
+            ),
+        );
+        lock(&agent.sessions).insert(
+            SessionId::new("T"),
+            steering_session(
+                &agent,
+                "T",
+                Some(bound_prompt(cancel_t.clone(), true, "T1")),
+            ),
+        );
+        let (mut editor, task) = start_rpc(agent).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        let started = mock.started.notified();
+        tokio::pin!(started);
+        started.as_mut().enable();
+        rpc_send(
+            &editor,
+            Some(2),
+            "_session/steering",
+            steering_call("S", "first", json!({})),
+        );
+        started.await;
+        rpc_send(
+            &editor,
+            Some(3),
+            "_session/steering",
+            steering_call("S", "second", json!({})),
+        );
+        rpc_send(
+            &editor,
+            Some(4),
+            "_session/steering",
+            steering_call("T", "other", json!({})),
+        );
+        assert_eq!(
+            rpc_recv(&mut editor, 4).await["result"]["outcome"],
+            "injected"
+        );
+        assert_eq!(
+            lock(&mock.calls)
+                .iter()
+                .filter(|(s, _, _)| s == "S")
+                .count(),
+            1,
+            "second steer for S must wait behind the first"
+        );
+        rpc_send(&editor, None, "session/cancel", json!({"sessionId": "S"}));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), cancel_s.cancelled())
+                .await
+                .is_ok(),
+            "Stop must not wait for the steering FIFO"
+        );
+        mock.gate.notify_one();
+        let mut got = HashMap::new();
+        while got.len() < 2 {
+            let Some(TransportFrame::Single(frame)) =
+                tokio::time::timeout(Duration::from_secs(5), editor.rx.next())
+                    .await
+                    .unwrap()
+            else {
+                panic!("channel closed");
+            };
+            let wire = serde_json::to_value(frame).unwrap();
+            if let Some(id) = wire["id"].as_u64()
+                && (id == 2 || id == 3)
+            {
+                got.insert(id, wire);
+            }
+        }
+        assert_eq!(got[&2]["result"]["outcome"], "injected");
+        // Stop wins over a still queued input; the already forwarded RPC
+        // keeps the daemon's actual admission result.
+        assert_eq!(
+            got[&3]["result"],
+            json!({"outcome":"failed","reason":"stopped"})
+        );
+        let texts: Vec<_> = lock(&mock.calls)
+            .iter()
+            .filter(|(s, _, _)| s == "S")
+            .map(|(_, _, r)| r.prompt.as_ref().unwrap().text.clone())
+            .collect();
+        assert_eq!(texts, ["first"]);
+        rpc_send(
+            &editor,
+            Some(5),
+            "_session/steering",
+            steering_call("S", "after stop", json!({})),
+        );
+        let wire = rpc_recv(&mut editor, 5).await;
+        assert_eq!(wire["result"]["outcome"], "failed", "{wire}");
+        assert_eq!(wire["result"]["reason"], "stopped");
+        assert_eq!(lock(&mock.calls).len(), 2);
+        drop(editor);
+        let _ = task.await;
+    }
+
+    #[test]
+    fn steer_applied_receipt_attributes_only_its_own_turn() {
+        let x = pb::ExtensionEvent {
+            session_id: "S".into(),
+            bundle: "hya.steer".into(),
+            kind: "applied".into(),
+            payload: Some(
+                serde_json::from_value(json!({
+                    "turnId": "U1", "messageId": "U2", "assistantId": "A2",
+                    "clientMessageId": "C2", "digest": "d",
+                }))
+                .unwrap(),
+            ),
+        };
+        assert_eq!(steer_applied_message(&x, "U1").as_deref(), Some("U2"));
+        assert_eq!(steer_applied_message(&x, "U9"), None);
+        let mut other = x.clone();
+        other.kind = "finished".into();
+        assert_eq!(steer_applied_message(&other, "U1"), None);
+    }
+
+    #[tokio::test]
+    async fn steered_user_message_stays_inside_the_prompt_segment() {
+        let (client, peer) = Channel::duplex();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _agent = tokio::spawn(async move {
+            agent_client_protocol::Agent
+                .v1()
+                .name("capture-editor")
+                .on_receive_request(
+                    async move |_: InitializeRequest, rp, cx| {
+                        let _ = tx.send(cx.clone());
+                        rp.respond(InitializeResponse::new(ProtocolVersion::V1))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(client)
+                .await
+        });
+        rpc_send(&peer, Some(1), "initialize", json!({"protocolVersion":1}));
+        let editor: Editor = rx.recv().await.unwrap();
+        let backend = Arc::new(Backend {
+            spec: None,
+            url: Mutex::new("http://127.0.0.1:1".into()),
+            no_follow: AtomicBool::new(true),
+        });
+        let sdk = Arc::new(Sdk::for_local_daemon("http://127.0.0.1:1", "").unwrap());
+        let session = Session {
+            backend,
+            sdk: Mutex::new(("http://127.0.0.1:1".into(), sdk)),
+            id: "S".into(),
+            workdir: "/w".into(),
+            observed: Mutex::new((
+                SessionMirror::default(),
+                Updates("/w".into(), HashMap::new(), HashMap::new()),
+            )),
+            active: Mutex::default(),
+            closed: AtomicBool::default(),
+            steer_order: Mutex::default(),
+            steer_wake: Notify::new(),
+            idle: Arc::default(),
+            seen: AtomicU64::default(),
+            plan_operations: false,
+            stopping: AtomicBool::default(),
+            peers: None,
+            config: Mutex::default(),
+            commands: Vec::new(),
+            _watch: CancellationToken::new().drop_guard(),
+        };
+        let mut out = Output::new(&session, editor, "U1".into(), 0, 0);
+        out.16 = false;
+        let ev = |seq, payload| pb::StreamEvent {
+            seq,
+            session: "S".into(),
+            payload: Some(payload),
+            ..Default::default()
+        };
+        let started = |id: &str, role: Role| {
+            P::MessageStarted(pb::MessageStarted {
+                message: id.into(),
+                role: role as i32,
+                ..Default::default()
+            })
+        };
+        out.event(ev(1, started("U1", Role::User))).await.unwrap();
+        out.event(ev(2, started("A1", Role::Assistant)))
+            .await
+            .unwrap();
+        assert!(out.3 && out.15.contains("A1"));
+        out.event(ev(
+            3,
+            P::ExtensionEvent(pb::ExtensionEvent {
+                session_id: "S".into(),
+                bundle: "hya.steer".into(),
+                kind: "applied".into(),
+                payload: Some(
+                    serde_json::from_value(json!({
+                        "turnId":"U1", "messageId":"U2", "assistantId":"A2",
+                        "clientMessageId":"C2", "digest":"d",
+                    }))
+                    .unwrap(),
+                ),
+            }),
+        ))
+        .await
+        .unwrap();
+        out.event(ev(4, started("U2", Role::User))).await.unwrap();
+        assert!(out.3, "a steered user message must not end the prompt");
+        assert!(out.17.contains("U2"));
+        out.event(ev(5, started("A2", Role::Assistant)))
+            .await
+            .unwrap();
+        assert!(out.15.contains("A1") && out.15.contains("A2"));
+        assert_eq!(out.11.as_deref(), Some("A2"));
+        out.event(ev(6, started("U3", Role::User))).await.unwrap();
+        assert!(!out.3, "an unrelated user message still ends the segment");
+        drop(peer);
     }
 }
 

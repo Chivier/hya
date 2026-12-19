@@ -39,6 +39,7 @@ ep!(health(st) -> pb::GetHealthResponse {
         generation: st.server_generation(),
         instance_id: st.instance_id.clone(),
         draining: st.is_draining(),
+        capabilities: vec![hya_api::CAPABILITY_STEERING.into()],
     }
 });
 pub(super) fn location_info(st: &ServerState, scope: Option<&Path>) -> pb::LocationInfo {
@@ -1002,7 +1003,7 @@ pub(super) async fn create_turn(
             .create_turn_request(&req)
             .await
             .map(|r| Json(r).into_response())
-            .map_err(drain::error);
+            .map_err(drain::create_turn_error);
     }
     if st.is_draining() {
         req.session = id;
@@ -1021,7 +1022,12 @@ pub(super) async fn admit_turn(
 ) -> V2Res<pb::CreateTurnResponse> {
     Ok(Json(
         st.turns()
-            .create(session, req.kind, req.await_background_work)
+            .create(
+                session,
+                req.kind,
+                req.await_background_work,
+                req.client_message_id,
+            )
             .await?,
     ))
 }
@@ -1060,6 +1066,47 @@ pub(super) async fn wait_turn_info(
     }
     Ok(st.turns().wait(s, &req.turn, req.timeout_ms).await?)
 }
+pub(super) async fn steer_turn(
+    State(st): State<SharedState>,
+    AxumPath((id, turn)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Json(mut req): Json<pb::SteerTurnRequest>,
+) -> V2Res<pb::SteerTurnResponse> {
+    let s = parse_session(&id)?;
+    if !req.session.is_empty() && req.session != id {
+        return Err(V2Error::invalid_argument(
+            "request session does not match the path session",
+        ));
+    }
+    if !req.turn.is_empty() && req.turn != turn {
+        return Err(V2Error::invalid_argument(
+            "request turn does not match the path turn",
+        ));
+    }
+    req.session = id;
+    req.turn = turn.clone();
+    let forwarded = drain::forwarded(&headers);
+    if !forwarded && let Some(url) = st.successor_for(s) {
+        return drain::client(&url)?
+            .steer_turn_request(&req)
+            .await
+            .map(Json)
+            .map_err(drain::steer_error);
+    }
+    if !forwarded && let Some(peer) = st.draining_peers.peer_for_session(s) {
+        return drain::client(peer.drain_url())?
+            .steer_turn_request(&req)
+            .await
+            .map(Json)
+            .map_err(drain::steer_error);
+    }
+    Ok(st
+        .turns()
+        .steer(s, &turn, req.prompt, req.client_message_id)
+        .await
+        .map(Json)?)
+}
+
 pub(super) async fn cancel_turn(
     State(st): State<SharedState>,
     AxumPath((id, turn)): AxumPath<(String, String)>,

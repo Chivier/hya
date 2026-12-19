@@ -76,6 +76,31 @@ curl -sS -X POST "$base/v2/sessions/$session/turns" \
 
 `CreateTurn` returns immediately while events stream over SSE until `messageFinished` (`409 session_busy` if a turn is already active; `429 overloaded` if admission queues are full). Scripts that prefer blocking over streaming can wait on `POST $base/v2/sessions/$session/turns/$turn/wait?timeoutMs=60000` (or cancel with `POST .../cancel`).
 
+### Steering an active turn
+
+`Turn.SteerTurn` (`POST /v2/sessions/{session}/turns/{turn}/steer`) delivers a validated user prompt and attachments into an existing prompt turn; the target `turn` is the public turn id returned by `CreateTurn` (the admitted user message id). It never starts a new turn. The path session and turn are authoritative; a conflicting value in the request body fails with `invalid_argument`. The optional `clientMessageId` is an idempotency key scoped to the session: repeating it returns the original receipt, while reusing it with different content or target fails with `invalid_argument`. A prompt `CreateTurn` can record its prompt under such a key with `CreateTurnRequest.clientMessageId` (a key the session already recorded fails with `invalid_argument`); a later `SteerTurn` with that key, the same content and the new turn as target returns `injected` with `messageId` equal to `turnId` and delivers nothing. Requests that carry one key at the same time are answered as if they had arrived one after the other, and the key is never recorded twice: an input accepted under the key, such as a steer queued in the running turn or a prompt still being admitted, holds the key until it is answered, even when it is then withdrawn without a record, and a request that wrote nothing, such as one answered `turnMismatch` or `noActiveTurn` before the other input held the session, counts as the earlier one.
+
+The answer is decided in this order: once the request itself is valid, a `clientMessageId` the session already recorded replays its receipt (or fails as above), whatever has changed in the session since, such as its model no longer taking images, a key the session has accepted for a steer but not recorded yet fails the same way when the content or target differs, while the same request waits for that steer's answer, and a key a `CreateTurn` admits its prompt under fails with `invalid_argument` from when that turn holds the session until the prompt is recorded, whatever the content and target, since a prompt is not a steer; then the target is compared with the running turn; then that turn's steerability. The running turn is the one `GetTurn` reports as `RUNNING`: a turn admitted through `CreateTurn` stays running until its result is published, also while it waits for background work or a background-job wake-up turn holds the session (a steer that names that wake-up turn itself is still answered `notSteerable`); otherwise it is the turn the engine runs, whose public id is the user message it admits or, when it admits none, the last user message it answers. The response `outcome` is one of:
+
+| `outcome` | Meaning |
+| --- | --- |
+| `injected` | The user message was admitted into the target turn; `messageId` is its message id. It is recorded and replayable, not necessarily read by the model yet. The original prompt keeps ownership of the turn, usage, and final state. |
+| `noActiveTurn` | Nothing runs on this session, or the target is the running prompt but it takes no more input: Stop is in progress, or its run ended after a refusal or an error, or in a turn created without `awaitBackgroundWork` (`await_background_work` in gRPC). |
+| `turnMismatch` | Something runs, but not the target: an earlier or unknown turn, a steer's `messageId`, the note row of a direct shell turn, or any target while a manual compaction (`CompactSession`) holds the session. |
+| `notSteerable` | The target is the running turn, but it is not a steerable user prompt: any command turn, a restore, a direct shell turn, or a turn a bundle or the host runtime started, such as a background-job wake-up turn. |
+
+While the session is being deleted or the daemon is shutting down, `SteerTurn` fails with `409 session_busy`, like `CreateTurn`, after the recorded-key check above: a recorded `clientMessageId` still replays its receipt or fails with `invalid_argument`. A steer that has not been injected when deletion or shutdown begins, such as one accepted earlier that has not reached its turn yet, also fails with `session_busy`; it leaves no receipt, so a retry with its key fails the same way. A steer already injected keeps its `injected` answer. During a daemon handoff, a steer for a session whose turn still runs on a daemon from before steering support also fails with `session_busy`, and so does a `CreateTurn` with a `clientMessageId` that the handoff forwards to such a daemon: that daemon cannot record either, although one that also predates `awaitBackgroundWork` first rejects that field with `invalid_argument`.
+
+An accepted steer is recorded as a regular user message preceded by an `Event::Extension` with bundle `hya.steer`, kind `applied`, and payload `{turnId, messageId, assistantId, clientMessageId, digest}`; `assistantId` is `null` when the steer resumed a prompt waiting for background work, whose next assistant segment starts later, and `clientMessageId` is `null` when none was given. Transcript replay keeps the steer message and its assistant segment attached to the origin `turnId`; `GetTurn`/`WaitTurn` accept the steer's `messageId` as an alias for that origin turn. A prompt that `CreateTurn` recorded under a `clientMessageId` is not a steer: it is preceded by kind `opened` with payload `{turnId, clientMessageId, digest}`, where `turnId` is the prompt's own message id. Completion notices are recorded the same way with kind `delivered` and payload `{turnId, assistantId, noticeId, executionId}`, where `noticeId` is the `[Execution updates]` message that carried the notice; a refused turn leaves that message out of model context with the rest of the turn.
+
+Probe support before exposing steering:
+
+```sh
+curl -sS "$base/v2/health"   # {"ok":true,...,"capabilities":["steering"]}
+```
+
+Older daemons omit `capabilities`; treat that as steering unsupported. In Rust, `Sdk::supports_steering(&self).await -> bool` (and `Client::supports_steering`) checks `GetHealthResponse.capabilities` for `hya_api::CAPABILITY_STEERING` (`"steering"`) and returns `false` for older daemons and transport errors. Send steers with `Sdk::steer_turn(&self, &pb::SteerTurnRequest).await` (returns `pb::SteerTurnResponse`) or the generated gRPC `hya.v2.Turn/SteerTurn`.
+
 ### 4. Respond to Interactions (permissions & questions)
 
 When a tool requests approval or calls `ask_user`, a `permissionRequested` or `questionRequested` frame arrives on the stream (and in `GET /v2/interactions`). Reply to resume the turn:
@@ -118,7 +143,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ### Streaming a turn with `Sdk` and `SessionMirror`
 
 `hya_api::sdk` provides three core types:
-- **`Sdk`** — Directory-scoped HTTP/SSE client (`Sdk::for_local_daemon` disables env proxies and sets a 5 s connect / 30 s call timeout while leaving `wait_turn`, `stream_session`, and `*_unbounded` bundle calls unbounded).
+- **`Sdk`** — Directory-scoped HTTP/SSE client (`Sdk::for_local_daemon` disables env proxies and sets a 5 s connect / 30 s call timeout while leaving `wait_turn`, `steer_turn`, `stream_session`, and `*_unbounded` bundle calls unbounded).
 - **`Client`** — Low-level unscoped HTTP client (`Client::with_http_client(base_url, http)` lets you attach default headers like `x-hya-bridge-token`).
 - **`SessionMirror`** — Deterministic reducer that reconciles live `seq = 0` part deltas, durable `seq > 0` updates, `ExtensionEvent` frames, and `SessionInfo.extensions` snapshots without duplicating parts.
 
@@ -203,7 +228,7 @@ HTTP errors return `{"error": {"code": "...", "message": "..."}}`. Because multi
 | `invalid_argument` | `400` | `InvalidArgument` | Malformed JSON, missing `directory`, or invalid cursor. |
 | `permission_denied` | `403` | `PermissionDenied` | Disallowed `Host` header, browser over relay, or workspace boundary violation. |
 | `not_found` / `session_not_found` | `404` | `NotFound` | Unknown resource or deleted session. |
-| `session_busy` | `409` | `FailedPrecondition` | Turn already active on this session (queue follow-ups client-side). |
+| `session_busy` | `409` | `FailedPrecondition` | Turn already active on this session (queue follow-ups client-side), or the session is being deleted or the daemon is shutting down. |
 | `failed_precondition` / `conflict` | `409` | `FailedPrecondition` | Resource in use or stale revision. |
 | `overloaded` | `429` | `ResourceExhausted` | Server step capacity and admission queue full; retry later. |
 | `unavailable` | `503` | `Unavailable` | Daemon shutting down or relay disconnected. |

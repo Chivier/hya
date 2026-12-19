@@ -190,7 +190,36 @@ async fn independent_transports_share_only_the_supplied_application() -> anyhow:
             .into_inner();
         assert!(health.ok);
         assert_eq!(health.instance_id, "standalone-host");
+        assert_eq!(json["capabilities"][0], hya_api::CAPABILITY_STEERING);
         assert_eq!(serde_json::to_value(&health)?, json);
+
+        // The path is authoritative; a conflicting body target is rejected
+        // before any session lookup. gRPC reaches the same handler.
+        let sid = hya_domain::domain::SessionId::new();
+        let bad = Request::post(format!("/v2/sessions/{sid}/turns/msg_x/steer"))
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"session": "other", "turn": "msg_x", "prompt": {"text": "x"}})
+                    .to_string(),
+            ))?;
+        let res = router(state.clone()).oneshot(bad).await?;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let mut turns = pb::turn_client::TurnClient::new(V2Grpc::new(state.clone()));
+        let err = turns
+            .steer_turn(pb::SteerTurnRequest {
+                session: sid.to_string(),
+                turn: hya_domain::domain::MessageId::new().to_string(),
+                prompt: Some(pb::PromptTurn {
+                    text: "x".into(),
+                    ..Default::default()
+                }),
+                client_message_id: None,
+            })
+            .await
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("unknown steer target was accepted"))?;
+        assert_eq!(err.code(), tonic::Code::NotFound);
 
         #[cfg(not(feature = "relay"))]
         check_local_only_transport(state).await?;
@@ -364,6 +393,202 @@ async fn handoff_uses_only_the_injected_peer_and_pins() -> anyhow::Result<()> {
     }
     service.drain(ShutdownReason::Stop, || {}).await;
     service.finish_shutdown().await?;
+    Ok(())
+}
+
+/// A steer, or a keyed prompt, for a session whose turn runs on a predecessor
+/// from before steering was not recorded: it is answered as on a daemon that
+/// shuts down. The predecessor's own answers pass through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_a_predecessor_without_steering_cannot_take_is_session_busy() -> anyhow::Result<()> {
+    use hya_domain::domain::SessionId;
+    use hya_session::handoff::{DrainingPeer, PeerDirectory, ReloadUnpinResult};
+    use std::sync::OnceLock;
+
+    struct Peer {
+        url: String,
+        session: OnceLock<SessionId>,
+    }
+
+    #[async_trait]
+    impl DrainingPeer for Peer {
+        fn instance_id(&self) -> &str {
+            "previous"
+        }
+        fn drain_url(&self) -> &str {
+            &self.url
+        }
+        async fn cancel_session(&self, _: SessionId) -> anyhow::Result<bool> {
+            unreachable!()
+        }
+        // Its session tree is busy.
+        async fn unpin_and_reload_session(
+            &self,
+            _: SessionId,
+            _: bool,
+        ) -> anyhow::Result<ReloadUnpinResult> {
+            Ok(ReloadUnpinResult {
+                unpinned: false,
+                busy: true,
+                unpinned_sessions: Vec::new(),
+            })
+        }
+    }
+
+    struct Directory(Arc<Peer>);
+    impl PeerDirectory for Directory {
+        fn peer_for_session(&self, s: SessionId) -> Option<Arc<dyn DrainingPeer>> {
+            (self.0.session.get() == Some(&s)).then(|| self.0.clone() as Arc<dyn DrainingPeer>)
+        }
+        fn all_drain_urls(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn pinned_session_count(&self) -> usize {
+            usize::from(self.0.session.get().is_some())
+        }
+    }
+
+    // The predecessor has no steer route; one turn's route stands for an
+    // answer that carries a hya error code.
+    let coded = axum::routing::post(|| async {
+        (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({"error": {"code": "not_found", "message": "no turn"}})),
+        )
+    });
+    // Its CreateTurn rejects the first field it does not know, as serde does,
+    // and otherwise answers for the busy tree. The key `recorded` stands for
+    // a peer that knows keys and has recorded this one.
+    const FIELDS: &[&str] = &[
+        "session",
+        "await_background_work",
+        "awaitBackgroundWork",
+        "prompt",
+        "command",
+        "shell",
+    ];
+    let turns = axum::routing::post(
+        |axum::Json(body): axum::Json<serde_json::Map<String, serde_json::Value>>| async move {
+            let (status, code, message) =
+                if body.get("clientMessageId") == Some(&serde_json::json!("recorded")) {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "invalid_argument",
+                        "clientMessageId already identifies another input".to_owned(),
+                    )
+                } else if let Some(f) = body.keys().find(|k| !FIELDS.contains(&k.as_str())) {
+                    let e = <serde_json::Error as serde::de::Error>::unknown_field(f, FIELDS);
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "invalid_argument",
+                        format!("invalid request body: {e}"),
+                    )
+                } else {
+                    (StatusCode::CONFLICT, "session_busy", "busy".to_owned())
+                };
+            (
+                status,
+                axum::Json(serde_json::json!({"error": {"code": code, "message": message}})),
+            )
+        },
+    );
+    let previous = axum::Router::new()
+        .route("/v2/sessions/{id}/turns/coded/steer", coded)
+        .route("/v2/sessions/{id}/turns", turns);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, previous).await });
+    let runtime = offline_runtime(None, Arc::new(ProviderKinds::core()), Default::default())
+        .with_flags(RuntimeFlags {
+            pure: true,
+            bare: true,
+            ..Default::default()
+        });
+    let app = PreparedServer::build(Journal::default(), runtime).await?;
+    let peer = Arc::new(Peer {
+        url,
+        session: OnceLock::new(),
+    });
+    let mut service = ServerRuntime::assemble(app, |b| {
+        b.with_draining_peers(Arc::new(Directory(peer.clone())))
+    })?;
+    {
+        let state = service.app_state();
+        let mut sessions = pb::session_client::SessionClient::new(V2Grpc::new(state.clone()));
+        let s = sessions
+            .create_session(pb::CreateSessionRequest {
+                kind: pb::SessionKind::Temporary as i32,
+                ..Default::default()
+            })
+            .await?
+            .into_inner()
+            .session
+            .ok_or_else(|| anyhow::anyhow!("missing session"))?
+            .id;
+        assert!(peer.session.set(s.parse()?).is_ok());
+        let (_, health) = get(state, "/v2/health").await?;
+        assert_eq!(health["capabilities"][0], hya_api::CAPABILITY_STEERING);
+        let key = serde_json::json!({"prompt": {"text": "x"}, "clientMessageId": "k"});
+        for (path, body, status, code) in [
+            (
+                "turns/T1/steer",
+                key.clone(),
+                StatusCode::CONFLICT,
+                "session_busy",
+            ),
+            (
+                "turns/coded/steer",
+                key.clone(),
+                StatusCode::NOT_FOUND,
+                "not_found",
+            ),
+            ("turns", key, StatusCode::CONFLICT, "session_busy"),
+            (
+                "turns",
+                serde_json::json!({"prompt": {"text": "x"}, "awaitBackgroundWork": true, "clientMessageId": "k"}),
+                StatusCode::CONFLICT,
+                "session_busy",
+            ),
+            (
+                "turns",
+                serde_json::json!({"prompt": {"text": "x"}, "awaitBackgroundWork": true}),
+                StatusCode::CONFLICT,
+                "session_busy",
+            ),
+            (
+                "turns",
+                serde_json::json!({"prompt": {"text": "x"}, "clientMessageId": "recorded"}),
+                StatusCode::BAD_REQUEST,
+                "invalid_argument",
+            ),
+        ] {
+            let req = Request::post(format!("/v2/sessions/{s}/{path}"))
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))?;
+            let res = router(state.clone()).oneshot(req).await?;
+            let answer = (
+                res.status(),
+                serde_json::from_slice::<serde_json::Value>(
+                    &to_bytes(res.into_body(), 65536).await?,
+                )?,
+            );
+            assert_eq!(
+                (answer.0, &answer.1["error"]["code"]),
+                (status, &serde_json::Value::from(code)),
+                "{path} {body}: {answer:?}"
+            );
+            if code == "invalid_argument" {
+                assert_eq!(
+                    answer.1["error"]["message"],
+                    "clientMessageId already identifies another input"
+                );
+            }
+        }
+    }
+    service.drain(ShutdownReason::Stop, || {}).await;
+    service.finish_shutdown().await?;
+    server.abort();
     Ok(())
 }
 

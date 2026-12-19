@@ -11,14 +11,20 @@ use std::sync::Arc;
 use hya_backend::app::{
     BuiltSessionEngine, agent_with_model, build_session_engine, config::EngineSettings, open_store,
 };
-use hya_backend::provider::{DevProvider, ProviderRouter};
+use hya_backend::engine::{SessionEngine, SteerOutcome};
+use hya_backend::provider::{
+    Capabilities, CompletionRequest, DevProvider, EventStream, Provider, ProviderError,
+    ProviderRouter,
+};
 use hya_backend::tool::PermissionModel;
 use hya_backend::tool::host_runtime::{
-    BundleClaimLease, BundleClaimRequest, HostError, HostRuntime, TurnStart, TurnStartRequest,
+    BundleClaimLease, BundleClaimRequest, HostError, HostRuntime, TurnAdmission, TurnSpawnRequest,
+    TurnStart, TurnStartRequest, TurnStarted,
 };
 use hya_native_v3_wire::domain::{
-    ActorClaim, ActorEpoch, AgentName, ModelRef, OwnerRunId, SessionId,
+    ActorClaim, ActorEpoch, AgentName, MessageId, ModelRef, OwnerRunId, Role, SessionId, TurnId,
 };
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 struct Fixture {
@@ -29,12 +35,16 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_with(ProviderRouter::new().with(Arc::new(DevProvider::new()))).await
+}
+
+async fn fixture_with(router: ProviderRouter) -> Fixture {
     let mut agent = agent_with_model("hya/offline", None);
     agent.name = AgentName::new(hya_backend::engine::BARE_AGENT_ID);
     agent.workdir = std::env::temp_dir();
     let built = build_session_engine(
         open_store("").await.unwrap(),
-        ProviderRouter::new().with(Arc::new(DevProvider::new())),
+        router,
         &agent,
         BTreeMap::new(),
         Vec::new(),
@@ -626,5 +636,208 @@ async fn full_observer_fifo_releases_lease_for_same_session_callback_turn() {
         Some(FinishReason::Stop)
     );
     engine.flush_event_observers().await;
+    fx.built.shutdown().await.unwrap();
+}
+
+/// The offline model, but every request reports its session and never ends.
+struct HeldModel(tokio::sync::mpsc::UnboundedSender<SessionId>);
+
+#[async_trait::async_trait]
+impl Provider for HeldModel {
+    fn id(&self) -> &str {
+        "hya"
+    }
+    fn capabilities(&self, model: &ModelRef) -> Option<Capabilities> {
+        DevProvider::new().capabilities(model)
+    }
+    async fn stream(
+        &self,
+        _: CompletionRequest,
+        session: SessionId,
+        _: MessageId,
+    ) -> Result<EventStream, ProviderError> {
+        self.0.send(session).unwrap();
+        Ok(Box::pin(futures::stream::pending()))
+    }
+}
+
+/// Admits the prompt of a bundle-driven fenced turn, as a bundle's admission
+/// callback does.
+struct AdmitPrompt {
+    engine: Arc<SessionEngine>,
+    claim: ActorClaim,
+    root: SessionId,
+}
+
+impl TurnAdmission for AdmitPrompt {
+    fn admit(
+        &self,
+        _: Option<TurnId>,
+        _: CancellationToken,
+    ) -> BoxFuture<'_, Result<Option<MessageId>, HostError>> {
+        Box::pin(async move {
+            let bare = hya_backend::engine::BARE_AGENT_ID;
+            let binding = self
+                .engine
+                .bind_session_runtime(self.root, &std::env::temp_dir())
+                .await
+                .unwrap();
+            let child = self.claim.actor_id;
+            let prompt = self
+                .engine
+                .admit_user_prompt_with_binding(
+                    Some(&self.claim),
+                    child,
+                    "go".into(),
+                    &binding,
+                    bare,
+                )
+                .await
+                .unwrap();
+            Ok(Some(prompt))
+        })
+    }
+}
+
+/// What `steer_turn` answers while a turn the host runtime started runs. P is
+/// the prompt the turn admitted, its public id; Z an id the session never had.
+const HOST_STEER_ROWS: &[(&str, &str, &str)] = &[
+    ("prompt", "P", "notSteerable"),
+    ("prompt", "Z", "turnMismatch"),
+    ("fenced", "P", "notSteerable"),
+    ("fenced", "Z", "turnMismatch"),
+    // The fenced turn's prompt comes from the bundle's admission callback.
+    ("fenced admission", "P", "notSteerable"),
+    ("fenced admission", "Z", "turnMismatch"),
+    ("spawned", "P", "notSteerable"),
+    ("spawned", "Z", "turnMismatch"),
+    // A continuation admits nothing: P is the user row it answers, public
+    // before the turn starts. These cells are also asked while the turn's
+    // `started` callback holds it, before its runtime is prepared.
+    ("continuation", "P", "notSteerable"),
+    ("continuation", "Z", "turnMismatch"),
+    ("fenced continuation", "P", "notSteerable"),
+    ("fenced continuation", "Z", "turnMismatch"),
+];
+
+#[tokio::test]
+async fn a_steer_is_answered_by_the_host_turn_and_its_target() {
+    let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let mut fx = fixture_with(ProviderRouter::new().with(Arc::new(HeldModel(tx)))).await;
+    let engine = fx.built.engine();
+    let bare = AgentName::new(hya_backend::engine::BARE_AGENT_ID);
+    let lease = fence(fx.host.as_ref(), fx.child, fx.root).await;
+    let claim = as_claim(&lease);
+    let mut failed = Vec::new();
+    let check = async |state: &str, session: SessionId, p: MessageId, when: &str| {
+        let mut failed = Vec::new();
+        for &(_, target, want) in HOST_STEER_ROWS.iter().filter(|r| r.0 == state) {
+            let id = if target == "P" { p } else { MessageId::new() };
+            let got = match engine
+                .steer_turn(session, id, "redirect".into(), Vec::new(), None)
+                .await
+                .unwrap()
+            {
+                SteerOutcome::Injected { .. } => "injected",
+                SteerOutcome::NoActiveTurn => "noActiveTurn",
+                SteerOutcome::TurnMismatch => "turnMismatch",
+                SteerOutcome::NotSteerable => "notSteerable",
+            };
+            if got != want {
+                failed.push(format!("{state} {target} {when}: {got}, want {want}"));
+            }
+        }
+        failed
+    };
+    for state in [
+        "prompt",
+        "fenced",
+        "fenced admission",
+        "spawned",
+        "continuation",
+        "fenced continuation",
+    ] {
+        let cancel = CancellationToken::new();
+        let (host, c) = (fx.host.clone(), cancel.clone());
+        let (root, child, bare) = (fx.root, fx.child, bare.clone());
+        let adm = Arc::new(AdmitPrompt {
+            engine: engine.clone(),
+            claim,
+            root,
+        });
+        let answered = match state {
+            "continuation" => Some(engine.admit_user_prompt(root, "go".into()).await.unwrap()),
+            "fenced continuation" => adm.admit(None, CancellationToken::new()).await.unwrap(),
+            _ => None,
+        };
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (e, r) = (entered.clone(), release.clone());
+        let started: TurnStarted = Box::new(move |_, _| {
+            Box::pin(async move {
+                e.notify_one();
+                r.notified().await;
+                Ok(())
+            })
+        });
+        let run = tokio::spawn(async move {
+            let continued = |session, claim, start| TurnStartRequest {
+                prompt: None,
+                ..prompted(session, claim, start)
+            };
+            match state {
+                "continuation" => {
+                    let req = continued(root, None, TurnStart::IfIdle);
+                    host.run_bundle_turn("test", req, None, Some(started), c)
+                        .await
+                }
+                "fenced continuation" => {
+                    let req = continued(child, Some(claim), TurnStart::Always);
+                    host.run_bundle_turn("test", req, None, Some(started), c)
+                        .await
+                }
+                "prompt" => {
+                    host.run_turn(prompted(root, None, TurnStart::IfIdle), c)
+                        .await
+                }
+                "fenced" => {
+                    let req = prompted(child, Some(claim), TurnStart::Always);
+                    host.run_turn(req, c).await
+                }
+                "fenced admission" => {
+                    let req = TurnStartRequest {
+                        prompt: None,
+                        ..prompted(child, Some(claim), TurnStart::Always)
+                    };
+                    host.run_turn_with_admission(req, adm, c).await
+                }
+                _ => {
+                    let req = TurnSpawnRequest {
+                        parent: Some(root),
+                        agent: bare,
+                        model: None,
+                        workdir: None,
+                        title: None,
+                        prompt: "go".into(),
+                        metadata: None,
+                    };
+                    host.spawn_session_and_run(req, c).await
+                }
+            }
+        });
+        if let Some(u) = answered {
+            entered.notified().await;
+            let session = if state == "continuation" { root } else { child };
+            failed.extend(check(state, session, u, "at start").await);
+            release.notify_one();
+        }
+        let session = requests.recv().await.unwrap();
+        let proj = engine.read_projection(session).await.unwrap();
+        let mut messages = proj.session.messages.iter();
+        let p = messages.rfind(|m| m.role == Role::User).unwrap().id;
+        failed.extend(check(state, session, p, "running").await);
+        cancel.cancel();
+        let _ = run.await.unwrap();
+    }
+    assert!(failed.is_empty(), "failing cells:\n{}", failed.join("\n"));
     fx.built.shutdown().await.unwrap();
 }

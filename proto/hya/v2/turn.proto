@@ -37,6 +37,19 @@ service Turn {
   //
   // hya.http: POST /v2/sessions/{session}/turns/{turn}/cancel
   rpc CancelTurn(CancelTurnRequest) returns (TurnInfo);
+
+  // Deliver a user steer into one active prompt turn, or report why it cannot
+  // be accepted. The target is the public turn id (the admitted user message
+  // id). Never starts a new turn. While the session is being deleted or the
+  // daemon shuts down, the call fails with `session_busy` (HTTP 409), unless
+  // its `client_message_id` is already recorded: that replays its receipt, or
+  // fails with `invalid_argument` for other content or another target. A
+  // steer already injected keeps its `injected` answer. During a daemon
+  // handoff, a steer for a session whose turn still runs on a daemon from
+  // before steering support also fails with `session_busy`.
+  //
+  // hya.http: POST /v2/sessions/{session}/turns/{turn}/steer
+  rpc SteerTurn(SteerTurnRequest) returns (SteerTurnResponse);
 }
 
 // A plain user prompt turn.
@@ -118,6 +131,15 @@ message CreateTurnRequest {
   // title generation. Servers that predate the field reject it with
   // `invalid_argument`.
   bool await_background_work = 5;
+  // Prompt turns only. Optional `SteerTurn` idempotency key: the prompt is
+  // recorded under this key (a `hya.steer` `opened` record, not a steer),
+  // so a later `SteerTurn` with the same key and content that targets this
+  // turn returns this turn as its receipt (`injected`, with
+  // `message_id` equal to `turn_id`) instead of delivering the input again.
+  // A key the session already recorded fails with `invalid_argument`. During
+  // a daemon handoff, a keyed prompt that the handoff forwards to a daemon
+  // from before steering support fails with `session_busy` (HTTP 409).
+  optional string client_message_id = 6;
 }
 
 message CreateTurnResponse {
@@ -188,4 +210,29 @@ message CancelTurnRequest {
   string session = 1;
   // Turn identifier.
   string turn = 2;
+}
+
+message SteerTurnRequest {
+  // Session identifier. The path is authoritative; a conflicting value is
+  // rejected with `invalid_argument`.
+  string session = 1;
+  // Public target turn identifier (the path is authoritative; a conflicting
+  // value is rejected with `invalid_argument`).
+  string turn = 2;
+  // User content and attachments delivered as a real user message in the
+  // target turn. Validated like a `CreateTurn` prompt.
+  PromptTurn prompt = 3;
+  // Optional client-chosen idempotency key. Repeating the same key in a
+  // session returns the original receipt; the same key with different
+  // content or target is rejected.
+  optional string client_message_id = 4;
+}
+
+message SteerTurnResponse {
+  // `injected`, `noActiveTurn`, `turnMismatch`, or `notSteerable`.
+  string outcome = 1;
+  // Public target turn identifier.
+  string turn_id = 2;
+  // Admitted user message identifier when `injected`; empty otherwise.
+  string message_id = 3;
 }

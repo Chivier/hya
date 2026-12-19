@@ -1,3 +1,30 @@
+# 2.0.0 (major)
+
+Adds turn steering to the `hya.v2` protocol and the Rust client. The release is
+major only because two generated Rust message structs gain a field. Native ABI
+v3, `hya-bus`, `hya-bundle-sdk`, the TUI SDK and every existing `hya.v2` call
+are unchanged from 1.0.0, and nothing is deprecated or removed.
+
+Impact: Rust code that builds `hya_api::pb::CreateTurnRequest` or
+`hya_api::pb::GetHealthResponse` with a complete struct literal no longer
+compiles. Bundles and TUI extensions built with 1.0.0 keep loading.
+
+Migration: change the Cargo requirement of `hya-bus` or `hya-bundle-sdk` from
+`1` to `2`; no source change is needed there. In a struct literal of the two
+messages, set `client_message_id: None` or `capabilities: Vec::new()`, or end
+the literal with `..Default::default()`.
+
+New in this release:
+
+- `Turn.SteerTurn` (`POST /v2/sessions/{session}/turns/{turn}/steer`) delivers
+  user input into the running prompt turn without cancelling it. The Rust client
+  adds `Sdk::steer_turn` and `Client::steer_turn_request`.
+- `GetHealthResponse.capabilities` lists optional server capabilities. Call
+  `Sdk::supports_steering`, or look for `hya_api::CAPABILITY_STEERING`, before
+  steering; a daemon from before this release omits the field.
+- `CreateTurnRequest.client_message_id` makes the prompt of a turn idempotent.
+  `Sdk::create_turn` leaves it unset.
+
 # 1.0.0 (major)
 
 First independent Hya SDK release. Use `hya-bus` or the existing

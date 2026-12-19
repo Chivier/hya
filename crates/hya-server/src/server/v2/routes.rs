@@ -131,6 +131,7 @@ fn routes() -> Router<SharedState> {
             "/v2/sessions/{id}/turns/{turn}" => get(core::get_turn);
             "/v2/sessions/{id}/turns/{turn}/wait" => post(core::wait_turn);
             "/v2/sessions/{id}/turns/{turn}/cancel" => post(core::cancel_turn);
+            "/v2/sessions/{id}/turns/{turn}/steer" => post(core::steer_turn).layer(DefaultBodyLimit::max(crate::server::MAX_TURN_REQUEST_BYTES));
             "/v2/sessions/{id}/events" => get(ev::list_events);
             "/v2/sessions/{id}/events/stream" => get(ev::stream_session);
             "/v2/events/stream" => get(ev::stream_global);

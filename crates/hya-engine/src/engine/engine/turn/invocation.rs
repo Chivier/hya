@@ -13,6 +13,7 @@ use tokio_util::task::TaskTracker;
 use super::super::locks::lock;
 use super::super::roots::SessionWorkspace;
 use super::super::tool_completion::ToolHookContext;
+use super::super::turn_gate::TurnLease;
 use super::super::{AgentSpec, SessionEngine, permissions::ToolPermission};
 use crate::core_kernel::CoreError;
 use crate::core_kernel::kernel::file_snapshot::FileCapture;
@@ -30,7 +31,7 @@ use crate::tool::{
 
 type SpawnChild = fn(
     &TurnContext,
-    SessionId,
+    TurnLease,
     AgentSpec,
     CancellationToken,
 ) -> JoinHandle<Result<FinishReason, CoreError>>;
@@ -51,6 +52,7 @@ pub(super) struct TurnContext {
     pub(super) guidance: Option<Arc<str>>,
     pub(super) cancel: CancellationToken,
     pub(super) depth: u32,
+    pub(super) steering: Option<Arc<super::super::steering::Steering>>,
 }
 
 impl TurnContext {

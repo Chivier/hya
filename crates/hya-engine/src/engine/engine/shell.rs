@@ -80,6 +80,7 @@ impl SessionEngine {
             None => self.try_begin_session_turn(s).await?,
         };
         lease.set_message(m, false);
+        lease.set_prompt(m);
         if cancel.is_cancelled() {
             return Ok(ShellTurnOutcome {
                 message: m,

@@ -175,8 +175,14 @@ pub fn register_standard_tool(registry: &ToolRegistry, tool: Arc<dyn Tool>) {
         n => unreachable!("no effects declaration for standard tool {n}"),
     };
     let alias = (tool.name() == BASH).then_some(("shell", AliasVisibility::Hidden));
+    let control = tool.name() == JOB;
+    let resolved = ResolvedTool::new(tool, perm).with_effects(eff);
     registry.register_resolved_builtin(
-        ResolvedTool::new(tool, perm).with_effects(eff),
+        if control {
+            resolved.with_execution_control()
+        } else {
+            resolved
+        },
         alias,
         "hya/bare",
         None,

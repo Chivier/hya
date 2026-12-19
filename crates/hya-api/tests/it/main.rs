@@ -591,6 +591,18 @@ async fn daemon_timeouts_leave_turn_waits_and_streams_unbounded() {
     rel.send(()).unwrap();
     wait.await.unwrap().unwrap();
 
+    let steer = {
+        let sdk = sdk.clone();
+        tokio::spawn(async move { sdk.steer_turn(&pb::SteerTurnRequest::default()).await })
+    };
+    let rel = rx.recv().await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert!(!steer.is_finished());
+    tokio::time::resume();
+    rel.send(()).unwrap();
+    steer.await.unwrap().unwrap();
+
     for global in [false, true] {
         let sdk = sdk.clone();
         let call = tokio::spawn(async move {
@@ -703,6 +715,20 @@ async fn transport_encoding_errors_and_prompt_validation() {
         format!("{root}/turns/{et}/wait")
     );
     path!(sdk.cancel_turn(s, t), format!("{root}/turns/{et}/cancel"));
+    path!(
+        sdk.steer_turn(&pb::SteerTurnRequest {
+            session: s.into(),
+            turn: t.into(),
+            prompt: Some(pb::PromptTurn {
+                text: "steer".into(),
+                ..Default::default()
+            }),
+            client_message_id: Some("C2".into()),
+        }),
+        format!("{root}/turns/{et}/steer")
+    );
+    assert!(!sdk.supports_steering().await);
+    assert_eq!(rx.recv().await.unwrap(), "/v2/health");
     path!(sdk.list_messages(s), format!("{root}/messages"));
     path!(sdk.todo(s), format!("{root}/todo"));
     path!(sdk.list_events(s, 0), format!("{root}/events"));
@@ -792,13 +818,79 @@ fn unary_bindings_preserve_paths_json_and_grpc_status() {
     );
 
     let health = route("/hya.v2.Process/GetHealth");
-    let bytes = (health.response)(br#"{"ok":true,"generation":"9007199254740993"}"#).unwrap();
+    let bytes = (health.response)(
+        br#"{"ok":true,"generation":"9007199254740993","capabilities":["steering"]}"#,
+    )
+    .unwrap();
     let response = pb::GetHealthResponse::decode(bytes).unwrap();
     assert!(response.ok);
     assert_eq!(response.generation, 9_007_199_254_740_993);
+    assert_eq!(response.capabilities, vec!["steering"]);
     let err = (health.response)(br#"{"unknown":0}"#).unwrap_err();
     assert_eq!(err.code(), tonic::Code::Internal);
     assert!(err.message().starts_with("decode response: "));
+
+    let steer = route("/hya.v2.Turn/SteerTurn");
+    assert_eq!(
+        (steer.method, steer.path),
+        ("POST", "/v2/sessions/{session}/turns/{turn}/steer")
+    );
+    let request = pb::SteerTurnRequest {
+        session: "s1".into(),
+        turn: "U1".into(),
+        prompt: Some(pb::PromptTurn {
+            text: "先看连接池".into(),
+            ..Default::default()
+        }),
+        client_message_id: Some("C2".into()),
+    };
+    let fields = (steer.request)(&request.encode_to_vec()).unwrap();
+    assert_eq!(fields["session"], "s1");
+    assert_eq!(fields["turn"], "U1");
+    assert_eq!(fields["prompt"]["text"], "先看连接池");
+    assert_eq!(fields["clientMessageId"], "C2");
+    let bytes =
+        (steer.response)(br#"{"outcome":"injected","turnId":"U1","messageId":"U2"}"#).unwrap();
+    let response = pb::SteerTurnResponse::decode(bytes).unwrap();
+    assert_eq!(response.outcome, "injected");
+    assert_eq!(response.turn_id, "U1");
+    assert_eq!(response.message_id, "U2");
+}
+
+#[tokio::test]
+async fn steering_capability_probe_distinguishes_old_and_new_daemons() {
+    let app = Router::new().route(
+        "/v2/health",
+        axum::routing::get(|| async {
+            axum::Json(serde_json::json!({"ok": true, "capabilities": ["steering"]}))
+        }),
+    );
+    let (base, server) = serve_router(app).await;
+    let (sdk, client) = (Sdk::new(&base, ""), Client::new(&base));
+    assert!(sdk.supports_steering().await);
+    assert!(client.supports_steering().await);
+    server.abort();
+
+    // A daemon from before the capability field has no capabilities and no reply to decode.
+    for body in [serde_json::json!({"ok": true}), serde_json::json!({})] {
+        let (base, server) = serve_router(Router::new().route(
+            "/v2/health",
+            axum::routing::get(move || {
+                let body = body.clone();
+                async move { axum::Json(body) }
+            }),
+        ))
+        .await;
+        assert!(!Sdk::new(&base, "").supports_steering().await);
+        server.abort();
+    }
+    // Transport failure is conservative, never a claimed capability.
+    assert!(
+        !Sdk::for_local_daemon("http://127.0.0.1:1", "")
+            .unwrap()
+            .supports_steering()
+            .await
+    );
 }
 
 #[test]

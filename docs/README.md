@@ -45,5 +45,6 @@ Hya is an open-source, local-first AI coding runtime that works inside your term
 - **[hya-bus](developers/hya-bus.md)** — Publishing, discovering and invoking versioned capabilities across native plugins.
 - **[Native Runtime ABI v3](developers/native-abi.md)** — Authoring compiled Rust and C bundles against the versioned ABI v3 boundary.
 - **[Protocol & SDK](developers/protocol-and-sdk.md)** — Integrating custom clients over `/v2` HTTP/SSE/WebSocket, gRPC, and the Rust `hya-sdk`.
+- **[ACP Session Steering](developers/acp-steering.md)** — Pre-standard `_session/steering` contract for injecting a user message into an active ACP prompt.
 - **[Generated API Reference](protocol/api-reference.md)** — Complete `hya.v2` service, endpoint, and message schemas.
 - **[Contributing to Hya](developers/contributing.md)** — Workspace architecture, crate boundaries, local development loop, and testing standards.

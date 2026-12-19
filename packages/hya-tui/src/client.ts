@@ -20,6 +20,9 @@ export type SessionInstructionsPatch = { text: string }
 export type ProjectInfo = { id: string; name: string; roots: string[]; createdAt?: string; updatedAt?: string; sessionCount?: number; busy?: boolean }
 export type ToolCallPart = { tool: string; state?: string; callId?: string; inputJson?: string; outputJson?: string; durationMs?: string; errorCode?: string; errorMessage?: string; errorJson?: string }
 export type TurnInfo = { id: string; state: string; finish?: string; errorCode?: string; errorMessage?: string }
+export type HealthInfo = { ok?: boolean; capabilities?: string[] }
+export type SteerTurnOutcome = "injected" | "noActiveTurn" | "turnMismatch" | "notSteerable"
+export type SteerTurnResponse = { outcome?: SteerTurnOutcome | string; turnId?: string; messageId?: string; turn_id?: string; message_id?: string }
 export type PageInfo = { nextCursor?: string; hasMore?: boolean }
 export type AttachmentPart = { name: string; mime?: string; path?: string; size?: string }
 export type MessagePart = { id: string; text?: { text?: string }; reasoning?: { text?: string }; toolCall?: ToolCallPart; attachment?: AttachmentPart }
@@ -199,7 +202,9 @@ export class HyaClient {
   getSession = (s: string) => this.get<SessionInfo>(`/v2/sessions/${enc(s)}`)
   updateSession = (s: string, patch: { title?: string; agent?: string; permissionMode?: string; model?: string; archived?: boolean; additionalRoots?: { roots: string[] }; instructions?: SessionInstructionsPatch }) => this.patch<SessionInfo>(`/v2/sessions/${enc(s)}`, patch)
   updateSessionModel = (s: string, model: string) => this.updateSession(s, { model }); setArchived = (s: string, archived: boolean) => this.updateSession(s, { archived }); deleteSession = async (s: string) => { await this.del(`/v2/sessions/${enc(s)}`) }
+  health = () => this.get<HealthInfo>("/v2/health")
   createTurn = async (s: string, text: string, attachments?: PromptAttachment[]) => (await this.post<{ turn: TurnInfo }>(`/v2/sessions/${enc(s)}/turns`, { prompt: { text, ...(attachments?.length ? { attachments } : {}) } })).turn
+  steerTurn = (s: string, turn: string, text: string, attachments?: PromptAttachment[], clientMessageId?: string) => this.post<SteerTurnResponse>(`/v2/sessions/${enc(s)}/turns/${enc(turn)}/steer`, { prompt: { text, ...(attachments?.length ? { attachments } : {}) }, ...(clientMessageId ? { clientMessageId } : {}) })
   createShellTurn = async (s: string, command: string, model?: { providerId?: string; modelId?: string }) => (await this.post<{ turn: TurnInfo }>(`/v2/sessions/${enc(s)}/turns`, { shell: { command, ...(model?.providerId && model.modelId ? { model: { providerId: model.providerId, modelId: model.modelId } } : {}) } })).turn
   createCommandTurn = async (s: string, command: string, argumentsText: string) => (await this.post<{ turn: TurnInfo }>(`/v2/sessions/${enc(s)}/turns`, { command: { command, arguments: argumentsText } })).turn
   cancelTurn = (s: string, t: string) => this.post(`/v2/sessions/${enc(s)}/turns/${enc(t)}/cancel`); revertSession = (s: string, body: { messageId?: string; undo?: boolean }) => this.post<{ session: SessionInfo; files?: RevertedFile[] }>(`/v2/sessions/${enc(s)}/revert`, body)

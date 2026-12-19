@@ -10,10 +10,10 @@ Use the [independent SDK release](native-abi.md#1-get-hya-bundle-sdk) (layout 4)
 
 ```toml
 [dependencies]
-hya-bus = { version = "1", path = "../sdk/crates/hya-bus" }
+hya-bus = { version = "2", path = "../sdk/crates/hya-bus" }
 ```
 
-The SDK major is a source compatibility boundary, **not** a bus contract or a grant. A consumer built with a newer 1.x SDK can still run without the directory if it declares `16@1` optional and checks `bus::available(ctx)` before use. A required interface must be granted. Discovery still matches an exact operation major, revision and schema digest. Do not infer any of these from the SDK version.
+The SDK major is a source compatibility boundary, **not** a bus contract or a grant. A consumer built with a newer SDK of the same major can still run without the directory if it declares `16@1` optional and checks `bus::available(ctx)` before use. A required interface must be granted. Discovery still matches an exact operation major, revision and schema digest. Do not infer any of these from the SDK version.
 
 Only trusted native libraries should be loaded. They share the host process. Protocol checks restrict host-mediated operations and cannot sandbox native code.
 

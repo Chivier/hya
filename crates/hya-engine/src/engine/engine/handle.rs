@@ -70,6 +70,7 @@ pub struct SessionEngine {
     pub(super) fenced_sidecars: Arc<FencedSidecars>,
     pub(super) runtime_owner: OwnerRunId,
     pub(super) turn_gate: Arc<turn_gate::TurnGate>,
+    pub(super) executions: Arc<super::executions::ExecutionSupervisor>,
     pub(super) stream_governor: Arc<stream_governor::StreamGovernor>,
     pub(super) permission_mode_revisions: permission_state::ModeRevisions,
     pub(super) round_retry_waits: &'static [Duration],

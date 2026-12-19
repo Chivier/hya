@@ -7,11 +7,13 @@ use std::time::Duration;
 use hya_api::error::Code;
 use hya_api::v2::TurnInfo;
 use hya_domain::domain::{MessageId, SessionId};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::{control::ApiError, lock_unpoison as lock};
-use crate::engine::{DRAIN_DEADLINE, SessionActivity, SessionEngine};
+use crate::engine::{
+    DRAIN_DEADLINE, SessionActivity, SessionEngine, SteerOutcome, attachments::PromptAttachment,
+};
 use crate::store::SessionPlacementChange;
 
 pub enum BusyUpdate {
@@ -42,6 +44,127 @@ struct PendingCompletion {
     /// it still waits for session work (`RunRegistry::cancel_completion`).
     cancel: CancellationToken,
     deferred: Option<TurnInfo>,
+    /// Whether the turn is a user prompt, which takes steers.
+    steerable: bool,
+    /// Input acceptance point with the same lifetime as a follow completion.
+    settlement: Option<Arc<SettlementControl>>,
+}
+
+/// The turn whose completion is pending on a session: the turn a client
+/// observes as running until its result is published.
+pub struct PendingTurn {
+    pub turn: MessageId,
+    pub steerable: bool,
+    /// Whether the turn's own run is still active.
+    pub running: bool,
+    pub settlement: Option<Arc<SettlementControl>>,
+}
+
+type SteerAnswer = Result<SteerOutcome, crate::core_kernel::CoreError>;
+
+/// One steer queued for the settlement phase of a follow prompt.
+pub struct SettlementInput {
+    pub text: String,
+    pub attachments: Vec<PromptAttachment>,
+    pub client_message_id: Option<String>,
+    pub reply: SettlementReply,
+}
+
+/// The answer to one settlement input. Its key stays held in the settlement
+/// until the answer is sent or the input is dropped unanswered.
+pub struct SettlementReply {
+    tx: Option<oneshot::Sender<SteerAnswer>>,
+    key: Option<(Arc<Mutex<Vec<String>>>, String)>,
+}
+
+impl SettlementReply {
+    pub fn send(mut self, answer: SteerAnswer) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(answer);
+        }
+    }
+}
+
+impl Drop for SettlementReply {
+    fn drop(&mut self) {
+        if let Some((keys, key)) = self.key.take() {
+            let mut keys = lock(&keys);
+            if let Some(i) = keys.iter().position(|k| *k == key) {
+                keys.swap_remove(i);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct SettlementState {
+    closed: bool,
+    /// Accepted inputs not yet taken by the settlement loop.
+    unprocessed: u64,
+}
+
+/// Input acceptance point for a follow prompt whose engine run has settled.
+pub struct SettlementControl {
+    tx: mpsc::UnboundedSender<SettlementInput>,
+    state: Mutex<SettlementState>,
+    /// The keys of accepted inputs not yet answered, one entry per input.
+    keys: Arc<Mutex<Vec<String>>>,
+}
+
+impl SettlementControl {
+    pub fn submit(
+        &self,
+        text: String,
+        attachments: Vec<PromptAttachment>,
+        client_message_id: Option<String>,
+        reply: oneshot::Sender<SteerAnswer>,
+    ) -> bool {
+        let mut st = lock(&self.state);
+        if st.closed {
+            return false;
+        }
+        let key = client_message_id.clone().map(|key| {
+            lock(&self.keys).push(key.clone());
+            (self.keys.clone(), key)
+        });
+        let input = SettlementInput {
+            text,
+            attachments,
+            client_message_id,
+            reply: SettlementReply {
+                tx: Some(reply),
+                key,
+            },
+        };
+        if self.tx.send(input).is_err() {
+            return false;
+        }
+        st.unprocessed += 1;
+        true
+    }
+    /// Whether an accepted input that is not answered yet holds `key`.
+    pub fn holds(&self, key: &str) -> bool {
+        lock(&self.keys).iter().any(|k| k == key)
+    }
+    pub fn received(&self) {
+        let mut st = lock(&self.state);
+        st.unprocessed = st.unprocessed.saturating_sub(1);
+    }
+    pub fn close(&self) {
+        lock(&self.state).closed = true;
+    }
+    /// Close for good if no accepted input is unprocessed and `settled` holds,
+    /// both decided under the state lock: a submit either comes first and is
+    /// processed, or comes after the close and is refused. `settled` may take
+    /// only locks whose holders never call into this control.
+    pub fn try_close(&self, settled: impl FnOnce() -> bool) -> bool {
+        let mut st = lock(&self.state);
+        if st.unprocessed > 0 || !settled() {
+            return false;
+        }
+        st.closed = true;
+        true
+    }
 }
 struct ActiveRun {
     turn: Option<MessageId>,
@@ -149,6 +272,41 @@ impl RunRegistry {
             .filter(|e| e.turn == turn)
             .map(|e| e.result.subscribe())
     }
+    /// Install the settlement input point for a follow prompt before its run starts.
+    pub fn open_settlement(
+        &self,
+        s: SessionId,
+        turn: MessageId,
+    ) -> Option<(
+        Arc<SettlementControl>,
+        mpsc::UnboundedReceiver<SettlementInput>,
+    )> {
+        let mut st = lock(&self.0.state);
+        let p = st.completions.get_mut(&s).filter(|p| p.turn == turn)?;
+        if p.settlement.is_some() {
+            return None;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let control = Arc::new(SettlementControl {
+            tx,
+            state: Mutex::default(),
+            keys: Arc::default(),
+        });
+        p.settlement = Some(control.clone());
+        Some((control, rx))
+    }
+    pub fn pending_turn(&self, s: SessionId) -> Option<PendingTurn> {
+        let st = lock(&self.0.state);
+        st.completions.get(&s).map(|p| PendingTurn {
+            turn: p.turn,
+            steerable: p.steerable,
+            running: st.runs.get(&s).is_some_and(|r| r.turn == Some(p.turn)),
+            settlement: p.settlement.clone(),
+        })
+    }
+    /// Block admissions on `sessions` while they are deleted. A pending
+    /// completion takes no more steers and stops waiting, so nothing it
+    /// resumes can start after deletion stopped the session's writers.
     fn begin_delete(&self, sessions: Vec<SessionId>) -> Option<DeleteGuard> {
         let mut st = lock(&self.0.state);
         if sessions.iter().any(|s| st.deleting.contains(s)) {
@@ -158,9 +316,18 @@ impl RunRegistry {
             if let Some(r) = st.runs.get(s) {
                 r.admission_closed.store(true, Ordering::Release);
             }
+            if let Some(p) = st.completions.get(s) {
+                if let Some(settlement) = &p.settlement {
+                    settlement.close();
+                }
+                p.cancel.cancel();
+            }
         }
         st.deleting.extend(sessions.iter().copied());
         Some(DeleteGuard(self.clone(), sessions))
+    }
+    pub fn deleting(&self, s: SessionId) -> bool {
+        lock(&self.0.state).deleting.contains(&s)
     }
 }
 
@@ -230,7 +397,7 @@ impl RunRegistry {
     }
 }
 impl RunGuard {
-    pub fn admitted(&self, turn: MessageId) -> TurnCompletion {
+    pub fn admitted(&self, turn: MessageId, steerable: bool) -> TurnCompletion {
         let mut st = lock(&self.reg.0.state);
         if let Some(r) = st.runs.get_mut(&self.session) {
             r.turn = Some(turn);
@@ -242,6 +409,8 @@ impl RunGuard {
             deleted: deleted.clone(),
             cancel: cancel.clone(),
             deferred: None,
+            steerable,
+            settlement: None,
         };
         st.completions.insert(self.session, entry);
         TurnCompletion(self.reg.clone(), Some(self.session), deleted, cancel)
@@ -274,25 +443,36 @@ impl TurnCompletion {
         let mut st = lock(&self.0.0.state);
         if st.deleting.contains(&s) {
             if let Some(p) = st.completions.get_mut(&s) {
+                if let Some(settlement) = &p.settlement {
+                    settlement.close();
+                }
                 p.deferred = Some(info);
             }
         } else if let Some(p) = st.completions.remove(&s) {
+            if let Some(settlement) = &p.settlement {
+                settlement.close();
+            }
             p.result
                 .send_replace(Some(CompletionResult::Finished(info)));
         }
     }
-    /// Resolves once a client cancelled the turn (`RunRegistry::cancel_completion`).
-    pub(crate) async fn cancelled(&self) {
-        self.3.cancelled().await;
-    }
     pub async fn deleted(&self) {
         self.2.cancelled().await;
+    }
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.3.clone()
+    }
+    pub fn deleted_token(&self) -> CancellationToken {
+        self.2.clone()
     }
 }
 impl Drop for TurnCompletion {
     fn drop(&mut self) {
-        if let Some(s) = self.1 {
-            lock(&self.0.0.state).completions.remove(&s);
+        if let Some(s) = self.1
+            && let Some(p) = lock(&self.0.0.state).completions.remove(&s)
+            && let Some(settlement) = &p.settlement
+        {
+            settlement.close();
         }
     }
 }
@@ -301,6 +481,9 @@ impl DeleteGuard {
         let mut st = lock(&self.0.0.state);
         for s in &self.1 {
             if let Some(p) = st.completions.remove(s) {
+                if let Some(settlement) = &p.settlement {
+                    settlement.close();
+                }
                 p.result.send_replace(Some(CompletionResult::Deleted));
                 p.deleted.cancel();
             }
@@ -315,6 +498,9 @@ impl Drop for DeleteGuard {
             if let Some(info) = st.completions.get_mut(s).and_then(|p| p.deferred.take())
                 && let Some(p) = st.completions.remove(s)
             {
+                if let Some(settlement) = &p.settlement {
+                    settlement.close();
+                }
                 p.result
                     .send_replace(Some(CompletionResult::Finished(info)));
             }
@@ -431,6 +617,11 @@ impl SessionRuns<'_> {
             .runs
             .begin_delete(sessions.clone())
             .ok_or_else(|| ApiError::new(Code::SessionBusy, "session busy"))?;
+        // Like a drain, cancel the tree's turns before any hook runs, so a
+        // steer that a hook holds meanwhile is withdrawn rather than injected.
+        for &s in &sessions {
+            self.engine.cancel_user_turn(s);
+        }
         let settle = async {
             for &s in &sessions {
                 self.cancel_run(s).await;
@@ -494,6 +685,52 @@ mod tests {
     }
 
     #[test]
+    fn settlement_closes_for_good_only_when_settled_with_no_input_unprocessed()
+    -> Result<(), &'static str> {
+        let s = SessionId::new();
+        let runs = RunRegistry::default();
+        let run = runs.start_with(s, false).ok_or("admission open")?;
+        let turn = MessageId::new();
+        let completion = run.admitted(turn, true);
+        let (control, mut rx) = runs.open_settlement(s, turn).ok_or("settlement open")?;
+        let submit = |text: &str| {
+            let (reply, _received) = oneshot::channel();
+            control.submit(text.into(), Vec::new(), None, reply)
+        };
+        let mut take = |text: &str| -> Result<(), &'static str> {
+            let input = rx.try_recv().map_err(|_| "queued input")?;
+            assert_eq!(input.text, text);
+            control.received();
+            Ok(())
+        };
+        assert!(submit("first"));
+        assert!(
+            !control.try_close(|| true),
+            "unprocessed input blocks the close"
+        );
+        take("first")?;
+        assert!(
+            !control.try_close(|| false),
+            "an unsettled outcome blocks the close"
+        );
+        assert!(submit("after a refused close"));
+        take("after a refused close")?;
+        assert!(control.try_close(|| true));
+        assert!(!submit("after the close"));
+        drop((completion, run));
+
+        let run = runs.start_with(s, false).ok_or("admission open")?;
+        let turn = MessageId::new();
+        let completion = run.admitted(turn, true);
+        let (control, _rx) = runs.open_settlement(s, turn).ok_or("settlement open")?;
+        completion.publish(TurnInfo::default());
+        let (reply, _received) = oneshot::channel();
+        assert!(!control.submit("after publish".into(), Vec::new(), None, reply));
+        drop(run);
+        Ok(())
+    }
+
+    #[test]
     fn deletion_defers_completion_and_cancellation_matches_the_specific_turn()
     -> Result<(), &'static str> {
         let s = SessionId::new();
@@ -501,7 +738,7 @@ mod tests {
         for deleted in [false, true] {
             let run = runs.start_with(s, false).ok_or("admission open")?;
             let turn = MessageId::new();
-            let c = run.admitted(turn);
+            let c = run.admitted(turn, true);
             let wr = runs.subscribe_completion(s, turn).ok_or("admitted turn")?;
             let d = runs
                 .begin_delete(vec![s])
@@ -521,10 +758,10 @@ mod tests {
         }
         let (t1, t2) = (MessageId::new(), MessageId::new());
         let r1 = runs.start_with(s, false).ok_or("admission open")?;
-        r1.admitted(t1);
+        r1.admitted(t1, true);
         drop(r1);
         let r2 = runs.start_with(s, false).ok_or("admission open")?;
-        r2.admitted(t2);
+        r2.admitted(t2, true);
         assert!(!runs.cancel_matching(s, &t1.to_string(), || panic!("stale")));
         assert!(runs.cancel_matching(s, &t2.to_string(), || {}));
         assert!(r2.token().is_cancelled());

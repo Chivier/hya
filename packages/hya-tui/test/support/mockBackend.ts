@@ -379,7 +379,7 @@ export class FakeBackend {
       trust: dir ? [{ canonicalPath: dir, trust: "all", detectedArtifacts: [] }] : [],
       bootstrap: { ...this.bootstrap(), providers: this.providers }, projects: this.projects, protocols: this.protocols,
       permissionModes: this.permissionModes, commandDiagnostics: this.commandDiagnostics, skillDiagnostics: this.skillDiagnostics, sessions,
-      ...(initial ? { initialSession: initial, initialMessages: tail, hasOlderMessages: tail.length < all.length, initialTodos: { items: this.todos.get(initial.id) ?? [] } } : {}),
+      ...(initial ? { initialSession: initial, initialMessages: tail, hasOlderMessages: tail.length < all.length, ...(tail.length < all.length ? { olderMessagesCursor: String(all.length - tail.length) } : {}), initialTodos: { items: this.todos.get(initial.id) ?? [] } } : {}),
       initialSessionCreated: initialCreated, initialSessionResumed: initialResumed, initialSessionMissing: missing,
       tuiExtensions: this.tuiExtensions, bundles: this.bundles,
     }

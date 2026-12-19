@@ -1,3 +1,8 @@
+mod submit;
+
+#[cfg(test)]
+pub(super) mod steering_tests;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -30,6 +35,11 @@ pub struct AdmittedTurn {
 }
 
 impl AdmittedTurn {
+    /// Open the inbox for a prompt that was public before its turn took
+    /// input. An ordinary user prompt opens it in [`SessionEngine::admit_prompt_turn`].
+    pub(in crate::engine::engine) fn enable_steering(&self) {
+        self.lease.enable_steering(self.prompt);
+    }
     pub fn with_step(mut self, step: super::stream_governor::StepReservation) -> Self {
         self.step = Some(step);
         self
@@ -40,11 +50,46 @@ impl AdmittedTurn {
 }
 
 impl SessionEngine {
+    /// Admit a turn whose prompt `admit` chooses, such as a restore turn. The
+    /// prompt becomes its public id once the admission returns it; the turn
+    /// takes no steering input.
     pub async fn admit_turn<E: From<CoreError>>(
         &self,
         s: SessionId,
         start: TurnStart,
         c: &CancellationToken,
+        admit: impl std::future::Future<Output = Result<Option<MessageId>, E>>,
+    ) -> Result<Option<AdmittedTurn>, E> {
+        self.admit_leased_turn(s, start, c, None, admit).await
+    }
+
+    /// Admit a turn that `admit` publishes as `prompt`. The prompt is its
+    /// public id from when the turn holds the session, and a `steerable`
+    /// prompt's inbox opens then, so a steer naming the prompt is answered as
+    /// for the running turn while the admission completes. So does the
+    /// `clientMessageId` `key` that `admit` records the prompt under: a steer
+    /// with that key is `invalid_argument` until the record answers it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admit_prompt_turn<E: From<CoreError>>(
+        &self,
+        s: SessionId,
+        start: TurnStart,
+        c: &CancellationToken,
+        prompt: MessageId,
+        steerable: bool,
+        key: Option<String>,
+        admit: impl std::future::Future<Output = Result<Option<MessageId>, E>>,
+    ) -> Result<Option<AdmittedTurn>, E> {
+        self.admit_leased_turn(s, start, c, Some((prompt, steerable, key)), admit)
+            .await
+    }
+
+    async fn admit_leased_turn<E: From<CoreError>>(
+        &self,
+        s: SessionId,
+        start: TurnStart,
+        c: &CancellationToken,
+        public: Option<(MessageId, bool, Option<String>)>,
         admit: impl std::future::Future<Output = Result<Option<MessageId>, E>>,
     ) -> Result<Option<AdmittedTurn>, E> {
         self.bundle_root(s).await?;
@@ -55,15 +100,24 @@ impl SessionEngine {
             },
             TurnStart::IfIdle => self.try_begin_turn(s)?,
         };
+        if let Some((prompt, steerable, key)) = public {
+            lease.set_keyed_prompt(prompt, key);
+            if steerable {
+                lease.enable_steering(prompt);
+            }
+        }
         if c.is_cancelled() {
             self.turn_gate
                 .cancel_where(s, FinishCause::UserCancel, |_| true);
         }
         self.prepare_turn_runtime(&lease).await?;
-        Ok(admit.await?.map(|prompt| AdmittedTurn {
-            lease,
-            prompt,
-            step: None,
+        Ok(admit.await?.map(|prompt| {
+            lease.set_prompt(prompt);
+            AdmittedTurn {
+                lease,
+                prompt,
+                step: None,
+            }
         }))
     }
 }
@@ -345,7 +399,7 @@ impl SessionEngine {
         self.emit_committed(envs).await;
         Ok(message)
     }
-    pub(crate) async fn admit_user_prompt_with_id_and_binding(
+    pub async fn admit_user_prompt_with_id_and_binding(
         &self,
         claim: Option<&ActorClaim>,
         session: SessionId,
