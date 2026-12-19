@@ -701,6 +701,243 @@ async fn a_detached_call_records_the_approval_it_ran_under_once() {
     .unwrap();
 }
 
+/// Holds a call whose input has `"hold"` set to the point it is held at:
+/// `hook` in its before hook, `ask` while its approval is decided.
+#[derive(Default)]
+struct Hold {
+    entered: Notify,
+}
+
+impl Hold {
+    async fn at(&self, input: &Value, point: &str) {
+        if input.get("hold").and_then(Value::as_str) == Some(point) {
+            self.entered.notify_one();
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+impl NativeHook for Hold {
+    fn id(&self) -> &str {
+        "hold"
+    }
+    fn hook_points(&self) -> &[HookPoint] {
+        &[HookPoint::ToolExecuteBefore]
+    }
+    fn tool_execute_before<'a>(
+        &'a self,
+        i: NativeToolBeforeInput,
+    ) -> futures::future::BoxFuture<'a, Result<NativeToolBeforeOutcome, HostError>> {
+        Box::pin(async move {
+            self.at(&i.input, "hook").await;
+            Ok(NativeToolBeforeOutcome::Continue { input: i.input })
+        })
+    }
+}
+
+impl PermissionInterceptor for Hold {
+    fn intercept<'a>(
+        &'a self,
+        _: Option<SessionId>,
+        call: Option<&'a Arc<PermissionToolCall>>,
+        _: Action,
+        _: &'a Resource,
+    ) -> futures::future::BoxFuture<'a, Option<Decision>> {
+        Box::pin(async move {
+            if let Some(c) = call {
+                self.at(&c.input, "ask").await;
+            }
+            None
+        })
+    }
+}
+
+/// How a step of `A, todo, B` ends. `A` and `B` run in separate chunks and
+/// both ask; every prompt the row answers is approved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StepEnd {
+    /// The last chunk ends the step.
+    Completes,
+    /// A steer while `A` runs detaches it.
+    SteerWhileFirstRuns,
+    /// A steer after `A` committed ends the step between its chunks.
+    SteerAfterFirstChunk,
+    /// A steer while a before hook checks `B`.
+    SteerWhileSecondIsHooked,
+    /// A steer while `B`'s approval is decided.
+    SteerWhileSecondIsDecided,
+    /// A steer while `B` waits for its prompt.
+    SteerWhileSecondAsks,
+    /// A cancel while `B` waits for its prompt.
+    CancelWhileSecondAsks,
+}
+
+/// Runs a step that ends as `end`. Returns the turn's finish, the settled
+/// permission records, the calls they and other records allowed, and the
+/// calls that ran.
+async fn mixed_step_records(end: StepEnd) -> (FinishReason, usize, usize, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let held = Arc::new(UnknownTool::default());
+    let hold = Arc::new(Hold::default());
+    let registry = stand_in_registry();
+    registry
+        .register_with_permission(held.clone(), ToolPermission::Tool)
+        .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (plane, mut asks) = PermissionPlane::new(PermissionPolicy::default());
+    let engine = SessionEngine::new(
+        crate::store::SessionStore::connect_memory().await.unwrap(),
+        Arc::new(ProviderRouter::new().with(Arc::new(HeldModel(tx)))),
+        runtime(registry),
+        plane.append_interceptor(hold.clone()),
+        EventBus::default(),
+    )
+    .with_pure_context(true)
+    .with_hooks(hold.clone());
+    let agent = fixture::agent("resident", "fake", dir.path().to_path_buf());
+    let s = engine
+        .create(fixture::project(
+            None,
+            agent.name.clone(),
+            agent.model.clone(),
+            agent.workdir.to_string_lossy().into_owned(),
+        ))
+        .await
+        .unwrap();
+    engine.set_permission_mode(s, "manual").await.unwrap();
+    let second = match end {
+        StepEnd::SteerWhileSecondIsHooked => r#"{"hold":"hook"}"#,
+        StepEnd::SteerWhileSecondIsDecided => r#"{"hold":"ask"}"#,
+        _ => "{}",
+    };
+    let first =
+        format!(r#"call [["hold_unknown",{{}}],["todo",{{"ops":[]}}],["hold_unknown",{second}]]"#);
+    let admitted = engine
+        .admit_turn::<CoreError>(s, TurnStart::IfIdle, &CancellationToken::new(), async {
+            engine.admit_user_prompt(s, first).await.map(Some)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    admitted.enable_steering();
+    let turn = admitted.prompt();
+    let cancel = CancellationToken::new();
+    let run = engine.run_admitted_turn(admitted, &agent, cancel.clone(), &[], None, None);
+    let steer = || async {
+        assert!(matches!(
+            engine
+                .steer_turn(s, turn, "redirect".into(), vec![], None)
+                .await
+                .unwrap(),
+            SteerOutcome::Injected { .. }
+        ));
+    };
+    let control = async {
+        asks.recv()
+            .await
+            .unwrap()
+            .reply
+            .send(Decision::AllowOnce)
+            .unwrap();
+        held.entered.notified().await;
+        match end {
+            StepEnd::Completes => {
+                held.release.notify_one();
+                asks.recv()
+                    .await
+                    .unwrap()
+                    .reply
+                    .send(Decision::AllowOnce)
+                    .unwrap();
+                held.entered.notified().await;
+                held.release.notify_one();
+            }
+            StepEnd::SteerWhileFirstRuns => {
+                steer().await;
+                held.release.notify_one();
+            }
+            StepEnd::SteerAfterFirstChunk => {
+                // `A` ends but cannot commit until the steer is in.
+                let completion = engine
+                    .lock_tool_completion(s, &CancellationToken::new())
+                    .await
+                    .unwrap();
+                held.release.notify_one();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let inbox = super::super::locks::lock(&engine.turn_gate.state).active[&s]
+                    .steering
+                    .clone()
+                    .unwrap();
+                let steered = steer();
+                tokio::pin!(steered);
+                while super::super::locks::lock(&inbox.state).inputs.is_empty() {
+                    tokio::select! {
+                        () = &mut steered => panic!("steer answered before `A` committed"),
+                        () = tokio::time::sleep(Duration::from_millis(5)) => {}
+                    }
+                }
+                drop(completion);
+                steered.await;
+            }
+            StepEnd::SteerWhileSecondIsHooked | StepEnd::SteerWhileSecondIsDecided => {
+                held.release.notify_one();
+                hold.entered.notified().await;
+                steer().await;
+            }
+            StepEnd::SteerWhileSecondAsks | StepEnd::CancelWhileSecondAsks => {
+                held.release.notify_one();
+                let _second = asks.recv().await.unwrap();
+                if end == StepEnd::CancelWhileSecondAsks {
+                    cancel.cancel();
+                } else {
+                    steer().await;
+                }
+            }
+        }
+    };
+    let (finish, ()) = tokio::join!(run, control);
+    let finish = finish.unwrap();
+    let events = engine.replay(s).await.unwrap();
+    let (mut settled, mut allowed) = (0, 0);
+    for e in &events {
+        if let Event::PermissionBatchDecided { batch, .. } = &e.event {
+            settled += usize::from(batch.settled);
+            allowed += batch.allowed_count;
+        }
+    }
+    let ran = held.starts.load(std::sync::atomic::Ordering::SeqCst);
+    (finish, settled, allowed, ran)
+}
+
+/// However a step ends, it writes one settled permission record, and the
+/// records allow exactly the approved calls that ran.
+#[tokio::test]
+async fn every_step_end_writes_one_settled_permission_record() {
+    use StepEnd::*;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut failed = Vec::new();
+        for (end, finish, ran) in [
+            (Completes, FinishReason::Stop, 2),
+            (SteerWhileFirstRuns, FinishReason::Stop, 1),
+            (SteerAfterFirstChunk, FinishReason::Stop, 1),
+            (SteerWhileSecondIsHooked, FinishReason::Stop, 1),
+            (SteerWhileSecondIsDecided, FinishReason::Stop, 1),
+            (SteerWhileSecondAsks, FinishReason::Stop, 1),
+            (CancelWhileSecondAsks, FinishReason::Cancelled, 1),
+        ] {
+            let got = mixed_step_records(end).await;
+            if got != (finish, 1, ran, ran) {
+                failed.push(format!(
+                    "{end:?}: (finish, settled, allowed, ran) = {got:?}"
+                ));
+            }
+        }
+        assert!(failed.is_empty(), "failing rows:\n{}", failed.join("\n"));
+    })
+    .await
+    .unwrap();
+}
+
 /// A tool that returns at once.
 struct Quick(&'static str);
 

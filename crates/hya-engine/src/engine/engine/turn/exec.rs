@@ -302,6 +302,8 @@ struct BatchAudit {
     initial: HashMap<ToolCallId, AuditDecision>,
     actual: HashMap<ToolCallId, AuditDecision>,
     groups: HashMap<ApprovalGroupKey, String>,
+    /// A mixed step's stash: the generation of the last chunk merged into it.
+    generation: Option<u64>,
 }
 
 impl BatchAudit {
@@ -311,6 +313,7 @@ impl BatchAudit {
             initial: HashMap::new(),
             actual: HashMap::new(),
             groups: HashMap::new(),
+            generation: None,
         }
     }
 
@@ -841,13 +844,21 @@ impl TurnToolGate<'_> {
     }
 
     pub(super) async fn end_step(&mut self) -> Result<(), CoreError> {
+        // A mixed step that ended between its chunks (steer, cancel or error)
+        // still owes the settled record of the chunks that ran.
+        let mut settled = Ok(());
+        if let Some(audit) = self.state.mixed_audit.take()
+            && let Some(g) = audit.generation
+        {
+            settled = settle_audit(self.ctx.tc, self.state.step_number, &audit, g).await;
+        }
         let cp = self
             .ctx
             .engine
             .flush_permission_budget(self.ctx.session, self.ctx.claim())
             .await;
         self.state.step_lifetime = None;
-        cp
+        settled.and(cp)
     }
 
     pub(super) async fn execute_step(
@@ -1174,9 +1185,6 @@ impl OwnedGate {
                 let empty = BTreeMap::new();
                 let all: BTreeSet<usize> = (0..ordered.len()).collect();
                 emit_steer_receipts(&ctx, &ordered, &exec_ids, &empty, &all, batch_started).await?;
-                if let Some(t) = tx.take() {
-                    let _ = t.send(BatchMsg::Detached);
-                }
                 return Ok(None);
             }
         };
@@ -1272,9 +1280,6 @@ impl OwnedGate {
             let all: BTreeSet<usize> = (0..ordered.len()).collect();
             emit_steer_receipts(&ctx, &ordered, &exec_ids, &empty, &all, batch_started).await?;
             finished.cancel();
-            if let Some(t) = tx.take() {
-                let _ = t.send(BatchMsg::Detached);
-            }
             return Ok(None);
         }
         let gen_id = env.generation;
@@ -2133,12 +2138,8 @@ impl OwnedGate {
             && let Some(ev) = r.actual
         {
             let g = ev.generation;
-            let a = BatchAudit {
-                order: vec![r.call.call],
-                initial: HashMap::from([(r.call.call, ev)]),
-                actual: HashMap::new(),
-                groups: HashMap::new(),
-            };
+            let mut a = BatchAudit::for_order(vec![r.call.call]);
+            a.initial.insert(r.call.call, ev);
             own_audit = Some(a.event(ctx, state.step_number, g, Vec::new(), false, false));
         }
         state.overloaded |= r.overloaded;
@@ -2326,8 +2327,11 @@ impl OwnedGate {
     }
 }
 
+/// Writes the step's settled record when its last chunk ends or a chunk
+/// detaches. An earlier chunk of a mixed step merges into the step's stash,
+/// which `end_step` writes if no later chunk takes it.
 async fn finish_audit(
-    ctx: &StepCtx,
+    tc: &TurnContext,
     state: &mut ToolState,
     audit: &mut BatchAudit,
     gen_id: u64,
@@ -2337,6 +2341,7 @@ async fn finish_audit(
         m.actual.extend(std::mem::take(&mut audit.initial));
         m.actual.extend(std::mem::take(&mut audit.actual));
         m.groups = std::mem::take(&mut audit.groups);
+        m.generation = Some(gen_id);
         if !last_batch {
             return Ok(false);
         }
@@ -2345,34 +2350,34 @@ async fn finish_audit(
             .take()
             .unwrap_or_else(|| unreachable!("mixed step"));
     }
-    ctx.engine
-        .flush_permission_budget(ctx.session, ctx.claim())
+    settle_audit(tc, state.step_number, audit, gen_id).await?;
+    Ok(true)
+}
+
+/// Writes a step's settled record, once per step.
+async fn settle_audit(
+    tc: &TurnContext,
+    step: u32,
+    audit: &BatchAudit,
+    gen_id: u64,
+) -> Result<(), CoreError> {
+    tc.engine
+        .flush_permission_budget(tc.session, tc.claim())
         .await?;
-    let ledger = &ctx.engine.session_permissions.grants;
-    let step_end = if last_batch {
-        Some(ledger.mutation_for(ctx.session).lock_owned().await)
-    } else {
-        None
-    };
-    let closes_step = last_batch && ledger.has_step_grant(ctx.session);
+    let ledger = &tc.engine.session_permissions.grants;
+    let step_end = ledger.mutation_for(tc.session).lock_owned().await;
+    let closes_step = ledger.has_step_grant(tc.session);
     if closes_step || audit.changed() {
-        let ev = audit.event(
-            ctx,
-            state.step_number,
-            gen_id,
-            Vec::new(),
-            true,
-            closes_step,
-        );
-        let envs = ctx
+        let ev = audit.event(tc, step, gen_id, Vec::new(), true, closes_step);
+        let envs = tc
             .engine
             .store
-            .commit_durable(ctx.claim(), ctx.session, vec![ev])
+            .commit_durable(tc.claim(), tc.session, vec![ev])
             .await?;
         drop(step_end);
-        ctx.engine.emit_committed(envs).await;
+        tc.engine.emit_committed(envs).await;
     }
-    Ok(last_batch)
+    Ok(())
 }
 
 async fn emit_steer_receipts(
