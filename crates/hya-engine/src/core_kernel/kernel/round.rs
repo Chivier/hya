@@ -110,6 +110,25 @@ struct State {
     superseded: Vec<E>,
 }
 impl State {
+    fn finished(&mut self, finish: FinishReason, tokens: Option<TokenUsage>) {
+        self.finish = Some(finish);
+        if let Some(u) = tokens {
+            self.tokens.get_or_insert_with(TokenUsage::default).merge(u);
+        }
+    }
+    /// A steer inside a batch already received: the provider has said how the
+    /// message finished and what it used, so keep that (a refusal or error
+    /// still ends the turn) and drop the reply parts the steer supersedes.
+    fn preempt_batch(&mut self, rest: impl Iterator<Item = E>, batch: &mut Vec<E>) {
+        for event in rest {
+            match event {
+                E::MessageFinished { finish, tokens, .. } => self.finished(finish, tokens),
+                ev @ E::UsageRecorded { .. } => batch.push(ev),
+                _ => {}
+            }
+        }
+        self.preempt();
+    }
     /// A steer supersedes the reply unless the provider already ended it with a
     /// refusal or error: those end the turn, and the steer falls back to a new one.
     fn preempt(&mut self) {
@@ -511,23 +530,19 @@ async fn drain(
                 return Err(error.into());
             }
         };
-        for event in events {
+        let mut events = events.into_iter();
+        while let Some(event) = events.next() {
             if cancel.is_cancelled() {
                 b.finish = Some(FinishReason::Cancelled);
                 break 'reads;
             }
             if preempted(preempt) {
-                b.preempt();
+                b.preempt_batch(std::iter::once(event).chain(events), &mut batch);
                 break 'reads;
             }
             b.first_output(s, &event);
             match event {
-                E::MessageFinished { finish, tokens, .. } => {
-                    b.finish = Some(finish);
-                    if let Some(u) = tokens {
-                        b.tokens.get_or_insert_with(TokenUsage::default).merge(u);
-                    }
-                }
+                E::MessageFinished { finish, tokens, .. } => b.finished(finish, tokens),
                 E::TextStart { part, .. } => {
                     live.on_part_start();
                     b.saw_text_part = true;
@@ -1055,6 +1070,153 @@ mod tests {
                 .any(|e| matches!(e, Event::ToolCallRequested { call, .. } if *call == c))
         );
         assert!(!dur.iter().any(|e| matches!(e, Event::ToolResult { .. })));
+    }
+
+    /// Lands a steer while the round finishes a text part, after the provider
+    /// already sent the rest of the batch.
+    struct SteerOnTextEnd(CancellationToken);
+    impl CompleteText for SteerOnTextEnd {
+        fn complete<'a>(
+            &'a self,
+            _: SessionId,
+            _: MessageId,
+            _: PartId,
+            t: String,
+        ) -> BoxFuture<'a, Option<String>> {
+            self.0.cancel();
+            Box::pin(async move { Some(t) })
+        }
+    }
+
+    /// A steer that lands inside a batch already received keeps how that batch
+    /// says the message finished and what it used; the superseded reply parts
+    /// after the steer are dropped.
+    #[tokio::test]
+    async fn a_steer_inside_a_received_batch_keeps_its_finish_and_usage() {
+        let (s, m, p, later, tp, c) = (
+            SessionId::new(),
+            MessageId::new(),
+            PartId::new(),
+            PartId::new(),
+            PartId::new(),
+            ToolCallId::new(),
+        );
+        let used = TokenUsage {
+            input: 10,
+            output: 4,
+            ..Default::default()
+        };
+        let finished = |finish| Event::MessageFinished {
+            session: s,
+            message: m,
+            role: Role::Assistant,
+            finish,
+            tokens: Some(used),
+            cause: None,
+        };
+        let reported = Event::UsageRecorded {
+            session: s,
+            message: Some(m),
+            step: Some(0),
+            model: ModelRef::new("p/m"),
+            purpose: UsagePurpose::Turn,
+            tokens: used,
+            cost: None,
+        };
+        let superseded = vec![
+            crate::events::text_start(s, m, later),
+            crate::events::text_delta(s, m, later, "late".into()),
+            crate::events::tool_input_start(s, m, tp, c, "read".into()),
+            Event::ToolCallRequested {
+                session: s,
+                message: m,
+                part: tp,
+                call: c,
+                name: "read".into(),
+                input: serde_json::json!({}),
+                provider_data: None,
+            },
+        ];
+        // (row, rest of the batch after the text part, finish, preempted); every
+        // row keeps the one usage report the batch carries.
+        let rows = [
+            (
+                "refusal",
+                vec![finished(FinishReason::Refusal)],
+                FinishReason::Refusal,
+                false,
+            ),
+            (
+                "error",
+                vec![finished(FinishReason::Error)],
+                FinishReason::Error,
+                false,
+            ),
+            (
+                "usage",
+                vec![finished(FinishReason::Stop)],
+                FinishReason::Stop,
+                true,
+            ),
+            (
+                "superseded parts",
+                [superseded, vec![finished(FinishReason::ToolCalls)]].concat(),
+                FinishReason::Stop,
+                true,
+            ),
+            ("provider usage", vec![reported], FinishReason::Stop, true),
+        ];
+        let mut failures = Vec::new();
+        for (row, rest, finish, preempted) in rows {
+            let token = CancellationToken::new();
+            let batch = [
+                vec![
+                    crate::events::text_start(s, m, p),
+                    crate::events::text_delta(s, m, p, "answer".into()),
+                    crate::events::text_end(s, m, p),
+                ],
+                rest,
+            ]
+            .concat();
+            let sink = Sink::default();
+            let round = collect_priced_batches(
+                &sink,
+                Some(&SteerOnTextEnd(token.clone())),
+                s,
+                m,
+                0,
+                &ModelRef::new("p/m"),
+                Box::pin(futures::stream::iter(vec![Ok(batch)])),
+                &CancellationToken::new(),
+                Some(&token),
+                None,
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{row}: preempt is not a failure"));
+            let dur = sink.durable.lock().unwrap();
+            let got = (
+                round.finish,
+                round.preempted,
+                dur.iter()
+                    .filter(|e| matches!(e, Event::UsageRecorded { tokens, .. } if *tokens == used))
+                    .count(),
+            );
+            let kept = dur
+                .iter()
+                .any(|e| matches!(e, Event::TextReplace { text, .. } if text == "answer"));
+            let dropped = !dur.iter().any(|e| {
+                matches!(e, Event::TextStart { part, .. } | Event::ToolInputStart { part, .. } if *part != p)
+                    || matches!(e, Event::ToolCallRequested { .. })
+            }) && round.tool_calls.is_empty();
+            if got != (finish, preempted, 1) || !kept || !dropped {
+                failures.push(format!(
+                    "{row}: got {got:?} kept={kept} dropped={dropped}; want {:?}",
+                    (finish, preempted, 1)
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[tokio::test]
