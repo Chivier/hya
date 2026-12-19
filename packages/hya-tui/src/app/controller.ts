@@ -480,7 +480,7 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
 
 export function createSubscriptions({ client, store, backend, turns, status, notifyAsk, refreshProjects, refreshVcs, newSession, grantsChanged, refreshExtensions, refreshPinnedCatalog }: { client: HyaClient; store: AppStore; backend: Pick<ReturnType<typeof createBackendLifecycle>, "onStopping" | "onServerGenerationAvailable" | "serverLost" | "reconnectBusy" | "reconnectStopped" | "bridgeDown" | "refreshStaleCatalog">; turns: Pick<TurnRunner, "observe">; status: (t: string) => void; notifyAsk: (id: string, kind: "permission" | "question", detail: string) => void; refreshProjects: () => Promise<void>; refreshVcs: () => Promise<void>; newSession: () => Promise<void>; grantsChanged: (s?: string) => void; refreshExtensions: (sessionId?: string) => Promise<void>; refreshPinnedCatalog: (sessionId?: string) => Promise<void> }) {
   let streamAbort: AbortController | undefined, globalAbort: AbortController | undefined, flushTimer: ReturnType<typeof setTimeout> | undefined, streamReady: Promise<void> = Promise.resolve(), closing = false, readsStarted = 0, readApplied = 0, olderLoading = false, sessionDue = false, quietRefreshDue = false, overlayDirty = false
-  let messagesInFlight: Promise<void> | undefined, messagesDirty = false, sessionInFlight: Promise<void> | undefined, sessionDirty = false, sessionsListInFlight: Promise<void> | undefined, sessionsListDirty = false
+  let messagesInFlight: Promise<void> | undefined, messagesRead: Promise<void> | undefined, messagesDirty = false, sessionInFlight: Promise<void> | undefined, sessionDirty = false, sessionsListInFlight: Promise<void> | undefined, sessionsListDirty = false
   const activeTools = new Map<string, string>(), selfDeleting = new Set<string>(), pendingSessionPatches = new Map<string, SessionMetaPatch>(), dbOpts = { wait: 120, maxWait: 400 }, treeDbOpts = { wait: 250, maxWait: 1500 }
   async function fetchMessagesOnce() {
     const sel = store.state.selected; if (!sel) return; const ticket = ++readsStarted
@@ -509,8 +509,8 @@ export function createSubscriptions({ client, store, backend, turns, status, not
   function refreshMessages(): Promise<void> {
     if (messagesInFlight) { messagesDirty = true; return messagesInFlight }
     messagesInFlight = (async () => {
-      try { do { messagesDirty = false; await fetchMessagesOnce() } while (messagesDirty && !closing) }
-      finally { messagesInFlight = undefined }
+      try { do { messagesDirty = false; await (messagesRead = fetchMessagesOnce()) } while (messagesDirty && !closing) }
+      finally { messagesInFlight = messagesRead = undefined }
     })()
     return messagesInFlight
   }
@@ -732,7 +732,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
       }
     })()
   }
-  return { refreshMessages, loadOlderMessages, scheduleRefresh: () => refreshLater.schedule(), startStream, startGlobalStream, stopSessionStream, stopGlobalStream: () => globalAbort?.abort(), deleteSession: async (id: string) => { selfDeleting.add(id); setTimeout(() => selfDeleting.delete(id), 20_000); await client.deleteSession(id) }, dispose: () => { closing = true; clearReconcileTimer(); stopSessionStream(); globalAbort?.abort(); refreshLater.cancel(); projectsRefreshLater.cancel(); catalogRefreshLater.cancel(); sessionListRefreshLater.cancel(); sessionRefreshLater.cancel(); vcsRefreshLater.cancel(); pendingSessionPatches.clear(); if (flushTimer) { clearTimeout(flushTimer); flushTimer = undefined } }, get closing() { return closing }, get streamReady() { return streamReady }, get messagesInFlight() { return messagesInFlight } }
+  return { refreshMessages, loadOlderMessages, scheduleRefresh: () => refreshLater.schedule(), startStream, startGlobalStream, stopSessionStream, stopGlobalStream: () => globalAbort?.abort(), deleteSession: async (id: string) => { selfDeleting.add(id); setTimeout(() => selfDeleting.delete(id), 20_000); await client.deleteSession(id) }, dispose: () => { closing = true; clearReconcileTimer(); stopSessionStream(); globalAbort?.abort(); refreshLater.cancel(); projectsRefreshLater.cancel(); catalogRefreshLater.cancel(); sessionListRefreshLater.cancel(); sessionRefreshLater.cancel(); vcsRefreshLater.cancel(); pendingSessionPatches.clear(); if (flushTimer) { clearTimeout(flushTimer); flushTimer = undefined } }, get closing() { return closing }, get streamReady() { return streamReady }, get messagesRead() { return messagesRead } }
 }
 
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`
@@ -1340,8 +1340,9 @@ export function createController({ client, store, directory, remote: startedRemo
   async function loadSteerTarget(session: string) {
     const found = () => !!store.state.turnId || store.state.mergedTranscript.some((m) => m.role === "ROLE_USER")
     // A session just opened shows no rows until its transcript read lands, which
-    // is not its start: wait for the read in flight instead of starting another.
-    if (!found()) await subscriptions.messagesInFlight
+    // is not its start: wait for the read pending now, not the reads events
+    // queue after it, instead of starting another.
+    if (!found()) await subscriptions.messagesRead
     while (!found() && store.state.selected?.id === session && store.state.hasOlderMessages && store.state.olderMessagesCursor) {
       const before = store.state.olderMessagesCursor
       const page = await client.listMessagesTail(session, { before, limit: 50 })
