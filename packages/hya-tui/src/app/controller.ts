@@ -872,7 +872,7 @@ export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms),
     store.beginTurn(); store.setQueuedState(item.id, "sending"); cancelRequested = false
     if (item.shell) {
       const sel = store.state.selected; if (!sel || sel.id !== item.session) return true
-      status(`Running shell · ${item.text}`); store.set("pendingShell", item.text)
+      status(`Running shell · ${item.text}`); store.set("pendingShell", { session: item.session, text: item.text })
       try {
         // A visitor's allowed Bash turn runs with the host's sandbox and
         // cannot select an agent or override the model.
@@ -884,21 +884,25 @@ export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms),
         batch(() => { store.rememberShell(turn.id, item.text); store.set("pendingShell", undefined) })
         complete({ message: turn.id, role: assistantRole, finish: turn.finish ?? "FINISH_REASON_STOP" })
       }
-      catch (e) { if (store.state.selected?.id !== item.session) return true; store.set("pendingShell", undefined); store.dequeue(item.id); store.endTurn(); if (cancelRequested) status("Cancelled · Ready"); else failedSubmission(e, true); cancelRequested = false }
+      catch (e) { if (store.state.selected?.id !== item.session) return true; store.dequeue(item.id); store.endTurn(); if (cancelRequested) status("Cancelled · Ready"); else failedSubmission(e, true); cancelRequested = false }
+      // The shell is this TUI's work in its session until its request returns, whichever session is shown then.
+      finally { store.set("pendingShell", undefined) }
       return true
     }
-    status("Sending prompt…")
-    for (let attempt = 0; ; attempt++) {
-      if (store.state.selected?.id !== item.session) return true
-      try { const turn = await client.createTurn(item.session, item.text, item.attachments); if (store.state.selected?.id !== item.session) return true; store.dequeue(item.id); store.set("turnId", turn.id); reconcileTurn(); if (store.state.running) status(runningStatus()); return true }
-      catch (e) {
+    status("Sending prompt…"); store.set("sendingPrompt", item.session)
+    try {
+      for (let attempt = 0; ; attempt++) {
         if (store.state.selected?.id !== item.session) return true
-        if (!isSessionBusy(e)) { store.dequeue(item.id); store.endTurn(); failedSubmission(e, false); return true }
-        store.setQueuedState(item.id, "queued"); const delay = backoffMs[attempt]
-        if (delay === undefined) { store.endTurn(); const n = waiting().length; status(`Session busy · ${n} queued prompt${n === 1 ? "" : "s"} wait${n === 1 ? "s" : ""} for the running turn`); return false }
-        status(`Session busy · retrying (${attempt + 1})`); await pause(delay); store.setQueuedState(item.id, "sending")
+        try { const turn = await client.createTurn(item.session, item.text, item.attachments); if (store.state.selected?.id !== item.session) return true; store.dequeue(item.id); store.set("turnId", turn.id); reconcileTurn(); if (store.state.running) status(runningStatus()); return true }
+        catch (e) {
+          if (store.state.selected?.id !== item.session) return true
+          if (!isSessionBusy(e)) { store.dequeue(item.id); store.endTurn(); failedSubmission(e, false); return true }
+          store.setQueuedState(item.id, "queued"); const delay = backoffMs[attempt]
+          if (delay === undefined) { store.endTurn(); const n = waiting().length; status(`Session busy · ${n} queued prompt${n === 1 ? "" : "s"} wait${n === 1 ? "s" : ""} for the running turn`); return false }
+          status(`Session busy · retrying (${attempt + 1})`); await pause(delay); store.setQueuedState(item.id, "sending")
+        }
       }
-    }
+    } finally { store.set("sendingPrompt", undefined) }
   }
   const drain = () => { if (active || holdDrainForHandoff) return; active = true; draining = (async () => { try { while (!store.state.running && !holdDrainForHandoff) { const next = waiting()[0]; if (!next || !(await send(next))) return } } finally { active = false } })() }
   return {
@@ -1302,13 +1306,14 @@ export function createController({ client, store, directory, remote: startedRemo
     const applied = [...store.state.steers].reverse().find((r) => r.phase === "applied" && r.session === sel.id && r.messageId === m.id)
     return applied?.turnId ?? m.id
   }
-  // The TUI answers only for work it owns: its `!` shell, its manual
-  // compaction, or its prompt until CreateTurn returns the turn id, busy
-  // retries included. Mirrored state such as `busy` is the daemon's to answer.
+  // The TUI answers only for work it owns in the steered session, until that
+  // work's request returns: its `!` shell, its manual compactions, or its
+  // prompt until CreateTurn returns the turn id, busy retries included.
+  // Mirrored state such as `busy` is the daemon's to answer.
   const localSteerAnswer = (session: string) => {
     const s = store.state
-    if (s.pendingShell !== undefined || s.ownCompaction === session) return steerOutcomeStatus("notSteerable", "")
-    if (s.running && !s.turnId) return steerWhileSendingStatus
+    if (s.pendingShell?.session === session || s.ownCompaction.includes(session)) return steerOutcomeStatus("notSteerable", "")
+    if (s.sendingPrompt === session) return steerWhileSendingStatus
     return undefined
   }
   async function steerActiveTurn(text: string) {

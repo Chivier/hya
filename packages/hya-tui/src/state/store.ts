@@ -691,10 +691,11 @@ export const sameRun = (view: MessageView, next: MessageView) => { const out = (
 export function transcriptViews(state: AppState): MessageView[] {
   const session = state.selected, fallback = { agent: session?.agent ?? "", model: session ? modelReference(session) : "" }
   const messages = state.mergedTranscript
-  const hasShell = state.shellCommands.size > 0 || state.pendingShell !== undefined, hasCmdDisplay = state.commandDisplay.size > 0
+  const pendingShell = state.pendingShell?.session === session?.id ? state.pendingShell?.text : undefined
+  const hasShell = state.shellCommands.size > 0 || pendingShell !== undefined, hasCmdDisplay = state.commandDisplay.size > 0
   const commands = hasShell ? new Map(state.shellCommands) : state.shellCommands
   let pendingUser = -1
-  if (state.pendingShell !== undefined) { const last = messages.findLastIndex((m) => roleMap[m.role] === "user"), reply = messages[last + 1]; if (messages[last]?.parts?.map((p) => p.text?.text ?? "").join("") === shellMarker && !(reply && commands.has(reply.id))) { pendingUser = last; if (reply) (commands as Map<string, string>).set(reply.id, state.pendingShell) } }
+  if (pendingShell !== undefined) { const last = messages.findLastIndex((m) => roleMap[m.role] === "user"), reply = messages[last + 1]; if (messages[last]?.parts?.map((p) => p.text?.text ?? "").join("") === shellMarker && !(reply && commands.has(reply.id))) { pendingUser = last; if (reply) (commands as Map<string, string>).set(reply.id, pendingShell) } }
   const markerAt = (i: number) => { const m = messages[i]; return m !== undefined && roleMap[m.role] === "user" && m.parts?.map((p) => p.text?.text ?? "").join("") === shellMarker }
   const views = new Array<MessageView>(messages.length)
   let hasHistoryMarker = false, hasUser = false
@@ -706,7 +707,7 @@ export function transcriptViews(state: AppState): MessageView[] {
   }
   const shown = hasUser && (hasShell || hasCmdDisplay || messages.some((m) => roleMap[m.role] === "user" && m.parts?.[0]?.text?.text === shellMarker)) ? views.map((v, i) => {
     if (v.role !== "user") return v
-    const inv = state.commandDisplay.get(v.id), next = messages[i + 1], known = i === pendingUser ? state.pendingShell : next ? commands.get(next.id) : undefined
+    const inv = state.commandDisplay.get(v.id), next = messages[i + 1], known = i === pendingUser ? pendingShell : next ? commands.get(next.id) : undefined
     const text = v.blocks.length === 1 && v.blocks[0]!.kind === "text" ? v.blocks[0]!.text : undefined, nextTool = views[i + 1]?.role === "assistant" ? views[i + 1]!.blocks.find((b) => b.kind === "tool") : undefined
     const replace = inv ?? ((known ?? (text === shellMarker && nextTool?.kind === "tool" ? nextTool.card.command : undefined)) !== undefined ? `!${known ?? (nextTool as Extract<Block, { kind: "tool" }>).card.command}` : undefined)
     if (replace === undefined) return v; const c = userWrapCache.get(v); if (c?.key === replace) return c.view
@@ -859,7 +860,7 @@ export const startupStatus = "Enter prompt · /help commands · /refresh · Ctrl
 const initialState = () => ({
   ready: false, sessions: [] as SessionInfo[], messages: [] as MessageInfo[], hasOlderMessages: false, olderMessagesCursor: undefined as string | undefined,
   interactions: [] as Interaction[], descendantIds: [] as readonly string[], agents: [] as AgentSummary[], models: [] as ModelSummary[], providers: [] as ProviderSummary[], backendCommands: [] as CommandSummary[],
-  selected: undefined as SessionInfo | undefined, queued: [] as QueuedPrompt[], steers: [] as readonly SteerRecord[], running: false, compacting: undefined as { manual: boolean } | undefined, ownCompaction: undefined as string | undefined, turnId: "", turnStartedAt: undefined as number | undefined, cursor: "0",
+  selected: undefined as SessionInfo | undefined, queued: [] as QueuedPrompt[], steers: [] as readonly SteerRecord[], running: false, compacting: undefined as { manual: boolean } | undefined, ownCompaction: [] as readonly string[], sendingPrompt: undefined as string | undefined, turnId: "", turnStartedAt: undefined as number | undefined, cursor: "0",
   view: "chat" as View, paneLayout: defaultPaneLayout() as PaneLayout, structure: builtinPreset("workspace") as TuiStructure, startupNotices: [] as readonly string[],
   skills: [] as readonly SkillSummary[], skillDiagnostics: [] as readonly SkillDiagnostic[], commandDiagnostics: [] as readonly CatalogDiagnostic[],
   contextFiles: undefined as NonNullable<Bootstrap["contextFiles"]> | undefined, startupReady: false,
@@ -867,7 +868,7 @@ const initialState = () => ({
   activeView: undefined as ActiveView | undefined, bundles: [] as BundleSummary[], mcpServers: [] as McpServerStatus[], savedRules: [] as SavedRule[], agentModelRows: [] as AgentModelState[],
   sidebar: "auto" as SidebarMode, columns: 80, thinking: false, vim: false, vimMode: "insert" as VimMode, vimPending: "", notifications: true, focused: true, unseenOutcome: undefined as "finished" | "failed" | undefined,
   reasoningToggles: new Map<string, boolean>() as ReadonlyMap<string, boolean>, tools: undefined as boolean | undefined, toolToggles: new Map<string, boolean>() as ReadonlyMap<string, boolean>, followTick: 0,
-  shellCommands: new Map<string, string>() as ReadonlyMap<string, string>, pendingShell: undefined as string | undefined, commandDisplay: new Map<string, string>() as ReadonlyMap<string, string>,
+  shellCommands: new Map<string, string>() as ReadonlyMap<string, string>, pendingShell: undefined as { session: string; text: string } | undefined, commandDisplay: new Map<string, string>() as ReadonlyMap<string, string>,
   serverVersion: "", serverPid: undefined as number | undefined, serverUrl: "", serverLabel: undefined as string | undefined, secretEntry: undefined as SecretEntryState | undefined,
   serverGeneration: "", serverInstanceId: "", serverDraining: false, tuiBuildId: "", tuiWebBuildId: "", pendingServerUpdate: undefined as ServerGenerationAvailable | undefined, updateProgress: undefined as UpdateProgress | undefined, updateProgressSeq: 0,
   todos: [] as TodoItem[], jobs: [] as BackgroundJob[], statusText: "", promptMemberPage: undefined as PromptMemberPage | undefined, promptSelection: undefined as { id: string; index: number } | undefined, questionAnswers: {} as QuestionAnswers, draft: false,

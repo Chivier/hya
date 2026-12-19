@@ -353,7 +353,7 @@ describe("Steering from the TUI", () => {
         if (row.state === "other manual compaction") app.store.set("compacting", { manual: true })
         if (row.state === "own manual compaction") {
           void app.controller.submit("/compact", "command")
-          await app.waitFor(() => app.store.state.ownCompaction === "s1")
+          await app.waitFor(() => app.store.state.ownCompaction.includes("s1"))
         }
         if (row.state === "own shell") {
           void app.controller.submit("!sleep 30", "message")
@@ -377,6 +377,61 @@ describe("Steering from the TUI", () => {
         expect(app.backend.calls.some((c) => c.path.includes("/cancel"))).toBe(false)
       } finally {
         held.resolve()
+        await app.dispose()
+      }
+    })
+  }
+
+  // Work the TUI owns answers /steer only in the session it runs in, also
+  // after a switch away and back while it runs, and only until it ends. The
+  // work starts in s1 and the user switches to s2; /steer then runs in s2, or
+  // in s1 again, while the work runs or after it ended. The daemon answers
+  // every steer it gets with `injected`.
+  const ownWork = { shell: "!sleep 30", compaction: "/compact", prompt: "second prompt", "two compactions": "/compact" } as const
+  const local = { shell: "cannot accept a steer", compaction: "cannot accept a steer", prompt: "your prompt is still being sent", "two compactions": "cannot accept a steer" } as const
+  // With two compactions, s2 runs its own, so only /steer in s1 is shown.
+  const switchRows = (["shell", "compaction", "prompt", "two compactions"] as const).flatMap((work) =>
+    (work === "two compactions" ? ["s1"] as const : ["s2", "s1"] as const).flatMap((steerIn) => [false, true].map((ended) => ({ work, steerIn, ended }))))
+  for (const { work, steerIn, ended } of switchRows) {
+    const daemon = steerIn === "s2" || ended
+    test(`/steer in ${steerIn} ${ended ? "after" : "while"} s1's own ${work} ${ended ? "ended" : "runs"}`, async () => {
+      const held = Promise.withResolvers<void>(), other = Promise.withResolvers<void>()
+      const user = (id: string): MessageInfo => ({ id, role: "ROLE_USER", parts: [{ id: `${id}p`, text: { text: "first" } }], finish: "FINISH_REASON_STOP" })
+      const app = await renderApp({
+        startup: { continue: false, session: "s1" },
+        seed: {
+          sessions: ["s1", "s2"].map((id) => ({ id, agent: "hya-main", workdir: "/workspace", projectId: "prj_work", lastSeq: "5" })),
+          messages: { s1: [user("A1")], s2: [user("B1")] },
+          onRequest: async (method, path) => {
+            if (path === "/v2/health") return jsonResponse({ ok: true, capabilities: ["steering"] })
+            const steered = /^\/v2\/sessions\/\w+\/turns\/(\w+)\/steer$/.exec(path)
+            if (steered) return jsonResponse({ outcome: "injected", turnId: steered[1], messageId: "X1" })
+            if (method === "POST" && path === "/v2/sessions/s1/turns") { await held.promise; return jsonResponse({ turn: { id: "M1", session: "s1" } }) }
+            if (method === "POST" && path === "/v2/sessions/s1/compact") { await held.promise; return jsonResponse({}) }
+            if (method === "POST" && path === "/v2/sessions/s2/compact") { await other.promise; return jsonResponse({}) }
+            return undefined
+          },
+        },
+      })
+      try {
+        const route = work === "shell" || work === "prompt" ? "/v2/sessions/s1/turns" : "/v2/sessions/s1/compact"
+        const pending = app.controller.submit(ownWork[work], work.includes("compaction") ? "command" : "message")
+        await app.waitFor(() => app.backend.calls.some((c) => c.method === "POST" && c.path === route))
+        expect(await app.controller.openSession("s2")).toBe(true)
+        if (work === "two compactions") {
+          // A second /compact in s2 runs past the end of the first.
+          void app.controller.submit("/compact", "command")
+          await app.waitFor(() => app.backend.calls.some((c) => c.path === "/v2/sessions/s2/compact"))
+        }
+        if (ended) { held.resolve(); await pending }
+        if (steerIn === "s1") expect(await app.controller.openSession("s1")).toBe(true)
+        await app.controller.submit("/steer use a shorter timeout", "command")
+        if (!daemon) await app.waitFor(() => app.controller.ui.composerInput?.text === "use a shorter timeout")
+        expect(app.store.state.status).toContain(daemon ? "Steer accepted" : local[work])
+        const target = steerIn === "s1" ? "A1" : "B1"
+        expect(app.backend.calls.filter((c) => c.path.endsWith("/steer")).map((c) => c.path)).toEqual(daemon ? [`/v2/sessions/${steerIn}/turns/${target}/steer`] : [])
+      } finally {
+        held.resolve(); other.resolve()
         await app.dispose()
       }
     })

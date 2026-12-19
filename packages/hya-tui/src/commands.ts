@@ -408,11 +408,12 @@ const compactSession = async ({ store, client, actions }: CommandContext) => {
   const s = store.state.selected
   if (!s) throw new Error("Usage: /compact in a session")
   let r: Awaited<ReturnType<HyaClient["compactSession"]>>
-  store.set("ownCompaction", s.id)
+  // One entry per running /compact, so each answers /steer in its own session until it returns.
+  store.set("ownCompaction", [...store.state.ownCompaction, s.id])
   try {
     r = await client.compactSession(s.id)
   } finally {
-    if (store.state.ownCompaction === s.id) store.set("ownCompaction", undefined)
+    store.set("ownCompaction", store.state.ownCompaction.toSpliced(store.state.ownCompaction.indexOf(s.id), 1))
     if (store.state.selected?.id === s.id && store.state.compacting?.manual) store.set("compacting", undefined)
   }
   if (store.state.selected?.id !== s.id) return
