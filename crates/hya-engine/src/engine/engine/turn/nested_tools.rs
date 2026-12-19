@@ -562,7 +562,7 @@ impl TurnNestedTools {
             .engine
             .try_begin_session_turn(child)
             .await
-            .map_err(core_err)?;
+            .map_err(|e| self.refused(e))?;
         let prompt = MessageId::new();
         lease.set_prompt(prompt);
         self.engine
@@ -601,9 +601,8 @@ impl TurnNestedTools {
             return Ok(out("cancelled", String::new()));
         }
         if let Err(e) = res {
-            if matches!(&e, CoreError::Tool(t) if matches!(&**t, ToolError::Overloaded(_))) {
-                self.overloaded.store(true, Ordering::Relaxed);
-                return Err(core_err(e));
+            if overloaded(&e) {
+                return Err(self.refused(e));
             }
             return Ok(out("failed", e.to_string()));
         }
@@ -638,6 +637,21 @@ impl TurnNestedTools {
         }
         Ok(out(status, report))
     }
+}
+
+impl TurnNestedTools {
+    /// A child refused for capacity also tells the parent turn, whose tool may
+    /// absorb this error (code mode), so the turn backs off.
+    fn refused(&self, e: CoreError) -> ToolError {
+        if overloaded(&e) {
+            self.overloaded.store(true, Ordering::Relaxed);
+        }
+        core_err(e)
+    }
+}
+
+fn overloaded(e: &CoreError) -> bool {
+    matches!(e, CoreError::Tool(t) if matches!(&**t, ToolError::Overloaded(_)))
 }
 
 fn non_empty(s: &str) -> Option<&str> {

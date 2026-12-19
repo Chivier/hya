@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
-//! What `steer_turn` answers in every kind of turn the engine runs. It lives
-//! outside `admission` because it starts bundle-driven and shell turns too.
+//! What `steer_turn` answers in every kind of turn the engine runs, and how a
+//! nested child's early lease reports a refusal. It lives outside `admission`
+//! because it starts bundle-driven, shell and nested turns too.
 
 use super::admission::steering_tests::{HeldModel, UnknownTool};
 use super::steering::SteerOutcome;
@@ -9,6 +10,7 @@ use crate::core_kernel::CoreError;
 use crate::engine::test_support::{runtime, stand_in_registry};
 use crate::engine::{ClaimedUserTool, DrivenTurn, DrivenTurnAdmission, EventBus, FencedSidecars};
 use crate::provider::ProviderRouter;
+use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::tool::{
     NestedAgentRunRequest, PermissionModel, PermissionPlane, PermissionPolicy, Tool, ToolCtx,
     ToolError, ToolPermission, host_runtime::TurnStart,
@@ -385,4 +387,99 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
     })
     .await
     .unwrap();
+}
+
+/// Pins three large sessions, so the projection cache is under pressure, then
+/// starts a `reviewer` child and returns its error as output, as code mode does.
+struct PressureSpawn {
+    store: crate::store::SessionStore,
+    pins: std::sync::Mutex<Vec<hya_store::store::ProjectionPinGuard>>,
+}
+
+impl Tool for PressureSpawn {
+    fn name(&self) -> &str {
+        "pressure_spawn"
+    }
+    fn schema(&self) -> hya_domain::domain::ToolSchema {
+        hya_domain::domain::ToolSchema {
+            name: self.name().into(),
+            description: "start a child under cache pressure".into(),
+            input_schema: json!({"type":"object"}),
+            output_schema: None,
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        _: serde_json::Value,
+    ) -> futures::future::BoxFuture<'a, Result<serde_json::Value, ToolError>> {
+        Box::pin(async move {
+            for _ in 0..3 {
+                let s = SessionId::new();
+                self.pins.lock().unwrap().push(self.store.pin_projection(s));
+                let title = crate::events::title(s, "x".repeat(40_000));
+                self.store.append_event(s, &title).await.unwrap();
+                self.store.read_projection_shared(s).await.unwrap();
+            }
+            assert!(self.store.projection_cache_under_pressure());
+            let req = NestedAgentRunRequest {
+                agent: "reviewer".into(),
+                prompt: "start".into(),
+                description: None,
+                model: None,
+                effort: None,
+                timeout_secs: None,
+            };
+            let error = ctx.nested.run_agent(req).await.err();
+            Ok(json!({ "error": error.map(|e| e.to_string()) }))
+        })
+    }
+}
+
+/// The nested child takes its lease before its prompt is admitted. A lease
+/// refused for capacity still tells the parent turn, which backs off once
+/// and then ends overloaded when the next attempt is refused too.
+#[tokio::test]
+async fn a_nested_child_refused_for_capacity_makes_the_parent_back_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::store::SessionStore::connect_memory()
+        .await
+        .unwrap()
+        .with_projection_cache_budget(std::num::NonZeroUsize::new(100_000).unwrap());
+    let registry = stand_in_registry();
+    let tool = Arc::new(PressureSpawn {
+        store: store.clone(),
+        pins: std::sync::Mutex::default(),
+    });
+    registry
+        .register_with_permission(tool, ToolPermission::Task)
+        .unwrap();
+    let spawn = || FakeStep::tool_round("pressure_spawn", json!({}));
+    let provider =
+        FakeProvider::scripted_turns(vec![spawn(), spawn(), FakeStep::text_round("done")]);
+    let engine = SessionEngine::new(
+        store,
+        provider.router(),
+        runtime(registry),
+        PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0,
+        EventBus::default(),
+    );
+    let agent = fixture::agent("resident", "fake", dir.path().to_path_buf());
+    let s = engine
+        .create(fixture::project(
+            None,
+            agent.name.clone(),
+            agent.model.clone(),
+            agent.workdir.to_string_lossy().into_owned(),
+        ))
+        .await
+        .unwrap();
+    let parent = admit_prompt(&engine, s, "spawn").await;
+    let res = engine
+        .run_admitted_turn(parent, &agent, CancellationToken::new(), &[], None, None)
+        .await;
+    assert!(
+        matches!(&res, Err(CoreError::Tool(t)) if matches!(&**t, ToolError::Overloaded(_))),
+        "{res:?}"
+    );
 }
