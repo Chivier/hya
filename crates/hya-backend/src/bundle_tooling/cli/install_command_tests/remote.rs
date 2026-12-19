@@ -1180,6 +1180,22 @@ async fn signed_bundle_snapshot_install() {
         serde_json::from_slice(&fs::read(root.join("selected/v2/profiles/selected.json")).unwrap())
             .unwrap();
     assert_eq!(selected["bundles"], json!(["acme/snap@1.0.0"]));
+    // The mirror keeps the catalog's feed and signer. A local mirror may say so,
+    // but not as the `official` registry, which shares its v2 rollback state.
+    unsafe { std::env::set_var("HYA_HOME", root.join("mirror-home")) };
+    let mirror = reqwest::Url::from_directory_path(root.join("selected")).unwrap();
+    let from_mirror = ["install", "--profile", "selected", "-y"];
+    cli(&[&from_mirror[..], &["--registry", mirror.as_str()][..]].concat())
+        .await
+        .unwrap();
+    unsafe { std::env::set_var("HYA_REGISTRY_URL", mirror.as_str()) };
+    let error = cli(&from_mirror).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("unexpected Fulcio source repository URI"),
+        "{error:#}"
+    );
+    unsafe { std::env::set_var("HYA_REGISTRY_URL", &url) };
+    unsafe { std::env::set_var("HYA_HOME", root.join("home")) };
     let mut changed = catalog.clone();
     changed["index"]["bundles"][0]["summary"] = json!("changed");
     publish(&changed, claims);

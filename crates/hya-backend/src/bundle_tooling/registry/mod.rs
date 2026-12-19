@@ -170,7 +170,7 @@ reg_doc! {
     #[derive(Default)] #[serde(deny_unknown_fields)] pub(crate) struct RegistryConfig { #[serde(default)] official_disabled: bool, #[serde(default)] registries: Vec<RegistryEntry> }
     struct CachedIndex { url: String, etag: String, index: RegistryIndex }
     struct AdvisoryState { generated_at: DateTime<FixedOffset> }
-    #[derive(Clone)] pub(crate) struct RegistryDiscovery { pub protocol_version: u32, pub name: String, pub index_url: String, pub bundle_url_template: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub profile_url_template: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub advisories_url: Option<String>, #[serde(flatten)] pub extra: Extra }
+    #[derive(Clone)] pub(crate) struct RegistryDiscovery { pub protocol_version: u32, pub name: String, pub index_url: String, pub bundle_url_template: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub profile_url_template: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub advisories_url: Option<String>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub catalog_advisories: bool, #[serde(flatten)] pub extra: Extra }
     #[derive(Clone)] pub(crate) struct RegistryIndex { pub schema_version: u32, pub profiles: Vec<String>, pub bundles: Vec<RegistryIndexEntry>, #[serde(flatten)] pub extra: Extra }
     #[derive(Clone)] pub(crate) struct RegistryIndexEntry { pub id: String, pub summary: String, pub runtime_kind: String, pub trust_tier: String, pub capabilities: Vec<String>, pub latest_version: String, pub tags: Vec<String>, pub supported_targets: Vec<String>, #[serde(flatten)] pub extra: Extra }
     #[derive(Clone)] pub(crate) struct RegistryBundleManifest { pub schema_version: u32, pub id: String, pub publisher: String, pub trust_tier: String, pub versions: Vec<RegistryBundleVersion>, #[serde(flatten)] pub extra: Extra }
@@ -333,6 +333,12 @@ impl RegistryClient {
     }
     fn is_https(&self) -> bool {
         self.root.scheme() == "https"
+    }
+    /// A mirror of a catalog keeps the catalog's feed and says so in its unsigned
+    /// discovery. Only a local root may say it: an HTTPS feed must be fresh, and
+    /// `official` shares its rollback state with the Registry v2 feed.
+    fn catalog_advisories(&self, disc: &RegistryDiscovery) -> bool {
+        self.is_snapshot() || (disc.catalog_advisories && !self.is_https() && !self.is_official())
     }
     fn cache_dir(&self) -> anyhow::Result<PathBuf> {
         // A catalog's advisory feed is signed apart from the v2 registry's, so an
@@ -611,7 +617,7 @@ impl RegistryClient {
                 let sig = sig_raw.map(String::from_utf8).transpose()?;
                 let list = if let Some(s) = &sig {
                     let (verifier, _) = cached_bundle_verifier()?;
-                    let policy = if self.is_snapshot() {
+                    let policy = if self.catalog_advisories(disc) {
                         OfficialPolicy::hya_catalog_advisories()
                     } else {
                         OfficialPolicy::hya_official_advisories()
@@ -1308,6 +1314,7 @@ fn default_discovery(name: String) -> RegistryDiscovery {
         bundle_url_template: "v2/bundles/{publisher}/{name}.json".into(),
         profile_url_template: Some("v2/profiles/{name}.json".into()),
         advisories_url: None,
+        catalog_advisories: false,
         extra: Map::new(),
     }
 }
@@ -1762,7 +1769,7 @@ pub(crate) async fn mirror_profile(
             },
         )
     };
-    let _ = client.discovery().await?;
+    let source = client.discovery().await?;
     let roots: Vec<BundleSpec> = prof
         .bundles
         .iter()
@@ -1833,6 +1840,7 @@ pub(crate) async fn mirror_profile(
     let mut disc = default_discovery("mirror".into());
     if let Some(adv) = client.advisories(false).await? {
         disc.advisories_url = Some("v2/advisories.json".into());
+        disc.catalog_advisories = client.catalog_advisories(source);
         std::fs::write(root.join("v2/advisories.json"), &adv.bytes)?;
         if let Some(s) = &adv.signature {
             std::fs::write(root.join("v2/advisories.json.sigstore.json"), s)?;
