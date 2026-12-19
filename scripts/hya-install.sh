@@ -535,6 +535,19 @@ check_retired_bundles() {
   if [ -n "$registry_url" ]; then set -- "$@" --registry "$registry_url"; fi
   "$prefix/bin/hya" "$@" </dev/null || say 'Warning: unable to check for retired official bundles'
 }
+# The bundles installed after this are built for this release, and a backend that still runs
+# another hya would load them. Every running backend is therefore switched to this release
+# first, keeping its sessions. `hya update` switches its own backends.
+hand_over_backends() {
+  [ -z "${HYA_INSTALL_CURRENT_PREFIX:-}" ] || return 0
+  "$prefix/bin/hya" server list >"$tmp/servers" 2>/dev/null </dev/null || return 0
+  while read -r name word _ _ _ running _; do
+    [ "$word" = pid ] && [ "$running" != "$release" ] || continue
+    say "Switching the running hya backend ($name) from hya $running to hya $release..."
+    "$prefix/bin/hya" --profile "$name" server upgrade </dev/null ||
+      die "the hya backend ($name) still runs hya $running, so no bundles were installed. Re-run this installer with --force when its sessions are idle, or restart that backend first: hya --profile $name server restart"
+  done <"$tmp/servers"
+}
 installed_version_file=$installed_prefix/lib/hya/current/lib/hya/tui/frontend-version.ts
 if [ ! -f "$installed_version_file" ]; then
   installed_version_file=$installed_prefix/lib/hya/tui/frontend-version.ts
@@ -543,6 +556,7 @@ if [ "$force" -eq 0 ] && [ -x "$installed_prefix/bin/hya" ] &&
   [ "$(installed_version "$installed_prefix/bin/hya" || true)" = "$release" ] &&
   { [ ! -f "$installed_version_file" ] || [ "$(installed_frontend_version "$installed_version_file" || true)" = "$release" ]; }; then
   say "hya $release is already installed in $installed_prefix (pass --force to reinstall)"
+  hand_over_backends
   check_retired_bundles
   exit 0
 fi
@@ -872,6 +886,7 @@ if [ -n "${HYA_INSTALL_CURRENT_PREFIX:-}" ]; then
   exit 0
 fi
 say "Installed hya $release to $prefix/bin/hya"
+hand_over_backends
 check_retired_bundles
 if [ "$bare" -eq 0 ] && [ "${HYA_INSTALL_SKIP_PROFILE:-0}" != 1 ]; then
   say "Installing hya bundle profile '$profile'..."
@@ -894,4 +909,10 @@ for dir in ${PATH:-}; do
 done
 set +f; IFS=$old_ifs
 [ "$on_path" -eq 1 ] || say "Add $prefix/bin to PATH, for example: export PATH=\"$prefix/bin:\$PATH\""
-! "$prefix/bin/hya" server status >/dev/null 2>&1 || say "The running hya backend keeps its old version until you run: hya server restart"
+# Only a release without `hya server list` leaves a backend on another version.
+if status=$("$prefix/bin/hya" server status 2>/dev/null </dev/null); then
+  case $status in
+    *"version  $release"*) ;;
+    *) say "The running hya backend keeps its old version until you run: hya server restart" ;;
+  esac
+fi
