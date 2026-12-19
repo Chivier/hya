@@ -596,7 +596,10 @@ async fn spawn_turn_run(
             )));
             return;
         }
-        let steerable = matches!(&admission, Admission::Prompt { .. });
+        let steerable = match &admission {
+            Admission::Prompt { message, .. } => Some(*message),
+            _ => None,
+        };
         let step = match &admission {
             Admission::Restore => None,
             _ => match st.engine.reserve_turn_step(session).await {
@@ -608,15 +611,19 @@ async fn spawn_turn_run(
                 }
             },
         };
-        let claimed = st
-            .engine
-            .admit_turn(
-                session,
-                TurnStart::IfIdle,
-                &run.token(),
-                admit(&st, session, admission, &agent, explicit_model.as_ref()),
-            )
-            .await;
+        let publish = admit(&st, session, admission, &agent, explicit_model.as_ref());
+        let claimed = match steerable {
+            Some(prompt) => {
+                st.engine
+                    .admit_prompt_turn(session, TurnStart::IfIdle, &run.token(), prompt, publish)
+                    .await
+            }
+            None => {
+                st.engine
+                    .admit_turn(session, TurnStart::IfIdle, &run.token(), publish)
+                    .await
+            }
+        };
         let admitted_turn = match (claimed, step) {
             (Ok(Some(t)), Some(s)) => t.with_step(s),
             (Ok(Some(t)), None) => t,
@@ -626,10 +633,7 @@ async fn spawn_turn_run(
                 return;
             }
         };
-        let prompt = admitted_turn.prompt();
-        if steerable {
-            admitted_turn.enable_steering();
-        }
+        let (prompt, steerable) = (admitted_turn.prompt(), steerable.is_some());
         let completion = run.admitted(prompt, steerable);
         let outcomes = st.engine.watch_turn_outcomes(session);
         // Following a command waits for its work, but must never reopen it as a prompt.

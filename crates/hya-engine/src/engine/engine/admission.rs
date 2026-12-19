@@ -35,9 +35,9 @@ pub struct AdmittedTurn {
 }
 
 impl AdmittedTurn {
-    /// Open the inbox before publishing an ordinary user prompt's admission.
-    /// Exclusive command, restore and direct-tool turns do not opt in.
-    pub fn enable_steering(&self) {
+    /// Open the inbox for a prompt that was public before its turn took
+    /// input. An ordinary user prompt opens it in [`SessionEngine::admit_prompt_turn`].
+    pub(in crate::engine::engine) fn enable_steering(&self) {
         self.lease.enable_steering(self.prompt);
     }
     pub fn with_step(mut self, step: super::stream_governor::StepReservation) -> Self {
@@ -50,11 +50,39 @@ impl AdmittedTurn {
 }
 
 impl SessionEngine {
+    /// Admit an exclusive command, restore or direct-tool turn, which takes no
+    /// steering input.
     pub async fn admit_turn<E: From<CoreError>>(
         &self,
         s: SessionId,
         start: TurnStart,
         c: &CancellationToken,
+        admit: impl std::future::Future<Output = Result<Option<MessageId>, E>>,
+    ) -> Result<Option<AdmittedTurn>, E> {
+        self.admit_leased_turn(s, start, c, None, admit).await
+    }
+
+    /// Admit an ordinary user prompt that `admit` publishes as `prompt`. Its
+    /// inbox opens before that, so a steer naming the prompt is answered as
+    /// for the running turn while the admission completes.
+    pub async fn admit_prompt_turn<E: From<CoreError>>(
+        &self,
+        s: SessionId,
+        start: TurnStart,
+        c: &CancellationToken,
+        prompt: MessageId,
+        admit: impl std::future::Future<Output = Result<Option<MessageId>, E>>,
+    ) -> Result<Option<AdmittedTurn>, E> {
+        self.admit_leased_turn(s, start, c, Some(prompt), admit)
+            .await
+    }
+
+    async fn admit_leased_turn<E: From<CoreError>>(
+        &self,
+        s: SessionId,
+        start: TurnStart,
+        c: &CancellationToken,
+        steerable: Option<MessageId>,
         admit: impl std::future::Future<Output = Result<Option<MessageId>, E>>,
     ) -> Result<Option<AdmittedTurn>, E> {
         self.bundle_root(s).await?;
@@ -65,6 +93,10 @@ impl SessionEngine {
             },
             TurnStart::IfIdle => self.try_begin_turn(s)?,
         };
+        if let Some(prompt) = steerable {
+            lease.set_prompt(prompt);
+            lease.enable_steering(prompt);
+        }
         if c.is_cancelled() {
             self.turn_gate
                 .cancel_where(s, FinishCause::UserCancel, |_| true);

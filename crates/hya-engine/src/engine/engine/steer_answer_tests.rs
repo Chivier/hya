@@ -4,7 +4,7 @@
 
 use super::admission::steering_tests::{HeldModel, UnknownTool};
 use super::steering::SteerOutcome;
-use super::{AdmittedTurn, SessionEngine, fixture};
+use super::{AdmittedTurn, SessionEngine, fixture, locks::lock};
 use crate::core_kernel::CoreError;
 use crate::engine::test_support::{runtime, stand_in_registry};
 use crate::engine::{ClaimedUserTool, DrivenTurn, DrivenTurnAdmission, EventBus, FencedSidecars};
@@ -17,7 +17,7 @@ use hya_domain::domain::{FinishReason, MessageId, Role, SessionId};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 /// What `steer_turn` answers, by what the session runs and what the request
@@ -53,6 +53,13 @@ const ENGINE_STEER_ROWS: &[(&str, &str, Option<&str>, &str, &str)] = &[
     ("prompt", "Z", None, "redirect", "turnMismatch"),
     ("prompt", "N", Some("k1"), "redirect", "replayed"),
     ("prompt", "P", None, "redirect", "injected"),
+    // A prompt published while its admission has not returned yet. P is last:
+    // its answer arrives once the run takes the input.
+    ("admitting", "X", None, "redirect", "turnMismatch"),
+    ("admitting", "N", Some("k1"), "redirect", "replayed"),
+    ("admitting", "P", None, "redirect", "injected"),
+    // Stop arrives after the steer and before the admission returns.
+    ("admitting stopped", "P", None, "redirect", "noActiveTurn"),
     ("nested", "P", None, "redirect", "notSteerable"),
     ("nested", "Z", None, "redirect", "turnMismatch"),
 ];
@@ -309,6 +316,61 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
         let (run, rows) = tokio::join!(run, control);
         assert_eq!(run.unwrap(), FinishReason::Cancelled);
         failed.extend(rows);
+
+        // The admission publishes P, then waits before it returns.
+        for state in ["admitting", "admitting stopped"] {
+            let (published, release) = (Notify::new(), Notify::new());
+            let p = MessageId::new();
+            let admitted = async {
+                let admitted = engine
+                    .admit_prompt_turn::<CoreError>(
+                        s,
+                        TurnStart::IfIdle,
+                        &CancellationToken::new(),
+                        p,
+                        async {
+                            engine
+                                .admit_user_prompt_with_id(s, p, "done".into())
+                                .await?;
+                            published.notify_one();
+                            release.notified().await;
+                            Ok(Some(p))
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                engine
+                    .run_admitted_turn(admitted, &agent, CancellationToken::new(), &[], None, None)
+                    .await
+            };
+            let control = async {
+                published.notified().await;
+                let rows = check(state, s, Some(p), None);
+                let queued = async {
+                    // The steer for P waits in the inbox; then the admission goes on.
+                    for _ in 0..200 {
+                        let inbox = lock(&engine.turn_gate.state)
+                            .active
+                            .get(&s)
+                            .and_then(|t| t.steering.clone());
+                        if inbox.is_some_and(|i| !lock(&i.state).inputs.is_empty()) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    if state == "admitting stopped" {
+                        assert!(engine.cancel_user_turn(s));
+                    }
+                    release.notify_one();
+                };
+                tokio::join!(rows, queued).0
+            };
+            let (run, rows) = tokio::join!(admitted, control);
+            run.unwrap();
+            failed.extend(rows);
+            while requests.try_recv().is_ok() {}
+        }
 
         assert!(failed.is_empty(), "failing cells:\n{}", failed.join("\n"));
     })
