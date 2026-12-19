@@ -19,8 +19,10 @@ advertises the `steering` capability on `GET /v2/health`
 
 When the daemon is older, unreachable, or does not advertise `steering`, the
 field is omitted from the `initialize` result and the method is unavailable.
-`hya acp` probes the daemon rather than reading the local CLI version. After a
-daemon upgrade, start a new ACP handshake to pick up the capability.
+`hya acp` probes the daemon rather than reading the local CLI version, at
+`initialize` and again on every `_session/steering` request. After a daemon
+upgrade the method works on the open connection; the `initialize` result is
+not sent again, so a client that gates on it needs a new ACP connection.
 
 If a client calls `_session/steering` when the bound daemon does not support
 it, the request fails with JSON-RPC `-32601` (method not found). The adapter
@@ -60,9 +62,12 @@ Fields:
     `expectedTurnId` returns `-32602`.
 
 Responses are correlated by JSON-RPC request `id`; clients must tolerate
-responses arriving out of order. Commands, direct shell turns, and manual
-compaction are not executed as ordinary user steering; they return `failed`
-with `reason: "notSteerable"`, also when no turn is running. Text that starts
+responses arriving out of order. Commands, including manual compaction
+(`/compact`), are not executed as ordinary user steering; they return `failed`
+with `reason: "notSteerable"`, whatever the request's `expectedTurnId` and
+whatever the session runs, also when no turn is running or Stop is in
+progress. `hya acp` has no direct shell turns: text that starts with `!` is
+ordinary input. Text that starts
 with a command name is a command, including the TUI-only `/help`, `/model`,
 `/clear`, and `/sessions`, which `session/prompt` rejects with `-32602`. Text
 sent with an image is never a command: it is steered or starts a turn as
@@ -76,9 +81,9 @@ other content, such as a command, returns `-32602`.
 | `outcome` | Meaning | Side effects |
 |---|---|---|
 | `injected` | The input joined the active turn. `_meta.hya.turnId` and `_meta.hya.messageId` identify the target turn and the accepted user message. | The message is recorded in that turn and can be replayed. The original prompt continues to own output, usage, and its single terminal response. |
-| `startedNewTurn` | No turn was running, no idle policy or target constraint applied, and the adapter admitted exactly one new turn with the steer content through normal admission. | The turn's output follows ordinary session updates; its completion, usage, and failure belong to that turn, not to this response. Nothing is returned when the session is busy or another turn is running. |
-| `promptRequired` | Returned with `reason: "noRunningTurn"` when the client opted into `idleBehavior: "promptRequired"` and no turn can accept the input. | Nothing is consumed or started. The client keeps the input, responds to any pending permission or question itself, waits for the original `session/prompt` response, and then sends a normal `session/prompt`. |
-| `failed` | The steer could not be applied: the explicit target expired or mismatched (`reason: "turnMismatch"`), the active turn cannot be redirected (`reason: "notSteerable"`), Stop is in progress (`reason: "stopped"`), the session is still busy, is being deleted, or the daemon is shutting down (`reason: "sessionBusy"`), or the backend failed unexpectedly (`reason: "backendError"`). | No other turn is injected. Except where noted, the client must not automatically retry: it has no proof the input was not consumed. |
+| `startedNewTurn` | No turn was running, no idle policy or target constraint applied, and the adapter admitted exactly one new turn with the steer content through normal admission. | The turn's output follows ordinary session updates; its completion, usage, and failure belong to that turn, not to this response. When the session is busy or another turn is running, no turn is started and the answer is `failed` / `sessionBusy` instead. |
+| `promptRequired` | Returned with `reason: "noRunningTurn"` when the client opted into `idleBehavior: "promptRequired"`, sent no `expectedTurnId`, and the adapter has no active prompt that takes the input: none is running, or it takes no more input (see Settling prompt and Stop below). An active prompt that cannot be redirected answers `failed` / `notSteerable` instead. | Nothing is consumed or started. The client keeps the input, responds to any pending permission or question itself, waits for the original `session/prompt` response, and then sends a normal `session/prompt`. |
+| `failed` | The steer could not be applied: the explicit target expired or mismatched (`reason: "turnMismatch"`), the active turn cannot be redirected (`reason: "notSteerable"`), Stop is in progress (`reason: "stopped"`), the session is still busy, is being deleted, or the daemon is shutting down (`reason: "sessionBusy"`), or the backend failed unexpectedly (`reason: "backendError"`). | No other turn is injected. The client must not retry automatically: every reason but `backendError` says the input does not fit the session's current state, and nothing was recorded. After `backendError` it is unknown whether the input was recorded or started a turn; a retry with the same `clientMessageId` cannot deliver it twice, because a recorded key replays its receipt. |
 
 Errors that are protocol-defined use JSON-RPC errors instead of an outcome:
 
@@ -96,9 +101,11 @@ Errors that are protocol-defined use JSON-RPC errors instead of an outcome:
 
 ## Idle, targeting, and ordering
 
-- **Idle behavior:** with no running turn, `idleBehavior: "promptRequired"`
-  returns `promptRequired` / `noRunningTurn` and leaves the input with the
-  client. Without that opt-in, the adapter starts a new turn once through
+- **Idle behavior:** with no running turn and no `expectedTurnId`,
+  `idleBehavior: "promptRequired"` returns `promptRequired` / `noRunningTurn`
+  and leaves the input with the client; an explicit target is answered first,
+  so with `expectedTurnId` the result is `failed` / `turnMismatch`, opted in or
+  not. Without that opt-in, the adapter starts a new turn once through
   ordinary admission and returns `startedNewTurn`; it never starts a parallel
   turn in a busy session. `_meta` is optional; an unknown `idleBehavior` is
   `-32602`. Steering does not use `session/cancel` as an input and never
@@ -111,7 +118,8 @@ Errors that are protocol-defined use JSON-RPC errors instead of an outcome:
   `failed` / `turnMismatch` and nothing is written. The target is compared
   before steerability: `failed` / `notSteerable` answers only a request that
   omits `expectedTurnId` or names the active turn, when that turn cannot be
-  redirected. An explicit
+  redirected. Command text is the exception: the command rule above answers
+  it `failed` / `notSteerable` before the target is compared. An explicit
   `expectedTurnId` that no longer matches an active turn is also `failed` /
   `turnMismatch` and never falls back to a new turn. Without a local active
   prompt but with an explicit `expectedTurnId`, the target is passed to the
@@ -133,14 +141,16 @@ Errors that are protocol-defined use JSON-RPC errors instead of an outcome:
   `failed` never reports a queued input that is applied later. Later steers
   wait behind it. When the editor closes the connection, `hya acp` exits
   without waiting for that answer. A prompt whose run ended with a refusal or an error takes no
-  more input: the steer returns `promptRequired` when opted in, `failed` /
-  `turnMismatch` with an explicit target, or `failed` / `sessionBusy`.
+  more input: the steer returns `failed` / `turnMismatch` with an explicit
+  target, else `promptRequired` when opted in, else `failed` / `sessionBusy`.
 - **Stop:** `session/cancel` follows the existing hard-cancel path and is
   never queued behind steering. A steer that arrives after Stop returns
-  `promptRequired` when opted in, `failed` / `turnMismatch` when it carried an
-  explicit target, or `failed` / `stopped` otherwise; Stop never restarts a
-  turn. A steer accepted before Stop remains recorded in that turn and Stop
-  decides whether it is applied. Cancelling a single steering RPC before
+  `failed` / `turnMismatch` with an explicit target, else `promptRequired`
+  when opted in, else `failed` / `stopped`; Stop never restarts a turn. A
+  steer answered `injected` before Stop stays recorded in that turn, whether
+  or not the model reads it before the turn stops; one still queued when Stop
+  arrives is withdrawn without a record and answered like a steer that arrives
+  after Stop. Cancelling a single steering RPC before
   dispatch (for example via the ACP request cancellation notification)
   withdraws that input; cancelling the RPC after acceptance does not remove
   the recorded message or stop the turn.
@@ -171,7 +181,9 @@ steered user `messageStarted` in the same batch:
 
 `Projection.extensions["hya.steer"]` defaults to an array of
 `{"kind": ..., "payload": ...}` entries and includes the `applied` record.
-`clientMessageId` is present when the client supplied one.
+`assistantId` is the assistant segment opened in the same batch; it is `null`
+when the steer resumed a settling prompt, whose next segment starts in a later
+batch. `clientMessageId` is `null` when the client supplied none.
 
 When the adapter answers `startedNewTurn` for a steer with `clientMessageId`,
 the new turn's own prompt `N1` is not a steer. The daemon records the key
