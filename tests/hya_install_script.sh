@@ -13,6 +13,7 @@ releases="$scratch/releases"
 prefix="$scratch/prefix"
 export profile_log="$scratch/profile.log"
 export retirement_log="$scratch/retirement.log"
+export server_log="$scratch/server.log"
 unset HYA_PROFILE HYA_BARE HYA_REGISTRY_URL HYA_INSTALL_SKIP_PROFILE \
   HYA_BUN_PATH HYA_REUSE_BUN_PATH HYA_BUN_RELEASES_URL HYA_BUN_SHA256 \
   HYA_OPENTUI_PATH HYA_REUSE_OPENTUI_PATH HYA_OPENTUI_TARBALL_URL HYA_OPENTUI_SHA256 HYA_SHA256SUMS_FILE
@@ -48,9 +49,23 @@ case "\${1:-}" in
       exit 0
     fi
     printf '%s\\n' "\$0" "\$@" >"\$profile_log"
+    printf '%s\\n' "\$1 \$2" >>"\$server_log"
     exit "\${PROFILE_STATUS:-0}"
     ;;
   serve) exit 1 ;;
+  server)
+    case "\$2" in
+      list) printf '%s\\n' "\${SERVER_LIST:-no hya server is running}" ;;
+      status)
+        [ -n "\${SERVER_STATUS_VERSION:-}" ] || exit 1
+        printf 'hya server pid 7 running at http://127.0.0.1:1\\n  version  %s\\n' "\$SERVER_STATUS_VERSION"
+        ;;
+    esac
+    ;;
+  --profile)
+    printf '%s\\n' "\$*" >>"\$server_log"
+    exit "\${UPGRADE_STATUS:-0}"
+    ;;
   *) printf 'hya\\n' ;;
 esac
 EOF
@@ -708,5 +723,34 @@ fi
 [[ "$(readlink "$conflict_prefix/lib/hya/current")" == "$cur_999" ]] || fail 'FIFO at rollback snapshot changed current symlink'
 [[ "$(readlink "$conflict_prefix/lib/hya/previous")" == "$prev_999" ]] || fail 'FIFO at rollback snapshot changed previous symlink'
 rm -f "$rb_snap"
+
+# 14. Running backends on another version are switched to the new release before its bundles
+# are installed; one already on it is left alone, and no restart is asked for.
+backends=$'default  pid 11  http://127.0.0.1:1  hya 9.9.8  /db\nwork     pid 12  http://127.0.0.1:2  hya 9.9.8  /work/db\nsame     pid 13  http://127.0.0.1:3  hya 9.9.9  /same/db'
+handover_prefix="$scratch/handover"
+: >"$server_log"
+out="$(SERVER_LIST="$backends" SERVER_STATUS_VERSION=9.9.9 install_into "$handover_prefix" --version 9.9.9 2>&1)" ||
+  fail "install with running backends failed: $out"
+diff -u <(printf '%s\n' '--profile default server upgrade' '--profile work server upgrade' 'bundle install') "$server_log" ||
+  fail 'backends were not switched before the profile installation'
+! grep -q 'keeps its old version' <<<"$out" || fail "switched backend still asks for a restart: $out"
+
+# An installed release whose backend was left on another version is switched by a re-run.
+: >"$server_log"; : >"$profile_log"
+out="$(SERVER_LIST="$backends" install_into "$handover_prefix" --version 9.9.9 2>&1)" || fail "re-run with running backends failed: $out"
+diff -u <(printf '%s\n' '--profile default server upgrade' '--profile work server upgrade') "$server_log" ||
+  fail 're-run did not switch the running backends'
+
+# A backend that cannot be switched stops the install before any bundle reaches it.
+: >"$server_log"; : >"$profile_log"
+if out="$(SERVER_LIST="$backends" UPGRADE_STATUS=1 install_into "$handover_prefix" --version 9.9.9 --force 2>&1)"; then
+  fail 'installer succeeded although a backend stayed on another version'
+fi
+grep -q 'still runs hya 9.9.8' <<<"$out" || fail "failed switch is unclear: $out"
+[[ ! -s "$profile_log" ]] || fail 'profile was installed into a backend on another version'
+
+# A release that cannot list its backends still names the restart.
+out="$(SERVER_STATUS_VERSION=9.9.8 install_into "$handover_prefix" --version 9.9.9 --force 2>&1)" || fail "install failed: $out"
+grep -q 'keeps its old version' <<<"$out" || fail "restart hint missing for an unswitched backend: $out"
 
 printf 'hya installer contract: ok\n'

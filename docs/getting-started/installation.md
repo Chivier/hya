@@ -106,6 +106,8 @@ For official releases, `hya update` verifies `SHA256SUMS` (and `release-manifest
 
 With no version specified, `hya update` compares the verified release tag with the running Hya version using semantic version precedence. It refuses older releases and selects only an archive for the verified tag. To downgrade intentionally to a signed release, pass `--version <VERSION>`. Mirrors set through `HYA_RELEASES_URL` or `HYA_REPO` use their own `SHA256SUMS` and are checksum-only.
 
+Re-running the one-line installer over an existing installation also updates it. Before it installs the release's bundles, it switches every running daemon to the new release. A daemon of Hya 0.64.0 or newer keeps its sessions and the turns that are running. An older daemon is restarted, which cancels a running turn. If a daemon cannot be switched, the installer stops before it installs any bundle and prints how to continue.
+
 ## Retired official bundles
 
 Re-running the release installer, `hya update`, and `hya bundle upgrade --all` (alias: `hya bundle update --all`) check installed, verified official bundles even when Hya is already up to date. Pass a bundle ID instead of `--all` to check and upgrade only that bundle. A bundle is retired only if both its entry in the official index and its manifest are gone. A failed lookup or removal from a profile doesn't count. `--bare`, `--no-bundles`, update checks and rollbacks skip this step.
