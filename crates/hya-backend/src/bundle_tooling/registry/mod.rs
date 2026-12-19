@@ -169,7 +169,7 @@ reg_doc! {
     #[derive(Clone)] #[serde(deny_unknown_fields)] pub(crate) struct RegistryEntry { pub name: String, pub url: String }
     #[derive(Default)] #[serde(deny_unknown_fields)] pub(crate) struct RegistryConfig { #[serde(default)] official_disabled: bool, #[serde(default)] registries: Vec<RegistryEntry> }
     struct CachedIndex { url: String, etag: String, index: RegistryIndex }
-    struct AdvisoryState { generated_at: DateTime<FixedOffset> }
+    struct AdvisoryState { generated_at: DateTime<FixedOffset>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] catalog: bool }
     #[derive(Clone)] pub(crate) struct RegistryDiscovery { pub protocol_version: u32, pub name: String, pub index_url: String, pub bundle_url_template: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub profile_url_template: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub advisories_url: Option<String>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub catalog_advisories: bool, #[serde(flatten)] pub extra: Extra }
     #[derive(Clone)] pub(crate) struct RegistryIndex { pub schema_version: u32, pub profiles: Vec<String>, pub bundles: Vec<RegistryIndexEntry>, #[serde(flatten)] pub extra: Extra }
     #[derive(Clone)] pub(crate) struct RegistryIndexEntry { pub id: String, pub summary: String, pub runtime_kind: String, pub trust_tier: String, pub capabilities: Vec<String>, pub latest_version: String, pub tags: Vec<String>, pub supported_targets: Vec<String>, #[serde(flatten)] pub extra: Extra }
@@ -363,7 +363,9 @@ impl RegistryClient {
         );
         Ok(url)
     }
-    fn record_advisory_ts(&self, ts: DateTime<FixedOffset>) -> anyhow::Result<()> {
+    /// Rollback state is bound to the signer that set it: a state file without
+    /// `catalog`, as released Hya writes it, belongs to the Registry v2 signer.
+    fn record_advisory_ts(&self, ts: DateTime<FixedOffset>, catalog: bool) -> anyhow::Result<()> {
         let dir = self.cache_dir()?;
         std::fs::create_dir_all(&dir)?;
         let lock = std::fs::File::options()
@@ -376,6 +378,17 @@ impl RegistryClient {
         match std::fs::read(&path) {
             Ok(b) => {
                 let st: AdvisoryState = serde_json::from_slice(&b)?;
+                let signer = |c| if c { "catalog" } else { "Registry v2" };
+                ensure!(
+                    st.catalog == catalog,
+                    "registry {} was first used with the {} advisory signer, but this feed \
+                     is signed by the {} signer; to trust the new feed, add the registry \
+                     under a new name or delete {}",
+                    self.name,
+                    signer(st.catalog),
+                    signer(catalog),
+                    path.display()
+                );
                 ensure!(
                     ts >= st.generated_at,
                     "advisory rollback for {}: {ts} < {}",
@@ -389,7 +402,13 @@ impl RegistryClient {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        atomic_json(&path, &AdvisoryState { generated_at: ts })
+        atomic_json(
+            &path,
+            &AdvisoryState {
+                generated_at: ts,
+                catalog,
+            },
+        )
     }
     async fn fetch(&self, url: &Url, etag: Option<&str>, limit: usize) -> anyhow::Result<Fetch> {
         if url.scheme() == "file" {
@@ -617,7 +636,8 @@ impl RegistryClient {
                 let sig = sig_raw.map(String::from_utf8).transpose()?;
                 let list = if let Some(s) = &sig {
                     let (verifier, _) = cached_bundle_verifier()?;
-                    let policy = if self.catalog_advisories(disc) {
+                    let catalog = self.catalog_advisories(disc);
+                    let policy = if catalog {
                         OfficialPolicy::hya_catalog_advisories()
                     } else {
                         OfficialPolicy::hya_official_advisories()
@@ -627,7 +647,7 @@ impl RegistryClient {
                     if self.is_https() {
                         check_freshness(ts, Utc::now(), max_age()?)?;
                     }
-                    self.record_advisory_ts(ts)?;
+                    self.record_advisory_ts(ts, catalog)?;
                     list
                 } else {
                     ensure!(!req, "advisories at {url} require a Sigstore bundle");

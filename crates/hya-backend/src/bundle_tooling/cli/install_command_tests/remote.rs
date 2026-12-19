@@ -1195,6 +1195,38 @@ async fn signed_bundle_snapshot_install() {
         "{error:#}"
     );
     unsafe { std::env::set_var("HYA_REGISTRY_URL", &url) };
+    // The marker is unsigned: once a registry name has rollback state from one
+    // signer, a feed of the other signer is refused in either direction.
+    let mirror_feed = |marker: bool, generated_at: &str, identity| {
+        let path = root.join("selected/.well-known/hya-registry-v2.json");
+        let mut disc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        disc["catalog_advisories"] = json!(marker);
+        write_json(&path, &disc);
+        let data = serde_json::to_vec(
+            &json!({"schema_version":1,"generated_at":generated_at,"advisories":[]}),
+        )
+        .unwrap();
+        write(&root.join("selected/v2/advisories.json"), &data);
+        write(
+            &root.join("selected/v2/advisories.json.sigstore.json"),
+            signer.sign_fixture(&data, identity, true),
+        );
+    };
+    let with_mirror = [&from_mirror[..], &["--registry", mirror.as_str()][..]].concat();
+    mirror_feed(false, "2026-01-05T00:00:00Z", ADVISORY_CLAIMS);
+    let error = cli(&with_mirror).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("first used with the catalog advisory signer"),
+        "{error:#}"
+    );
+    unsafe { std::env::set_var("HYA_HOME", root.join("mirror-home-v2")) };
+    cli(&with_mirror).await.unwrap();
+    mirror_feed(true, "2026-01-06T00:00:00Z", adv);
+    let error = cli(&with_mirror).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("first used with the Registry v2 advisory signer"),
+        "{error:#}"
+    );
     unsafe { std::env::set_var("HYA_HOME", root.join("home")) };
     let mut changed = catalog.clone();
     changed["index"]["bundles"][0]["summary"] = json!("changed");
