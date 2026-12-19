@@ -569,6 +569,108 @@ async fn delete_session_stops_background_job() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Holds a session deletion in its close hook, after deletion stopped the
+/// session's writers and before it removes the log.
+struct HeldClose {
+    closing: Notify,
+    release: Notify,
+}
+
+impl hya_backend::engine::NativeHook for HeldClose {
+    crate::doubles::hook!("held-close", SessionClose);
+    fn session_close<'a>(
+        &'a self,
+        _: hya_backend::tool::host_runtime::NativeSessionCloseInput,
+    ) -> futures::future::BoxFuture<'a, Result<(), hya_backend::tool::host_runtime::HostError>>
+    {
+        Box::pin(async move {
+            self.closing.notify_one();
+            self.release.notified().await;
+            Ok(())
+        })
+    }
+}
+
+/// A follow prompt settling on background work takes steers, but not while
+/// its session is being deleted: such a steer is refused like a new turn and
+/// starts no model request, so nothing is written after the deletion.
+async fn a_steer_during_deletion_resumes_no_settling_prompt() {
+    let dir = support::tempdir("delete-steer");
+    let (gate, entered) = (Arc::new(Semaphore::new(1)), Arc::new(Semaphore::new(0)));
+    let store = SessionStore::connect_memory().await.unwrap();
+    let (engine, _) = crate::server::harness::engine_on(
+        store.clone(),
+        GatedProvider::with_entered(Arc::clone(&gate), Arc::clone(&entered)),
+        crate::common::policy(&[], &[]),
+    );
+    let hook = Arc::new(HeldClose {
+        closing: Notify::new(),
+        release: Notify::new(),
+    });
+    let engine = Arc::new((*engine).clone().with_hooks(hook.clone()));
+    let state = state_of(store, Arc::clone(&engine), dir.clone()).build();
+    let app = router(state.clone());
+    let session = create_session(&app, &dir).await;
+    let sid: SessionId = session.parse().unwrap();
+    engine.set_transient_state(
+        "test/team",
+        sid,
+        hya_backend::engine::BACKGROUND_WORK_KEY,
+        Some(Value::Bool(true)),
+    );
+    let turn = start_turn(
+        &app,
+        &session,
+        json!({"prompt": {"text": "go"}, "awaitBackgroundWork": true}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine.turn_active(sid) || engine.turn_released_at(sid).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let settling = turn_after(&app, &session, &turn, 100).await;
+    assert_eq!(settling["state"], json!("TURN_STATE_RUNNING"), "{settling}");
+
+    let delete = tokio::spawn(public_delete(state, sid, false));
+    tokio::time::timeout(Duration::from_secs(5), hook.closing.notified())
+        .await
+        .unwrap();
+    let steered = crate::server::harness::post(
+        &app,
+        &format!("/v2/sessions/{session}/turns/{turn}/steer"),
+        json!({"prompt": {"text": "redirect"}}),
+    )
+    .await;
+    hook.release.notify_one();
+    delete.await.unwrap().unwrap();
+    gate.add_permits(10);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine.turn_active(sid) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (steered.0, &steered.1["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("session_busy")),
+        "{steered:?}"
+    );
+    assert_eq!(
+        entered.available_permits(),
+        1,
+        "a model request after delete"
+    );
+    assert!(
+        !engine.store().session_exists(sid).await.unwrap()
+            && engine.replay(sid).await.unwrap().is_empty()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 async fn cancel_turn(app: &axum::Router, session: &str, turn: &str) -> Value {
     ok_post(
         app,
@@ -1572,6 +1674,7 @@ async fn v2_streaming_and_shutdown_suite_1() {
     global_stream_pushes_root_session_list_and_hides_children_over_sse_and_grpc().await;
     delete_session_settles_inflight_root_turn().await;
     delete_session_stops_background_job().await;
+    a_steer_during_deletion_resumes_no_settling_prompt().await;
     cancel_ends_a_prompt_waiting_for_service_work().await;
     awaited_background_job_holds_the_turn_until_cancel_stops_it().await;
     awaited_turn_waits_only_for_its_own_child_sessions().await;

@@ -169,6 +169,10 @@ impl Turns<'_> {
         client_message_id: Option<String>,
     ) -> Result<pb::SteerTurnResponse, ApiError> {
         require_session(self.catalog.engine, session).await?;
+        // Like a new turn, a steer may not start work on a session being deleted.
+        if self.runs.deleting(session) {
+            return Err(ApiError::session_busy());
+        }
         let target = turn
             .parse::<MessageId>()
             .map_err(|_| ApiError::invalid_argument("invalid turn id"))?;
@@ -240,20 +244,22 @@ impl Turns<'_> {
             .clone()
             .map(|key| (key, text.clone(), attachments.clone()));
         let (reply, received) = tokio::sync::oneshot::channel();
-        let outcome = if !control.submit(SettlementInput {
+        let answer = if control.submit(SettlementInput {
             text,
             attachments,
             client_message_id,
             reply,
         }) {
-            SteerOutcome::NoActiveTurn
+            received.await.unwrap_or(Ok(SteerOutcome::NoActiveTurn))
         } else {
-            match received.await {
-                Ok(Ok(outcome)) => outcome,
-                Ok(Err(error)) => return Err(error.into()),
-                Err(_) => SteerOutcome::NoActiveTurn,
-            }
+            Ok(SteerOutcome::NoActiveTurn)
         };
+        // Deletion began after this steer was accepted and kept the prompt
+        // from resuming.
+        if !matches!(answer, Ok(SteerOutcome::Injected { .. })) && self.runs.deleting(session) {
+            return Err(ApiError::session_busy());
+        }
+        let outcome = answer?;
         // A closed settlement still answers a recorded key with its original receipt.
         if outcome == SteerOutcome::NoActiveTurn
             && let Some((key, text, attachments)) = retry

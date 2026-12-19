@@ -249,6 +249,9 @@ impl RunRegistry {
             settlement: p.settlement.clone(),
         })
     }
+    /// Block admissions on `sessions` while they are deleted. A pending
+    /// completion takes no more steers and stops waiting, so nothing it
+    /// resumes can start after deletion stopped the session's writers.
     fn begin_delete(&self, sessions: Vec<SessionId>) -> Option<DeleteGuard> {
         let mut st = lock(&self.0.state);
         if sessions.iter().any(|s| st.deleting.contains(s)) {
@@ -258,9 +261,18 @@ impl RunRegistry {
             if let Some(r) = st.runs.get(s) {
                 r.admission_closed.store(true, Ordering::Release);
             }
+            if let Some(p) = st.completions.get(s) {
+                if let Some(settlement) = &p.settlement {
+                    settlement.close();
+                }
+                p.cancel.cancel();
+            }
         }
         st.deleting.extend(sessions.iter().copied());
         Some(DeleteGuard(self.clone(), sessions))
+    }
+    pub fn deleting(&self, s: SessionId) -> bool {
+        lock(&self.0.state).deleting.contains(&s)
     }
 }
 
