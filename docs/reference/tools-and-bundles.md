@@ -39,9 +39,11 @@ writes separately from shell commands.
 Hya orders conflicting declared targets, including reads after writes to the same file.
 It does not infer paths from shell command text. Submit dependent commands in separate
 steps, for example finishing an edit before building the edited file. Exclusive calls,
-unresolved effects and session-control calls run alone in their batch. Other sessions
-schedule their own calls independently. Nested calls
-from one Code Mode program or native tool call follow the same dependency rules.
+unresolved effects and session-control calls run alone in their batch, and only their
+own session waits for them. Conflicting declared targets are ordered across sessions and
+workspace roots too: a call waits for another session's call to end when their targets
+overlap and either one writes. Nested calls from one Code Mode program or native tool
+call follow the same dependency rules.
 
 A background job can continue after its shell call returns. If a post-write
 normalizer rewrites an existing file while a job is running in that session,
