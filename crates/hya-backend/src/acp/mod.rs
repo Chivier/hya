@@ -2169,6 +2169,10 @@ async fn steer_request(
         Err(SdkError::Api { code, message }) if code == "invalid_argument" => {
             return Err(inv(message));
         }
+        // The daemon refuses a steer while it deletes the session or shuts down.
+        Err(SdkError::Api { code, .. }) if code == "session_busy" => {
+            return Ok(steer_failed("sessionBusy"));
+        }
         Err(_) => return Ok(steer_failed("backendError")),
     };
     match response.outcome.as_str() {
@@ -4963,9 +4967,10 @@ mod tests {
     /// request (`expectedTurnId` U1 or U0, `pr` for `idleBehavior:
     /// "promptRequired"`, `key` for a `clientMessageId` recorded in U1), and the
     /// daemon's `SteerTurn` reply ("-": nothing may be sent). `want` is the
-    /// outcome, the `failed` reason, or the JSON-RPC error code. The target is
-    /// compared before steerability, and a recorded key goes to the daemon,
-    /// which replays its receipt.
+    /// outcome, the `failed` reason, or the JSON-RPC error code; `busy` is the
+    /// daemon's 409 `session_busy` while it deletes the session or shuts down.
+    /// The target is compared before steerability, and a recorded key goes to
+    /// the daemon, which replays its receipt.
     const ACP_STEER_ROWS: &[(&str, &str, &str, &str)] = &[
         ("none", "", "-", "startedNewTurn"),
         ("none", "pr", "-", "promptRequired"),
@@ -4976,6 +4981,8 @@ mod tests {
         ("none", "U0", "notSteerable", "notSteerable"),
         ("none", "key", "injected", "injected"),
         ("none", "key", "invalid", "-32602"),
+        ("none", "U1", "busy", "sessionBusy"),
+        ("none", "U1 pr", "busy", "sessionBusy"),
         ("steerable", "", "injected", "injected"),
         ("steerable", "U1", "injected", "injected"),
         ("steerable", "U0", "-", "turnMismatch"),
@@ -4985,6 +4992,9 @@ mod tests {
         ("steerable", "", "turnMismatch", "turnMismatch"),
         ("steerable", "U1", "notSteerable", "notSteerable"),
         ("steerable", "key", "injected", "injected"),
+        ("steerable", "", "busy", "sessionBusy"),
+        ("steerable", "U1", "busy", "sessionBusy"),
+        ("steerable", "pr", "busy", "sessionBusy"),
         ("command", "", "-", "notSteerable"),
         ("command", "U1", "-", "notSteerable"),
         ("command", "U0", "-", "turnMismatch"),
@@ -5032,6 +5042,13 @@ mod tests {
                 "invalid" => {
                     let error = "clientMessageId already identifies another input";
                     lock(&mock.failure).replace((400, "invalid_argument".into(), error.into()));
+                }
+                "busy" => {
+                    lock(&mock.failure).replace((
+                        409,
+                        "session_busy".into(),
+                        "session busy".into(),
+                    ));
                 }
                 outcome => {
                     let message = if outcome == "injected" { "U2" } else { "" };

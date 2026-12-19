@@ -401,7 +401,9 @@ impl Sdk {
 
     /// Deliver a user steer into the active target turn. Never creates a turn;
     /// inspect `outcome` (`injected`, `noActiveTurn`, `turnMismatch`,
-    /// `notSteerable`) before waiting for updates.
+    /// `notSteerable`) before waiting for updates. While the session is being
+    /// deleted or the daemon shuts down this fails with `session_busy`; a
+    /// recorded `client_message_id` still replays its receipt.
     pub async fn steer_turn(&self, r: &pb::SteerTurnRequest) -> SRes<pb::SteerTurnResponse> {
         Ok(self.1.steer_turn_request(r).await?)
     }

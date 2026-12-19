@@ -1111,6 +1111,7 @@ export const secretEntryHint = "paste or type the relay link (hidden) · Enter c
 export const steerUnavailableStatus = "Steer unavailable: this server does not support native steering · message not sent · press Enter to queue"
 export const steerWhileSendingStatus = "Cannot steer: your prompt is still being sent · message not sent · press Enter to queue"
 export const steerNoTurnStatus = "No turn to steer yet · message not sent · press Enter to send it as a prompt"
+export const steerBusyStatus = "Cannot steer: the session is being deleted or the server is shutting down · message not applied"
 export const steerOutcomeStatus = (outcome: string | undefined, turnId: string) => outcome === "noActiveTurn" ? "No active turn to steer · message not sent · press Enter to send it as a prompt"
   : outcome === "turnMismatch" ? `Turn ${turnId || "unknown"} is no longer active · steer not applied to another turn · press Enter to queue`
   : outcome === "notSteerable" ? "The active turn cannot accept a steer right now · message not applied · press Enter to queue"
@@ -1356,6 +1357,8 @@ export function createController({ client, store, directory, remote: startedRemo
     } catch (e) {
       if (store.state.selected?.id !== sel.id) return
       if (e instanceof HttpError && (e.status === 404 || e.status === 405 || e.status === 501)) { report(steerUnavailableStatus, restore()); return }
+      // The daemon refuses a steer with session_busy only while it deletes the session or shuts down.
+      if (isSessionBusy(e)) { report(steerBusyStatus, restore()); return }
       const detail = errorLine(e)
       report(e instanceof HttpError && e.status >= 400 && e.status < 500 ? `Steer rejected: ${detail} · message not applied · press Enter to queue` : `Steer failed: ${detail} · delivery unknown · not retried`, restore())
     }

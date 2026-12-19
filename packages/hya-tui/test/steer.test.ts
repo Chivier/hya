@@ -310,6 +310,9 @@ describe("Steering from the TUI", () => {
     { state: "own prompt", reply: "notSteerable", target: "U1", want: "cannot accept a steer" },
     { state: "other prompt", reply: "injected", target: "U1", want: "Steer accepted" },
     { state: "other prompt", reply: "turnMismatch", target: "U1", want: "Turn U1 is no longer active" },
+    // The daemon answers 409 session_busy while it deletes the session or shuts down.
+    { state: "own prompt", reply: "session_busy", target: "U1", want: "the session is being deleted or the server is shutting down" },
+    { state: "other prompt", reply: "session_busy", target: "U1", want: "the session is being deleted or the server is shutting down" },
     // A follow prompt waiting for background work is not busy, but it still runs and takes steers.
     { state: "follow prompt settling", reply: "injected", target: "U1", want: "Steer accepted" },
     { state: "own shell", want: "cannot accept a steer" },
@@ -337,6 +340,7 @@ describe("Steering from the TUI", () => {
           messages: { s1: messages },
           onRequest: async (method, path) => {
             if (path === "/v2/health") return jsonResponse({ ok: true, capabilities: ["steering"] })
+            if (path.endsWith("/steer") && row.reply === "session_busy") return errorResponse(409, "session_busy", "session busy")
             if (path.endsWith("/steer")) return jsonResponse({ outcome: row.reply ?? "turnMismatch", turnId: row.target ?? "U1", ...(row.reply === "injected" ? { messageId: "U2" } : {}) })
             if (method === "POST" && path === "/v2/sessions/s1/turns") {
               if (row.state === "own prompt busy retry") return errorResponse(409, "session_busy", "session_busy: turn W1 is running")

@@ -1142,7 +1142,9 @@ Request cancellation of a running turn (cooperative abort).
 
 Deliver a user steer into one active prompt turn, or report why it cannot
 be accepted. The target is the public turn id (the admitted user message
-id). Never starts a new turn.
+id). Never starts a new turn. While the session is being deleted or the
+daemon shuts down, the call fails with `session_busy` (HTTP 409), unless
+its `client_message_id` is already recorded: that replays its receipt.
 
 
 ## Messages

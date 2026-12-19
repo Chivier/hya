@@ -228,7 +228,7 @@ HTTP errors return `{"error": {"code": "...", "message": "..."}}`. Because multi
 | `invalid_argument` | `400` | `InvalidArgument` | Malformed JSON, missing `directory`, or invalid cursor. |
 | `permission_denied` | `403` | `PermissionDenied` | Disallowed `Host` header, browser over relay, or workspace boundary violation. |
 | `not_found` / `session_not_found` | `404` | `NotFound` | Unknown resource or deleted session. |
-| `session_busy` | `409` | `FailedPrecondition` | Turn already active on this session (queue follow-ups client-side). |
+| `session_busy` | `409` | `FailedPrecondition` | Turn already active on this session (queue follow-ups client-side), or the session is being deleted or the daemon is shutting down. |
 | `failed_precondition` / `conflict` | `409` | `FailedPrecondition` | Resource in use or stale revision. |
 | `overloaded` | `429` | `ResourceExhausted` | Server step capacity and admission queue full; retry later. |
 | `unavailable` | `503` | `Unavailable` | Daemon shutting down or relay disconnected. |
