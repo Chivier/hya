@@ -223,22 +223,37 @@ impl Turns<'_> {
         let Some(control) = settlement else {
             return Ok(steer_response(target, SteerOutcome::NoActiveTurn));
         };
+        let retry = client_message_id
+            .clone()
+            .map(|key| (key, text.clone(), attachments.clone()));
         let (reply, received) = tokio::sync::oneshot::channel();
-        if control.turn() != target
+        let outcome = if control.turn() != target
             || !control.submit(SettlementInput {
                 text,
                 attachments,
                 client_message_id,
                 reply,
-            })
+            }) {
+            SteerOutcome::NoActiveTurn
+        } else {
+            match received.await {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(error)) => return Err(error.into()),
+                Err(_) => SteerOutcome::NoActiveTurn,
+            }
+        };
+        // A closed settlement still answers a recorded key with its original receipt.
+        if outcome == SteerOutcome::NoActiveTurn
+            && let Some((key, text, attachments)) = retry
+            && let Some(receipt) = self
+                .catalog
+                .engine
+                .recorded_steer(session, target, &text, attachments, &key)
+                .await?
         {
-            return Ok(steer_response(target, SteerOutcome::NoActiveTurn));
+            return Ok(steer_response(target, receipt));
         }
-        match received.await {
-            Ok(Ok(outcome)) => Ok(steer_response(target, outcome)),
-            Ok(Err(error)) => Err(error.into()),
-            Err(_) => Ok(steer_response(target, SteerOutcome::NoActiveTurn)),
-        }
+        Ok(steer_response(target, outcome))
     }
     pub async fn wait(
         &self,

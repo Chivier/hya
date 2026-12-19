@@ -246,6 +246,21 @@ impl SessionEngine {
         }
     }
 
+    /// The receipt a steer with `client_message_id` already received in this
+    /// session, or `invalid_argument` when the key names another input.
+    pub async fn recorded_steer(
+        &self,
+        s: SessionId,
+        turn: MessageId,
+        text: &str,
+        mut attachments: Vec<PromptAttachment>,
+        client_message_id: &str,
+    ) -> Result<Option<SteerOutcome>, CoreError> {
+        let digest = input_digest(text, &mut attachments)?;
+        let proj = self.read_projection_shared(s).await?;
+        recorded(&proj, turn, client_message_id, &digest).transpose()
+    }
+
     /// Steer a specific public prompt. This never creates or cancels a turn.
     pub async fn steer_turn(
         &self,
