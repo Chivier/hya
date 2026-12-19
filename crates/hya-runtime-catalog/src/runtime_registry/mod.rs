@@ -2753,16 +2753,21 @@ impl TurnBinding {
             .cloned()
             .unwrap_or_default();
         // The selection accepted every `deny` entry, so one that does not
-        // resolve names a tool that is not installed.
-        withheld.extend(
-            policy
-                .resource_view
-                .deny
-                .iter()
-                .filter_map(|r| resolve_ref(policy, r, by_kind).ok())
-                .filter(|(k, _)| *k != 1)
-                .map(|(_, id)| id),
-        );
+        // resolve names a bundle-declared harness tool outside this agent's
+        // plane: withhold it under its canonical id if it is installed.
+        for r in &policy.resource_view.deny {
+            match resolve_ref(policy, r, by_kind) {
+                Ok((k, id)) if k != 1 => {
+                    withheld.insert(id);
+                }
+                Ok(_) => {}
+                Err(_) => withheld.extend(
+                    r.strip_prefix("harness:tool/")
+                        .and_then(|n| self.snapshot.tools.resolve(n))
+                        .map(|t| format!("harness:tool/{}", t.tool.name())),
+                ),
+            }
+        }
         if self
             .snapshot
             .catalog

@@ -1418,6 +1418,67 @@ async fn agent_resource_view_optional_allow_and_inherited_denials() {
     assert_eq!(offered("listed", mixed).await, [true, false, false]);
 }
 
+/// A spawner's `deny` of an installed tool outside its own plane still
+/// refuses that tool to a full-plane child.
+async fn spawner_deny_outside_its_plane_reaches_a_full_plane_child() {
+    let dir = TestDir::new("deny-outside-plane");
+    let mut ro = prep_agent("ro");
+    ro.prompt = Some("ro".into());
+    ro.resource_view.deny = vec!["harness:tool/jsfetch".into()];
+    let bundles = BundleCatalog::from_prepared(&[make_bundle("acme/ro", ro, vec![])]).unwrap();
+    let catalog = Arc::new(AgentCatalog::new(Arc::new(bundles)).unwrap());
+    let runtime = Arc::new(local_runtime(support::stand_in_registry(), catalog));
+    // Like an agentless JS bundle's export: on the full plane only.
+    let calls = Arc::new(AtomicUsize::new(0));
+    runtime
+        .refresh(|c| c.register_tool(Arc::new(CountingTool("jsfetch", calls))))
+        .unwrap();
+    runtime.set_known_bundle_tools(BTreeSet::from(["jsfetch".into()]));
+    let binding = runtime.bind_turn(dir.path()).unwrap();
+    let policy = binding.agent_resource_policy("ro").unwrap();
+    assert!(binding.compile_agent_resources(&policy).is_ok());
+    let bare = hya_backend::engine::BARE_AGENT_ID;
+    assert!(
+        binding
+            .withheld_tools(&policy, bare)
+            .unwrap()
+            .contains("harness:tool/jsfetch")
+    );
+    let provider = RecordingProvider::new();
+    let engine = engine_with_router_and_runtime(
+        Arc::new(ProviderRouter::new().with(provider.clone())),
+        runtime,
+        allow_all(),
+    )
+    .await;
+    let offers_jsfetch = |sess: SessionId, agent: &'static str| {
+        let (engine, provider, dir) = (&engine, &provider, &dir);
+        async move {
+            prompt_turn(engine, sess, "go", &agent_spec(agent, "fake", dir.path()))
+                .await
+                .unwrap();
+            req_tools(provider.requests().last().unwrap()).contains(&"jsfetch".to_string())
+        }
+    };
+    let bare_root = create_root_session(&engine, bare, "fake", dir.path()).await;
+    assert!(offers_jsfetch(bare_root, bare).await);
+    let root = create_root_session(&engine, "ro", "fake", dir.path()).await;
+    assert!(!offers_jsfetch(root, "ro").await);
+    let child = engine
+        .create(CreateSession {
+            parent: Some(root),
+            agent: bare.into(),
+            model: "fake".into(),
+            workdir: dir.path().to_string_lossy().into_owned(),
+            project: None,
+            kind: SessionKind::Project,
+            additional_roots: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(!offers_jsfetch(child, bare).await);
+}
+
 /// On the full plane `harness:skill/*` selects every skill only for an agent
 /// that keeps the skill tool; without it, only its own bundle's skills.
 fn all_skills_wildcard_follows_the_skill_tool() {
@@ -5158,6 +5219,7 @@ async fn catalog_and_agents_suite_3() {
 async fn catalog_and_agents_suite_4() {
     agent_resource_view_canonical_allow_deny_alias_and_mcp_dispatch().await;
     agent_resource_view_optional_allow_and_inherited_denials().await;
+    spawner_deny_outside_its_plane_reaches_a_full_plane_child().await;
     all_skills_wildcard_follows_the_skill_tool();
     fenced_turn_and_its_spawns_are_limited_by_the_sessions_agent().await;
     agent_effort_precedence_between_round_updates_and_corrupt_propagation().await;
