@@ -42,7 +42,9 @@ service Turn {
   // be accepted. The target is the public turn id (the admitted user message
   // id). Never starts a new turn. While the session is being deleted or the
   // daemon shuts down, the call fails with `session_busy` (HTTP 409), unless
-  // its `client_message_id` is already recorded: that replays its receipt.
+  // its `client_message_id` is already recorded: that replays its receipt, or
+  // fails with `invalid_argument` for other content or another target. A
+  // steer already injected keeps its `injected` answer.
   //
   // hya.http: POST /v2/sessions/{session}/turns/{turn}/steer
   rpc SteerTurn(SteerTurnRequest) returns (SteerTurnResponse);
@@ -129,8 +131,8 @@ message CreateTurnRequest {
   bool await_background_work = 5;
   // Prompt turns only. Optional `SteerTurn` idempotency key: the prompt is
   // recorded under this key (a `hya.steer` `opened` record, not a steer),
-  // so a later `SteerTurn`
-  // with the same key returns this turn as its receipt (`injected`, with
+  // so a later `SteerTurn` with the same key and content that targets this
+  // turn returns this turn as its receipt (`injected`, with
   // `message_id` equal to `turn_id`) instead of delivering the input again.
   // A key the session already recorded fails with `invalid_argument`.
   optional string client_message_id = 6;
