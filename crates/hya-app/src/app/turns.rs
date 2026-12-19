@@ -185,6 +185,18 @@ impl Turns<'_> {
             .collect();
         validate_prompt_attachments(&mut attachments)
             .map_err(|e| ApiError::invalid_argument(e.to_string()))?;
+        // A recorded key replays its receipt before anything that reads state
+        // a retry can find changed: the session's model, a deletion or
+        // shutdown, admission hooks, the running turn and its other steers.
+        if let Some(key) = &client_message_id
+            && let Some(receipt) = self
+                .catalog
+                .engine
+                .recorded_steer(session, target, &prompt.text, attachments.clone(), key)
+                .await?
+        {
+            return Ok(steer_response(target, receipt));
+        }
         if !attachments.is_empty() {
             let agent = session_agent(self, session, None).await?;
             let (model, caps) = self
@@ -199,19 +211,9 @@ impl Turns<'_> {
             }
         }
         // Like a new turn, a steer may not start work on a session being
-        // deleted or on a daemon that is shutting down. A recorded key still
-        // replays its receipt first, as in every state.
+        // deleted or on a daemon that is shutting down.
         let stopping = || self.runs.deleting(session) || self.runs.draining();
         if stopping() {
-            if let Some(key) = &client_message_id
-                && let Some(receipt) = self
-                    .catalog
-                    .engine
-                    .recorded_steer(session, target, &prompt.text, attachments.clone(), key)
-                    .await?
-            {
-                return Ok(steer_response(target, receipt));
-            }
             return Err(ApiError::session_busy());
         }
         let answer = self

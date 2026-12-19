@@ -28,9 +28,9 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore};
 
 use crate::server::harness::{
-    GatedProvider, base_state, collect_sse, create_session, create_session_id, default_caps, del,
-    get_json, grpc_channel, id_str, ok_get, ok_patch, ok_post, open_sse, run_prompt, serve_server,
-    start_turn, state_of, state_with_provider, wait_not_busy, wait_turn,
+    GatedProvider, b64_encode, base_state, collect_sse, create_session, create_session_id,
+    default_caps, del, get_json, grpc_channel, id_str, ok_get, ok_patch, ok_post, open_sse,
+    run_prompt, serve_server, start_turn, state_of, state_with_provider, wait_not_busy, wait_turn,
 };
 use crate::server::support;
 
@@ -1047,6 +1047,217 @@ async fn a_steer_held_while_deletion_stops_the_turn_is_withdrawn() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Takes image input on every model but `fake/noimg`; each model request
+/// waits for a permit of the gated provider inside.
+struct ImageCaps(GatedProvider);
+
+#[async_trait]
+impl Provider for ImageCaps {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn capabilities(&self, m: &ModelRef) -> Option<hya_backend::provider::Capabilities> {
+        Some(hya_backend::provider::Capabilities {
+            image_input: Some(!m.as_str().ends_with("noimg")),
+            ..default_caps()
+        })
+    }
+    async fn stream(
+        &self,
+        request: CompletionRequest,
+        s: SessionId,
+        m: MessageId,
+    ) -> Result<EventStream, ProviderError> {
+        self.0.stream(request, s, m).await
+    }
+}
+
+/// Refuses turn admission once `refuse` is set, as a bundle's admission hook can.
+#[derive(Default)]
+struct Admission {
+    refuse: AtomicBool,
+}
+
+impl hya_backend::engine::NativeHook for Admission {
+    crate::doubles::hook!("admission", TurnAdmit);
+    fn turn_admit<'a>(
+        &'a self,
+        _: hya_backend::tool::host_runtime::NativeTurnAdmitInput,
+    ) -> futures::future::BoxFuture<
+        'a,
+        Result<
+            hya_backend::tool::host_runtime::NativeTurnAdmitOutcome,
+            hya_backend::tool::host_runtime::HostError,
+        >,
+    > {
+        use hya_backend::tool::host_runtime::NativeTurnAdmitOutcome as O;
+        Box::pin(async move {
+            Ok(if self.refuse.load(Ordering::SeqCst) {
+                O::Refuse {
+                    reason: "admission closed".into(),
+                }
+            } else {
+                O::Admit
+            })
+        })
+    }
+}
+
+/// A retried steer key replays its receipt before any check of state that can
+/// change between the two attempts. Each row steers a running prompt with key
+/// K, changes one piece of that state, and retries K; the retry must replay
+/// the first receipt at once. Only the request's own validation comes first:
+/// the same key with other content is `invalid_argument`.
+async fn a_recorded_steer_key_replays_before_any_check_of_live_state() {
+    const ROWS: [&str; 6] = [
+        "model without image input, turn running",
+        "model without image input, turn ended",
+        "admission hook of a child session refuses",
+        "another steer held in its user-message hook",
+        "another turn holds the settling prompt's session",
+        "same key, other content",
+    ];
+    let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRpixel";
+    let mut failures = Vec::new();
+    for row in ROWS {
+        let dir = support::tempdir("steer-key-first");
+        let (gate, entered) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+        let store = SessionStore::connect_memory().await.unwrap();
+        let (engine, _) = crate::server::harness::engine_on(
+            store.clone(),
+            ImageCaps(GatedProvider::with_entered(
+                Arc::clone(&gate),
+                Arc::clone(&entered),
+            )),
+            crate::common::policy(&[], &[]),
+        );
+        let (admission, held) = (Arc::new(Admission::default()), Arc::new(Held::default()));
+        let engine = Arc::new(
+            (*engine)
+                .clone()
+                .with_hooks(admission.clone())
+                .with_hooks(held.clone()),
+        );
+        let state = state_of(store, Arc::clone(&engine), dir.clone()).build();
+        let app = router(state.clone());
+        let mut session = create_session(&app, &dir).await;
+        if row.starts_with("admission") {
+            session = create_session_id(
+                &app,
+                json!({"parent": session, "workdir": dir.to_string_lossy()}),
+            )
+            .await;
+        }
+        let sid: SessionId = session.parse().unwrap();
+        let settle = row.starts_with("another turn");
+        let work = |on: bool| {
+            engine.set_transient_state(
+                "test/team",
+                sid,
+                hya_backend::engine::BACKGROUND_WORK_KEY,
+                on.then_some(Value::Bool(true)),
+            );
+        };
+        work(settle);
+        let turn = start_turn(
+            &app,
+            &session,
+            json!({"prompt": {"text": "run"}, "awaitBackgroundWork": settle}),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        let path = format!("/v2/sessions/{session}/turns/{turn}/steer");
+        let image = json!([{"name": "a.png", "mime": "image/png", "data": b64_encode(png)}]);
+        let keyed =
+            json!({"prompt": {"text": "look", "attachments": image}, "clientMessageId": "K"});
+        let (status, first) = crate::server::harness::post(&app, &path, keyed.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{row}: {first}");
+        let receipt = json!(["injected", first["turnId"], first["messageId"]]);
+        assert_eq!(receipt[0], first["outcome"], "{row}: {first}");
+        let mut retry = keyed.clone();
+        let mut want = (StatusCode::OK, receipt);
+        let mut hold = None;
+        let mut redirect = None;
+        match row {
+            "model without image input, turn running" | "model without image input, turn ended" => {
+                ok_patch(
+                    &app,
+                    &format!("/v2/sessions/{session}"),
+                    json!({"model": "fake/noimg"}),
+                )
+                .await;
+                if row.ends_with("ended") {
+                    gate.add_permits(10);
+                    wait_turn(&app, &session, &turn).await;
+                }
+            }
+            "admission hook of a child session refuses" => {
+                admission.refuse.store(true, Ordering::SeqCst);
+            }
+            "another steer held in its user-message hook" => {
+                let (app, path) = (app.clone(), path.clone());
+                redirect = Some(tokio::spawn(async move {
+                    crate::server::harness::post(
+                        &app,
+                        &path,
+                        json!({"prompt": {"text": "redirect"}}),
+                    )
+                    .await
+                }));
+                tokio::time::timeout(Duration::from_secs(5), held.steering.notified())
+                    .await
+                    .unwrap();
+            }
+            "another turn holds the settling prompt's session" => {
+                gate.add_permits(10);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while engine.turn_active(sid) || engine.turn_released_at(sid).is_none() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                hold = Some(engine.try_begin_session_turn(sid).await.unwrap());
+            }
+            _ => {
+                retry["prompt"]["text"] = json!("other");
+                want = (StatusCode::BAD_REQUEST, json!("invalid_argument"));
+            }
+        }
+        let got = match tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::server::harness::post(&app, &path, retry),
+        )
+        .await
+        {
+            Ok((StatusCode::OK, body)) => (
+                StatusCode::OK,
+                json!([body["outcome"], body["turnId"], body["messageId"]]),
+            ),
+            Ok((status, body)) => (status, body["error"]["code"].clone()),
+            Err(_) => (StatusCode::REQUEST_TIMEOUT, json!("no answer within 2s")),
+        };
+        if got != want {
+            failures.push(format!("{row}: got {got:?}, want {want:?}"));
+        }
+        admission.refuse.store(false, Ordering::SeqCst);
+        held.steer.notify_one();
+        if let Some(redirect) = redirect {
+            redirect.await.unwrap();
+        }
+        drop(hold);
+        work(false);
+        gate.add_permits(10);
+        wait_turn(&app, &session, &turn).await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// A follow prompt settling on background work takes steers, but not while
@@ -2134,6 +2345,7 @@ async fn v2_streaming_and_shutdown_suite_1() {
     a_steer_during_deletion_or_shutdown_answers_a_recorded_key_first().await;
     a_resumed_steer_held_when_deletion_or_shutdown_begins_is_withdrawn().await;
     a_steer_held_while_deletion_stops_the_turn_is_withdrawn().await;
+    a_recorded_steer_key_replays_before_any_check_of_live_state().await;
     cancel_ends_a_prompt_waiting_for_service_work().await;
     awaited_background_job_holds_the_turn_until_cancel_stops_it().await;
     awaited_turn_waits_only_for_its_own_child_sessions().await;
