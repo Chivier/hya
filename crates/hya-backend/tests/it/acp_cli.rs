@@ -2224,6 +2224,78 @@ return { local, localAgain: local, a, b };
     }
 
     #[test]
+    fn settlement_steer_after_a_refusal_does_not_resume_the_turn() -> crate::common::TestResult {
+        let command = gate_command("bg", "BG-RESULT-5512");
+        let model = ModelServer::start(move |request, responder| {
+            if request.is_title() {
+                responder.text("Steer test", None);
+                return;
+            }
+            if has_runtime_notice(request) {
+                responder.text("NATURAL-FINAL", None);
+            } else if request.has_user_text("CORRECTION-ONE") {
+                responder.text("ACK-ONE", None);
+            } else if request.has_user_text("PROMPT-BG")
+                && request.tool_results("call_bg").is_empty()
+            {
+                responder.tool_call(
+                    "call_bg",
+                    "bash",
+                    &json!({"command": command.clone(), "background": true}),
+                    None,
+                );
+            } else if request.has_user_text("PROMPT-BG") {
+                let refusal = json!({"role": "assistant", "refusal": "I can't help with that."});
+                let _ = responder.delta(refusal, None, None);
+                let _ = responder.delta(json!({}), Some("content_filter"), None);
+                let _ = responder.end();
+            } else {
+                responder.text("UNEXPECTED-BG", None);
+            }
+        })?;
+        let log = model.log.clone();
+        let mut env = Env::start("hya-acp-steer-refused-settlement", model, None)?;
+        let session = env.session(json!([]))?;
+        let prompt_id = env.conv.request(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": text_blocks("PROMPT-BG start the gated job")
+            }),
+        )?;
+        wait_file(&env.work.join("bg.starts"), Duration::from_secs(30))?;
+        let turn = wait_user_message_id(&env.url, &session, Duration::from_secs(20))?;
+        let _ = log.wait_scenario("refused request", Duration::from_secs(30), |request| {
+            !request.tool_results("call_bg").is_empty()
+        })?;
+        // The refusal ends the run; background work keeps the prompt settling.
+        let _ = env.conv.drain_for(Duration::from_millis(800));
+        assert!(!env.conv.responses.contains_key(&prompt_id));
+        let id = env.conv.request(
+            "_session/steering",
+            steer_text_params(
+                &session,
+                "CORRECTION-ONE fix",
+                Some("promptRequired"),
+                Some(&turn),
+                Some("C2"),
+            ),
+        )?;
+        let response = env.conv.wait_response(id, Duration::from_secs(20))?;
+        assert_ne!(steer_outcome(&response), "injected", "{response}");
+        std::fs::write(env.work.join("bg.release"), "open")?;
+        let _ = env.conv.wait_response(prompt_id, Duration::from_secs(40))?;
+        assert!(
+            !log.requests()
+                .iter()
+                .any(|request| request.has_user_text("CORRECTION-ONE")),
+            "a refused turn must not resume with the steer"
+        );
+        ensure_no_cancel(&env.conv);
+        Ok(())
+    }
+
+    #[test]
     fn settlement_steers_reach_the_model_in_accepted_order() -> crate::common::TestResult {
         let command = gate_command("bg", "BG-RESULT-5512");
         let (wake_gate, resume_gate) = (Gate::new(), Gate::new());

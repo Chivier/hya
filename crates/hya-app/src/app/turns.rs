@@ -928,9 +928,23 @@ async fn resume_settlement_steer(
         if let Err(error) = &res {
             tracing::error!(%session, %error, "turn failed");
         }
+        if ends_turn(&res) {
+            if let Some(input) = next.take() {
+                let _ = input.reply.send(Ok(SteerOutcome::NoActiveTurn));
+            }
+            return Some(res);
+        }
         result = Some(res);
     }
     result
+}
+
+/// The kernel ends a turn on a refusal or an error: no steer may resume it.
+fn ends_turn(result: &Result<FinishReason, CoreError>) -> bool {
+    matches!(
+        result,
+        Ok(FinishReason::Error | FinishReason::Refusal) | Err(_)
+    )
 }
 
 /// Publish a prompt turn's result once its session settles: service work
@@ -951,7 +965,7 @@ async fn complete_prompt_turn(
         completion,
         outcomes,
         follow,
-        settlement,
+        mut settlement,
         mut settlement_rx,
         agent,
         explicit_model,
@@ -974,6 +988,13 @@ async fn complete_prompt_turn(
         }
     } else {
         'settle: loop {
+            // Queued and later steers then answer noActiveTurn.
+            if ends_turn(&result)
+                && let Some(control) = settlement.take()
+            {
+                control.close();
+                settlement_rx = None;
+            }
             if deleted.is_cancelled() {
                 if let Some(control) = &settlement {
                     control.close();

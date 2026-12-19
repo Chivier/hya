@@ -85,7 +85,7 @@ The response `outcome` is one of:
 | `outcome` | Meaning |
 | --- | --- |
 | `injected` | The user message was admitted into the target turn; `messageId` is its message id. It is recorded and replayable, not necessarily read by the model yet. The original prompt keeps ownership of the turn, usage, and final state. |
-| `noActiveTurn` | No admitted turn is accepting input on this session (for example after the prompt ended). |
+| `noActiveTurn` | No admitted turn is accepting input on this session (for example after the prompt ended, or after its run ended with a refusal or an error while it still waits for background work). |
 | `turnMismatch` | A turn is active, but its public id is not the requested target. |
 | `notSteerable` | The active turn is not a steerable user prompt (for example an exclusive command or direct shell turn). |
 
