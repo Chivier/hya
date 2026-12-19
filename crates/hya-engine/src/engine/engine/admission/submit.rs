@@ -206,7 +206,13 @@ impl SessionEngine {
                     drop(proj);
                     let (binding, agent) = self.admission_binding(s).await?;
                     let text = self.user_text_after_hooks(&binding, &agent, s, text).await;
-                    if cancel.is_cancelled() {
+                    // Shutdown cancels this lease, not the completion. A stop
+                    // that began during the hooks withdraws the steer unwritten.
+                    let live = lock(&self.turn_gate.state)
+                        .active
+                        .get(&s)
+                        .is_some_and(|t| !t.cancel.is_cancelled() && t.cause.is_none());
+                    if cancel.is_cancelled() || !live {
                         return Ok(None);
                     }
                     let message = MessageId::new();
