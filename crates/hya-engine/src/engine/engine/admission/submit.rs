@@ -180,10 +180,12 @@ impl SessionEngine {
         let digest = input_digest(&text, &mut attachments)?;
         let mut outcome = SteerOutcome::NoActiveTurn;
         let claim = self
-            .admit_turn::<CoreError>(
+            .admit_prompt_turn::<CoreError>(
                 s,
                 crate::tool::host_runtime::TurnStart::IfIdle,
                 cancel,
+                turn,
+                false,
                 async {
                     let proj = self.read_projection_shared(s).await?;
                     if let Some(key) = client_message_id.as_deref()

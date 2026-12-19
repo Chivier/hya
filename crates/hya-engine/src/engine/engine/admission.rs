@@ -50,8 +50,9 @@ impl AdmittedTurn {
 }
 
 impl SessionEngine {
-    /// Admit an exclusive command, restore or direct-tool turn, which takes no
-    /// steering input.
+    /// Admit a turn whose prompt `admit` chooses, such as a restore turn. The
+    /// prompt becomes its public id once the admission returns it; the turn
+    /// takes no steering input.
     pub async fn admit_turn<E: From<CoreError>>(
         &self,
         s: SessionId,
@@ -62,8 +63,9 @@ impl SessionEngine {
         self.admit_leased_turn(s, start, c, None, admit).await
     }
 
-    /// Admit an ordinary user prompt that `admit` publishes as `prompt`. Its
-    /// inbox opens before that, so a steer naming the prompt is answered as
+    /// Admit a turn that `admit` publishes as `prompt`. The prompt is its
+    /// public id from when the turn holds the session, and a `steerable`
+    /// prompt's inbox opens then, so a steer naming the prompt is answered as
     /// for the running turn while the admission completes.
     pub async fn admit_prompt_turn<E: From<CoreError>>(
         &self,
@@ -71,9 +73,10 @@ impl SessionEngine {
         start: TurnStart,
         c: &CancellationToken,
         prompt: MessageId,
+        steerable: bool,
         admit: impl std::future::Future<Output = Result<Option<MessageId>, E>>,
     ) -> Result<Option<AdmittedTurn>, E> {
-        self.admit_leased_turn(s, start, c, Some(prompt), admit)
+        self.admit_leased_turn(s, start, c, Some((prompt, steerable)), admit)
             .await
     }
 
@@ -82,7 +85,7 @@ impl SessionEngine {
         s: SessionId,
         start: TurnStart,
         c: &CancellationToken,
-        steerable: Option<MessageId>,
+        public: Option<(MessageId, bool)>,
         admit: impl std::future::Future<Output = Result<Option<MessageId>, E>>,
     ) -> Result<Option<AdmittedTurn>, E> {
         self.bundle_root(s).await?;
@@ -93,9 +96,11 @@ impl SessionEngine {
             },
             TurnStart::IfIdle => self.try_begin_turn(s)?,
         };
-        if let Some(prompt) = steerable {
+        if let Some((prompt, steerable)) = public {
             lease.set_prompt(prompt);
-            lease.enable_steering(prompt);
+            if steerable {
+                lease.enable_steering(prompt);
+            }
         }
         if c.is_cancelled() {
             self.turn_gate
@@ -390,7 +395,7 @@ impl SessionEngine {
         self.emit_committed(envs).await;
         Ok(message)
     }
-    pub(crate) async fn admit_user_prompt_with_id_and_binding(
+    pub async fn admit_user_prompt_with_id_and_binding(
         &self,
         claim: Option<&ActorClaim>,
         session: SessionId,

@@ -156,6 +156,9 @@ impl AppHostRuntime {
             pin(child).await;
         }
         let lease = engine.try_begin_turn(child).map_err(map_turn)?;
+        // The prompt is the turn's public id from when it holds the session.
+        let prompt = MessageId::new();
+        lease.set_prompt(prompt);
         let turn_id = lease.turn_id();
         if let Some(started) = started {
             started(child, turn_id).await?;
@@ -167,11 +170,17 @@ impl AppHostRuntime {
         engine
             .capture_session_bundle_hooks(child, &b, req.agent.as_str())
             .await;
-        let prompt = engine
-            .admit_user_prompt_with_binding(None, child, req.prompt, &b, req.agent.as_str())
+        engine
+            .admit_user_prompt_with_id_and_binding(
+                None,
+                child,
+                prompt,
+                req.prompt,
+                &b,
+                req.agent.as_str(),
+            )
             .await
             .map_err(map_core)?;
-        lease.set_prompt(prompt);
         let spec = AgentSpec {
             name: req.agent,
             model,
@@ -249,6 +258,24 @@ impl AppHostRuntime {
             return Err(HostError::Cancelled);
         }
         let turn_id = lease.as_ref().map(|lease| lease.turn_id());
+        // The turn's public id from when it holds the session: the prompt it
+        // admits, or the user row a continuation answers.
+        let prompt = req.prompt.map(|text| (MessageId::new(), text));
+        let answered = match (&prompt, has_adm) {
+            (None, false) => engine
+                .read_projection_shared(session)
+                .await
+                .map_err(map_core)?
+                .session
+                .messages
+                .last()
+                .filter(|m| m.role == Role::User)
+                .map(|m| m.id),
+            _ => None,
+        };
+        if let (Some(lease), Some(id)) = (&lease, prompt.as_ref().map(|p| p.0).or(answered)) {
+            lease.set_prompt(id);
+        }
         if let (Some(started), Some(turn_id)) = (started, turn_id) {
             started(session, turn_id).await?;
         }
@@ -297,33 +324,21 @@ impl AppHostRuntime {
                 None,
             )
         };
-        let admitted_prompt = if let Some(prompt) = req.prompt {
-            let id = engine
-                .admit_user_prompt_with_binding(
+        let admitted_prompt = if let Some((id, text)) = prompt {
+            engine
+                .admit_user_prompt_with_id_and_binding(
                     req.actor_claim.as_ref(),
                     session,
-                    prompt,
+                    id,
+                    text,
                     &binding,
                     agent.as_str(),
                 )
                 .await
                 .map_err(map_turn)?;
-            if let Some(lease) = &lease {
-                lease.set_prompt(id);
-            }
             fenced.then_some(id)
-        } else if fenced || has_adm {
-            None
         } else {
-            let p = engine
-                .read_projection_shared(session)
-                .await
-                .map_err(map_core)?;
-            let answered = p.session.messages.last().filter(|m| m.role == Role::User);
-            if let (Some(lease), Some(m)) = (&lease, answered) {
-                lease.set_prompt(m.id);
-            }
-            answered.map(|m| m.id)
+            answered.filter(|_| !fenced)
         };
         let adm_err: Arc<Mutex<Option<HostError>>> = Arc::default();
         let starter = starter

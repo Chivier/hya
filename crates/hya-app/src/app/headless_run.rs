@@ -38,9 +38,13 @@ pub async fn run_headless_lead(
         Some(_) => absent_request_paths(&prompt),
         None => Vec::new(),
     };
+    let id = MessageId::new();
     let Some(prompt) = engine
-        .admit_turn(session, TurnStart::Always, &cancel, async {
-            engine.admit_user_prompt(session, prompt).await.map(Some)
+        .admit_prompt_turn(session, TurnStart::Always, &cancel, id, false, async {
+            engine
+                .admit_user_prompt_with_attachments(session, id, prompt, Vec::new())
+                .await
+                .map(Some)
         })
         .await
         .context("admit prompt")?

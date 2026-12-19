@@ -7,7 +7,8 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use hya_domain::domain::event::FileStamp;
 use hya_domain::domain::{
-    AgentName, FinishReason, ModelRef, PartProjection, Role, SessionKind, ToolCallId, ToolSchema,
+    AgentName, FinishReason, MessageId, ModelRef, PartProjection, Role, SessionKind, ToolCallId,
+    ToolSchema,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex, Notify};
@@ -555,21 +556,29 @@ impl TurnNestedTools {
             })
             .await
             .map_err(core_err)?;
-        // The child's turn holds the session from before its prompt is visible.
+        // The child's turn holds the session, with its prompt as public id,
+        // from before the prompt is visible.
         let lease = self
             .engine
             .try_begin_session_turn(child)
             .await
             .map_err(core_err)?;
+        let prompt = MessageId::new();
+        lease.set_prompt(prompt);
         self.engine
             .capture_session_bundle_hooks(child, &self.binding, &sid)
             .await;
-        let prompt = self
-            .engine
-            .admit_user_prompt_with_binding(None, child, req.prompt, &self.binding, &sid)
+        self.engine
+            .admit_user_prompt_with_id_and_binding(
+                None,
+                child,
+                prompt,
+                req.prompt,
+                &self.binding,
+                &sid,
+            )
             .await
             .map_err(core_err)?;
-        lease.set_prompt(prompt);
         let child_cancel = self.base.cancel.child_token();
         let _guard = child_cancel.clone().drop_guard();
         let handle = (self.spawn_child)(&self.tc, lease, spec, child_cancel.clone());

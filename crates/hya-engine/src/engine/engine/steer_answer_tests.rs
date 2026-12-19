@@ -60,6 +60,9 @@ const ENGINE_STEER_ROWS: &[(&str, &str, Option<&str>, &str, &str)] = &[
     ("admitting", "P", None, "redirect", "injected"),
     // Stop arrives after the steer and before the admission returns.
     ("admitting stopped", "P", None, "redirect", "noActiveTurn"),
+    // A command published while its admission has not returned yet.
+    ("command admitting", "P", None, "redirect", "notSteerable"),
+    ("command admitting", "X", None, "redirect", "turnMismatch"),
     ("nested", "P", None, "redirect", "notSteerable"),
     ("nested", "Z", None, "redirect", "turnMismatch"),
 ];
@@ -318,9 +321,9 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
         failed.extend(rows);
 
         // The admission publishes P, then waits before it returns.
-        for state in ["admitting", "admitting stopped"] {
+        for state in ["admitting", "admitting stopped", "command admitting"] {
             let (published, release) = (Notify::new(), Notify::new());
-            let p = MessageId::new();
+            let (p, steerable) = (MessageId::new(), state != "command admitting");
             let admitted = async {
                 let admitted = engine
                     .admit_prompt_turn::<CoreError>(
@@ -328,6 +331,7 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
                         TurnStart::IfIdle,
                         &CancellationToken::new(),
                         p,
+                        steerable,
                         async {
                             engine
                                 .admit_user_prompt_with_id(s, p, "done".into())
@@ -346,6 +350,11 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
             };
             let control = async {
                 published.notified().await;
+                if !steerable {
+                    let rows = check(state, s, Some(p), None).await;
+                    release.notify_one();
+                    return rows;
+                }
                 let rows = check(state, s, Some(p), None);
                 let queued = async {
                     // The steer for P waits in the inbox; then the admission goes on.

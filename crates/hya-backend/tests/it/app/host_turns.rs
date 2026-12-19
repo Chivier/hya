@@ -19,11 +19,12 @@ use hya_backend::provider::{
 use hya_backend::tool::PermissionModel;
 use hya_backend::tool::host_runtime::{
     BundleClaimLease, BundleClaimRequest, HostError, HostRuntime, TurnAdmission, TurnSpawnRequest,
-    TurnStart, TurnStartRequest,
+    TurnStart, TurnStartRequest, TurnStarted,
 };
 use hya_native_v3_wire::domain::{
     ActorClaim, ActorEpoch, AgentName, MessageId, ModelRef, OwnerRunId, Role, SessionId, TurnId,
 };
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 struct Fixture {
@@ -671,6 +672,13 @@ const HOST_STEER_ROWS: &[(&str, &str, &str)] = &[
     ("fenced admission", "Z", "turnMismatch"),
     ("spawned", "P", "notSteerable"),
     ("spawned", "Z", "turnMismatch"),
+    // A continuation admits nothing: P is the user row it answers, public
+    // before the turn starts. These cells are also asked while the turn's
+    // `started` callback holds it, before its runtime is prepared.
+    ("continuation", "P", "notSteerable"),
+    ("continuation", "Z", "turnMismatch"),
+    ("fenced continuation", "P", "notSteerable"),
+    ("fenced continuation", "Z", "turnMismatch"),
 ];
 
 #[tokio::test]
@@ -682,7 +690,34 @@ async fn a_steer_is_answered_by_the_host_turn_and_its_target() {
     let lease = fence(fx.host.as_ref(), fx.child, fx.root).await;
     let claim = as_claim(&lease);
     let mut failed = Vec::new();
-    for state in ["prompt", "fenced", "fenced admission", "spawned"] {
+    let check = async |state: &str, session: SessionId, p: MessageId, when: &str| {
+        let mut failed = Vec::new();
+        for &(_, target, want) in HOST_STEER_ROWS.iter().filter(|r| r.0 == state) {
+            let id = if target == "P" { p } else { MessageId::new() };
+            let got = match engine
+                .steer_turn(session, id, "redirect".into(), Vec::new(), None)
+                .await
+                .unwrap()
+            {
+                SteerOutcome::Injected { .. } => "injected",
+                SteerOutcome::NoActiveTurn => "noActiveTurn",
+                SteerOutcome::TurnMismatch => "turnMismatch",
+                SteerOutcome::NotSteerable => "notSteerable",
+            };
+            if got != want {
+                failed.push(format!("{state} {target} {when}: {got}, want {want}"));
+            }
+        }
+        failed
+    };
+    for state in [
+        "prompt",
+        "fenced",
+        "fenced admission",
+        "spawned",
+        "continuation",
+        "fenced continuation",
+    ] {
         let cancel = CancellationToken::new();
         let (host, c) = (fx.host.clone(), cancel.clone());
         let (root, child, bare) = (fx.root, fx.child, bare.clone());
@@ -691,8 +726,36 @@ async fn a_steer_is_answered_by_the_host_turn_and_its_target() {
             claim,
             root,
         });
+        let answered = match state {
+            "continuation" => Some(engine.admit_user_prompt(root, "go".into()).await.unwrap()),
+            "fenced continuation" => adm.admit(None, CancellationToken::new()).await.unwrap(),
+            _ => None,
+        };
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (e, r) = (entered.clone(), release.clone());
+        let started: TurnStarted = Box::new(move |_, _| {
+            Box::pin(async move {
+                e.notify_one();
+                r.notified().await;
+                Ok(())
+            })
+        });
         let run = tokio::spawn(async move {
+            let continued = |session, claim, start| TurnStartRequest {
+                prompt: None,
+                ..prompted(session, claim, start)
+            };
             match state {
+                "continuation" => {
+                    let req = continued(root, None, TurnStart::IfIdle);
+                    host.run_bundle_turn("test", req, None, Some(started), c)
+                        .await
+                }
+                "fenced continuation" => {
+                    let req = continued(child, Some(claim), TurnStart::Always);
+                    host.run_bundle_turn("test", req, None, Some(started), c)
+                        .await
+                }
                 "prompt" => {
                     host.run_turn(prompted(root, None, TurnStart::IfIdle), c)
                         .await
@@ -722,26 +785,17 @@ async fn a_steer_is_answered_by_the_host_turn_and_its_target() {
                 }
             }
         });
+        if let Some(u) = answered {
+            entered.notified().await;
+            let session = if state == "continuation" { root } else { child };
+            failed.extend(check(state, session, u, "at start").await);
+            release.notify_one();
+        }
         let session = requests.recv().await.unwrap();
         let proj = engine.read_projection(session).await.unwrap();
         let mut messages = proj.session.messages.iter();
         let p = messages.rfind(|m| m.role == Role::User).unwrap().id;
-        for &(_, target, want) in HOST_STEER_ROWS.iter().filter(|r| r.0 == state) {
-            let id = if target == "P" { p } else { MessageId::new() };
-            let got = match engine
-                .steer_turn(session, id, "redirect".into(), Vec::new(), None)
-                .await
-                .unwrap()
-            {
-                SteerOutcome::Injected { .. } => "injected",
-                SteerOutcome::NoActiveTurn => "noActiveTurn",
-                SteerOutcome::TurnMismatch => "turnMismatch",
-                SteerOutcome::NotSteerable => "notSteerable",
-            };
-            if got != want {
-                failed.push(format!("{state} {target}: {got}, want {want}"));
-            }
-        }
+        failed.extend(check(state, session, p, "running").await);
         cancel.cancel();
         let _ = run.await.unwrap();
     }

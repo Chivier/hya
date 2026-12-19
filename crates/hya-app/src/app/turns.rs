@@ -596,9 +596,11 @@ async fn spawn_turn_run(
             )));
             return;
         }
-        let steerable = match &admission {
-            Admission::Prompt { message, .. } => Some(*message),
-            _ => None,
+        // A prompt or command is public from when its turn holds the session.
+        let public = match &admission {
+            Admission::Prompt { message, .. } => Some((*message, true)),
+            Admission::Command { message, .. } => Some((*message, false)),
+            Admission::Restore => None,
         };
         let step = match &admission {
             Admission::Restore => None,
@@ -612,10 +614,17 @@ async fn spawn_turn_run(
             },
         };
         let publish = admit(&st, session, admission, &agent, explicit_model.as_ref());
-        let claimed = match steerable {
-            Some(prompt) => {
+        let claimed = match public {
+            Some((prompt, steerable)) => {
                 st.engine
-                    .admit_prompt_turn(session, TurnStart::IfIdle, &run.token(), prompt, publish)
+                    .admit_prompt_turn(
+                        session,
+                        TurnStart::IfIdle,
+                        &run.token(),
+                        prompt,
+                        steerable,
+                        publish,
+                    )
                     .await
             }
             None => {
@@ -633,7 +642,7 @@ async fn spawn_turn_run(
                 return;
             }
         };
-        let (prompt, steerable) = (admitted_turn.prompt(), steerable.is_some());
+        let (prompt, steerable) = (admitted_turn.prompt(), public.is_some_and(|p| p.1));
         let completion = run.admitted(prompt, steerable);
         let outcomes = st.engine.watch_turn_outcomes(session);
         // Following a command waits for its work, but must never reopen it as a prompt.
@@ -1383,6 +1392,7 @@ async fn run_shell_turn(
         let outcome = async {
             check_not_stopping(&task)?;
             let lease = task.engine.try_begin_session_turn(session).await?;
+            lease.set_prompt(message);
             task.engine.prepare_turn_runtime(&lease).await?;
             let claimed = task
                 .engine
