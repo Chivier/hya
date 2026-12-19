@@ -1123,7 +1123,15 @@ impl Agent {
         };
         let s = match self.session(&input.session) {
             Ok(s) => s,
-            Err(e) => return rp.respond_with_error(e),
+            Err(e) => {
+                // A child session gets the same rejection as other session methods.
+                let agent = self.clone();
+                self.work.spawn(async move {
+                    let e = agent.opened_root(&input.session).await.err().unwrap_or(e);
+                    let _ = rp.respond_with_error(e);
+                });
+                return Ok(());
+            }
         };
         // Bind the prompt identity when the request arrives, not after waiting
         // in the FIFO or probing the daemon: a later prompt must not inherit it.
@@ -4321,9 +4329,14 @@ mod tests {
         }
         send(None, "session/cancel", json!({"sessionId":id.0}));
         send(Some(12), "session/list", json!({}));
+        send(
+            Some(13),
+            "_session/steering",
+            json!({"sessionId":id.0, "prompt":[{"type":"text","text":"x"}]}),
+        );
         drop(tx);
         let mut by_id = HashMap::new();
-        for _ in 0..11 {
+        for _ in 0..12 {
             let Some(TransportFrame::Single(frame)) =
                 tokio::time::timeout(Duration::from_secs(10), editor.rx.next())
                     .await
@@ -4334,7 +4347,7 @@ mod tests {
             let wire = serde_json::to_value(frame).unwrap();
             by_id.insert(wire["id"].as_u64().unwrap(), wire);
         }
-        for n in 2..=11 {
+        for n in (2..=11).chain([13]) {
             let wire = &by_id[&n];
             assert_eq!(wire["error"]["code"], -32602, "{wire}");
             assert_eq!(
