@@ -1477,3 +1477,193 @@ async fn a_call_that_cannot_run_returns_its_error_at_once() {
     .await
     .unwrap();
 }
+
+/// A `bash` call slow to stop: after its turn is cancelled it runs 100 ms
+/// more. As `bash`, its body is not raced against the cancellation.
+#[derive(Default)]
+struct SlowStop {
+    entered: Notify,
+    finished: std::sync::atomic::AtomicUsize,
+}
+
+impl Tool for SlowStop {
+    fn name(&self) -> &str {
+        "bash"
+    }
+    fn schema(&self) -> hya_domain::domain::ToolSchema {
+        hya_domain::domain::ToolSchema {
+            name: "bash".into(),
+            description: "slow to stop".into(),
+            input_schema: json!({"type":"object"}),
+            output_schema: None,
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        _: Value,
+    ) -> futures::future::BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            ctx.cancel.cancelled().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            self.finished
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(ToolError::Cancelled)
+        })
+    }
+}
+
+/// Stops a turn while its first call (`n` 1) is held: a `bash` call running,
+/// or held by `Hold`, with any other call waiting for a tool slot. When
+/// `steered`, Stop comes right after a steer was accepted. Returns how many
+/// calls finished stopping, and how the turn ended with the tool records,
+/// each call named by its input.
+async fn stop_while_held(calls: &str, steered: bool) -> (usize, Vec<String>) {
+    use super::super::stream_governor::StreamGovernorPolicy;
+    let dir = tempfile::tempdir().unwrap();
+    let tool = Arc::new(SlowStop::default());
+    let hold = Arc::new(Hold::default());
+    let registry = crate::tool::ToolRegistry::default();
+    registry
+        .register_with_permission(tool.clone(), ToolPermission::ReadOnly)
+        .unwrap();
+    registry
+        .register_with_permission(Arc::new(Quick("ask_tool")), ToolPermission::Tool)
+        .unwrap();
+    let (tx, _requests) = mpsc::unbounded_channel();
+    let engine = SessionEngine::new(
+        crate::store::SessionStore::connect_memory().await.unwrap(),
+        Arc::new(ProviderRouter::new().with(Arc::new(HeldModel(tx)))),
+        runtime(registry),
+        PermissionPlane::new(PermissionPolicy::default())
+            .0
+            .append_interceptor(hold.clone()),
+        EventBus::default(),
+    )
+    .with_pure_context(true)
+    .with_hooks(hold.clone());
+    // Another session holds one of the two tool slots.
+    let mut policy = StreamGovernorPolicy::default();
+    policy.depths[0].tools = 2;
+    engine.configure_stream_governor(policy).unwrap();
+    let resolved = crate::tool::ResolvedTool::new(tool.clone(), ToolPermission::ReadOnly);
+    let _other = engine
+        .stream_governor
+        .leaf(&resolved, SessionId::new(), 0, true)
+        .unwrap();
+    let agent = fixture::agent("resident", "fake", dir.path().to_path_buf());
+    let s = engine
+        .create(fixture::project(
+            None,
+            agent.name.clone(),
+            agent.model.clone(),
+            agent.workdir.to_string_lossy().into_owned(),
+        ))
+        .await
+        .unwrap();
+    let admitted = engine
+        .admit_turn::<CoreError>(s, TurnStart::IfIdle, &CancellationToken::new(), async {
+            engine
+                .admit_user_prompt(s, format!("call [{calls}]"))
+                .await
+                .map(Some)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    admitted.enable_steering();
+    let turn = admitted.prompt();
+    let run = engine.run_admitted_turn(admitted, &agent, CancellationToken::new(), &[], None, None);
+    let control = async {
+        tokio::select! {
+            () = tool.entered.notified() => {}
+            () = hold.entered.notified() => {}
+        }
+        // Any other call reaches its wait for a slot.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if !steered {
+            assert!(engine.cancel_user_turn_matching(s, turn));
+            return;
+        }
+        let preempt = super::super::locks::lock(&engine.turn_gate.state).active[&s]
+            .steering
+            .clone()
+            .unwrap()
+            .preempt();
+        let steer = engine.steer_turn(s, turn, "redirect".into(), vec![], None);
+        tokio::pin!(steer);
+        // Stop follows the steer's acceptance with no await between.
+        loop {
+            assert!(futures::poll!(&mut steer).is_pending());
+            if preempt.is_cancelled() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(engine.cancel_user_turn_matching(s, turn));
+        assert_eq!(steer.await.unwrap(), SteerOutcome::NoActiveTurn);
+    };
+    let (result, ()) = tokio::join!(run, control);
+    let mut inputs = std::collections::HashMap::new();
+    let mut records = vec![format!("turn {result:?}")];
+    for e in engine.replay(s).await.unwrap() {
+        match e.event {
+            Event::ToolCallRequested { call, input, .. } => {
+                records.push(format!("requested {}", input["n"]));
+                inputs.insert(call, input["n"].clone());
+            }
+            Event::ToolResult { call, output, .. } => {
+                records.push(format!("result {} {output}", inputs[&call]));
+            }
+            Event::ToolError {
+                call, message_text, ..
+            } => records.push(format!("error {} {message_text}", inputs[&call])),
+            _ => {}
+        }
+    }
+    let finished = tool.finished.load(std::sync::atomic::Ordering::SeqCst);
+    (finished, records)
+}
+
+/// Stop takes the batch whether or not a steer was accepted just before it:
+/// the steer detaches and skips nothing, and Stop awaits every call it
+/// started and commits its result, wherever the calls were.
+#[tokio::test]
+async fn stop_right_after_a_steer_commits_every_started_call() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut failed = Vec::new();
+        // (row, calls, whether `n` 1 started and its stop is committed)
+        for (row, calls, started) in [
+            ("running", r#"["bash",{"n":1}]"#, true),
+            (
+                "running, another waiting for a slot",
+                r#"["bash",{"n":1}],["bash",{"n":2}]"#,
+                true,
+            ),
+            (
+                "in its before hook",
+                r#"["bash",{"n":1,"hold":"hook"}]"#,
+                false,
+            ),
+            (
+                "in its approval",
+                r#"["ask_tool",{"n":1,"hold":"ask"}]"#,
+                false,
+            ),
+        ] {
+            let stopped = stop_while_held(calls, false).await;
+            let committed = stopped.1.contains(&"error 1 cancelled".to_owned());
+            if stopped.0 != usize::from(started) || committed != started {
+                failed.push(format!("{row}, Stop only: {stopped:?}"));
+            }
+            let steered = stop_while_held(calls, true).await;
+            if steered != stopped {
+                failed.push(format!("{row}, steered: {steered:?}"));
+            }
+        }
+        assert!(failed.is_empty(), "failing rows:\n{}", failed.join("\n"));
+    })
+    .await
+    .unwrap();
+}

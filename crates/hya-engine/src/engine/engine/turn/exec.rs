@@ -537,6 +537,10 @@ impl DetachGate {
         state.preempted = true;
         state.dispatched.clone()
     }
+
+    fn detached(&self) -> bool {
+        lock(&self.inner).preempted
+    }
 }
 
 pub(super) struct TurnToolGate<'a> {
@@ -1163,10 +1167,14 @@ impl OwnedGate {
             .collect();
         let detach_gate = Arc::new(DetachGate::new());
         let batch_started = std::time::Instant::now();
+        // A steer takes the batch over only while the turn is not stopped: a
+        // stopped turn awaits every call it started and commits its result.
         let prepared_res = if has_preempt {
             tokio::select! {
                 biased;
-                () = preempt.cancelled() => None,
+                () = preempt.cancelled() => {
+                    ctx.cancel.is_cancelled().then_some(Err(CoreError::Cancelled))
+                }
                 r = self.prepare(&calls, &mut before) => Some(r),
             }
         } else {
@@ -1318,7 +1326,7 @@ impl OwnedGate {
                 }
             }
         }
-        if preempt_early || (has_preempt && preempt.is_cancelled()) {
+        if preempt_early || (has_preempt && preempt.is_cancelled() && !ctx.cancel.is_cancelled()) {
             if !before.is_empty() {
                 ctx.commit_durable(before).await?;
             }
@@ -1362,8 +1370,15 @@ impl OwnedGate {
         let mut call_tokens: BTreeMap<usize, CancellationToken> = BTreeMap::new();
         let mut preempt_skip = false;
         let mut changes = ctx.engine.executions().changes();
+        let steer_won = |skip: bool| {
+            !cancel.is_cancelled() && (skip || (has_preempt && preempt.is_cancelled()))
+        };
+        // Only a steer leaves the loop with calls running; the detach branch
+        // then owns them, even if the turn is stopped afterwards.
+        let mut steered = false;
         while !pending.is_empty() {
-            if ready.is_empty() && has_preempt && preempt.is_cancelled() && !cancel.is_cancelled() {
+            if ready.is_empty() && steer_won(preempt_skip) {
+                steered = true;
                 break;
             }
             let mut external_wait = false;
@@ -1512,7 +1527,12 @@ impl OwnedGate {
                         slot.consent = Some(consent);
                         continue;
                     }
-                    () = preempt.cancelled(), if has_preempt && !cancel.is_cancelled() => break,
+                    () = preempt.cancelled(), if has_preempt && !cancel.is_cancelled() => {
+                        if steer_won(preempt_skip) {
+                            steered = true;
+                            break;
+                        }
+                    }
                     _ = changes.changed(), if external_wait => {}
                     () = ctx.cancel.cancelled(), if running.is_empty() => break,
                     else => break,
@@ -1603,18 +1623,14 @@ impl OwnedGate {
                 )
                 .await;
             }
-            if ready.is_empty()
-                && (preempt_skip
-                    || (has_preempt && preempt.is_cancelled() && !cancel.is_cancelled()))
-            {
+            if ready.is_empty() && steer_won(preempt_skip) {
+                steered = true;
                 break;
             }
         }
-        if !pending.is_empty()
-            && failure.is_none()
-            && !cancel.is_cancelled()
-            && (preempt_skip || (has_preempt && preempt.is_cancelled()))
-        {
+        // The other exits leave nothing running; a steer they did not see
+        // still skips the calls that are left.
+        if !pending.is_empty() && (steered || steer_won(preempt_skip)) {
             finished.cancel();
             drop(parked);
             // A detached call reports no result here, so record its authorization now.
@@ -2025,7 +2041,12 @@ impl OwnedGate {
                 }
             };
         }
-        if !dispatched && (preempt_skipped || preempt.is_cancelled()) {
+        // A call the steer took the batch from is skipped; before that, the
+        // steer wins only while the turn is not stopped.
+        if !dispatched
+            && (gate.detached()
+                || (!ctx.cancel.is_cancelled() && (preempt_skipped || preempt.is_cancelled())))
+        {
             return Ok(Progress::Skipped);
         }
         if let Some(def) = deferred {
