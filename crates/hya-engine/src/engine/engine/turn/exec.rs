@@ -623,8 +623,10 @@ struct RunningFootprint {
 enum Progress {
     Done(DoneCall),
     Parked(Box<(ToolCall, PreparedCall, DeferredApproval)>),
-    /// Steer won the dispatch handoff before any side effect started.
-    Skipped,
+    /// A steer stopped the call before any side effect started. The call is
+    /// what Stop would commit; the gate decides whether the steer or Stop
+    /// took the batch.
+    Skipped(DoneCall),
 }
 
 enum DoneCall {
@@ -700,6 +702,7 @@ impl StepEnv {
         audit: &mut Option<AuditDecision>,
         cancel: &CancellationToken,
         preempt: &CancellationToken,
+        preempted: &mut bool,
     ) -> Result<AuthGrant, ToolError> {
         let call = batch_inv(call_id, resolved, inv, ctx.own_call, input);
         let tool_call = Arc::new(PermissionToolCall {
@@ -785,7 +788,10 @@ impl StepEnv {
         tokio::select! {
             biased;
             () = cancel.cancelled() => Err(ToolError::Cancelled),
-            () = preempt.cancelled() => Err(ToolError::Cancelled),
+            () = preempt.cancelled() => {
+                *preempted = true;
+                Err(ToolError::Cancelled)
+            }
             r = run => r,
         }
     }
@@ -1319,6 +1325,7 @@ impl OwnedGate {
                         &mut decided,
                         &ctx.cancel,
                         &preempt,
+                        &mut false,
                     )
                     .await
                 {
@@ -1368,16 +1375,15 @@ impl OwnedGate {
         let mut ready = Vec::with_capacity(cap);
         let (mut failure, mut seen_gen) = (None, Some(0));
         let mut call_tokens: BTreeMap<usize, CancellationToken> = BTreeMap::new();
-        let mut preempt_skip = false;
+        // Calls a steer stopped, until the steer or Stop takes the batch.
+        let mut held = Vec::new();
         let mut changes = ctx.engine.executions().changes();
-        let steer_won = |skip: bool| {
-            !cancel.is_cancelled() && (skip || (has_preempt && preempt.is_cancelled()))
-        };
+        let steer_won = || !cancel.is_cancelled() && has_preempt && preempt.is_cancelled();
         // Only a steer leaves the loop with calls running; the detach branch
         // then owns them, even if the turn is stopped afterwards.
         let mut steered = false;
         while !pending.is_empty() {
-            if ready.is_empty() && steer_won(preempt_skip) {
+            if ready.is_empty() && steer_won() {
                 steered = true;
                 break;
             }
@@ -1508,7 +1514,8 @@ impl OwnedGate {
                     }));
                 }
             }
-            if ready.is_empty() {
+            // With calls held here Stop has taken the batch: commit them now.
+            if ready.is_empty() && held.is_empty() {
                 if running.is_empty()
                     && (parked.is_empty() || cancel.is_cancelled() || self.state.done)
                     && !external_wait
@@ -1528,7 +1535,7 @@ impl OwnedGate {
                         continue;
                     }
                     () = preempt.cancelled(), if has_preempt && !cancel.is_cancelled() => {
-                        if steer_won(preempt_skip) {
+                        if steer_won() {
                             steered = true;
                             break;
                         }
@@ -1541,12 +1548,18 @@ impl OwnedGate {
             while let Some(Some(r)) = poll_running(&subs, &mut running).now_or_never() {
                 ready.push(r);
             }
+            let stopped = cancel.is_cancelled();
+            if stopped {
+                ready.extend(held.drain(..).map(|(i, c)| (i, Ok(Progress::Skipped(c)))));
+            }
             ready.sort_unstable_by_key(|(i, _)| *i);
             let (mut done_calls, mut approvals) = (Vec::with_capacity(ready.len()), Vec::new());
             for (idx, res) in ready.drain(..) {
                 r_ef.remove(&idx);
                 match res {
-                    Ok(Progress::Done(call)) => {
+                    Ok(Progress::Skipped(call)) if !stopped => held.push((idx, call)),
+                    // Once Stop took the batch, a call a steer stopped commits as under Stop alone.
+                    Ok(Progress::Done(call) | Progress::Skipped(call)) => {
                         pending.remove(&idx);
                         done_calls.push(call);
                     }
@@ -1560,9 +1573,6 @@ impl OwnedGate {
                             consent: None,
                             refused: None,
                         });
-                    }
-                    Ok(Progress::Skipped) => {
-                        preempt_skip = true;
                     }
                     Err(e) => {
                         pending.remove(&idx);
@@ -1623,16 +1633,16 @@ impl OwnedGate {
                 )
                 .await;
             }
-            if ready.is_empty() && steer_won(preempt_skip) {
+            if ready.is_empty() && steer_won() {
                 steered = true;
                 break;
             }
         }
         // The other exits leave nothing running; a steer they did not see
         // still skips the calls that are left.
-        if !pending.is_empty() && (steered || steer_won(preempt_skip)) {
+        if !pending.is_empty() && (steered || steer_won()) {
             finished.cancel();
-            drop(parked);
+            drop((parked, held));
             // A detached call reports no result here, so record its authorization now.
             let mixed = self.state.mixed_audit.is_some();
             let dispatched: BTreeMap<_, _> = detach_gate
@@ -1690,7 +1700,7 @@ impl OwnedGate {
                             Ok(Progress::Done(DoneCall::Blocked(call, reason))) => {
                                 finish_detached_blocked(&ctx, call, reason, dc).await;
                             }
-                            Ok(Progress::Parked(_)) | Ok(Progress::Skipped) => {}
+                            Ok(Progress::Parked(_) | Progress::Skipped(_)) => {}
                             Err(e) => finish_detached_error(&ctx, e, dc).await,
                         }
                     }
@@ -1788,6 +1798,7 @@ impl OwnedGate {
                     &mut actual,
                     &cancel,
                     &preempt,
+                    &mut preempt_skipped,
                 )
                 .await
             };
@@ -1870,6 +1881,7 @@ impl OwnedGate {
                                     &mut actual,
                                     &cancel,
                                     &preempt,
+                                    &mut preempt_skipped,
                                 )
                                 .await
                             {
@@ -2017,7 +2029,9 @@ impl OwnedGate {
                                         _ => body.await,
                                     };
                                     lock(&leaf).take();
-                                    if cancel.is_cancelled() && !preempt.is_cancelled() {
+                                    // A tool that cancelled its call stops the turn, unless the
+                                    // gate gave the call to the steer.
+                                    if cancel.is_cancelled() && !gate.detached() {
                                         ctx.cancel.cancel();
                                     }
                                     r
@@ -2040,14 +2054,6 @@ impl OwnedGate {
                     r
                 }
             };
-        }
-        // A call the steer took the batch from is skipped; before that, the
-        // steer wins only while the turn is not stopped.
-        if !dispatched
-            && (gate.detached()
-                || (!ctx.cancel.is_cancelled() && (preempt_skipped || preempt.is_cancelled())))
-        {
-            return Ok(Progress::Skipped);
         }
         if let Some(def) = deferred {
             let prep = PreparedCall {
@@ -2087,7 +2093,7 @@ impl OwnedGate {
             .await;
         let after_hooks = after_hooks.and_then(|_| tool_hooks.clone());
         let stamps = std::mem::take(&mut *nested_stamps.lock().await);
-        Ok(Progress::Done(DoneCall::Ran(Box::new(RanCall {
+        let done = DoneCall::Ran(Box::new(RanCall {
             call,
             result,
             policy,
@@ -2107,7 +2113,14 @@ impl OwnedGate {
             actual,
             execution: exec_guard,
             footprint: footprint_guard,
-        }))))
+        }));
+        // A call the steer stopped hands back what Stop commits: the gate
+        // decides which of them took the batch.
+        Ok(if preempt_skipped {
+            Progress::Skipped(done)
+        } else {
+            Progress::Done(done)
+        })
     }
 
     async fn commit_calls(

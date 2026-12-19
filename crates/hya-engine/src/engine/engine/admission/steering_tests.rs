@@ -1516,10 +1516,13 @@ impl Tool for SlowStop {
 
 /// Stops a turn while its first call (`n` 1) is held: a `bash` call running,
 /// or held by `Hold`, with any other call waiting for a tool slot. When
-/// `steered`, Stop comes right after a steer was accepted. Returns how many
-/// calls finished stopping, and how the turn ended with the tool records,
-/// each call named by its input.
-async fn stop_while_held(calls: &str, steered: bool) -> (usize, Vec<String>) {
+/// `committing`, the first call (`quick`) has finished and the gate commits
+/// it, while the second (`slotted`) waits for its bundle slot. When
+/// `steered`, Stop comes right after a steer was accepted, and while
+/// committing only after the batch saw the steer. Returns how many calls
+/// finished stopping, and how the turn ended with the tool records, each call
+/// named by its input.
+async fn stop_while_held(calls: &str, committing: bool, steered: bool) -> (usize, Vec<String>) {
     use super::super::stream_governor::StreamGovernorPolicy;
     let dir = tempfile::tempdir().unwrap();
     let tool = Arc::new(SlowStop::default());
@@ -1531,6 +1534,16 @@ async fn stop_while_held(calls: &str, steered: bool) -> (usize, Vec<String>) {
     registry
         .register_with_permission(Arc::new(Quick("ask_tool")), ToolPermission::Tool)
         .unwrap();
+    registry
+        .register_with_permission(Arc::new(Quick("quick")), ToolPermission::ReadOnly)
+        .unwrap();
+    // The only bundle slot of `slotted` stays taken.
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let _taken = slots.clone().try_acquire_owned().unwrap();
+    let mut slotted =
+        crate::tool::ResolvedTool::new(Arc::new(Quick("slotted")), ToolPermission::ReadOnly);
+    slotted.bundle_slots = Some(slots);
+    registry.register_resolved(slotted, &[], None).unwrap();
     let (tx, _requests) = mpsc::unbounded_channel();
     let engine = SessionEngine::new(
         crate::store::SessionStore::connect_memory().await.unwrap(),
@@ -1574,16 +1587,30 @@ async fn stop_while_held(calls: &str, steered: bool) -> (usize, Vec<String>) {
         .unwrap();
     admitted.enable_steering();
     let turn = admitted.prompt();
+    // The commit of a call that finished waits for this lock.
+    let completion = if committing {
+        Some(
+            engine
+                .lock_tool_completion(s, &CancellationToken::new())
+                .await
+                .unwrap(),
+        )
+    } else {
+        None
+    };
     let run = engine.run_admitted_turn(admitted, &agent, CancellationToken::new(), &[], None, None);
     let control = async {
-        tokio::select! {
-            () = tool.entered.notified() => {}
-            () = hold.entered.notified() => {}
+        if !committing {
+            tokio::select! {
+                () = tool.entered.notified() => {}
+                () = hold.entered.notified() => {}
+            }
         }
         // Any other call reaches its wait for a slot.
         tokio::time::sleep(Duration::from_millis(100)).await;
         if !steered {
             assert!(engine.cancel_user_turn_matching(s, turn));
+            drop(completion);
             return;
         }
         let preempt = super::super::locks::lock(&engine.turn_gate.state).active[&s]
@@ -1593,7 +1620,6 @@ async fn stop_while_held(calls: &str, steered: bool) -> (usize, Vec<String>) {
             .preempt();
         let steer = engine.steer_turn(s, turn, "redirect".into(), vec![], None);
         tokio::pin!(steer);
-        // Stop follows the steer's acceptance with no await between.
         loop {
             assert!(futures::poll!(&mut steer).is_pending());
             if preempt.is_cancelled() {
@@ -1601,7 +1627,15 @@ async fn stop_while_held(calls: &str, steered: bool) -> (usize, Vec<String>) {
             }
             tokio::task::yield_now().await;
         }
+        // Stop follows the steer's acceptance with no await between, unless
+        // the batch, held in its commit, is to see the steer first.
+        if committing {
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+        }
         assert!(engine.cancel_user_turn_matching(s, turn));
+        drop(completion);
         assert_eq!(steer.await.unwrap(), SteerOutcome::NoActiveTurn);
     };
     let (result, ()) = tokio::join!(run, control);
@@ -1633,31 +1667,51 @@ async fn stop_while_held(calls: &str, steered: bool) -> (usize, Vec<String>) {
 async fn stop_right_after_a_steer_commits_every_started_call() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let mut failed = Vec::new();
-        // (row, calls, whether `n` 1 started and its stop is committed)
-        for (row, calls, started) in [
-            ("running", r#"["bash",{"n":1}]"#, true),
+        // (row, calls, whether the gate commits `n` 1 meanwhile, how many
+        // `bash` calls finish stopping, and whether the gate commits the
+        // stop record)
+        for (row, calls, committing, finished, (record, committed)) in [
+            (
+                "running",
+                r#"["bash",{"n":1}]"#,
+                false,
+                1,
+                ("error 1 cancelled", true),
+            ),
             (
                 "running, another waiting for a slot",
                 r#"["bash",{"n":1}],["bash",{"n":2}]"#,
-                true,
+                false,
+                1,
+                ("error 1 cancelled", true),
             ),
             (
                 "in its before hook",
                 r#"["bash",{"n":1,"hold":"hook"}]"#,
                 false,
+                0,
+                ("error 1 cancelled", false),
             ),
             (
                 "in its approval",
                 r#"["ask_tool",{"n":1,"hold":"ask"}]"#,
                 false,
+                0,
+                ("error 1 cancelled", false),
+            ),
+            (
+                "waiting for its bundle slot, stopped by the steer while the gate commits another call",
+                r#"["quick",{"n":1}],["slotted",{"n":2}]"#,
+                true,
+                0,
+                ("error 2 cancelled", true),
             ),
         ] {
-            let stopped = stop_while_held(calls, false).await;
-            let committed = stopped.1.contains(&"error 1 cancelled".to_owned());
-            if stopped.0 != usize::from(started) || committed != started {
+            let stopped = stop_while_held(calls, committing, false).await;
+            if stopped.0 != finished || stopped.1.contains(&record.to_owned()) != committed {
                 failed.push(format!("{row}, Stop only: {stopped:?}"));
             }
-            let steered = stop_while_held(calls, true).await;
+            let steered = stop_while_held(calls, committing, true).await;
             if steered != stopped {
                 failed.push(format!("{row}, steered: {steered:?}"));
             }
