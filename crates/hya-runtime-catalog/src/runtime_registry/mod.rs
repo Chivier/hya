@@ -2787,9 +2787,18 @@ impl TurnBinding {
         {
             return Ok(withheld);
         }
+        // One executable can have several ids: leaving one out refuses
+        // nothing when this agent holds the tool under another.
+        let held: BTreeSet<String> = ids[0]
+            .iter()
+            .flat_map(|id| self.refusal_keys(id, &by_kind[0][id], false))
+            .collect();
         for (id, c) in &by_kind[0] {
             if !ids[0].contains(id) && c.view().inject.is_none() {
-                withheld.extend(self.refusal_keys(id, c, false));
+                let keys = self.refusal_keys(id, c, false);
+                if !keys.iter().any(|k| held.contains(k)) {
+                    withheld.extend(keys);
+                }
             }
         }
         withheld.extend(
