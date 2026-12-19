@@ -62,7 +62,9 @@ Fields:
 Responses are correlated by JSON-RPC request `id`; clients must tolerate
 responses arriving out of order. Commands, direct shell turns, and manual
 compaction are not executed as ordinary user steering; they return `failed`
-with `reason: "notSteerable"`.
+with `reason: "notSteerable"`, also when no turn is running. Text that starts
+with a command name is a command, including the TUI-only `/help`, `/model`,
+`/clear`, and `/sessions`, which `session/prompt` rejects with `-32602`.
 
 ## Outcomes
 

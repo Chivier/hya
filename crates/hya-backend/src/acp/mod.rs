@@ -1067,6 +1067,11 @@ impl Agent {
         let prep: Result<_> = async {
             let s = self.opened_root(&req.session_id).await?;
             let kind = prompt_turn(req.prompt, &s.commands)?;
+            if let pb::create_turn_request::Kind::Command(c) = &kind
+                && !s.commands.contains(&c.command)
+            {
+                return Err(inv(format!("/{} is only available in the TUI", c.command)));
+            }
             let (wants, cancel) = (
                 self.ready().map_or(0, wants_of),
                 self.shutdown.child_token(),
@@ -1820,14 +1825,12 @@ fn prompt_turn(
         && let Some(rest) = text.trim_start().strip_prefix('/')
     {
         let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-        if cmds.iter().any(|c| c == name) {
+        // A built-in TUI-only command is still a command; `prompt` rejects it
+        // unless a project or user command of that name is in `cmds`.
+        if cmds.iter().any(|c| c == name) || TUI_COMMANDS.contains(&name) {
             let mut cmd = pb::CommandTurn::default();
             (cmd.command, cmd.arguments) = (name.into(), args.trim().into());
             return Ok(pb::create_turn_request::Kind::Command(cmd));
-        }
-        // A project or user command with the same name takes precedence above.
-        if TUI_COMMANDS.contains(&name) {
-            return Err(inv(format!("/{name} is only available in the TUI")));
         }
     }
     Ok(pb::create_turn_request::Kind::Prompt(pb::PromptTurn {
@@ -4912,6 +4915,29 @@ mod tests {
             steering_call("missing", "x", json!({})),
         );
         assert_eq!(rpc_recv(&mut editor, 7).await["error"]["code"], -32002);
+        // A TUI-only command is reported like other commands, also when idle,
+        // while `session/prompt` still rejects it as invalid params.
+        for (id, session) in [(8, "command"), (9, "idle")] {
+            rpc_send(
+                &editor,
+                Some(id),
+                "_session/steering",
+                steering_call(session, "/help check the pool", json!({})),
+            );
+            let wire = rpc_recv(&mut editor, id).await;
+            assert_eq!(wire["result"]["outcome"], "failed", "{wire}");
+            assert_eq!(wire["result"]["reason"], "notSteerable");
+        }
+        rpc_send(
+            &editor,
+            Some(10),
+            "session/prompt",
+            json!({"sessionId":"idle","prompt":[{"type":"text","text":"/help"}]}),
+        );
+        let wire = rpc_recv(&mut editor, 10).await;
+        assert_eq!(wire["error"]["code"], -32602, "{wire}");
+        assert_eq!(wire["error"]["data"], "/help is only available in the TUI");
+        assert_eq!(lock(&mock.creates).len(), 1);
         assert!(
             lock(&mock.calls).is_empty(),
             "unconsumed steers must not call the daemon"
