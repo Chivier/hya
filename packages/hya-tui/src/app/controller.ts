@@ -3,7 +3,7 @@ import { homedir } from "node:os"
 import { basename, resolve } from "node:path"
 import { batch, createRoot } from "solid-js"
 import { containsRelayLink, parseConnectRemote, redactRelayLinks, type Bridge, type BridgeFlags, probeHealth } from "../cli"
-import { HttpError, type CommandSummary, HyaClient, type HydrateTuiRequest, type HydrateTuiResponse, type Interaction, type MessageInfo, type ProjectInfo, type ProjectTrustInfo, type PromptAttachment, type ServerGenerationAvailable, type SessionInfo, type SkillListing, type StreamEvent, type StreamFrame } from "../client"
+import { HttpError, type CommandSummary, type HealthInfo, HyaClient, type HydrateTuiRequest, type HydrateTuiResponse, type Interaction, type MessageInfo, type ProjectInfo, type ProjectTrustInfo, type PromptAttachment, type ServerGenerationAvailable, type SessionInfo, type SkillListing, type SteerTurnResponse, type StreamEvent, type StreamFrame } from "../client"
 import { completeCommand, createCommandRegistry, helpPickerHint, helpPickerRows, mergeCommandEntries, openModelPicker, selectAgent, toBackground, type AppActions, type CommandEntry, type CommandRegistry, type ReloadOptions } from "../commands"
 import { attachmentName, ChipTable, editText, exceedsTurnBudget, findPattern, imageMentionPaths, inSshSession, inside, isPastedImagePath, looksLikeText, maxAttachmentBytes, maxTurnAttachmentBytes, mimeForPath, prepareImage, quoteMentionPath, rankPaths, readClipboard, shellCommand, spacedImageError, spacedImageMentions, sshPathHint, validateAttachmentBytes, type AttachmentPreview, type Chip, type ClipboardPaste, fileHistory, InputHistory, promptHistoryPath, type PastedPath } from "../composer/input"
 import { printable } from "../composer/text"
@@ -1112,10 +1112,28 @@ export const steerUnavailableStatus = "Steer unavailable: this server does not s
 export const steerWhileSendingStatus = "Cannot steer: your prompt is still being sent · message not sent · press Enter to queue"
 export const steerNoTurnStatus = "No turn to steer yet · message not sent · press Enter to send it as a prompt"
 export const steerBusyStatus = "Cannot steer: the session is being deleted or the server is shutting down · message not applied"
+const steerGoneStatus = "Cannot steer: the session no longer exists · message not applied"
+// What /steer says when its answer arrives after the user left the steered session.
+const steerLeftStatus = "Steer for the other session not applied", steerLeftUnknownStatus = "Steer for the other session: delivery unknown · not retried", steerLeftAcceptedStatus = "Steer for the other session accepted"
+const steerOutcomes = ["noActiveTurn", "turnMismatch", "notSteerable"]
 export const steerOutcomeStatus = (outcome: string | undefined, turnId: string) => outcome === "noActiveTurn" ? "No active turn to steer · message not sent · press Enter to send it as a prompt"
   : outcome === "turnMismatch" ? `Turn ${turnId || "unknown"} is no longer active · steer not applied to another turn · press Enter to queue`
   : outcome === "notSteerable" ? "The active turn cannot accept a steer right now · message not applied · press Enter to queue"
   : `Steer outcome unknown (${outcome || "missing"}) · delivery not confirmed · not retried`
+// What /steer says when one of its requests fails. Only the health probe and
+// SteerTurn tell whether the server steers, by a route it lacks (no API error
+// code), and only SteerTurn can have delivered the message.
+const steerErrorStatus = (e: unknown, step: "target" | "health" | "steer") => {
+  const http = e instanceof HttpError ? e : undefined, code = http && /^([a-z_]+)(?::|$)/.exec(http.detail)?.[1]
+  if (http?.status === 404 && code === "session_not_found") return steerGoneStatus
+  // The daemon refuses with session_busy only while it deletes the session or shuts down.
+  if (isSessionBusy(e)) return steerBusyStatus
+  if (step !== "target" && (http?.status === 405 || http?.status === 501 || (http?.status === 404 && !code))) return steerUnavailableStatus
+  if (step !== "steer") return `Steer failed: ${errorLine(e)} · message not sent`
+  return steerMayHaveApplied(e) ? `Steer failed: ${errorLine(e)} · delivery unknown · not retried` : `Steer rejected: ${errorLine(e)} · message not applied · press Enter to queue`
+}
+// A failed SteerTurn may still have applied the steer when the server did not answer or failed inside it.
+const steerMayHaveApplied = (e: unknown) => !(e instanceof HttpError) || (e.status >= 500 && e.status !== 501)
 
 export function createController({ client, store, directory, remote: startedRemote = false, registry = createCommandRegistry(), quit = () => undefined, startup = { continue: false }, connectionHint = "run hya server start", preferencesPath, stateDir, preferredPermissionMode, terminal, env = process.env, reconnect, find, onRestarted, refreshExtensions, probe, bridge: startRemoteBridge, home, onScopeChanged, waitForServer, knownExtensions, loadPreloadedExtensions, interceptSubmit, structure, reloadTui }: ControllerOptions) {
   const sessionViews = new SessionViews(client), notifiedAsks = new Set<string>(), secret = new SecretEntry(), ui: UiHandles = {}, localPastes = new Set<string>(), chips = new ChipTable(), remotePreviews = new Map<string, Promise<FileRead | undefined>>()
@@ -1317,15 +1335,34 @@ export function createController({ client, store, directory, remote: startedRemo
     if (s.sendingPrompt === session) return steerWhileSendingStatus
     return undefined
   }
+  // With no user row loaded, /steer reads earlier pages as the TUI does for
+  // its own running prompt, until one shows or the session's start is reached.
+  async function loadSteerTarget(session: string) {
+    while (!store.state.turnId && !store.state.mergedTranscript.some((m) => m.role === "ROLE_USER") && store.state.hasOlderMessages && store.state.olderMessagesCursor) {
+      const before = store.state.olderMessagesCursor
+      const page = await client.listMessagesTail(session, { before, limit: 50 })
+      if (!store.prependMessages(session, page.messages, { hasOlder: page.hasMore, olderCursor: page.nextCursor }) || !page.messages.length || page.nextCursor === before) return
+    }
+  }
   async function steerActiveTurn(text: string) {
     const sel = store.state.selected
     if (!sel) throw new Error("No session is open")
     if (sel.parent) { status(readOnlyStatus); return }
     const restore = () => restoreSteerDraft(text)
     const report = (message: string, restored = false) => status(restored ? `${message} · draft restored` : message)
+    // After an await the user may have left the steered session: SteerTurn is
+    // then not sent, and an answer only says what became of the steer. The
+    // draft then comes back in the session now shown, so the notice goes there.
+    const left = () => store.state.selected?.id !== sel.id
+    const end = (message: string, unknown = false) => {
+      if (!left()) { report(message, restore()); return }
+      report(unknown ? steerLeftUnknownStatus : steerLeftStatus, restore()); store.addTranscriptNotice(store.state.status)
+    }
     const local = localSteerAnswer(sel.id)
     if (local) { report(local, restore()); return }
     if (typeof client.steerTurn !== "function") { report(steerUnavailableStatus, restore()); return }
+    try { await loadSteerTarget(sel.id) } catch (e) { end(steerErrorStatus(e, "target")); return }
+    if (left()) { end(steerLeftStatus); return }
     // A queued prompt may take over this session while the health check runs.
     const turn = currentSteerTurnId(), own = turn === store.state.turnId
     if (!turn) {
@@ -1335,33 +1372,26 @@ export function createController({ client, store, directory, remote: startedRemo
       report(shell ? steerOutcomeStatus("notSteerable", "") : steerNoTurnStatus, restore()); return
     }
     if (typeof client.health === "function") {
-      const health = await client.health().catch(() => undefined)
-      if (store.state.selected?.id !== sel.id) return
-      if (!health?.capabilities?.includes("steering")) { report(steerUnavailableStatus, restore()); return }
+      let health: HealthInfo
+      try { health = await client.health() } catch (e) { end(steerErrorStatus(e, "health")); return }
+      if (left()) { end(steerLeftStatus); return }
+      if (!health.capabilities?.includes("steering")) { report(steerUnavailableStatus, restore()); return }
     }
     const clientMessageId = newSteerClientId()
     status("Steering…")
-    try {
-      const res = await client.steerTurn(sel.id, turn, text, undefined, clientMessageId)
-      if (store.state.selected?.id !== sel.id) return
-      const outcome = typeof res?.outcome === "string" ? res.outcome : undefined
-      if (outcome === "injected") {
-        const turnId = res?.turnId || res?.turn_id || turn, messageId = res?.messageId || res?.message_id || undefined
-        // The stream can deliver the correction and end our own turn before the HTTP reply.
-        if (own ? store.state.turnId !== turnId : currentSteerTurnId() !== turnId) return
-        store.noteSteerAccepted({ session: sel.id, turnId, ...(messageId ? { messageId } : {}), clientMessageId })
-        status(`Steer accepted${messageId ? ` · message ${messageId}` : ""}`)
-        return
-      }
-      report(steerOutcomeStatus(outcome, turn), restore())
-    } catch (e) {
-      if (store.state.selected?.id !== sel.id) return
-      if (e instanceof HttpError && (e.status === 404 || e.status === 405 || e.status === 501)) { report(steerUnavailableStatus, restore()); return }
-      // The daemon refuses a steer with session_busy only while it deletes the session or shuts down.
-      if (isSessionBusy(e)) { report(steerBusyStatus, restore()); return }
-      const detail = errorLine(e)
-      report(e instanceof HttpError && e.status >= 400 && e.status < 500 ? `Steer rejected: ${detail} · message not applied · press Enter to queue` : `Steer failed: ${detail} · delivery unknown · not retried`, restore())
+    let res: SteerTurnResponse
+    try { res = await client.steerTurn(sel.id, turn, text, undefined, clientMessageId) } catch (e) {
+      end(steerErrorStatus(e, "steer"), steerMayHaveApplied(e)); return
     }
+    const outcome = typeof res?.outcome === "string" ? res.outcome : undefined
+    if (outcome === "injected") {
+      const turnId = res?.turnId || res?.turn_id || turn, messageId = res?.messageId || res?.message_id || undefined
+      // The stream can deliver the correction and end our own turn before the HTTP reply.
+      if (!left() && (own ? store.state.turnId === turnId : currentSteerTurnId() === turnId)) store.noteSteerAccepted({ session: sel.id, turnId, ...(messageId ? { messageId } : {}), clientMessageId })
+      status(left() ? steerLeftAcceptedStatus : `Steer accepted${messageId ? ` · message ${messageId}` : ""}`)
+      return
+    }
+    end(steerOutcomeStatus(outcome, turn), !steerOutcomes.includes(outcome ?? ""))
   }
   const actions: AppActions = {
     reviewPending, refresh, refreshMessages, openSession, newSession, scheduleRefresh, sessionUsed: (id: string) => keeper.used(id), openHelp, openEditor, switchProject, refreshProjects, deleteSession, openPicker, quit, structure,

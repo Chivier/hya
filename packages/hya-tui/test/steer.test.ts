@@ -172,7 +172,9 @@ describe("Steering from the TUI", () => {
       app.store.endTurn(); app.store.set("status", "Ready")
       release.resolve()
       await pending
-      expect(app.store.state.status).toBe("Ready")
+      // The receipt ends `Steering…` but records nothing for the ended turn.
+      expect(app.store.state.status).toBe("Steer accepted · message U2")
+      expect(app.store.state.running).toBe(false)
       expect(app.store.state.steers).toEqual([])
     } finally {
       release.resolve()
@@ -382,6 +384,112 @@ describe("Steering from the TUI", () => {
         expect(app.backend.calls.some((c) => c.path.includes("/cancel"))).toBe(false)
       } finally {
         held.resolve()
+        await app.dispose()
+      }
+    })
+  }
+
+  // /steer as a table. Rows: the steps of the command that await (finding the
+  // target turn, which pages back when no user row is loaded; the health
+  // probe; SteerTurn), what each returns, and whether the user left s1 for s2
+  // before it returned. A row exits at its step; `found` and `steering` go on
+  // to a steer the daemon accepts unless the user left. Columns: was SteerTurn
+  // sent, what the composer holds, what the status says and whether it is
+  // shown as a notice in the session now shown. The expected cell comes from
+  // the rules alone:
+  // - no exit leaves `Steering…`; every exit but an accepted steer restores
+  //   the draft into the empty composer, also after the user left;
+  // - after the user left, SteerTurn is not sent, the status says the steer
+  //   for the other session was not applied (or that its delivery is unknown),
+  //   and an accepted steer only ends `Steering…`: it records and shows
+  //   nothing in the session now shown;
+  // - only 405, 501 or a 404 without an API code from the health probe or
+  //   SteerTurn mean the server lacks steering; a 404 session_not_found means
+  //   the session is gone; only a sent steer can have an unknown delivery.
+  type SteerStep = "target" | "health" | "steer"
+  const clientErrors = ["400 invalid_argument", "404 session_not_found", "404 without code", "405", "501", "409 session_busy", "500", "network failure", "timeout"]
+  const stepResults: Record<SteerStep, string[]> = {
+    target: ["found", "start reached", ...clientErrors],
+    health: ["steering", "no steering", ...clientErrors],
+    steer: ["injected", "noActiveTurn", "turnMismatch", "notSteerable", "unknown outcome", ...clientErrors],
+  }
+  const expectedSteerCell = (step: SteerStep, result: string, left: boolean) => {
+    const goesOn = result === "found" || result === "steering"
+    const sent = step === "steer" || (goesOn && !left)
+    const accepted = sent && (result === "injected" || goesOn)
+    const unknown = sent && ["500", "network failure", "timeout", "unknown outcome"].includes(result)
+    const status = left ? ["other session", accepted ? "accepted" : unknown ? "delivery unknown" : "not applied"]
+      : accepted ? ["Steer accepted"]
+      : result === "start reached" ? ["No turn to steer yet"]
+      : result === "noActiveTurn" ? ["No active turn to steer"]
+      : result === "turnMismatch" ? ["is no longer active"]
+      : result === "notSteerable" ? ["cannot accept a steer"]
+      : result === "unknown outcome" ? ["delivery not confirmed"]
+      : result === "404 session_not_found" ? ["the session no longer exists"]
+      : result === "409 session_busy" ? ["the session is being deleted or the server is shutting down"]
+      : result === "no steering" || (step !== "target" && ["404 without code", "405", "501"].includes(result)) ? ["does not support native steering"]
+      : !sent ? ["Steer failed", "message not sent"]
+      : unknown ? ["Steer failed", "delivery unknown"]
+      : ["Steer rejected", "message not applied"]
+    return { sent, draft: accepted ? "" : "use a shorter timeout", status, shown: !(accepted && left), steers: accepted && !left ? ["accepted"] : [] }
+  }
+  const stepReply = (result: string): Response | undefined => {
+    if (result === "network failure") throw new TypeError("fetch failed")
+    if (result === "timeout") throw new DOMException("The operation timed out.", "TimeoutError")
+    const [code, api] = result.split(" ")
+    if (!/^\d{3}$/.test(code!)) return undefined
+    return api === "without" || !api ? new Response(null, { status: Number(code) }) : errorResponse(Number(code), api, `${api} from the server`)
+  }
+  const tableRows = (Object.keys(stepResults) as SteerStep[]).flatMap((step) => stepResults[step]!.flatMap((result) => [false, true].map((left) => ({ step, result, left }))))
+  for (const { step, result, left } of tableRows) {
+    test(`/steer table · ${step} returns ${result}${left ? " after the user left s1" : ""}`, async () => {
+      const want = expectedSteerCell(step, result, left)
+      const gate = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>()
+      let armed = false
+      const user = (id: string): MessageInfo => ({ id, role: "ROLE_USER", parts: [{ id: `${id}p`, text: { text: "first" } }], finish: "FINISH_REASON_STOP" })
+      const loop = Array.from({ length: 120 }, (_, i): MessageInfo => ({ id: `A${i}`, role: "ROLE_ASSISTANT", parts: [], finish: "FINISH_REASON_TOOL_CALLS" }))
+      // Finding the target awaits only when no user row is in the loaded tail.
+      const s1 = step !== "target" ? [user("U1")] : result === "start reached" ? loop : [user("U1"), ...loop]
+      const held = async (reply: () => Response | undefined) => { entered.resolve(); if (left) await gate.promise; return reply() }
+      const app = await renderApp({
+        startup: { continue: false, session: "s1" },
+        seed: {
+          sessions: ["s1", "s2"].map((id) => ({ id, agent: "hya-main", workdir: "/workspace", projectId: "prj_work", busy: true, lastSeq: "5" })),
+          messages: { s1, s2: [user("B1")] },
+          onRequest: async (method, path) => {
+            if (!armed) return undefined
+            if (step === "target" && path.startsWith("/v2/sessions/s1/messages?before=")) return held(() => stepReply(result))
+            if (path === "/v2/health") return step === "health" ? held(() => stepReply(result) ?? jsonResponse({ ok: true, capabilities: result === "steering" ? ["steering"] : [] })) : jsonResponse({ ok: true, capabilities: ["steering"] })
+            if (method === "POST" && path === "/v2/sessions/s1/turns/U1/steer") {
+              if (step !== "steer") return jsonResponse({ outcome: "injected", turnId: "U1", messageId: "U2" })
+              return held(() => stepReply(result) ?? jsonResponse(result === "unknown outcome" ? {} : { outcome: result, turnId: "U1", ...(result === "injected" ? { messageId: "U2" } : {}) }))
+            }
+            if (path.includes("/cancel")) throw new Error("steer must not cancel")
+            return undefined
+          },
+        },
+      })
+      try {
+        armed = true
+        const pending = app.controller.submit("/steer use a shorter timeout", "command")
+        if (left) {
+          await entered.promise
+          expect(await app.controller.openSession("s2")).toBe(true)
+          gate.resolve()
+        }
+        await pending
+        if (want.draft) await app.waitFor(() => app.controller.ui.composerInput?.text === want.draft, "draft restored").catch(() => undefined)
+        const got = {
+          sent: app.backend.calls.some((c) => c.method === "POST" && c.path.endsWith("/steer")),
+          draft: app.controller.ui.composerInput?.text ?? "",
+          status: app.store.state.status,
+          shown: app.store.state.dividers.filter((d) => d.id.startsWith("notice-")).at(-1)?.text === app.store.state.status,
+          steers: app.store.state.steers.map((r): string => r.phase),
+        }
+        expect({ ...got, status: want.status.every((s) => got.status.includes(s)) && got.status !== "Steering…" ? want.status : got.status }).toEqual(want)
+        expect(app.backend.calls.some((c) => c.path.includes("/cancel"))).toBe(false)
+      } finally {
+        gate.resolve()
         await app.dispose()
       }
     })
