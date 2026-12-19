@@ -297,10 +297,11 @@ describe("Steering from the TUI", () => {
   // What /steer answers by what the session runs. /steer names no turn: the TUI
   // targets its own turn, else the last turn the transcript shows (for a `!`
   // shell, the row after its note). It answers without the daemon only for
-  // work it owns: its shell, its manual compaction, or its prompt until
-  // CreateTurn returns the id; the mirrored busy flag decides nothing. Every
-  // answer but an accepted steer leaves the turn running, records no receipt,
-  // and restores the draft.
+  // work it owns (its shell, its manual compaction, or its prompt until
+  // CreateTurn returns the id) and for two cases the transcript shows: no turn
+  // yet, and another client's shell whose row has not arrived. The mirrored
+  // busy flag decides nothing. Every answer but an accepted steer leaves the
+  // turn running, records no receipt, and restores the draft.
   const steerRows: { state: string; reply?: string; target?: string; want: string }[] = [
     { state: "empty session", want: "No turn to steer yet" },
     { state: "idle session", reply: "noActiveTurn", target: "U1", want: "No active turn to steer" },
