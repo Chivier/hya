@@ -701,7 +701,8 @@ impl hya_backend::engine::NativeHook for Held {
 
 /// What `SteerTurn` answers once the session is being deleted or the daemon
 /// shuts down. A recorded key replays its receipt, or conflicts, as in every
-/// state. Any other steer is refused like a new turn.
+/// state. Any other steer is refused like a new turn, also one that passed the
+/// entry check and waits inside the running prompt when the stop begins.
 async fn a_steer_during_deletion_or_shutdown_answers_a_recorded_key_first() {
     let mut failures = Vec::new();
     for delete in [true, false] {
@@ -741,6 +742,10 @@ async fn a_steer_during_deletion_or_shutdown_answers_a_recorded_key_first() {
             );
             tokio::spawn(async move { crate::server::harness::post(&app, &path, body).await })
         };
+        let held = steer(&running, json!({"prompt": {"text": "redirect"}}));
+        tokio::time::timeout(Duration::from_secs(5), hook.steering.notified())
+            .await
+            .unwrap();
         let deleted = if delete {
             let deleted = tokio::spawn(public_delete(state.clone(), sid, false));
             tokio::time::timeout(Duration::from_secs(5), hook.closing.notified())
@@ -783,7 +788,7 @@ async fn a_steer_during_deletion_or_shutdown_answers_a_recorded_key_first() {
                     &running,
                     json!({"prompt": {"text": "again"}, "clientMessageId": "N"}),
                 ),
-                busy,
+                busy.clone(),
             ),
         ];
         for (row, answer, want) in rows {
@@ -799,6 +804,14 @@ async fn a_steer_during_deletion_or_shutdown_answers_a_recorded_key_first() {
             if got != want {
                 failures.push(format!("{stop} · {row}: got {got:?}, want {want:?}"));
             }
+        }
+        hook.steer.notify_one();
+        let (status, body) = held.await.unwrap();
+        let got = (status, body["error"]["code"].clone());
+        if got != busy {
+            failures.push(format!(
+                "{stop} · held in the running prompt: got {status} {body}, want {busy:?}"
+            ));
         }
         if let Some(deleted) = deleted {
             hook.release.notify_one();

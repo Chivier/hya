@@ -198,27 +198,51 @@ impl Turns<'_> {
                 )));
             }
         }
-        let (mut text, mut attachments, mut client_message_id) =
-            (prompt.text, attachments, client_message_id);
         // Like a new turn, a steer may not start work on a session being
         // deleted or on a daemon that is shutting down. A recorded key still
         // replays its receipt first, as in every state.
-        if self.runs.deleting(session) || self.runs.draining() {
+        let stopping = || self.runs.deleting(session) || self.runs.draining();
+        if stopping() {
             if let Some(key) = &client_message_id
                 && let Some(receipt) = self
                     .catalog
                     .engine
-                    .recorded_steer(session, target, &text, attachments.clone(), key)
+                    .recorded_steer(session, target, &prompt.text, attachments.clone(), key)
                     .await?
             {
                 return Ok(steer_response(target, receipt));
             }
             return Err(ApiError::session_busy());
         }
+        let answer = self
+            .steer_answer(session, target, prompt.text, attachments, client_message_id)
+            .await;
+        // Deletion or shutdown that began meanwhile withdrew a steer it did
+        // not inject, whichever path answered. An invalid request, such as a
+        // key that names other content, stays invalid.
+        if !matches!(
+            answer,
+            Ok(SteerOutcome::Injected { .. }) | Err(CoreError::Invalid(_))
+        ) && stopping()
+        {
+            return Err(ApiError::session_busy());
+        }
+        Ok(steer_response(target, answer?))
+    }
+    /// How the turn `target` takes a steer: the engine answers for the turn it
+    /// runs and replays a recorded key first; a pending prompt whose own run
+    /// has ended answers from its settlement queue.
+    async fn steer_answer(
+        &self,
+        session: SessionId,
+        target: MessageId,
+        mut text: String,
+        mut attachments: Vec<PromptAttachment>,
+        mut client_message_id: Option<String>,
+    ) -> Result<SteerOutcome, CoreError> {
         // A turn whose completion is pending is the one clients observe as
         // running: another target is a mismatch, and the pending turn answers
-        // by whether it takes input. The engine answers for the turn it runs
-        // and replays a recorded key first.
+        // by whether it takes input.
         let pending = self.runs.pending_turn(session);
         let own = pending.as_ref().filter(|p| p.turn == target);
         let settlement = own.and_then(|p| p.settlement.clone());
@@ -234,7 +258,7 @@ impl Turns<'_> {
                 .steer_turn(session, target, text, attachments, client_message_id)
                 .await?;
             let outcome = match (outcome, own) {
-                (SteerOutcome::Injected { .. }, _) => return Ok(steer_response(target, outcome)),
+                (SteerOutcome::Injected { .. }, _) => return Ok(outcome),
                 (SteerOutcome::NoActiveTurn, None) if pending.is_some() => {
                     SteerOutcome::TurnMismatch
                 }
@@ -244,12 +268,12 @@ impl Turns<'_> {
                 (outcome, _) => outcome,
             };
             let Some((t, a, c)) = fallback else {
-                return Ok(steer_response(target, outcome));
+                return Ok(outcome);
             };
             (text, attachments, client_message_id) = (t, a, c);
         }
         let Some(control) = settlement else {
-            return Ok(steer_response(target, SteerOutcome::NoActiveTurn));
+            return Ok(SteerOutcome::NoActiveTurn);
         };
         let retry = client_message_id
             .clone()
@@ -274,16 +298,9 @@ impl Turns<'_> {
                 .recorded_steer(session, target, &text, attachments, &key)
                 .await?
         {
-            return Ok(steer_response(target, receipt));
+            return Ok(receipt);
         }
-        // Deletion or shutdown began after this steer was accepted and kept
-        // the prompt from resuming.
-        if !matches!(answer, Ok(SteerOutcome::Injected { .. }))
-            && (self.runs.deleting(session) || self.runs.draining())
-        {
-            return Err(ApiError::session_busy());
-        }
-        Ok(steer_response(target, answer?))
+        answer
     }
     pub async fn wait(
         &self,
