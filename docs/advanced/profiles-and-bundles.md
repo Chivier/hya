@@ -22,7 +22,7 @@ A distribution profile is a curated list of first-party bundles fetched from the
 | `providers` | Model providers only (`hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`, `hya/openai-oauth`) |
 | `tui` | Core agents, skills, commands, and `hya/basic-tui-components` |
 
-No profile includes `hya/hashline`, which replaces the core file tools with `LINE#HASH` anchor tools. Install it on its own with `hya bundle install hya/hashline -y`.
+`hya/hashline` is temporarily deprecated and disabled, including for existing installations. The built-in file tools remain available without a bundle.
 
 Switch or populate a distribution profile anytime without reinstalling the `hya` binary:
 
