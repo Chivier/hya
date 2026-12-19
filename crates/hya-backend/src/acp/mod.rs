@@ -1984,6 +1984,7 @@ async fn start_new_turn(
     prompt: pb::PromptTurn,
     client_message_id: Option<String>,
     client: Editor,
+    rpc: &agent_client_protocol::RequestCancellation,
 ) -> Result<Value> {
     // Confirm idle under the same admission slot a `session/prompt` checks,
     // so a racing prompt cannot run a parallel turn.
@@ -2000,6 +2001,10 @@ async fn start_new_turn(
     if let Err(e) = s.rebind(true, true).await {
         release_active(s, &state);
         return Err(e);
+    }
+    if rpc.is_cancelled() {
+        release_active(s, &state);
+        return Err(Error::request_cancelled());
     }
     let kind = pb::create_turn_request::Kind::Prompt(prompt);
     let turn = match create_turn(s, &s.sdk(), kind, client_message_id).await {
@@ -2076,6 +2081,9 @@ async fn steer_request(
         },
         None => None,
     };
+    if cancel.is_cancelled() {
+        return Err(Error::request_cancelled());
+    }
     let expected = input.expected_turn_id.is_some();
     let target = match (recorded, &active) {
         // A retry: the daemon replays its receipt or rejects other content or target.
@@ -2123,7 +2131,8 @@ async fn steer_request(
                 if input.prompt_required {
                     return Ok(steer_prompt_required());
                 }
-                return start_new_turn(agent, &s, prompt, input.client_message_id, client).await;
+                return start_new_turn(agent, &s, prompt, input.client_message_id, client, &cancel)
+                    .await;
             };
             if p.stopped() {
                 return Ok(steer_stopped(input.prompt_required, expected));
@@ -2141,7 +2150,8 @@ async fn steer_request(
                 if input.prompt_required {
                     return Ok(steer_prompt_required());
                 }
-                return start_new_turn(agent, &s, prompt, input.client_message_id, client).await;
+                return start_new_turn(agent, &s, prompt, input.client_message_id, client, &cancel)
+                    .await;
             }
         },
     };
@@ -2184,7 +2194,7 @@ async fn steer_request(
             if s.active_prompt().is_some() {
                 return Ok(steer_failed("sessionBusy"));
             }
-            start_new_turn(agent, &s, prompt, input.client_message_id, client).await
+            start_new_turn(agent, &s, prompt, input.client_message_id, client, &cancel).await
         }
         "turnMismatch" => Ok(steer_failed("turnMismatch")),
         "notSteerable" => Ok(steer_failed("notSteerable")),
@@ -4424,6 +4434,7 @@ mod tests {
         failure: Mutex<Option<(u16, String, String)>>,
         health: AtomicBool,
         block_health: AtomicBool,
+        block_session: AtomicBool,
         block_first: AtomicBool,
         started: Notify,
         gate: Notify,
@@ -4504,6 +4515,10 @@ mod tests {
                 get(
                     |State(m): State<Arc<SteerMock>>,
                      RoutePath(session): RoutePath<String>| async move {
+                        if m.block_session.swap(false, Relaxed) {
+                            m.started.notify_one();
+                            m.gate.notified().await;
+                        }
                         Json(json!({
                             "id": session,
                             "extensions": {"hya.steer": lock(&m.recorded).clone()},
@@ -5025,6 +5040,45 @@ mod tests {
         assert!(lock(&mock.creates).is_empty());
         drop(editor);
         let _ = task.await;
+    }
+
+    /// A keyed steer cancelled while its key is looked up is withdrawn, with
+    /// a bound prompt (no SteerTurn) or without one (no new turn).
+    #[tokio::test]
+    async fn steering_cancelled_during_the_key_lookup_is_never_dispatched() {
+        for active in [
+            Some(bound_prompt(CancellationToken::new(), true, "U1")),
+            None,
+        ] {
+            let mock = Arc::new(SteerMock::default());
+            mock.health.store(true, Relaxed);
+            let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+            lock(&agent.sessions)
+                .insert(SessionId::new("S"), steering_session(&agent, "S", active));
+            let (mut editor, task) = start_rpc(agent).await;
+            rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+            let _ = rpc_recv(&mut editor, 1).await;
+            mock.block_session.store(true, Relaxed);
+            rpc_send(
+                &editor,
+                Some(2),
+                "_session/steering",
+                steering_call("S", "withdrawn", json!({"hya":{"clientMessageId":"C9"}})),
+            );
+            tokio::time::timeout(Duration::from_secs(5), mock.started.notified())
+                .await
+                .unwrap();
+            rpc_send(&editor, None, "$/cancel_request", json!({"requestId":2}));
+            rpc_send(&editor, Some(3), "_unknown", json!({}));
+            let _ = rpc_recv(&mut editor, 3).await;
+            mock.gate.notify_one();
+            let wire = rpc_recv(&mut editor, 2).await;
+            assert_eq!(wire["error"]["code"], -32800, "{wire}");
+            assert!(lock(&mock.calls).is_empty());
+            assert!(lock(&mock.creates).is_empty());
+            drop(editor);
+            let _ = task.await;
+        }
     }
 
     #[tokio::test]
