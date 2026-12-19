@@ -1197,55 +1197,18 @@ async fn complete_prompt_turn(
                     continue 'settle;
                 }
             }
-            if st.engine.has_active_service_work(session) || !outcomes.still_settled(epoch) {
-                continue 'settle;
-            }
-            // Close the input acceptance point atomically before the final
-            // settled check so no accepted steer can race this outcome.
-            if let Some(control) = &settlement
-                && !control.try_close()
-            {
-                let request = tokio::select! {
-                    biased;
-                    () = deleted.cancelled() => { if let Some(control) = &settlement { control.close(); } return; }
-                    () = cancel.cancelled() => { if let Some(control) = &settlement { control.close(); } break 'settle; }
-                    req = recv_settlement(&mut settlement_rx) => req,
-                };
-                if let Some(request) = request {
-                    if let Some(res) = resume_settlement_steer(
-                        st,
-                        session,
-                        prompt,
-                        control,
-                        &mut settlement_rx,
-                        request,
-                        &agent,
-                        explicit_model.as_ref(),
-                        &cancel,
-                        &deleted,
-                    )
-                    .await
-                    {
-                        result = res;
-                        if matches!(
-                            result,
-                            Ok(FinishReason::Cancelled) | Err(CoreError::Cancelled)
-                        ) {
-                            break 'settle;
-                        }
-                    }
-                } else {
-                    control.reopen();
-                }
-                continue 'settle;
-            }
-            if !st.engine.has_active_service_work(session) && outcomes.still_settled(epoch) {
+            // The outcome stands if the session is still settled. A follow
+            // prompt decides that and its close in one step, so a steer either
+            // comes first and is taken by the next pass or gets the final answer.
+            let still_settled =
+                || !st.engine.has_active_service_work(session) && outcomes.still_settled(epoch);
+            let settled_now = match &settlement {
+                Some(control) => control.try_close(still_settled),
+                None => still_settled(),
+            };
+            if settled_now {
                 outcome = Some(Ok(settled));
                 break 'settle;
-            }
-            // The candidate outcome was invalidated at the last moment.
-            if let Some(control) = &settlement {
-                control.reopen();
             }
         }
     }

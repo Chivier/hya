@@ -153,16 +153,17 @@ impl SettlementControl {
     pub fn close(&self) {
         lock(&self.state).closed = true;
     }
-    pub fn try_close(&self) -> bool {
+    /// Close for good if no accepted input is unprocessed and `settled` holds,
+    /// both decided under the state lock: a submit either comes first and is
+    /// processed, or comes after the close and is refused. `settled` may take
+    /// only locks whose holders never call into this control.
+    pub fn try_close(&self, settled: impl FnOnce() -> bool) -> bool {
         let mut st = lock(&self.state);
-        if st.unprocessed > 0 {
+        if st.unprocessed > 0 || !settled() {
             return false;
         }
         st.closed = true;
         true
-    }
-    pub fn reopen(&self) {
-        lock(&self.state).closed = false;
     }
 }
 struct ActiveRun {
@@ -684,28 +685,47 @@ mod tests {
     }
 
     #[test]
-    fn settlement_rejects_input_after_close_or_completion_publish() -> Result<(), &'static str> {
+    fn settlement_closes_for_good_only_when_settled_with_no_input_unprocessed()
+    -> Result<(), &'static str> {
         let s = SessionId::new();
-        let turn = MessageId::new();
         let runs = RunRegistry::default();
         let run = runs.start_with(s, false).ok_or("admission open")?;
+        let turn = MessageId::new();
         let completion = run.admitted(turn, true);
         let (control, mut rx) = runs.open_settlement(s, turn).ok_or("settlement open")?;
         let submit = |text: &str| {
             let (reply, _received) = oneshot::channel();
             control.submit(text.into(), Vec::new(), None, reply)
         };
+        let mut take = |text: &str| -> Result<(), &'static str> {
+            let input = rx.try_recv().map_err(|_| "queued input")?;
+            assert_eq!(input.text, text);
+            control.received();
+            Ok(())
+        };
         assert!(submit("first"));
-        assert!(!control.try_close());
-        let input = rx.try_recv().map_err(|_| "queued input")?;
-        assert_eq!(input.text, "first");
-        control.received();
-        assert!(control.try_close());
-        assert!(!submit("closed"));
-        control.reopen();
-        assert!(submit("reopened"));
+        assert!(
+            !control.try_close(|| true),
+            "unprocessed input blocks the close"
+        );
+        take("first")?;
+        assert!(
+            !control.try_close(|| false),
+            "an unsettled outcome blocks the close"
+        );
+        assert!(submit("after a refused close"));
+        take("after a refused close")?;
+        assert!(control.try_close(|| true));
+        assert!(!submit("after the close"));
+        drop((completion, run));
+
+        let run = runs.start_with(s, false).ok_or("admission open")?;
+        let turn = MessageId::new();
+        let completion = run.admitted(turn, true);
+        let (control, _rx) = runs.open_settlement(s, turn).ok_or("settlement open")?;
         completion.publish(TurnInfo::default());
-        assert!(!submit("after publish"));
+        let (reply, _received) = oneshot::channel();
+        assert!(!control.submit("after publish".into(), Vec::new(), None, reply));
         drop(run);
         Ok(())
     }
