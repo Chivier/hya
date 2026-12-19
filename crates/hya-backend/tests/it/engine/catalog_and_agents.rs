@@ -61,6 +61,7 @@ use hya_backend::store::{OwnerRunId, SessionStore, StoreError};
 use hya_backend::tool::{
     AgentDef, PermissionPlane, PermissionPolicy, ResolvedTool, SkillCatalogEntry,
     SkillCatalogOrigin, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
+    ToolRegistrySnapshot,
 };
 use hya_native_v3_wire::domain::{
     AgentName, ConfigGeneration, Envelope, Event, FinishReason, MessageId, ModelRef, PartId,
@@ -1418,32 +1419,81 @@ async fn agent_resource_view_optional_allow_and_inherited_denials() {
     assert_eq!(offered("listed", mixed).await, [true, false, false]);
 }
 
-/// A spawner's `deny` of an installed tool outside its own plane still
-/// refuses that tool to a full-plane child.
+async fn spawn(engine: &SessionEngine, parent: SessionId, agent: &str, dir: &Path) -> SessionId {
+    engine
+        .create(CreateSession {
+            parent: Some(parent),
+            agent: agent.into(),
+            model: "fake".into(),
+            workdir: dir.to_string_lossy().into_owned(),
+            project: None,
+            kind: SessionKind::Project,
+            additional_roots: Vec::new(),
+        })
+        .await
+        .unwrap()
+}
+
+/// The tools offered to `sess` on its next turn, with their descriptions.
+async fn offered_tools(
+    engine: &SessionEngine,
+    provider: &RecordingProvider,
+    sess: SessionId,
+    agent: &str,
+    dir: &Path,
+) -> BTreeMap<String, String> {
+    prompt_turn(engine, sess, "go", &agent_spec(agent, "fake", dir))
+        .await
+        .unwrap();
+    let req = provider.requests().pop().unwrap();
+    req.tools
+        .iter()
+        .map(|s| (s.name.as_str().into(), s.description.clone()))
+        .collect()
+}
+
+/// A spawner's `deny` refuses a full-plane child the tool its name means
+/// there: an installed tool outside the spawner's plane, known to the
+/// spawner only by the local id its bundle declares, and a tool that
+/// replaces the builtin the spawner denied. The refusal reaches every
+/// generation.
 async fn spawner_deny_outside_its_plane_reaches_a_full_plane_child() {
     let dir = TestDir::new("deny-outside-plane");
     let mut ro = prep_agent("ro");
     ro.prompt = Some("ro".into());
-    ro.resource_view.deny = vec!["harness:tool/jsfetch".into()];
+    ro.resource_view.deny = vec!["harness:tool/jsfetch".into(), "edit".into()];
     let bundles = BundleCatalog::from_prepared(&[make_bundle("acme/ro", ro, vec![])]).unwrap();
     let catalog = Arc::new(AgentCatalog::new(Arc::new(bundles)).unwrap());
     let runtime = Arc::new(local_runtime(support::stand_in_registry(), catalog));
-    // Like an agentless JS bundle's export: on the full plane only.
+    // On the full plane only: a qualified export like an agentless JS
+    // bundle's, and a plugin tool that takes over the name `edit`.
     let calls = Arc::new(AtomicUsize::new(0));
+    let source = |id: &str, local: &str, name: &'static str, aliases: Vec<String>| {
+        RuntimeSource::new(
+            RuntimeSourceId::plugin(id),
+            [7; 32],
+            Arc::new(()),
+            vec![RuntimeSourceExport::tool(
+                local,
+                name,
+                aliases,
+                Arc::new(CountingTool(name, calls.clone())),
+                ToolPermission::Tool,
+            )],
+        )
+    };
     runtime
-        .refresh(|c| c.register_tool(Arc::new(CountingTool("jsfetch", calls))))
+        .refresh(|c| {
+            c.upsert_sources(vec![
+                source("net", "jsfetch", "net__jsfetch", vec![]),
+                source("alpha", "edit", "alpha__edit", vec!["edit".into()]),
+            ])
+        })
         .unwrap();
     runtime.set_known_bundle_tools(BTreeSet::from(["jsfetch".into()]));
     let binding = runtime.bind_turn(dir.path()).unwrap();
     let policy = binding.agent_resource_policy("ro").unwrap();
     assert!(binding.compile_agent_resources(&policy).is_ok());
-    let bare = hya_backend::engine::BARE_AGENT_ID;
-    assert!(
-        binding
-            .withheld_tools(&policy, bare)
-            .unwrap()
-            .contains("harness:tool/jsfetch")
-    );
     let provider = RecordingProvider::new();
     let engine = engine_with_router_and_runtime(
         Arc::new(ProviderRouter::new().with(provider.clone())),
@@ -1451,32 +1501,99 @@ async fn spawner_deny_outside_its_plane_reaches_a_full_plane_child() {
         allow_all(),
     )
     .await;
-    let offers_jsfetch = |sess: SessionId, agent: &'static str| {
+    let offered = |sess: SessionId, agent: &'static str| {
         let (engine, provider, dir) = (&engine, &provider, &dir);
         async move {
-            prompt_turn(engine, sess, "go", &agent_spec(agent, "fake", dir.path()))
-                .await
-                .unwrap();
-            req_tools(provider.requests().last().unwrap()).contains(&"jsfetch".to_string())
+            let tools = offered_tools(engine, provider, sess, agent, dir.path()).await;
+            [
+                tools.contains_key("net__jsfetch"),
+                tools.get("edit").map(String::as_str) == Some("alpha__edit tool"),
+                tools.contains_key("edit"),
+            ]
         }
     };
+    let bare = hya_backend::engine::BARE_AGENT_ID;
     let bare_root = create_root_session(&engine, bare, "fake", dir.path()).await;
-    assert!(offers_jsfetch(bare_root, bare).await);
+    assert_eq!(offered(bare_root, bare).await, [true, true, true]);
     let root = create_root_session(&engine, "ro", "fake", dir.path()).await;
-    assert!(!offers_jsfetch(root, "ro").await);
-    let child = engine
-        .create(CreateSession {
-            parent: Some(root),
-            agent: bare.into(),
-            model: "fake".into(),
-            workdir: dir.path().to_string_lossy().into_owned(),
-            project: None,
-            kind: SessionKind::Project,
-            additional_roots: Vec::new(),
-        })
-        .await
+    assert_eq!(offered(root, "ro").await, [false, false, false]);
+    let child = spawn(&engine, root, bare, dir.path()).await;
+    assert_eq!(offered(child, bare).await, [false, false, false]);
+    let grandchild = spawn(&engine, child, bare, dir.path()).await;
+    assert_eq!(offered(grandchild, bare).await, [false, false, false]);
+}
+
+/// A tool refused under its harness id stays refused to a child of the
+/// bundle that ships it, which selects the same tool by its bundle id.
+async fn spawner_deny_follows_a_native_tool_to_its_bundle_id() {
+    struct Native(ToolRegistrySnapshot);
+    impl RuntimeSourceOwner for Native {
+        fn register_native_tools(&self, reg: &ToolRegistry) -> Result<(), String> {
+            let tool = self.0.resolve("kshell").unwrap().tool;
+            reg.register(tool).map_err(|e| e.to_string())
+        }
+        fn native_tools(&self) -> Option<&ToolRegistrySnapshot> {
+            Some(&self.0)
+        }
+    }
+    let dir = TestDir::new("deny-native-bundle-id");
+    let mut worker = prep_agent("worker");
+    worker.prompt = Some("worker".into());
+    worker.resource_view.allow = vec!["bundle:acme/kit/tool/kshell".into()];
+    let mut kit = make_bundle("acme/kit", worker, vec![]);
+    kit.tools = vec![PreparedResource {
+        local_id: "kshell".into(),
+        stable_id: "bundle:acme/kit/tool/kshell".into(),
+        source_path: "resources/tools/kshell.json".into(),
+        digest: "test-only".into(),
+        content: String::new(),
+        binary_base64: None,
+        aliases: Vec::new(),
+        overrides: None,
+    }];
+    let mut orch = prep_agent("orch");
+    orch.prompt = Some("orch".into());
+    orch.resource_view.deny = vec!["harness:tool/kshell".into()];
+    orch.can_spawn = vec![AgentName::new("worker")];
+    let bundles =
+        BundleCatalog::from_prepared(&[kit, make_bundle("acme/orch", orch, vec![])]).unwrap();
+    let catalog = Arc::new(AgentCatalog::new(Arc::new(bundles)).unwrap());
+    let runtime = Arc::new(local_runtime(support::stand_in_registry(), catalog));
+    let exports = ToolRegistry::default();
+    exports
+        .register(Arc::new(CountingTool("kshell", Arc::default())))
         .unwrap();
-    assert!(!offers_jsfetch(child, bare).await);
+    runtime
+        .refresh(|c| {
+            c.upsert_sources(vec![RuntimeSource::new(
+                RuntimeSourceId::bundle("acme/kit"),
+                [8; 32],
+                Arc::new(Native(exports.snapshot())),
+                vec![],
+            )])
+        })
+        .unwrap();
+    let provider = RecordingProvider::new();
+    let engine = engine_with_router_and_runtime(
+        Arc::new(ProviderRouter::new().with(provider.clone())),
+        runtime,
+        allow_all(),
+    )
+    .await;
+    let offered = |sess: SessionId, agent: &'static str| {
+        let (engine, provider, dir) = (&engine, &provider, &dir);
+        async move {
+            offered_tools(engine, provider, sess, agent, dir.path())
+                .await
+                .contains_key("kshell")
+        }
+    };
+    let worker_root = create_root_session(&engine, "worker", "fake", dir.path()).await;
+    assert!(offered(worker_root, "worker").await);
+    let root = create_root_session(&engine, "orch", "fake", dir.path()).await;
+    assert!(!offered(root, "orch").await);
+    let child = spawn(&engine, root, "worker", dir.path()).await;
+    assert!(!offered(child, "worker").await);
 }
 
 /// On the full plane `harness:skill/*` selects every skill only for an agent
@@ -5220,6 +5337,7 @@ async fn catalog_and_agents_suite_4() {
     agent_resource_view_canonical_allow_deny_alias_and_mcp_dispatch().await;
     agent_resource_view_optional_allow_and_inherited_denials().await;
     spawner_deny_outside_its_plane_reaches_a_full_plane_child().await;
+    spawner_deny_follows_a_native_tool_to_its_bundle_id().await;
     all_skills_wildcard_follows_the_skill_tool();
     fenced_turn_and_its_spawns_are_limited_by_the_sessions_agent().await;
     agent_effort_precedence_between_round_updates_and_corrupt_propagation().await;

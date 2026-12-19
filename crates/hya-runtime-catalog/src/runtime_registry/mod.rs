@@ -2540,9 +2540,32 @@ impl TurnBinding {
         let mut withheld_names = BTreeSet::new();
         let mut skill_facade = ids[0].contains("harness:tool/skill");
         if let Some(denied) = policy.inherited_denials.as_deref() {
-            for (names, schemas) in [(&mut pm0, &mut mtools), (&mut pm2, &mut mmcps)] {
+            // Match each tool by every key a spawner may have refused it
+            // under, and by every name it answers to here.
+            let tools0: BTreeSet<String> = pm0
+                .iter()
+                .filter(|(name, id)| {
+                    let c = &by_kind[0][id.as_str()];
+                    !c.view().undeniable
+                        && (denied.contains(*name)
+                            || self
+                                .refusal_keys(id, c, true)
+                                .iter()
+                                .any(|k| denied.contains(k)))
+                })
+                .map(|(_, id)| id.clone())
+                .collect();
+            let mcps: BTreeSet<String> = pm2
+                .values()
+                .filter(|id| denied.contains(*id))
+                .cloned()
+                .collect();
+            for (names, schemas, drop) in [
+                (&mut pm0, &mut mtools, &tools0),
+                (&mut pm2, &mut mmcps, &mcps),
+            ] {
                 names.retain(|name, id| {
-                    if denied.contains(id) {
+                    if drop.contains(id) {
                         schemas.remove(name);
                         withheld_names.insert(name.clone());
                         return false;
@@ -2550,7 +2573,7 @@ impl TurnBinding {
                     true
                 });
             }
-            if skill_facade && denied.contains("harness:tool/skill") {
+            if skill_facade && tools0.contains("harness:tool/skill") {
                 skill_facade = false;
                 pm1.retain(|_, id| by_kind[1].get(id).is_some_and(|c| c.local));
             }
@@ -2578,23 +2601,10 @@ impl TurnBinding {
                     .ok_or_else(|| unknown_ref(bid, KIND[k], cid))?;
                 match &c.kind {
                     CandKind::Local if k == 0 => {
-                        let proc_t = cid
-                            .strip_prefix("bundle:")
-                            .and_then(|s| s.split_once("/tool/"))
-                            .and_then(|(o, l)| {
-                                let s = srcs.get(&RuntimeSourceId::bundle(o))?;
-                                s.exports
-                                    .iter()
-                                    .find(|e| {
-                                        e.declared_id == l && e.permission != ToolPermission::Mcp
-                                    })
-                                    .map(RuntimeSourceExport::resolved_tool)
-                                    .or_else(|| s.owner.native_tools()?.resolve(l))
-                            })
-                            .map(|mut r| {
-                                r.tool = Arc::new(NamedTool::new(cid.clone(), r.tool));
-                                r
-                            });
+                        let proc_t = self.bundle_local_tool(cid).map(|(_, mut r)| {
+                            r.tool = Arc::new(NamedTool::new(cid.clone(), r.tool));
+                            r
+                        });
                         let resolved = sidecars.get(cid).cloned().or(proc_t).ok_or_else(|| {
                             BE::UnsupportedBundleFeature {
                                 bundle_id: bid.into(),
@@ -2730,6 +2740,11 @@ impl TurnBinding {
     /// rights and count only when `deny` names them. Anything this agent
     /// could not have been offered at all, such as a tool private to the
     /// child's own bundle, never counts.
+    ///
+    /// The set holds keys that do not depend on this agent's plane: each
+    /// tool's id and the harness id of the tool it runs, and, for a tool
+    /// `deny` names, the names it goes by. The child's compile refuses
+    /// every tool of its own that matches a key.
     pub fn withheld_tools(
         &self,
         policy: &AgentResourcePolicy,
@@ -2754,18 +2769,15 @@ impl TurnBinding {
             .unwrap_or_default();
         // The selection accepted every `deny` entry, so one that does not
         // resolve names a bundle-declared harness tool outside this agent's
-        // plane: withhold it under its canonical id if it is installed.
+        // plane: withhold its name.
         for r in &policy.resource_view.deny {
             match resolve_ref(policy, r, by_kind) {
-                Ok((k, id)) if k != 1 => {
+                Ok((0, id)) => withheld.extend(self.refusal_keys(&id, &by_kind[0][&id], true)),
+                Ok((2, id)) => {
                     withheld.insert(id);
                 }
                 Ok(_) => {}
-                Err(_) => withheld.extend(
-                    r.strip_prefix("harness:tool/")
-                        .and_then(|n| self.snapshot.tools.resolve(n))
-                        .map(|t| format!("harness:tool/{}", t.tool.name())),
-                ),
+                Err(_) => withheld.extend(r.strip_prefix("harness:tool/").map(str::to_owned)),
             }
         }
         if self
@@ -2775,17 +2787,63 @@ impl TurnBinding {
         {
             return Ok(withheld);
         }
-        for k in [0, 2] {
-            withheld.extend(
-                by_kind[k]
-                    .iter()
-                    .filter(|(id, c)| {
-                        !ids[k].contains(*id) && (k != 0 || c.view().inject.is_none())
+        for (id, c) in &by_kind[0] {
+            if !ids[0].contains(id) && c.view().inject.is_none() {
+                withheld.extend(self.refusal_keys(id, c, false));
+            }
+        }
+        withheld.extend(
+            by_kind[2]
+                .keys()
+                .filter(|id| !ids[2].contains(*id))
+                .cloned(),
+        );
+        Ok(withheld)
+    }
+    /// The keys a tool candidate is refused under: its id and the harness id
+    /// of the tool it runs, which a bundle-local id shares with the harness
+    /// id of the same tool, and with `names` every name it is selected by,
+    /// including the local id its bundle declares.
+    fn refusal_keys(&self, id: &str, c: &Cand, names: bool) -> Vec<String> {
+        let canon = match c.kind {
+            CandKind::Local => self.bundle_local_tool(id).map(|(n, _)| n),
+            _ => id.strip_prefix("harness:tool/").map(str::to_owned),
+        };
+        let mut keys = vec![id.to_owned()];
+        if names {
+            keys.push(c.short.clone());
+            keys.extend(c.aliases.iter().cloned());
+            keys.extend(
+                self.snapshot
+                    .sources
+                    .values()
+                    .flat_map(|s| &s.exports)
+                    .filter(|e| {
+                        canon.as_deref() == Some(e.canonical_name.as_str())
+                            && e.permission != ToolPermission::Mcp
                     })
-                    .map(|(id, _)| id.clone()),
+                    .map(|e| e.declared_id.clone()),
             );
         }
-        Ok(withheld)
+        keys.extend(canon.map(|n| format!("harness:tool/{n}")));
+        keys
+    }
+    /// The tool a bundle-local id `bundle:<owner>/tool/<local>` runs, with
+    /// the name the harness registers it under.
+    fn bundle_local_tool(&self, cid: &str) -> Option<(String, ResolvedTool)> {
+        let (o, l) = cid.strip_prefix("bundle:")?.split_once("/tool/")?;
+        let s = self.snapshot.sources.get(&RuntimeSourceId::bundle(o))?;
+        match s
+            .exports
+            .iter()
+            .find(|e| e.declared_id == l && e.permission != ToolPermission::Mcp)
+        {
+            Some(e) => Some((e.canonical_name.clone(), e.resolved_tool())),
+            None => {
+                let r = s.owner.native_tools()?.resolve(l)?;
+                Some((r.tool.name().to_owned(), r))
+            }
+        }
     }
     fn select_resources(
         &self,
