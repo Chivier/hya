@@ -1,8 +1,10 @@
 //! Shared session-tree and working-directory lookups.
 use super::SessionEngine;
 use crate::core_kernel::CoreError;
+use crate::engine::TurnBinding;
 use crate::engine::model_binding::AgentSpec;
 use hya_domain::domain::{Projection, SessionId};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 impl SessionEngine {
@@ -37,6 +39,39 @@ impl SessionEngine {
             depth = depth.saturating_add(1);
         }
         Ok((cur, depth))
+    }
+    /// Tools withheld from a session running as `agent` by the sessions
+    /// that spawned it, nearest parent first, each counted as its own agent.
+    pub(crate) async fn inherited_tool_denials(
+        &self,
+        mut parent: Option<SessionId>,
+        agent: &str,
+        binding: &TurnBinding,
+    ) -> Result<BTreeSet<String>, CoreError> {
+        let (mut denied, mut child) = (BTreeSet::new(), agent.to_owned());
+        for _ in 0..1024 {
+            let Some(session) = parent else { break };
+            let projection = self.store.read_projection_core(session).await?;
+            let fallback = binding.agent_catalog().default_agent_id();
+            let recorded = projection.session.agent.as_ref().map(|a| a.as_str());
+            // Match the session's fallback for an agent no longer installed.
+            // A known agent with an invalid policy must never be widened to
+            // the default agent's tools.
+            let id = recorded
+                .filter(|id| binding.resolve_agent(id).is_some())
+                .unwrap_or(fallback);
+            let policy = binding
+                .agent_resource_policy(id)
+                .map_err(CoreError::bundle)?;
+            denied.extend(
+                binding
+                    .withheld_tools(&policy, &child)
+                    .map_err(CoreError::bundle)?,
+            );
+            child = id.to_owned();
+            parent = projection.session.parent;
+        }
+        Ok(denied)
     }
     pub(super) async fn bundle_root(&self, s: SessionId) -> Result<SessionId, CoreError> {
         if let Some(r) = self.turn_gate.bundle_sessions.known_root(s) {

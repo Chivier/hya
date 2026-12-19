@@ -316,7 +316,7 @@ See [Subagents & Workflows](../guide/subagents-and-workflows.md) for usage patte
 
 | Tool | Bundle | Default permission | What it does |
 | --- | --- | --- | --- |
-| `plan_exit` | `hya/plan` | Interactive *(alias `plan`)* | Show the user the full text of the required `plan` argument and ask for approval (auto-hidden in headless runs). In a `/plan` run, approval starts the implementation by the session's own agent. In a session that runs `hya-plan` itself, the tool cannot switch agents: switch with `/agent` after approving. |
+| `plan_exit` | `hya/plan` | Interactive *(alias `plan`)* | Show the user the full text of the required `plan` argument and ask for approval (auto-hidden in headless runs). In a `/plan` run, approval starts the implementation by the session's own agent. In a session that runs `hya-plan` itself, the tool cannot switch agents: switch with `/agent` after approving. In any other session, approval tells the agent to implement the plan. |
 | `goal_complete` | `hya/goal` | Allow | Submit a completion report for the active goal. The tool acknowledges receipt. After the worker ends its turn, the reviewer checks the workspace against the goal and the latest report. Fails if the session has no active goal. |
 | `webfetch` | `hya/network` | Ask *(alias `fetch`)* | Fetch an HTTP(S) URL as `markdown`, `text`, or `html` (5 MiB cap; blocks loopback and private IPs by default). |
 | `websearch` | `hya/network` | Ask *(alias `search`)* | Search the web via Exa (default) or Parallel. |
@@ -332,12 +332,14 @@ See [Subagents & Workflows](../guide/subagents-and-workflows.md) for usage patte
 | --- | --- | --- | --- | --- |
 | `hya-main` | `hya/core-agents` | Main *(default)* | Full toolset (`can_spawn: ["*"]`) | Everyday coding, debugging, refactoring, and delegating subtasks. |
 | `hya-bare` | Core runtime | Main *(`--bare` default)* | Core `hya-bare` tools only | Minimal single-agent kernel mode with zero bundles. |
-| `hya-plan` | `hya/plan` | Main | Read-only (denies `write`, `edit`, `bash`) + `plan_exit` | Explore code and draft an implementation plan for approval. |
+| `hya-plan` | `hya/plan` | Main | Read, search, web and `ask_user` tools + `plan_exit`; spawns only `hya-scout` | Explore code and draft an implementation plan for approval. |
 | `hya-task` | `hya/multi-agent` | Subagent *(default)* | Full toolset | Focused implementation, testing, or multi-step subtasks via `task`. |
-| `hya-scout` | `hya/multi-agent` | Subagent | Read-only (denies file edits, `bash`, `task`, `archive`) | Fast parallel codebase search and inspection. |
-| `hya-reviewer` | `hya/multi-agent` | Subagent | Read-only + `bash` (denies `write`, `edit`) | Code review and running test/lint commands without editing files. |
+| `hya-scout` | `hya/multi-agent` | Subagent | Read, search and web tools only | Fast parallel codebase search and inspection. |
+| `hya-reviewer` | `hya/multi-agent` | Subagent | Read, search and web tools + `bash` and `job`; spawns only `hya-scout` | Code review and running test/lint commands without editing files. |
 
 *(Internal private agents — `hya-title` in `hya/core-agents`, `hya-goal-guide` and `hya-goal-verifier` in `hya/goal`, `hya-loop-verifier` in `hya/loop`, and `hya-pir-*` in `hya/workflow` — run automatically behind session titling, `hya goal`, `hya loop`, and `plan-impl-review`.)*
+
+The restricted roles list the tools they may use, so a bundle installed later adds nothing to them. A subagent is also refused what its spawning session was refused, and, unless the spawning agent names it in `can_spawn`, every tool that agent was not given: `hya-plan` names only `hya-scout`, so a `hya-task` started from `hya-plan` cannot write, and neither can anything it starts. See [Agent tool views](../developers/bundles.md#agent-tool-views).
 
 ---
 

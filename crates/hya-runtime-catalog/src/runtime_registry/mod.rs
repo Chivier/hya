@@ -411,6 +411,9 @@ pub struct AgentResourcePolicy {
     selected_bundle_tool_ids: Arc<Vec<String>>,
     selected_bundle_skill_ids: Arc<Vec<String>>,
     canonical_hook_ids: Arc<[String]>,
+    /// Tools the sessions that spawned this agent were refused. See
+    /// [`TurnBinding::withheld_tools`].
+    inherited_denials: Option<Arc<BTreeSet<String>>>,
 }
 #[derive(Clone)]
 pub struct BoundAgentHook {
@@ -1937,6 +1940,21 @@ impl AgentResourcePolicy {
     fn scope_label(&self) -> &str {
         self.bundle_id.as_deref().unwrap_or("builtin")
     }
+    /// Refuse this agent the tools its spawning sessions were refused. An
+    /// empty set leaves the policy as it is.
+    #[must_use]
+    pub fn with_inherited_denials(mut self, denials: BTreeSet<String>) -> Self {
+        if !denials.is_empty() {
+            match &mut self.inherited_denials {
+                Some(existing) => Arc::make_mut(existing).extend(denials),
+                None => self.inherited_denials = Some(Arc::new(denials)),
+            }
+        }
+        self
+    }
+    pub fn has_inherited_denials(&self) -> bool {
+        self.inherited_denials.is_some()
+    }
 }
 #[derive(Default)]
 pub struct BundleSelection(BTreeMap<String, SelectedBundle>);
@@ -2459,6 +2477,7 @@ impl TurnBinding {
             selected_bundle_tool_ids: Arc::default(),
             selected_bundle_skill_ids: Arc::default(),
             canonical_hook_ids: Arc::from(hooks),
+            inherited_denials: None,
         };
         let (by_kind, ids) = self.select_resources(&policy)?;
         let loc = |k: usize| {
@@ -2501,6 +2520,8 @@ impl TurnBinding {
                 (&fresh.0, &fresh.1)
             }
         };
+        // 1. The agent's own view, as if nothing were inherited: every error
+        // of its own manifest surfaces here, whoever spawned it.
         let mut valias: [SMap; 3] = Default::default();
         for (alias, target) in &policy.resource_view.aliases {
             let (k, canon) = resolve_ref(policy, target, by_kind)?;
@@ -2509,16 +2530,16 @@ impl TurnBinding {
             }
             valias[k].insert(alias.clone(), canon);
         }
-        let (pm0, mtools) = assign_kind(bid, ns, 0, by_kind, &ids[0], &valias[0], Some(2))?;
+        let (mut pm0, mut mtools) = assign_kind(bid, ns, 0, by_kind, &ids[0], &valias[0], Some(2))?;
         let (pm1, _) = assign_kind(bid, ns, 1, by_kind, &ids[1], &valias[1], None)?;
-        let (pm2, mut mmcps) = assign_kind(bid, ns, 2, by_kind, &ids[2], &valias[2], Some(0))?;
+        let (mut pm2, mut mmcps) = assign_kind(bid, ns, 2, by_kind, &ids[2], &valias[2], Some(0))?;
         if let Some(dup) = pm0.keys().find(|n| pm2.contains_key(*n)) {
             return Err(coll(bid, dup.clone()));
         }
-        let skill_facade = ids[0].contains("harness:tool/skill");
+        let mut skill_facade = ids[0].contains("harness:tool/skill");
         if !skill_facade
-            && ids[1]
-                .iter()
+            && pm1
+                .values()
                 .any(|id| by_kind[1].get(id).is_some_and(|c| !c.local))
         {
             return Err(invalid(
@@ -2539,23 +2560,10 @@ impl TurnBinding {
                     .ok_or_else(|| unknown_ref(bid, KIND[k], cid))?;
                 match &c.kind {
                     CandKind::Local if k == 0 => {
-                        let proc_t = cid
-                            .strip_prefix("bundle:")
-                            .and_then(|s| s.split_once("/tool/"))
-                            .and_then(|(o, l)| {
-                                let s = srcs.get(&RuntimeSourceId::bundle(o))?;
-                                s.exports
-                                    .iter()
-                                    .find(|e| {
-                                        e.declared_id == l && e.permission != ToolPermission::Mcp
-                                    })
-                                    .map(RuntimeSourceExport::resolved_tool)
-                                    .or_else(|| s.owner.native_tools()?.resolve(l))
-                            })
-                            .map(|mut r| {
-                                r.tool = Arc::new(NamedTool::new(cid.clone(), r.tool));
-                                r
-                            });
+                        let proc_t = self.bundle_local_tool(cid).map(|(_, mut r)| {
+                            r.tool = Arc::new(NamedTool::new(cid.clone(), r.tool));
+                            r
+                        });
                         let resolved = sidecars.get(cid).cloned().or(proc_t).ok_or_else(|| {
                             BE::UnsupportedBundleFeature {
                                 bundle_id: bid.into(),
@@ -2600,9 +2608,25 @@ impl TurnBinding {
                         tools.insert(pname.clone(), res.clone());
                     }
                     CandKind::Mcp(res) => {
+                        if tools.contains_key(pname) {
+                            return Err(coll(bid, pname.clone()));
+                        }
                         tools.insert(pname.clone(), res.clone());
                     }
                     CandKind::Skill(_) => return Err(unknown_ref(bid, KIND[k], cid)),
+                }
+            }
+        }
+        for (srv, exp) in &mcp_exp {
+            if mmcps.remove(srv) {
+                for n in exp {
+                    if !is_model_name(n) {
+                        return Err(invalid(
+                            bid,
+                            format!("expanded MCP tool `{n}` needs a shorter alias"),
+                        ));
+                    }
+                    mmcps.insert(n.clone());
                 }
             }
         }
@@ -2619,19 +2643,80 @@ impl TurnBinding {
             e.name = pname.clone();
             skills.push(e);
         }
-        for (srv, exp) in mcp_exp {
-            if mmcps.remove(&srv) {
-                for n in exp {
-                    if !is_model_name(&n) {
-                        return Err(invalid(
-                            bid,
-                            format!("expanded MCP tool `{n}` needs a shorter alias"),
-                        ));
-                    }
-                    mmcps.insert(n);
+        // A view without file read gets a `read` that serves only the
+        // registered URI schemes.
+        let uri_read = |pm0: &SMap, tools: &BTreeMap<String, ResolvedTool>| match by_kind[0]
+            .get("harness:tool/read")
+        {
+            Some(Cand {
+                kind: CandKind::Tool(res, _),
+                ..
+            }) if !self.snapshot.uri_schemes.is_empty()
+                && !pm0.values().any(|id| id == "harness:tool/read")
+                && !tools.contains_key("read") =>
+            {
+                Some(res)
+            }
+            _ => None,
+        };
+        let own_uri_read = uri_read(&pm0, &tools).is_some();
+        if let Some(n) = policy
+            .advertise
+            .iter()
+            .find(|n| !tools.contains_key(*n) && !(own_uri_read && *n == "read"))
+        {
+            return Err(invalid(
+                bid,
+                format!(
+                    "agent `{}` advertise: tool `{n}` not in view",
+                    policy.agent_id
+                ),
+            ));
+        }
+        // 2. Take away what the sessions above refused, which cannot fail: a
+        // tool matched by every key a spawner may have refused it under and
+        // every name it answers to here, with all its public spellings; an
+        // MCP server by its id, with the tools it expands to. The advertise
+        // list stays: a name not in the view filters nothing.
+        if let Some(denied) = policy.inherited_denials.as_deref() {
+            let refused: BTreeSet<String> = pm0
+                .iter()
+                .filter(|(name, id)| {
+                    let c = &by_kind[0][id.as_str()];
+                    !c.view().undeniable
+                        && (denied.contains(*name)
+                            || self
+                                .refusal_keys(id, c, true)
+                                .iter()
+                                .any(|k| denied.contains(k)))
+                })
+                .map(|(_, id)| id.clone())
+                .collect();
+            pm0.retain(|name, id| {
+                let keep = !refused.contains(id);
+                if !keep {
+                    tools.remove(name);
+                    mtools.remove(name);
                 }
+                keep
+            });
+            pm2.retain(|name, id| {
+                let keep = !denied.contains(id);
+                if !keep {
+                    let exp = mcp_exp.remove(name).unwrap_or_default();
+                    for n in exp.iter().chain([name]) {
+                        tools.remove(n);
+                        mmcps.remove(n);
+                    }
+                }
+                keep
+            });
+            if refused.contains("harness:tool/skill") {
+                skill_facade = false;
+                skills.retain(|e| by_kind[1][&pm1[&e.name]].local);
             }
         }
+        // 3. What depends on the whole view follows from what is left.
         let mut schemas = Vec::new();
         for n in mtools.iter().chain(&mmcps) {
             let mut s = tools
@@ -2643,14 +2728,7 @@ impl TurnBinding {
             schemas.push(s);
         }
         let mut tools = self.with_scheme_dispatch(tools);
-        if !self.snapshot.uri_schemes.is_empty()
-            && !ids[0].contains("harness:tool/read")
-            && !tools.contains_key("read")
-            && let Some(Cand {
-                kind: CandKind::Tool(res, _),
-                ..
-            }) = by_kind[0].get("harness:tool/read")
-        {
+        if let Some(res) = uri_read(&pm0, &tools) {
             let ur: Arc<dyn Tool> = Arc::new(UriReadTool(
                 Arc::clone(&res.tool),
                 Arc::clone(&self.snapshot.uri_schemes),
@@ -2660,15 +2738,6 @@ impl TurnBinding {
             r.tool = ur;
             tools.insert("read".into(), r);
         }
-        if let Some(n) = policy.advertise.iter().find(|n| !tools.contains_key(*n)) {
-            return Err(invalid(
-                bid,
-                format!(
-                    "agent `{}` advertise: tool `{n}` not in view",
-                    policy.agent_id
-                ),
-            ));
-        }
         Ok(Arc::new(CompiledResourceView {
             tools,
             schemas,
@@ -2677,6 +2746,129 @@ impl TurnBinding {
             skills: Arc::new(skills),
             skill_facade_selected: skill_facade,
         }))
+    }
+    /// The tools and MCP servers an agent spawned as `child` by this
+    /// agent is refused: those withheld from the sessions that spawned this
+    /// agent, those its `deny` names, and, unless its `can_spawn` names
+    /// `child`, every other one it could have been given and was not.
+    /// Naming an agent in `can_spawn` hands it the view of its own policy.
+    /// Tools the harness injects for coordination are governed by spawn
+    /// rights and count only when `deny` names them. Anything this agent
+    /// could not have been offered at all, such as a tool private to the
+    /// child's own bundle, never counts.
+    ///
+    /// The set holds keys that do not depend on this agent's plane: each
+    /// tool's id and the harness id of the tool it runs, and, for a tool
+    /// `deny` names, the names it goes by. The child's compile refuses
+    /// every tool of its own that matches a key.
+    pub fn withheld_tools(
+        &self,
+        policy: &AgentResourcePolicy,
+        child: &str,
+    ) -> BRes<BTreeSet<String>> {
+        let cached = lock(&self.place.selections)
+            .get(&policy.agent_id)
+            .filter(|s| Arc::ptr_eq(&s.0.resource_view, &policy.resource_view))
+            .cloned();
+        let fresh;
+        let (by_kind, ids) = match cached.as_deref() {
+            Some(s) => (&s.1, &s.2),
+            None => {
+                fresh = self.select_resources(policy)?;
+                (&fresh.0, &fresh.1)
+            }
+        };
+        let mut withheld: BTreeSet<String> = policy
+            .inherited_denials
+            .as_deref()
+            .cloned()
+            .unwrap_or_default();
+        // The selection accepted every `deny` entry, so one that does not
+        // resolve names a bundle-declared harness tool outside this agent's
+        // plane: withhold its name.
+        for r in &policy.resource_view.deny {
+            match resolve_ref(policy, r, by_kind) {
+                Ok((0, id)) => withheld.extend(self.refusal_keys(&id, &by_kind[0][&id], true)),
+                Ok((2, id)) => {
+                    withheld.insert(id);
+                }
+                Ok(_) => {}
+                Err(_) => withheld.extend(r.strip_prefix("harness:tool/").map(str::to_owned)),
+            }
+        }
+        if self
+            .snapshot
+            .catalog
+            .names_in_can_spawn(&policy.agent_id, child)
+        {
+            return Ok(withheld);
+        }
+        // One executable can have several ids: leaving one out refuses
+        // nothing when this agent holds the tool under another.
+        let held: BTreeSet<String> = ids[0]
+            .iter()
+            .flat_map(|id| self.refusal_keys(id, &by_kind[0][id], false))
+            .collect();
+        for (id, c) in &by_kind[0] {
+            if !ids[0].contains(id) && c.view().inject.is_none() {
+                let keys = self.refusal_keys(id, c, false);
+                if !keys.iter().any(|k| held.contains(k)) {
+                    withheld.extend(keys);
+                }
+            }
+        }
+        withheld.extend(
+            by_kind[2]
+                .keys()
+                .filter(|id| !ids[2].contains(*id))
+                .cloned(),
+        );
+        Ok(withheld)
+    }
+    /// The keys a tool candidate is refused under: its id and the harness id
+    /// of the tool it runs, which a bundle-local id shares with the harness
+    /// id of the same tool, and with `names` every name it is selected by,
+    /// including the local id its bundle declares.
+    fn refusal_keys(&self, id: &str, c: &Cand, names: bool) -> Vec<String> {
+        let canon = match c.kind {
+            CandKind::Local => self.bundle_local_tool(id).map(|(n, _)| n),
+            _ => id.strip_prefix("harness:tool/").map(str::to_owned),
+        };
+        let mut keys = vec![id.to_owned()];
+        if names {
+            keys.push(c.short.clone());
+            keys.extend(c.aliases.iter().cloned());
+            keys.extend(
+                self.snapshot
+                    .sources
+                    .values()
+                    .flat_map(|s| &s.exports)
+                    .filter(|e| {
+                        canon.as_deref() == Some(e.canonical_name.as_str())
+                            && e.permission != ToolPermission::Mcp
+                    })
+                    .map(|e| e.declared_id.clone()),
+            );
+        }
+        keys.extend(canon.map(|n| format!("harness:tool/{n}")));
+        keys
+    }
+    /// The tool a bundle-local id `bundle:<owner>/tool/<local>` runs, with
+    /// the name the harness registers it under.
+    fn bundle_local_tool(&self, cid: &str) -> Option<(String, ResolvedTool)> {
+        let (o, l) = cid.strip_prefix("bundle:")?.split_once("/tool/")?;
+        let s = self.snapshot.sources.get(&RuntimeSourceId::bundle(o))?;
+        match s
+            .exports
+            .iter()
+            .find(|e| e.declared_id == l && e.permission != ToolPermission::Mcp)
+        {
+            Some(e) => Some((e.canonical_name.clone(), e.resolved_tool())),
+            None => {
+                let r = s.owner.native_tools()?.resolve(l)?;
+                Some((r.tool.name().to_owned(), r))
+            }
+        }
     }
     fn select_resources(
         &self,
@@ -2873,13 +3065,37 @@ impl TurnBinding {
             }
         }
         let (bid, view) = (policy.scope_label(), &policy.resource_view);
+        // Harness skills that only `harness:skill/*` selects.
+        let mut wildcard_harness_skills = BTreeSet::new();
         let mut sel: [BTreeSet<String>; 3] = if view.allow.is_empty() {
             std::array::from_fn(|k| by_kind[k].keys().cloned().collect())
         } else {
             let mut allow: [BTreeSet<String>; 3] = Default::default();
+            let mut all_skills = false;
             for r in &view.allow {
-                let (k, c) = resolve_ref(policy, r, &by_kind)?;
+                if r == ALL_SKILLS {
+                    all_skills = true;
+                    continue;
+                }
+                let (k, c) = match resolve_ref(policy, r, &by_kind) {
+                    Ok(h) => h,
+                    // No such tool here, for one because the bundle that
+                    // provides it is not installed: there is nothing to
+                    // allow. Unlike a `deny`, skipping it grants nothing.
+                    Err(BE::UnknownResourceReference { .. }) if r.starts_with("harness:tool/") => {
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 allow[k].insert(c);
+            }
+            if all_skills {
+                wildcard_harness_skills = by_kind[1]
+                    .iter()
+                    .filter(|(id, c)| !c.local && !allow[1].contains(*id))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                allow[1].extend(by_kind[1].keys().cloned());
             }
             allow
         };
@@ -2910,16 +3126,11 @@ impl TurnBinding {
                 Ok(h) => h,
                 Err(BE::UnknownResourceReference { .. })
                     if r.strip_prefix("harness:tool/").is_some_and(|n| {
-                        let present = by_kind[0]
-                            .iter()
-                            .filter(|(id, _)| id.starts_with("harness:tool/"))
-                            .any(|(_, c)| c.short == n || c.aliases.iter().any(|a| a == n));
-                        !present
-                            && (self.place.known_bundle_tools.contains(n)
-                                || bundles
-                                    .bundles()
-                                    .iter()
-                                    .any(|b| b.tools().iter().any(|t| t.local_id == n)))
+                        self.place.known_bundle_tools.contains(n)
+                            || bundles
+                                .bundles()
+                                .iter()
+                                .any(|b| b.tools().iter().any(|t| t.local_id == n))
                     }) =>
                 {
                     continue;
@@ -2938,6 +3149,11 @@ impl TurnBinding {
                 ));
             }
             sel[k].remove(&c);
+        }
+        // Harness skills are served by the skill tool. Without it the
+        // wildcard selects only the agent's own skills.
+        if !sel[0].contains("harness:tool/skill") {
+            sel[1].retain(|id| !wildcard_harness_skills.contains(id));
         }
         if !policy.spawn_rights {
             sel[0].retain(|id| {
@@ -3408,6 +3624,8 @@ fn skill_index<'a>(
         s
     })
 }
+/// `resource_view.allow` entry that selects every skill in the agent's plane.
+const ALL_SKILLS: &str = "harness:skill/*";
 fn ref_kind(r: &str) -> Option<usize> {
     let k = if let Some(rest) = r.strip_prefix("harness:") {
         rest.split_once('/')?.0
@@ -3441,9 +3659,20 @@ fn resolve_ref(
                 plane: policy.plane.as_str().into(),
             });
         }
-        return by_kind[k]
-            .contains_key(r)
-            .then(|| (k, r.into()))
+        if by_kind[k].contains_key(r) {
+            return Ok((k, r.into()));
+        }
+        // `harness:tool/<name>` also means the tool that answers to the name
+        // here, such as an export that takes over a builtin's name.
+        return r
+            .strip_prefix("harness:tool/")
+            .and_then(|n| {
+                by_kind[0].iter().find(|(id, c)| {
+                    id.starts_with("harness:tool/")
+                        && (c.short == n || c.aliases.iter().any(|a| a == n))
+                })
+            })
+            .map(|(id, _)| (0, id.clone()))
             .ok_or_else(|| unknown_ref(bid, KIND[k], r));
     }
     let hits: Vec<_> = by_kind

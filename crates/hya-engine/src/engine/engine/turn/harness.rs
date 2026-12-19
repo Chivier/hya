@@ -756,12 +756,25 @@ impl EngineHarness<'_> {
             }
         };
         let sid = self.stable_id.as_str();
+        let inherited = match self
+            .tc
+            .engine
+            .inherited_tool_denials(proj.session.parent, sid, &fresh)
+            .await
+        {
+            Ok(denied) => denied,
+            Err(error) => {
+                tracing::warn!(%session, %error, "round rebind failed to read the spawning sessions; keeping the current runtime generation");
+                return Ok(false);
+            }
+        };
         let (mat, comp, roster) = match effective_agent_for_binding_with_sidecar_tools(
             base_agent,
             sid,
             &fresh,
             self.tc.guidance.as_deref(),
             sc_tools,
+            &inherited,
         )
         .and_then(|(m, c)| agent_roster(&fresh, sid).map(|r| (m, c, r)))
         {

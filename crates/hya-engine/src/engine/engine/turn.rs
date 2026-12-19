@@ -860,8 +860,13 @@ impl SessionEngine {
                     .await?;
             }
             let g_text = (!is_uc).then_some(guidance.as_deref()).flatten();
+            // A spawned session never holds a tool its spawners were refused.
+            let inherited = self
+                .inherited_tool_denials(proj.session.parent, bound_agent.as_str(), &binding)
+                .await?;
             let (live_agent, agents, resources) = match resolved {
                 Some((agents, policy, tools)) => {
+                    let policy = policy.with_inherited_denials(inherited);
                     let res = binding
                         .compile_agent_resources_with_sidecar_tools(&policy, &tools)
                         .map_err(CoreError::bundle)?;
@@ -879,10 +884,11 @@ impl SessionEngine {
                             &binding,
                             g_text,
                             &root_sc_tools,
+                            &inherited,
                         )?;
                         Ok((a, agent_roster(&binding, bound_agent.as_str())?, res))
                     };
-                    if g_text.is_none() && root_sc_tools.is_empty() {
+                    if g_text.is_none() && root_sc_tools.is_empty() && inherited.is_empty() {
                         self.turn_caches
                             .agent(agent, bound_agent.as_str(), &binding, build)?
                     } else {
