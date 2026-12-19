@@ -3,7 +3,7 @@ import { HyaClient, type MessageInfo, type SessionInfo } from "../src/client"
 import { createCommandRegistry } from "../src/commands"
 import { resolveGrpcOperation } from "../src/grpc_client"
 import { createTurnRunner, steerOutcomeStatus, steerUnavailableStatus } from "../src/app/controller"
-import { createAppStore, parseSteerExtensions, TranscriptOverlay, transcriptViews, workingLineText } from "../src/state/store"
+import { createAppStore, parseSteerExtensions, shellMarker, TranscriptOverlay, transcriptViews, workingLineText } from "../src/state/store"
 import { renderApp } from "./support/appHarness"
 import { jsonResponse } from "./support/mockBackend"
 
@@ -294,28 +294,60 @@ describe("Steering from the TUI", () => {
     }
   })
 
-  test("a turn mismatch leaves the turn running, records no receipt, and restores the draft", async () => {
-    const app = await renderApp({
-      seed: {
-        sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", busy: true, lastSeq: "5" }],
-        messages: { s1: [{ id: "U1", role: "ROLE_USER", parts: [{ id: "u1p", text: { text: "first" } }], finish: "FINISH_REASON_STOP" }] },
-        onRequest: (method, path) => {
-          if (path === "/v2/health") return jsonResponse({ ok: true, capabilities: ["steering"] })
-          if (method === "POST" && path === "/v2/sessions/s1/turns/U1/steer") return jsonResponse({ outcome: "turnMismatch", turnId: "U1" })
-          if (path.includes("/cancel")) throw new Error("steer must not cancel")
-          return undefined
+  // What /steer answers by what the session runs. /steer names no turn: the TUI
+  // targets its own turn or the last user row. Where the answer is known
+  // locally (an idle session, a `!` shell, manual compaction), no SteerTurn is
+  // sent. Every answer but an accepted steer leaves the turn running, records
+  // no receipt, and restores the draft.
+  const steerRows: { state: string; reply?: string; target?: string; want: string }[] = [
+    { state: "idle", want: "No active turn to steer" },
+    { state: "own prompt", reply: "injected", target: "U1", want: "Steer accepted" },
+    { state: "own prompt", reply: "noActiveTurn", target: "U1", want: "No active turn to steer" },
+    { state: "own prompt", reply: "turnMismatch", target: "U1", want: "Turn U1 is no longer active" },
+    { state: "own prompt", reply: "notSteerable", target: "U1", want: "cannot accept a steer" },
+    { state: "other prompt", reply: "injected", target: "U1", want: "Steer accepted" },
+    { state: "other prompt", reply: "turnMismatch", target: "U1", want: "Turn U1 is no longer active" },
+    { state: "own shell", want: "cannot accept a steer" },
+    { state: "other shell", want: "cannot accept a steer" },
+    { state: "manual compaction", want: "cannot accept a steer" },
+  ]
+  for (const row of steerRows) {
+    test(`/steer during ${row.state}${row.reply ? ` · ${row.reply}` : ""}`, async () => {
+      const shell = Promise.withResolvers<void>()
+      const first: MessageInfo = { id: "U1", role: "ROLE_USER", parts: [{ id: "u1p", text: { text: "first" } }], finish: "FINISH_REASON_STOP" }
+      const note: MessageInfo = { id: "N1", role: "ROLE_USER", parts: [{ id: "n1p", text: { text: shellMarker } }] }
+      const app = await renderApp({
+        seed: {
+          sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", busy: row.state !== "idle" && row.state !== "own shell", lastSeq: "5" }],
+          messages: { s1: row.state === "other shell" ? [first, note, { id: "M1", role: "ROLE_ASSISTANT", parts: [] }] : row.state === "idle" ? [] : [first] },
+          onRequest: async (method, path) => {
+            if (path === "/v2/health") return jsonResponse({ ok: true, capabilities: ["steering"] })
+            // The daemon answers a shell's note row or a stale row as a mismatch.
+            if (path.endsWith("/steer")) return jsonResponse({ outcome: row.reply ?? "turnMismatch", turnId: "U1", ...(row.reply === "injected" ? { messageId: "U2" } : {}) })
+            if (method === "POST" && path === "/v2/sessions/s1/turns") { await shell.promise; return jsonResponse({ turn: { id: "M1", session: "s1" } }) }
+            if (path.includes("/cancel")) throw new Error("steer must not cancel")
+            return undefined
+          },
         },
-      },
+      })
+      try {
+        if (row.state === "own prompt") { app.store.beginTurn(); app.store.set("turnId", "U1") }
+        if (row.state === "manual compaction") app.store.set("compacting", { manual: true })
+        if (row.state === "own shell") {
+          void app.controller.submit("!sleep 30", "message")
+          await app.waitFor(() => app.store.state.pendingShell !== undefined)
+          app.backend.emitSession("s1", { messageStarted: { message: "N1", role: "ROLE_USER" } })
+        }
+        await app.controller.submit("/steer use a shorter timeout", "command")
+        if (row.reply !== "injected") await app.waitFor(() => app.controller.ui.composerInput?.text === "use a shorter timeout")
+        expect(app.store.state.status).toContain(row.want)
+        expect(app.backend.calls.filter((c) => c.path.endsWith("/steer")).map((c) => c.path)).toEqual(row.target ? [`/v2/sessions/s1/turns/${row.target}/steer`] : [])
+        expect(app.store.state.steers.map((r) => r.phase)).toEqual(row.reply === "injected" ? ["accepted"] : [])
+        expect(app.backend.calls.some((c) => c.path.includes("/cancel"))).toBe(false)
+      } finally {
+        shell.resolve()
+        await app.dispose()
+      }
     })
-    try {
-      await app.controller.submit("/steer stale", "command")
-      await app.waitFor(() => app.controller.ui.composerInput?.text === "stale")
-      expect(app.store.state.status).toContain("no longer active")
-      expect(app.store.state.steers).toEqual([])
-      expect(app.store.state.selected?.busy).toBe(true)
-      expect(app.backend.calls.some((c) => c.path.includes("/cancel"))).toBe(false)
-    } finally {
-      await app.dispose()
-    }
-  })
+  }
 })

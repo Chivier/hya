@@ -14,7 +14,7 @@ import { isJson, resolveBundleApiRequest, type HostCommand, type JsonValue, type
 import { customKeybindings, setCustomKeybindings, type KeyLike } from "../keyBindings"
 import type { ExitMetadata, ReloadReason } from "../reload"
 import { chatPaneLayout, closeExtensionPane, defaultPaneLayout, focusExtensionPane, openExtensionPane, paneLeaves, pinExtensionPane, projectsSidebarVisible, type PaneLayout } from "../state/panes"
-import { activeProject, askFrameRoute, askSessionLabel, assistantRole, canonicalMode, confirmKey, createAppStore, createPicker, currentModel, defaultMode, effectiveMode, endsRoundRetry, errorLine, forkHeadId, forkRows, formatUpdateProgress, globalAskRoute, hasBusyDescendant, isQuestion, isSessionPinnedToOlderGeneration, modeCycle, modeDisplay, modelReference, newestTopLevelSession, nextMode, noProjectStatus, otherAskNotice, pickerHighlighted, pickerKey as pickerKeyOutcome, projectScope, promptQueue, requestMode, resumeRows, revertSummary, roundRetryOf, sessionPlacement, sessionRow, stripTerminalControls, toolCallsFinish, transcriptLimit, transcriptViews, treeSessionIds, truncate, turnActive, webNotice, type AppState, type AppStore, type FinishedInfo, type OverlayEffect, type PickerRow, type PickerSpec, type PromptChoice, type QueuedPrompt, type ReloadOutcome, type ReloadTarget, type SessionMetaPatch } from "../state/store"
+import { activeProject, askFrameRoute, askSessionLabel, assistantRole, canonicalMode, confirmKey, createAppStore, createPicker, currentModel, defaultMode, effectiveMode, endsRoundRetry, errorLine, forkHeadId, forkRows, formatUpdateProgress, globalAskRoute, hasBusyDescendant, isQuestion, isSessionPinnedToOlderGeneration, modeCycle, modeDisplay, modelReference, newestTopLevelSession, nextMode, noProjectStatus, otherAskNotice, pickerHighlighted, pickerKey as pickerKeyOutcome, projectScope, promptQueue, requestMode, resumeRows, revertSummary, roundRetryOf, sessionPlacement, sessionRow, shellMarker, stripTerminalControls, toolCallsFinish, transcriptLimit, transcriptViews, treeSessionIds, truncate, turnActive, webNotice, type AppState, type AppStore, type FinishedInfo, type OverlayEffect, type PickerRow, type PickerSpec, type PromptChoice, type QueuedPrompt, type ReloadOutcome, type ReloadTarget, type SessionMetaPatch } from "../state/store"
 import { autoThemeSetting, resolveThemeSetting, setThemeSetting, themeSetting } from "../theme"
 import { backendVersionError } from "../version"
 import { createViewsController } from "../views/controller"
@@ -1286,17 +1286,23 @@ export function createController({ client, store, directory, remote: startedRemo
     if (!composer || composer.text().trim()) return false
     composer.setText(text); return true
   }
+  const lastUserRow = () => store.state.mergedTranscript.findLast((m) => m.role === "ROLE_USER")
   const currentSteerTurnId = () => {
     const sel = store.state.selected
     if (!sel) return undefined
     if (store.state.turnId) return store.state.turnId
-    const transcript = store.state.mergedTranscript
-    for (let i = transcript.length - 1; i >= 0; i--) {
-      const m = transcript[i]!
-      if (m.role !== "ROLE_USER") continue
-      const applied = [...store.state.steers].reverse().find((r) => r.phase === "applied" && r.session === sel.id && r.messageId === m.id)
-      return applied?.turnId ?? m.id
-    }
+    const m = lastUserRow()
+    if (!m) return undefined
+    const applied = [...store.state.steers].reverse().find((r) => r.phase === "applied" && r.session === sel.id && r.messageId === m.id)
+    return applied?.turnId ?? m.id
+  }
+  // Answers known without the daemon: a `!` shell (ours, or another client's whose
+  // note row is the last user row) and manual compaction cannot accept a steer.
+  const localSteerOutcome = () => {
+    const s = store.state
+    if (s.pendingShell !== undefined || s.compacting?.manual) return "notSteerable"
+    if (!turnActive(s)) return "noActiveTurn"
+    if (!s.turnId && lastUserRow()?.parts?.map((p) => p.text?.text ?? "").join("") === shellMarker) return "notSteerable"
     return undefined
   }
   async function steerActiveTurn(text: string) {
@@ -1305,7 +1311,8 @@ export function createController({ client, store, directory, remote: startedRemo
     if (sel.parent) { status(readOnlyStatus); return }
     const restore = () => restoreSteerDraft(text)
     const report = (message: string, restored = false) => status(restored ? `${message} · draft restored` : message)
-    if (!turnActive(store.state)) { report(steerOutcomeStatus("noActiveTurn", ""), restore()); return }
+    const local = localSteerOutcome()
+    if (local) { report(steerOutcomeStatus(local, ""), restore()); return }
     if (typeof client.steerTurn !== "function") { report(steerUnavailableStatus, restore()); return }
     // A queued prompt may take over this session while the health check runs.
     const turn = currentSteerTurnId()
