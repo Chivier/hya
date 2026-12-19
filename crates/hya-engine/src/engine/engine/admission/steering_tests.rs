@@ -589,3 +589,91 @@ async fn stop_after_the_harness_took_a_steer_withdraws_it_like_other_stops() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn a_detached_call_records_the_approval_it_ran_under_once() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let dir = tempfile::tempdir().unwrap();
+        let held = Arc::new(UnknownTool::default());
+        let registry = stand_in_registry();
+        registry
+            .register_with_permission(held.clone(), ToolPermission::Tool)
+            .unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (plane, mut asks) = PermissionPlane::new(PermissionPolicy::default());
+        let engine = SessionEngine::new(
+            crate::store::SessionStore::connect_memory().await.unwrap(),
+            Arc::new(ProviderRouter::new().with(Arc::new(HeldModel(tx)))),
+            runtime(registry),
+            plane,
+            EventBus::default(),
+        )
+        .with_pure_context(true);
+        let agent = fixture::agent("resident", "fake", dir.path().to_path_buf());
+        let s = engine
+            .create(fixture::project(
+                None,
+                agent.name.clone(),
+                agent.model.clone(),
+                agent.workdir.to_string_lossy().into_owned(),
+            ))
+            .await
+            .unwrap();
+        engine.set_permission_mode(s, "manual").await.unwrap();
+        let admitted = engine
+            .admit_turn::<CoreError>(s, TurnStart::IfIdle, &CancellationToken::new(), async {
+                engine.admit_user_prompt(s, "run".into()).await.map(Some)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        admitted.enable_steering();
+        let turn = admitted.prompt();
+        let run =
+            engine.run_admitted_turn(admitted, &agent, CancellationToken::new(), &[], None, None);
+        let control = async {
+            let ask = asks.recv().await.unwrap();
+            ask.reply.send(crate::tool::Decision::AllowOnce).unwrap();
+            held.entered.notified().await;
+            assert!(matches!(
+                engine
+                    .steer_turn(s, turn, "redirect".into(), vec![], None)
+                    .await
+                    .unwrap(),
+                SteerOutcome::Injected { .. }
+            ));
+            held.release.notify_one();
+        };
+        let (result, ()) = tokio::join!(run, control);
+        assert_eq!(result.unwrap(), FinishReason::Stop);
+        assert_eq!(held.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Wait for the detached call to report.
+        let delivered = |events: &[hya_domain::domain::Envelope]| {
+            events.iter().any(|e| {
+                matches!(&e.event, Event::Extension { bundle, kind, .. }
+                    if bundle == BUNDLE && kind == "delivered")
+            })
+        };
+        while !delivered(&engine.replay(s).await.unwrap()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let events = engine.replay(s).await.unwrap();
+        let allowed: usize = events
+            .iter()
+            .filter_map(|e| match &e.event {
+                Event::PermissionBatchDecided { batch, .. } => Some(batch.allowed_count),
+                _ => None,
+            })
+            .sum();
+        let receipts: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.event {
+                Event::ToolResult { authorization, .. } => Some(authorization.is_some()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!((allowed, receipts), (1, vec![true]));
+    })
+    .await
+    .unwrap();
+}

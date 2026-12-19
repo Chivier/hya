@@ -314,6 +314,20 @@ impl BatchAudit {
         }
     }
 
+    /// Record the authorization a call ran under. Returns it for the call's
+    /// result when the batch did not already announce it.
+    fn ran(
+        &mut self,
+        call: ToolCallId,
+        ev: AuditDecision,
+        mixed: bool,
+    ) -> Option<Box<ToolAuthorization>> {
+        let auth =
+            (mixed || self.initial.get(&call) != Some(&ev)).then(|| Box::new(ev.authorization()));
+        self.actual.insert(call, ev);
+        auth
+    }
+
     fn new_groups(&mut self, asks: &[GroupedAsk]) -> Vec<PermissionGroup> {
         let mut out = Vec::new();
         for ask in asks {
@@ -495,7 +509,8 @@ struct DetachGate {
 #[derive(Default)]
 struct DetachState {
     preempted: bool,
-    dispatched: BTreeSet<ToolCallId>,
+    /// Each started call with the authorization it runs under.
+    dispatched: BTreeMap<ToolCallId, Option<AuditDecision>>,
 }
 
 impl DetachGate {
@@ -505,16 +520,16 @@ impl DetachGate {
         }
     }
 
-    fn try_dispatch(&self, call: ToolCallId) -> bool {
+    fn try_dispatch(&self, call: ToolCallId, actual: Option<&AuditDecision>) -> bool {
         let mut state = lock(&self.inner);
         if state.preempted {
             return false;
         }
-        state.dispatched.insert(call);
+        state.dispatched.insert(call, actual.cloned());
         true
     }
 
-    fn detach(&self) -> BTreeSet<ToolCallId> {
+    fn detach(&self) -> BTreeMap<ToolCallId, Option<AuditDecision>> {
         let mut state = lock(&self.inner);
         state.preempted = true;
         state.dispatched.clone()
@@ -1156,7 +1171,7 @@ impl OwnedGate {
                 if !before.is_empty() {
                     ctx.emit_batch(before).await?;
                 }
-                let empty = BTreeSet::new();
+                let empty = BTreeMap::new();
                 let all: BTreeSet<usize> = (0..ordered.len()).collect();
                 emit_steer_receipts(&ctx, &ordered, &exec_ids, &empty, &all, batch_started).await?;
                 if let Some(t) = tx.take() {
@@ -1254,7 +1269,7 @@ impl OwnedGate {
             if !before.is_empty() {
                 ctx.commit_durable(before).await?;
             }
-            let empty = BTreeSet::new();
+            let empty = BTreeMap::new();
             let all: BTreeSet<usize> = (0..ordered.len()).collect();
             emit_steer_receipts(&ctx, &ordered, &exec_ids, &empty, &all, batch_started).await?;
             finished.cancel();
@@ -1546,12 +1561,18 @@ impl OwnedGate {
         {
             finished.cancel();
             drop(parked);
-            let dispatched = detach_gate.detach();
+            // A detached call reports no result here, so record its authorization now.
+            let mixed = self.state.mixed_audit.is_some();
+            let dispatched: BTreeMap<_, _> = detach_gate
+                .detach()
+                .into_iter()
+                .map(|(call, actual)| (call, actual.and_then(|ev| audit.ran(call, ev, mixed))))
+                .collect();
             let steering = ctx.steering.clone();
             let mut detached_calls: HashMap<usize, DetachedCall> = HashMap::new();
             for &idx in &pending {
                 let id = exec_ids[idx].clone();
-                if dispatched.contains(&ordered[idx].1) {
+                if dispatched.contains_key(&ordered[idx].1) {
                     ctx.engine.executions().mark_detached(ctx.session, &id);
                     let detached = steering.as_ref().map(|s| s.detached(id.clone()));
                     detached_calls.insert(
@@ -1886,7 +1907,7 @@ impl OwnedGate {
                                     }
                                     if cancel.is_cancelled()
                                         || preempt.is_cancelled()
-                                        || !gate.try_dispatch(call.call)
+                                        || !gate.try_dispatch(call.call, actual.as_ref())
                                     {
                                         lock(&leaf).take();
                                         if !cancel.is_cancelled() {
@@ -2090,10 +2111,7 @@ impl OwnedGate {
         let (mut own_audit, mut final_auth) = (None, None);
         if let Some(audit) = audit {
             if let Some(ev) = r.actual {
-                if state.mixed_audit.is_some() || audit.initial.get(&r.call.call) != Some(&ev) {
-                    final_auth = Some(Box::new(ev.authorization()));
-                }
-                audit.actual.insert(r.call.call, ev);
+                final_auth = audit.ran(r.call.call, ev, state.mixed_audit.is_some());
             } else if matches!(r.result, Err(ToolError::Permission(_)))
                 && let Some(init) = audit.initial.get(&r.call.call)
                 && init.outcome == AuditOutcome::Pending
@@ -2354,7 +2372,7 @@ async fn emit_steer_receipts(
     ctx: &StepCtx,
     ordered: &[(PartId, ToolCallId, String)],
     exec_ids: &[String],
-    dispatched: &BTreeSet<ToolCallId>,
+    dispatched: &BTreeMap<ToolCallId, Option<Box<ToolAuthorization>>>,
     pending: &BTreeSet<usize>,
     started: std::time::Instant,
 ) -> Result<(), CoreError> {
@@ -2365,7 +2383,7 @@ async fn emit_steer_receipts(
     let mut events = Vec::with_capacity(pending.len() * 2);
     for &idx in pending {
         let (part, call, _) = &ordered[idx];
-        if dispatched.contains(call) {
+        if let Some(authorization) = dispatched.get(call) {
             let id = &exec_ids[idx];
             events.push(Event::Extension {
                 session: ctx.session,
@@ -2384,7 +2402,7 @@ async fn emit_steer_receipts(
                     "notification": "automatic"
                 }),
                 time_ms,
-                authorization: None,
+                authorization: authorization.clone(),
             });
         } else {
             events.push(Event::ToolResult {
