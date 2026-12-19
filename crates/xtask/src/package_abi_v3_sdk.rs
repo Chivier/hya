@@ -245,4 +245,17 @@ mod tests {
         }
         Ok(())
     }
+
+    /// The bundle workflow must run on a pull request that changes the SDK.
+    #[test]
+    fn bundle_workflow_runs_for_every_sdk_crate() -> Result<()> {
+        let workflow = fs::read_to_string(
+            crate::workspace::root().join(".github/workflows/release-bundle.yml"),
+        )?;
+        for name in V3_CRATES.iter().chain(&["xtask"]) {
+            let path = format!("- 'crates/{name}/**'");
+            assert!(workflow.contains(&path), "release-bundle.yml lacks {path}");
+        }
+        Ok(())
+    }
 }

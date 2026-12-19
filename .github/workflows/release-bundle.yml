@@ -3,7 +3,16 @@ on:
   pull_request:
     paths:
       - 'bundle/**'
+      # The SDK inputs: every crate in V3_CRATES of
+      # crates/xtask/src/package_abi_v3_sdk.rs, whose tests keep this list
+      # complete, and the packager itself.
       - 'crates/hya-bus/**'
+      - 'crates/hya-bundle-sdk/**'
+      - 'crates/hya-native-v3-wire/**'
+      - 'crates/hya-domain/**'
+      - 'crates/hya-proto-build/**'
+      - 'crates/hya-protojson/**'
+      - 'crates/xtask/**'
       - 'crates/hya-bundle-*/**'
       - 'crates/hya-native-v3-*/**'
       - 'crates/hya-backend/src/bundle_tooling/**'
