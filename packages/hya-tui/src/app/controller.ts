@@ -3,7 +3,7 @@ import { homedir } from "node:os"
 import { basename, resolve } from "node:path"
 import { batch, createRoot } from "solid-js"
 import { containsRelayLink, parseConnectRemote, redactRelayLinks, type Bridge, type BridgeFlags, probeHealth } from "../cli"
-import { HttpError, type CommandSummary, HyaClient, type HydrateTuiRequest, type HydrateTuiResponse, type Interaction, type ProjectInfo, type ProjectTrustInfo, type PromptAttachment, type ServerGenerationAvailable, type SessionInfo, type SkillListing, type StreamEvent, type StreamFrame } from "../client"
+import { HttpError, type CommandSummary, HyaClient, type HydrateTuiRequest, type HydrateTuiResponse, type Interaction, type MessageInfo, type ProjectInfo, type ProjectTrustInfo, type PromptAttachment, type ServerGenerationAvailable, type SessionInfo, type SkillListing, type StreamEvent, type StreamFrame } from "../client"
 import { completeCommand, createCommandRegistry, helpPickerHint, helpPickerRows, mergeCommandEntries, openModelPicker, selectAgent, toBackground, type AppActions, type CommandEntry, type CommandRegistry, type ReloadOptions } from "../commands"
 import { attachmentName, ChipTable, editText, exceedsTurnBudget, findPattern, imageMentionPaths, inSshSession, inside, isPastedImagePath, looksLikeText, maxAttachmentBytes, maxTurnAttachmentBytes, mimeForPath, prepareImage, quoteMentionPath, rankPaths, readClipboard, shellCommand, spacedImageError, spacedImageMentions, sshPathHint, validateAttachmentBytes, type AttachmentPreview, type Chip, type ClipboardPaste, fileHistory, InputHistory, promptHistoryPath, type PastedPath } from "../composer/input"
 import { printable } from "../composer/text"
@@ -1106,7 +1106,8 @@ export class NoProjectError extends Error { constructor() { super(noProjectStatu
 export const secretEntryHint = "paste or type the relay link (hidden) · Enter connects · Esc cancels", relayLinkRefusedStatus = "Not sent · the input holds a relay link, which is a secret · /connect-remote takes it", bridgeDownPromptStatus = "Not sent · the relay bridge exited · /connect-remote <link> connects again", stoppedPromptStatus = "Not sent · the backend is stopped (hya server stop) · /reconnect starts it again"
 export const steerUnavailableStatus = "Steer unavailable: this server does not support native steering · message not sent · press Enter to queue"
 export const steerWhileSendingStatus = "Cannot steer: your prompt is still being sent · message not sent · press Enter to queue"
-export const steerOutcomeStatus = (outcome: string | undefined, turnId: string) => outcome === "noActiveTurn" ? "No active turn to steer · message not sent · press Enter to queue"
+export const steerNoTurnStatus = "No turn to steer yet · message not sent · press Enter to send it as a prompt"
+export const steerOutcomeStatus = (outcome: string | undefined, turnId: string) => outcome === "noActiveTurn" ? "No active turn to steer · message not sent · press Enter to send it as a prompt"
   : outcome === "turnMismatch" ? `Turn ${turnId || "unknown"} is no longer active · steer not applied to another turn · press Enter to queue`
   : outcome === "notSteerable" ? "The active turn cannot accept a steer right now · message not applied · press Enter to queue"
   : `Steer outcome unknown (${outcome || "missing"}) · delivery not confirmed · not retried`
@@ -1287,23 +1288,27 @@ export function createController({ client, store, directory, remote: startedRemo
     if (!composer || composer.text().trim()) return false
     composer.setText(text); return true
   }
-  const lastUserRow = () => store.state.mergedTranscript.findLast((m) => m.role === "ROLE_USER")
+  const isShellNote = (m: MessageInfo | undefined) => m?.parts?.map((p) => p.text?.text ?? "").join("") === shellMarker
+  // The turn /steer targets: the TUI's own turn, else the last turn the
+  // transcript shows. A `!` shell's public id is the row after its note, so it
+  // is unknown until that row arrives.
   const currentSteerTurnId = () => {
     const sel = store.state.selected
     if (!sel) return undefined
     if (store.state.turnId) return store.state.turnId
-    const m = lastUserRow()
+    const rows = store.state.mergedTranscript, i = rows.findLastIndex((m) => m.role === "ROLE_USER"), m = rows[i]
     if (!m) return undefined
+    if (isShellNote(m)) return rows[i + 1]?.id
     const applied = [...store.state.steers].reverse().find((r) => r.phase === "applied" && r.session === sel.id && r.messageId === m.id)
     return applied?.turnId ?? m.id
   }
-  // Answers known without the daemon: a `!` shell (ours, or another client's whose
-  // note row is the last user row) and manual compaction cannot accept a steer.
-  const localSteerOutcome = () => {
+  // The TUI answers only for work it owns: its `!` shell, its manual
+  // compaction, or its prompt until CreateTurn returns the turn id, busy
+  // retries included. Mirrored state such as `busy` is the daemon's to answer.
+  const localSteerAnswer = (session: string) => {
     const s = store.state
-    if (s.pendingShell !== undefined || s.compacting?.manual) return "notSteerable"
-    if (!turnActive(s)) return "noActiveTurn"
-    if (!s.turnId && lastUserRow()?.parts?.map((p) => p.text?.text ?? "").join("") === shellMarker) return "notSteerable"
+    if (s.pendingShell !== undefined || s.ownCompaction === session) return steerOutcomeStatus("notSteerable", "")
+    if (s.running && !s.turnId) return steerWhileSendingStatus
     return undefined
   }
   async function steerActiveTurn(text: string) {
@@ -1312,14 +1317,17 @@ export function createController({ client, store, directory, remote: startedRemo
     if (sel.parent) { status(readOnlyStatus); return }
     const restore = () => restoreSteerDraft(text)
     const report = (message: string, restored = false) => status(restored ? `${message} · draft restored` : message)
-    const local = localSteerOutcome()
-    if (local) { report(steerOutcomeStatus(local, ""), restore()); return }
-    // Our prompt's turn id is known once CreateTurn answers; the last user row is an earlier turn.
-    if (!store.state.turnId && store.state.queued.some((i) => i.session === sel.id && i.state === "sending")) { report(steerWhileSendingStatus, restore()); return }
+    const local = localSteerAnswer(sel.id)
+    if (local) { report(local, restore()); return }
     if (typeof client.steerTurn !== "function") { report(steerUnavailableStatus, restore()); return }
     // A queued prompt may take over this session while the health check runs.
-    const turn = currentSteerTurnId()
-    if (!turn) { report("Cannot steer: the active turn id is not known yet · message not sent", restore()); return }
+    const turn = currentSteerTurnId(), own = turn === store.state.turnId
+    if (!turn) {
+      // Another client's `!` shell whose row has not arrived: its id is not
+      // known yet, but a shell never takes a steer, which is the daemon's answer.
+      const shell = isShellNote(store.state.mergedTranscript.findLast((m) => m.role === "ROLE_USER"))
+      report(shell ? steerOutcomeStatus("notSteerable", "") : steerNoTurnStatus, restore()); return
+    }
     if (typeof client.health === "function") {
       const health = await client.health().catch(() => undefined)
       if (store.state.selected?.id !== sel.id) return
@@ -1333,8 +1341,8 @@ export function createController({ client, store, directory, remote: startedRemo
       const outcome = typeof res?.outcome === "string" ? res.outcome : undefined
       if (outcome === "injected") {
         const turnId = res?.turnId || res?.turn_id || turn, messageId = res?.messageId || res?.message_id || undefined
-        // The stream can deliver the correction and finish before the HTTP reply.
-        if (!turnActive(store.state) || currentSteerTurnId() !== turnId) return
+        // The stream can deliver the correction and end our own turn before the HTTP reply.
+        if (own ? store.state.turnId !== turnId : currentSteerTurnId() !== turnId) return
         store.noteSteerAccepted({ session: sel.id, turnId, ...(messageId ? { messageId } : {}), clientMessageId })
         status(`Steer accepted${messageId ? ` · message ${messageId}` : ""}`)
         return

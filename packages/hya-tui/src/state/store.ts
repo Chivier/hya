@@ -859,7 +859,7 @@ export const startupStatus = "Enter prompt · /help commands · /refresh · Ctrl
 const initialState = () => ({
   ready: false, sessions: [] as SessionInfo[], messages: [] as MessageInfo[], hasOlderMessages: false, olderMessagesCursor: undefined as string | undefined,
   interactions: [] as Interaction[], descendantIds: [] as readonly string[], agents: [] as AgentSummary[], models: [] as ModelSummary[], providers: [] as ProviderSummary[], backendCommands: [] as CommandSummary[],
-  selected: undefined as SessionInfo | undefined, queued: [] as QueuedPrompt[], steers: [] as readonly SteerRecord[], running: false, compacting: undefined as { manual: boolean } | undefined, turnId: "", turnStartedAt: undefined as number | undefined, cursor: "0",
+  selected: undefined as SessionInfo | undefined, queued: [] as QueuedPrompt[], steers: [] as readonly SteerRecord[], running: false, compacting: undefined as { manual: boolean } | undefined, ownCompaction: undefined as string | undefined, turnId: "", turnStartedAt: undefined as number | undefined, cursor: "0",
   view: "chat" as View, paneLayout: defaultPaneLayout() as PaneLayout, structure: builtinPreset("workspace") as TuiStructure, startupNotices: [] as readonly string[],
   skills: [] as readonly SkillSummary[], skillDiagnostics: [] as readonly SkillDiagnostic[], commandDiagnostics: [] as readonly CatalogDiagnostic[],
   contextFiles: undefined as NonNullable<Bootstrap["contextFiles"]> | undefined, startupReady: false,
