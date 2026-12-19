@@ -83,7 +83,10 @@ Errors that are protocol-defined use JSON-RPC errors instead of an outcome:
 - `-32602` invalid params: bad JSON shape, unknown `idleBehavior`, invalid
   content block or attachment, or daemon `invalid_argument` such as an image
   rejected by the active model.
-- `-32002` unknown session.
+- `-32002` unknown session. A steer that would start a new turn after
+  `session/close`, `session/delete`, `session/archive`, or a `session/load` or
+  `session/resume` of the same session answered gets this error instead, and
+  no turn starts. A steer the daemon already holds keeps its answer.
 - `-32601` steering is not supported by the bound daemon.
 - `-32011` before `startedNewTurn`: the session's editor MCP servers could not
   be reattached to the current daemon, as for `session/prompt`. Nothing is

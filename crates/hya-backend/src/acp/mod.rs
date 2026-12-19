@@ -695,6 +695,9 @@ struct Session {
     workdir: PathBuf,
     observed: Mutex<(SessionMirror, Updates)>,
     active: Mutex<Option<Arc<ActivePrompt>>>,
+    /// Written and read under `active`: set once a handler has removed this
+    /// session from `Agent::sessions`. No prompt starts on it afterwards.
+    closed: AtomicBool,
     steer_order: Mutex<SteerOrder>,
     steer_wake: Notify,
     idle: Arc<Notify>,
@@ -760,6 +763,30 @@ impl Session {
             t.stopping.store(true, Relaxed);
             t.cancel.cancel();
         }
+    }
+    /// For a handler that removed this session from `Agent::sessions`: a
+    /// request that would start a prompt on it from now on finds it unknown.
+    fn close(&self) {
+        let active = lock(&self.active);
+        self.closed.store(true, Relaxed);
+        drop(active);
+        self.cancel();
+    }
+    fn is_closed(&self) -> bool {
+        let _active = lock(&self.active);
+        self.closed.load(Relaxed)
+    }
+    /// Makes `prompt` the session's prompt unless one is active (`false`).
+    fn install(&self, prompt: &Arc<ActivePrompt>) -> Result<bool> {
+        let mut active = lock(&self.active);
+        if self.closed.load(Relaxed) {
+            return Err(unk(&self.id));
+        }
+        if active.is_some() {
+            return Ok(false);
+        }
+        *active = Some(prompt.clone());
+        Ok(true)
     }
     fn active_prompt(&self) -> Option<Arc<ActivePrompt>> {
         lock(&self.active).clone()
@@ -1078,12 +1105,10 @@ impl Agent {
             );
             let steerable = matches!(kind, pb::create_turn_request::Kind::Prompt(_));
             let prompt = ActivePrompt::new(cancel.clone(), steerable);
-            let mut a = lock(&s.active);
-            if a.is_some() {
+            if !s.install(&prompt)? {
                 return Err(Error::new(-32010, "Session is busy"));
             }
-            *a = Some(prompt.clone());
-            Ok((s.clone(), kind, wants, cancel, prompt))
+            Ok((s, kind, wants, cancel, prompt))
         }
         .await;
         let (s, kind, wants, cancel, prompt) = match prep {
@@ -1199,10 +1224,13 @@ impl Agent {
         let weak = Arc::downgrade(&sess);
         {
             let mut sessions = lock(&self.sessions);
-            rp.respond(mk(sess.id.clone(), modes, opts))?;
-            if let Some(p) = sessions.insert(SessionId::new(sess.id.clone()), sess.clone()) {
-                p.cancel();
+            let id = SessionId::new(sess.id.clone());
+            // The session object this one replaces takes no prompt once this answers.
+            if let Some(p) = sessions.get(&id) {
+                p.close();
             }
+            rp.respond(mk(sess.id.clone(), modes, opts))?;
+            sessions.insert(id, sess.clone());
         }
         sess.send(
             &c,
@@ -1451,6 +1479,7 @@ impl Agent {
                 sdk: Mutex::new((url.clone(), sdk.clone())),
                 id: id.clone(),
                 active: Mutex::default(),
+                closed: AtomicBool::default(),
                 steer_order: Mutex::default(),
                 steer_wake: Notify::new(),
                 idle: Arc::default(),
@@ -1550,7 +1579,7 @@ impl Agent {
         let sdk = self.backend.sdk("").await?;
         root_session(&sdk, &id.0).await?;
         if archived && let Some(s) = lock(&self.sessions).remove(id) {
-            s.cancel();
+            s.close();
         }
         sok(
             &id.0,
@@ -2010,12 +2039,8 @@ async fn start_new_turn(
     // so a racing prompt cannot run a parallel turn.
     let cancel = agent.shutdown.child_token();
     let state = ActivePrompt::new(cancel.clone(), true);
-    {
-        let mut active = lock(&s.active);
-        if active.is_some() {
-            return Ok(steer_failed("sessionBusy"));
-        }
-        *active = Some(state.clone());
+    if !s.install(&state)? {
+        return Ok(steer_failed("sessionBusy"));
     }
     // Like `session/prompt`, a new turn needs the editor MCP servers on the current daemon.
     let rebound = tokio::select! {
@@ -2030,6 +2055,11 @@ async fn start_new_turn(
     if stop.is_cancelled() {
         release_active(s, &state);
         return Err(Error::request_cancelled());
+    }
+    // The session was closed while the editor MCP servers were reattached.
+    if s.is_closed() {
+        release_active(s, &state);
+        return Err(unk(&s.id));
     }
     let kind = pb::create_turn_request::Kind::Prompt(prompt);
     let turn = match create_turn(s, &s.sdk(), kind, client_message_id).await {
@@ -3561,7 +3591,7 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
             root_session(&sdk, &r.session_id.0).await?;
             let session = lock(&a.sessions).remove(&r.session_id);
             if let Some(s) = session {
-                s.cancel();
+                s.close();
                 // The prompt still needs the daemon session to observe the cancelled turn.
                 when_idle(&Arc::downgrade(&s), |_| ()).await;
             }
@@ -3590,7 +3620,7 @@ fn endpoint(agent: &Arc<Agent>) -> impl ConnectTo<Client> + use<> {
     let b = on!(b, a, |r: CloseSessionRequest, rp, _| {
         let res = a.opened_root(&r.session_id).await.map(|s| {
             lock(&a.sessions).remove(&r.session_id);
-            s.cancel();
+            s.close();
             CloseSessionResponse::new()
         });
         rp.respond_with_result(res)
@@ -4259,6 +4289,7 @@ mod tests {
                     Updates("/w".into(), HashMap::new(), HashMap::new()),
                 )),
                 active: Mutex::new(Some(ActivePrompt::new(cancel.clone(), true))),
+                closed: AtomicBool::default(),
                 steer_order: Mutex::default(),
                 steer_wake: Notify::new(),
                 idle: Arc::default(),
@@ -4563,7 +4594,11 @@ mod tests {
                             "extensions": {"hya.steer": lock(&m.recorded).clone()},
                         }))
                     },
-                ),
+                )
+                .delete(|| async { Json(json!({})) })
+                .patch(|RoutePath(session): RoutePath<String>| async move {
+                    Json(json!({"id": session}))
+                }),
             )
             .route(
                 "/v2/sessions/{session}/turns",
@@ -4615,6 +4650,7 @@ mod tests {
                 Updates("/w".into(), HashMap::new(), HashMap::new()),
             )),
             active: Mutex::new(active),
+            closed: AtomicBool::default(),
             steer_order: Mutex::default(),
             steer_wake: Notify::new(),
             idle: Arc::default(),
@@ -5352,6 +5388,53 @@ mod tests {
         assert!(lock(&mock.creates).is_empty());
     }
 
+    /// Each handler that removes a session: a steer queued behind one the
+    /// daemon holds starts no turn once the handler answered. It is answered
+    /// as a request that came later; the held steer keeps the daemon's answer.
+    #[tokio::test]
+    async fn a_steer_queued_before_its_session_is_removed_starts_no_turn() {
+        for method in ["session/close", "session/delete", "session/archive"] {
+            let mock = Arc::new(SteerMock::default());
+            mock.health.store(true, Relaxed);
+            mock.block_first.store(true, Relaxed);
+            let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+            lock(&agent.sessions).insert(SessionId::new("S"), steering_session(&agent, "S", None));
+            let (mut editor, task) = start_rpc(agent).await;
+            rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+            let _ = rpc_recv(&mut editor, 1).await;
+            rpc_send(
+                &editor,
+                Some(2),
+                "_session/steering",
+                steering_call("S", "held", json!({"hya":{"expectedTurnId":"U1"}})),
+            );
+            tokio::time::timeout(Duration::from_secs(5), mock.started.notified())
+                .await
+                .unwrap();
+            rpc_send(
+                &editor,
+                Some(3),
+                "_session/steering",
+                steering_call("S", "queued", json!({})),
+            );
+            rpc_send(&editor, Some(4), method, json!({"sessionId":"S"}));
+            let removed = rpc_recv(&mut editor, 4).await;
+            assert!(removed.get("result").is_some(), "{method}: {removed}");
+            mock.gate.notify_one();
+            let held = rpc_recv(&mut editor, 2).await;
+            assert_eq!(held["result"]["outcome"], "injected", "{method}: {held}");
+            let queued = rpc_recv(&mut editor, 3).await;
+            assert_eq!(
+                queued["error"],
+                json!({"code":-32002,"message":"Unknown session","data":{"sessionId":"S"}}),
+                "{method}: {queued}"
+            );
+            assert!(lock(&mock.creates).is_empty(), "{method}");
+            drop(editor);
+            let _ = task.await;
+        }
+    }
+
     #[tokio::test]
     async fn steering_is_fifo_per_session_and_does_not_block_other_sessions_or_stop() {
         let mock = Arc::new(SteerMock::default());
@@ -5525,6 +5608,7 @@ mod tests {
                 Updates("/w".into(), HashMap::new(), HashMap::new()),
             )),
             active: Mutex::default(),
+            closed: AtomicBool::default(),
             steer_order: Mutex::default(),
             steer_wake: Notify::new(),
             idle: Arc::default(),
