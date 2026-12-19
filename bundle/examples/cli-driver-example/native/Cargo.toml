@@ -1,0 +1,18 @@
+[package]
+name = "hya-cli-driver-example"
+version = "0.2.7"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+hya-bus = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

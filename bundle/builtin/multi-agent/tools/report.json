@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "name": "report",
+  "description": "Submit your terminal report; it takes effect when this turn ends. The engine checks you have no unread mail and no live children (answer or archive them first). Submission ends your turn right after this tool round (no further model call).",
+  "permission": "tool",
+  "prompt_hint": "finish your subagent task with its result, once; an accepted report ends your turn. It is refused while you have unread mail (read the channel the error names, answer if needed, then report again) or live subagents (`archive` them first). A final answer without `report` is delivered as a done report and ends your episode, so ask your parent questions with `send` and use `report` to say failed.",
+  "view": { "inject": "always", "undeniable": true },
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "result": {
+        "type": "string",
+        "description": "The result summary your parent receives"
+      },
+      "outcome": {
+        "type": "string",
+        "enum": ["done", "failed"],
+        "description": "Whether the task succeeded (default done)"
+      }
+    },
+    "required": ["result"]
+  },
+  "entrypoint": {
+    "native": "report"
+  }
+}

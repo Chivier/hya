@@ -8,7 +8,7 @@ members = [
     "crates/hya-backend/tests/fixtures/cli-driver-example/native",
     "crates/hya-e2e/tests/fixtures/mini-agents/native",
 ]
-exclude = ["crates/hya-plugin-bun", "crates/hya-plugin-claude", "vendor/sevenz-rust2-0.20.2"]
+exclude = ["bundle", "crates/hya-plugin-bun", "crates/hya-plugin-claude", "vendor/sevenz-rust2-0.20.2"]
 
 [workspace.package]
 version = "0.67.2"

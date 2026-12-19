@@ -1,0 +1,11 @@
+/.abi-sdk-v3/
+/Cargo.lock
+/dist/
+/sdk/
+/target/
+/packages
+node_modules/
+builtin/provider-anthropic/dist/
+/tests/hya-bus/goal-evaluator/native/Cargo.lock
+
+/tests/hya-bus/loop-evaluator/native/Cargo.lock

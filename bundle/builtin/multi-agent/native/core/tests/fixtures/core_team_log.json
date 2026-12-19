@@ -1,0 +1,1502 @@
+{
+  "note": "Written by the core supervisor (crates/hya-engine/src/actor) before CHR-43 B.2. `events`: the session's extension events from `SessionEngine::replay`. `expected`: the core projection of those events, `Projection::from_events_with(events, &hya_tool::extension::projection_reducers())`, read through `hya_tool::extension::{team_projection, members_projection, handoff_projection}`: `roster`, `archived`, `members`, `handoff` as serialized; `channels` as kind, unit and members per channel; per handle in `inboxes`, `len` is the inbox length, `cursor` the roster entry's `resident_cursor` (0 for a handle off the roster), and `unread` the bodies of `unread_incoming_mail(handle, cursor)`.",
+  "sessions": [
+    {
+      "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+      "events": [
+        {
+          "seq": 10,
+          "ts_millis": 1795902618667,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/compaction",
+            "kind": "context_status",
+            "payload": {
+              "tokens": 8482,
+              "source": "estimate",
+              "mode": "auto",
+              "threshold": 160000
+            }
+          }
+        },
+        {
+          "seq": 15,
+          "ts_millis": 1795902618687,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_registered",
+            "payload": {
+              "agent_session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+              "handle": "main",
+              "agent_type": "hya-main",
+              "mode": "transient"
+            }
+          }
+        },
+        {
+          "seq": 17,
+          "ts_millis": 1795902618687,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "member_spawned",
+            "payload": {
+              "member": "01a22423-3c3e-7739-85ee-1edd87335003",
+              "child": "hysec_oGQGvs2o97WrQcqvxR2i",
+              "subagent_type": "hya-task",
+              "description": "lifecycle member",
+              "depth": 1,
+              "directive": "M4SCRIPTmsg_01a224233c0f76b3a06e519c896aa935.",
+              "tool_call": "01a22423-3c37-7033-96bb-09b44da1e242"
+            }
+          }
+        },
+        {
+          "seq": 18,
+          "ts_millis": 1795902618688,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_registered",
+            "payload": {
+              "agent_session": "hysec_oGQGvs2o97WrQcqvxR2i",
+              "handle": "hya-task-civilight-eterna",
+              "parent": "main",
+              "agent_type": "hya-task",
+              "mode": "resident"
+            }
+          }
+        },
+        {
+          "seq": 19,
+          "ts_millis": 1795902618688,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/agent-channels",
+            "kind": "channel_created",
+            "payload": {
+              "channel": "announce-dfITR7UQ",
+              "kind": "group",
+              "unit": "main",
+              "members": [
+                "main",
+                "main/hya-task-civilight-eterna"
+              ]
+            }
+          }
+        },
+        {
+          "seq": 20,
+          "ts_millis": 1795902618688,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/agent-channels",
+            "kind": "channel_created",
+            "payload": {
+              "channel": "DM-3Ltww653",
+              "kind": "dm",
+              "members": [
+                "main",
+                "main/hya-task-civilight-eterna"
+              ]
+            }
+          }
+        },
+        {
+          "seq": 21,
+          "ts_millis": 1795902618688,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/agent-channels",
+            "kind": "mail_sent",
+            "payload": {
+              "from": "main",
+              "to": {
+                "kind": "channel",
+                "id": "DM-3Ltww653"
+              },
+              "kind": "message",
+              "body": "M4SCRIPTmsg_01a224233c0f76b3a06e519c896aa935."
+            }
+          }
+        },
+        {
+          "seq": 27,
+          "ts_millis": 1795902618694,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "resident_work_started",
+            "payload": {
+              "actor_session": "hysec_oGQGvs2o97WrQcqvxR2i",
+              "handle": "main/hya-task-civilight-eterna",
+              "epoch": 1,
+              "inbox_through": 1
+            }
+          }
+        },
+        {
+          "seq": 28,
+          "ts_millis": 1795902618694,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_activity_changed",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "status": "busy",
+              "current_task": "mail from main"
+            }
+          }
+        },
+        {
+          "seq": 30,
+          "ts_millis": 1795902618695,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/agent-channels",
+            "kind": "mail_consumed",
+            "payload": {
+              "handle": "main",
+              "through": 1
+            }
+          }
+        },
+        {
+          "seq": 31,
+          "ts_millis": 1795902618703,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "member_status_changed",
+            "payload": {
+              "member": "01a22423-3c3e-7739-85ee-1edd87335003",
+              "status": "running"
+            }
+          }
+        },
+        {
+          "seq": 32,
+          "ts_millis": 1795902618708,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_heartbeat",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "heartbeat_ms": 1795902618703
+            }
+          }
+        },
+        {
+          "seq": 33,
+          "ts_millis": 1795902618711,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/compaction",
+            "kind": "context_status",
+            "payload": {
+              "tokens": 8586,
+              "source": "estimate",
+              "mode": "auto",
+              "threshold": 160000
+            }
+          }
+        },
+        {
+          "seq": 50,
+          "ts_millis": 1795902618750,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_heartbeat",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "heartbeat_ms": 1795902618750
+            }
+          }
+        },
+        {
+          "seq": 51,
+          "ts_millis": 1795902618751,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "resident_work_finished",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "epoch": 1,
+              "inbox_through": 1
+            }
+          }
+        },
+        {
+          "seq": 52,
+          "ts_millis": 1795902618752,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_activity_changed",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "status": "idle"
+            }
+          }
+        },
+        {
+          "seq": 58,
+          "ts_millis": 1795902618755,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/agent-channels",
+            "kind": "mail_consumed",
+            "payload": {
+              "handle": "main",
+              "through": 1
+            }
+          }
+        },
+        {
+          "seq": 59,
+          "ts_millis": 1795902618755,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_activity_changed",
+            "payload": {
+              "handle": "main",
+              "status": "busy",
+              "current_task": "synthesizing"
+            }
+          }
+        },
+        {
+          "seq": 60,
+          "ts_millis": 1795902618757,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_heartbeat",
+            "payload": {
+              "handle": "main",
+              "heartbeat_ms": 1795902618757
+            }
+          }
+        },
+        {
+          "seq": 68,
+          "ts_millis": 1795902618771,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/compaction",
+            "kind": "context_status",
+            "payload": {
+              "tokens": 8665,
+              "source": "estimate",
+              "mode": "auto",
+              "threshold": 160000
+            }
+          }
+        },
+        {
+          "seq": 74,
+          "ts_millis": 1795902618789,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "member_spawned",
+            "payload": {
+              "member": "01a22423-3ca4-725b-abe5-e692f704eda3",
+              "child": "hysec_EVbXxoaW6h3PYhtbbHLT",
+              "subagent_type": "hya-task",
+              "description": "lifecycle member",
+              "depth": 1,
+              "directive": "M4SCRIPTmsg_01a224233c84776297949c8ef9ef3841.",
+              "tool_call": "01a22423-3c9f-7386-bc8f-fd9f18804bbd"
+            }
+          }
+        },
+        {
+          "seq": 75,
+          "ts_millis": 1795902618790,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_registered",
+            "payload": {
+              "agent_session": "hysec_EVbXxoaW6h3PYhtbbHLT",
+              "handle": "hya-task-honeyberry",
+              "parent": "main",
+              "agent_type": "hya-task",
+              "mode": "resident"
+            }
+          }
+        },
+        {
+          "seq": 76,
+          "ts_millis": 1795902618790,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/agent-channels",
+            "kind": "channel_created",
+            "payload": {
+              "channel": "announce-dfITR7UQ",
+              "kind": "group",
+              "unit": "main",
+              "members": [
+                "main",
+                "main/hya-task-honeyberry"
+              ]
+            }
+          }
+        },
+        {
+          "seq": 77,
+          "ts_millis": 1795902618790,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/agent-channels",
+            "kind": "channel_created",
+            "payload": {
+              "channel": "DM-uwcW374c",
+              "kind": "dm",
+              "members": [
+                "main",
+                "main/hya-task-honeyberry"
+              ]
+            }
+          }
+        },
+        {
+          "seq": 78,
+          "ts_millis": 1795902618791,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/agent-channels",
+            "kind": "mail_sent",
+            "payload": {
+              "from": "main",
+              "to": {
+                "kind": "channel",
+                "id": "DM-uwcW374c"
+              },
+              "kind": "message",
+              "body": "M4SCRIPTmsg_01a224233c84776297949c8ef9ef3841."
+            }
+          }
+        },
+        {
+          "seq": 84,
+          "ts_millis": 1795902618796,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "resident_work_started",
+            "payload": {
+              "actor_session": "hysec_EVbXxoaW6h3PYhtbbHLT",
+              "handle": "main/hya-task-honeyberry",
+              "epoch": 1,
+              "inbox_through": 1
+            }
+          }
+        },
+        {
+          "seq": 85,
+          "ts_millis": 1795902618796,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_activity_changed",
+            "payload": {
+              "handle": "main/hya-task-honeyberry",
+              "status": "busy",
+              "current_task": "mail from main"
+            }
+          }
+        },
+        {
+          "seq": 87,
+          "ts_millis": 1795902618797,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/agent-channels",
+            "kind": "mail_consumed",
+            "payload": {
+              "handle": "main",
+              "through": 2
+            }
+          }
+        },
+        {
+          "seq": 88,
+          "ts_millis": 1795902618811,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "member_status_changed",
+            "payload": {
+              "member": "01a22423-3ca4-725b-abe5-e692f704eda3",
+              "status": "running"
+            }
+          }
+        },
+        {
+          "seq": 89,
+          "ts_millis": 1795902618812,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/compaction",
+            "kind": "context_status",
+            "payload": {
+              "tokens": 8766,
+              "source": "estimate",
+              "mode": "auto",
+              "threshold": 160000
+            }
+          }
+        },
+        {
+          "seq": 90,
+          "ts_millis": 1795902618813,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_heartbeat",
+            "payload": {
+              "handle": "main/hya-task-honeyberry",
+              "heartbeat_ms": 1795902618812
+            }
+          }
+        },
+        {
+          "seq": 100,
+          "ts_millis": 1795902618843,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_heartbeat",
+            "payload": {
+              "handle": "main",
+              "heartbeat_ms": 1795902618832
+            }
+          }
+        },
+        {
+          "seq": 102,
+          "ts_millis": 1795902618848,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_activity_changed",
+            "payload": {
+              "handle": "main",
+              "status": "idle"
+            }
+          }
+        },
+        {
+          "seq": 109,
+          "ts_millis": 1795902618870,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_heartbeat",
+            "payload": {
+              "handle": "main/hya-task-honeyberry",
+              "heartbeat_ms": 1795902618869
+            }
+          }
+        },
+        {
+          "seq": 110,
+          "ts_millis": 1795902618871,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "resident_work_finished",
+            "payload": {
+              "handle": "main/hya-task-honeyberry",
+              "epoch": 1,
+              "inbox_through": 1
+            }
+          }
+        },
+        {
+          "seq": 111,
+          "ts_millis": 1795902618871,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_activity_changed",
+            "payload": {
+              "handle": "main/hya-task-honeyberry",
+              "status": "idle"
+            }
+          }
+        },
+        {
+          "seq": 113,
+          "ts_millis": 1795902618881,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_activity_changed",
+            "payload": {
+              "handle": "main/hya-task-honeyberry",
+              "status": "done",
+              "current_task": "B_DONE"
+            }
+          }
+        },
+        {
+          "seq": 115,
+          "ts_millis": 1795902618882,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "subagent_reported",
+            "payload": {
+              "member": "01a22423-3ca4-725b-abe5-e692f704eda3",
+              "child": "hysec_EVbXxoaW6h3PYhtbbHLT",
+              "handle": "main/hya-task-honeyberry",
+              "outcome": "done",
+              "report": "B_DONE"
+            }
+          }
+        },
+        {
+          "seq": 116,
+          "ts_millis": 1795902618882,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/agent-channels",
+            "kind": "mail_sent",
+            "payload": {
+              "from": "main/hya-task-honeyberry",
+              "to": {
+                "kind": "channel",
+                "id": "DM-uwcW374c"
+              },
+              "kind": "message",
+              "body": "B_DONE"
+            }
+          }
+        },
+        {
+          "seq": 117,
+          "ts_millis": 1795902618882,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_archived",
+            "payload": {
+              "handle": "main/hya-task-honeyberry",
+              "child": "hysec_EVbXxoaW6h3PYhtbbHLT",
+              "reason": "reported"
+            }
+          }
+        },
+        {
+          "seq": 119,
+          "ts_millis": 1795902618888,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/compaction",
+            "kind": "context_status",
+            "payload": {
+              "tokens": 8767,
+              "source": "estimate",
+              "mode": "auto",
+              "threshold": 160000
+            }
+          }
+        },
+        {
+          "seq": 131,
+          "ts_millis": 1795902618920,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/agent-channels",
+            "kind": "mail_consumed",
+            "payload": {
+              "handle": "main",
+              "through": 3
+            }
+          }
+        },
+        {
+          "seq": 132,
+          "ts_millis": 1795902618920,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_activity_changed",
+            "payload": {
+              "handle": "main",
+              "status": "busy",
+              "current_task": "synthesizing"
+            }
+          }
+        },
+        {
+          "seq": 133,
+          "ts_millis": 1795902618922,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_heartbeat",
+            "payload": {
+              "handle": "main",
+              "heartbeat_ms": 1795902618922
+            }
+          }
+        },
+        {
+          "seq": 134,
+          "ts_millis": 1795902618928,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/agent-channels",
+            "kind": "mail_sent",
+            "payload": {
+              "from": "main",
+              "to": {
+                "kind": "channel",
+                "id": "DM-3Ltww653"
+              },
+              "kind": "message",
+              "body": "M4SCRIPTmsg_01a224233d2a72cb95c09360b27d257e."
+            }
+          }
+        },
+        {
+          "seq": 137,
+          "ts_millis": 1795902618937,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/compaction",
+            "kind": "context_status",
+            "payload": {
+              "tokens": 8833,
+              "source": "estimate",
+              "mode": "auto",
+              "threshold": 160000
+            }
+          }
+        },
+        {
+          "seq": 144,
+          "ts_millis": 1795902618956,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "resident_work_started",
+            "payload": {
+              "actor_session": "hysec_oGQGvs2o97WrQcqvxR2i",
+              "handle": "main/hya-task-civilight-eterna",
+              "epoch": 1,
+              "inbox_through": 2
+            }
+          }
+        },
+        {
+          "seq": 145,
+          "ts_millis": 1795902618956,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_activity_changed",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "status": "busy",
+              "current_task": "mail from main"
+            }
+          }
+        },
+        {
+          "seq": 146,
+          "ts_millis": 1795902618958,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/agent-channels",
+            "kind": "mail_sent",
+            "payload": {
+              "from": "main/hya-task-civilight-eterna",
+              "to": {
+                "kind": "channel",
+                "id": "DM-3Ltww653"
+              },
+              "kind": "message",
+              "body": "A_TO_MAIN_UNREAD"
+            }
+          }
+        },
+        {
+          "seq": 147,
+          "ts_millis": 1795902618960,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_heartbeat",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "heartbeat_ms": 1795902618957
+            }
+          }
+        },
+        {
+          "seq": 160,
+          "ts_millis": 1795902618978,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_heartbeat",
+            "payload": {
+              "handle": "main",
+              "heartbeat_ms": 1795902618967
+            }
+          }
+        },
+        {
+          "seq": 161,
+          "ts_millis": 1795902618979,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_activity_changed",
+            "payload": {
+              "handle": "main",
+              "status": "idle"
+            }
+          }
+        },
+        {
+          "seq": 171,
+          "ts_millis": 1795902619012,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_heartbeat",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "heartbeat_ms": 1795902619011
+            }
+          }
+        },
+        {
+          "seq": 172,
+          "ts_millis": 1795902619013,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "resident_work_finished",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "epoch": 1,
+              "inbox_through": 2
+            }
+          }
+        },
+        {
+          "seq": 173,
+          "ts_millis": 1795902619014,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_activity_changed",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "status": "idle"
+            }
+          }
+        },
+        {
+          "seq": 174,
+          "ts_millis": 1795902619014,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/compaction",
+            "kind": "context_status",
+            "payload": {
+              "tokens": 8859,
+              "source": "estimate",
+              "mode": "auto",
+              "threshold": 160000
+            }
+          }
+        },
+        {
+          "seq": 179,
+          "ts_millis": 1795902619034,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "member_finished",
+            "payload": {
+              "member": "01a22423-3c3e-7739-85ee-1edd87335003",
+              "status": "cancelled",
+              "summary": "archived by parent",
+              "child": "hysec_oGQGvs2o97WrQcqvxR2i"
+            }
+          }
+        },
+        {
+          "seq": 180,
+          "ts_millis": 1795902619034,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_activity_changed",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "status": "failed",
+              "current_task": "archived by parent"
+            }
+          }
+        },
+        {
+          "seq": 182,
+          "ts_millis": 1795902619034,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_archived",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "child": "hysec_oGQGvs2o97WrQcqvxR2i",
+              "reason": "archived_by_parent"
+            }
+          }
+        },
+        {
+          "seq": 184,
+          "ts_millis": 1795902619037,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/agent-channels",
+            "kind": "mail_consumed",
+            "payload": {
+              "handle": "main",
+              "through": 5
+            }
+          }
+        },
+        {
+          "seq": 185,
+          "ts_millis": 1795902619048,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/compaction",
+            "kind": "context_status",
+            "payload": {
+              "tokens": 8978,
+              "source": "estimate",
+              "mode": "auto",
+              "threshold": 160000
+            }
+          }
+        },
+        {
+          "seq": 192,
+          "ts_millis": 1795902619073,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_registered",
+            "payload": {
+              "agent_session": "hysec_oGQGvs2o97WrQcqvxR2i",
+              "handle": "hya-task-civilight-eterna",
+              "parent": "main",
+              "agent_type": "hya-task",
+              "mode": "resident"
+            }
+          }
+        },
+        {
+          "seq": 193,
+          "ts_millis": 1795902619074,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_restarted",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "child": "hysec_oGQGvs2o97WrQcqvxR2i",
+              "epoch": 2
+            }
+          }
+        },
+        {
+          "seq": 199,
+          "ts_millis": 1795902619075,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/agent-channels",
+            "kind": "mail_sent",
+            "payload": {
+              "from": "main",
+              "to": {
+                "kind": "channel",
+                "id": "DM-3Ltww653"
+              },
+              "kind": "message",
+              "body": "M4SCRIPTmsg_01a224233dbb75eda6c6d14b3e7ab374."
+            }
+          }
+        },
+        {
+          "seq": 205,
+          "ts_millis": 1795902619079,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "resident_work_started",
+            "payload": {
+              "actor_session": "hysec_oGQGvs2o97WrQcqvxR2i",
+              "handle": "main/hya-task-civilight-eterna",
+              "epoch": 2,
+              "inbox_through": 4
+            }
+          }
+        },
+        {
+          "seq": 206,
+          "ts_millis": 1795902619080,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_activity_changed",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "status": "busy",
+              "current_task": "mail from main"
+            }
+          }
+        },
+        {
+          "seq": 207,
+          "ts_millis": 1795902619081,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "member_status_changed",
+            "payload": {
+              "member": "01a22423-3c3e-7739-85ee-1edd87335003",
+              "status": "running"
+            }
+          }
+        },
+        {
+          "seq": 208,
+          "ts_millis": 1795902619083,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_heartbeat",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "heartbeat_ms": 1795902619083
+            }
+          }
+        },
+        {
+          "seq": 218,
+          "ts_millis": 1795902619111,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_heartbeat",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "heartbeat_ms": 1795902619108
+            }
+          }
+        },
+        {
+          "seq": 219,
+          "ts_millis": 1795902619113,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "resident_work_finished",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "epoch": 2,
+              "inbox_through": 4
+            }
+          }
+        },
+        {
+          "seq": 220,
+          "ts_millis": 1795902619113,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_activity_changed",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "status": "idle"
+            }
+          }
+        },
+        {
+          "seq": 226,
+          "ts_millis": 1795902619117,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/agent-channels",
+            "kind": "mail_consumed",
+            "payload": {
+              "handle": "main",
+              "through": 6
+            }
+          }
+        },
+        {
+          "seq": 227,
+          "ts_millis": 1795902619117,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_activity_changed",
+            "payload": {
+              "handle": "main",
+              "status": "busy",
+              "current_task": "synthesizing"
+            }
+          }
+        },
+        {
+          "seq": 228,
+          "ts_millis": 1795902619119,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/agent-channels",
+            "kind": "mail_sent",
+            "payload": {
+              "from": "main/hya-task-civilight-eterna",
+              "to": {
+                "kind": "channel",
+                "id": "DM-3Ltww653"
+              },
+              "kind": "message",
+              "body": "A_AFTER_REVIVAL"
+            }
+          }
+        },
+        {
+          "seq": 229,
+          "ts_millis": 1795902619119,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_heartbeat",
+            "payload": {
+              "handle": "main",
+              "heartbeat_ms": 1795902619118
+            }
+          }
+        },
+        {
+          "seq": 233,
+          "ts_millis": 1795902619134,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_activity_changed",
+            "payload": {
+              "handle": "main",
+              "status": "idle"
+            }
+          }
+        },
+        {
+          "seq": 234,
+          "ts_millis": 1795902619139,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_heartbeat",
+            "payload": {
+              "handle": "main",
+              "heartbeat_ms": 1795902619130
+            }
+          }
+        },
+        {
+          "seq": 235,
+          "ts_millis": 1795902619143,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "member_finished",
+            "payload": {
+              "member": "01a22423-3c3e-7739-85ee-1edd87335003",
+              "status": "cancelled",
+              "summary": "stopped: shutdown",
+              "child": "hysec_oGQGvs2o97WrQcqvxR2i"
+            }
+          }
+        },
+        {
+          "seq": 236,
+          "ts_millis": 1795902619143,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_activity_changed",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "status": "failed",
+              "current_task": "stopped: shutdown"
+            }
+          }
+        },
+        {
+          "seq": 238,
+          "ts_millis": 1795902619144,
+          "event": {
+            "type": "extension",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "bundle": "hya/multi-agent",
+            "kind": "agent_archived",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "child": "hysec_oGQGvs2o97WrQcqvxR2i",
+              "reason": "shutdown"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "roster": {
+          "main": {
+            "handle": "main",
+            "session": "hysec_UCbf2cTNCbpyRw8Ec2pS",
+            "agent_type": "hya-main",
+            "mode": "transient",
+            "status": "idle",
+            "current_task": "synthesizing",
+            "resident_cursor": 6,
+            "heartbeat_ms": 1795902619130
+          }
+        },
+        "archived": {
+          "main/hya-task-civilight-eterna": {
+            "handle": "main/hya-task-civilight-eterna",
+            "session": "hysec_oGQGvs2o97WrQcqvxR2i",
+            "agent_type": "hya-task",
+            "reason": "shutdown"
+          },
+          "main/hya-task-honeyberry": {
+            "handle": "main/hya-task-honeyberry",
+            "session": "hysec_EVbXxoaW6h3PYhtbbHLT",
+            "agent_type": "hya-task",
+            "reason": "reported"
+          }
+        },
+        "members": [
+          {
+            "member": "01a22423-3c3e-7739-85ee-1edd87335003",
+            "child": "hysec_oGQGvs2o97WrQcqvxR2i",
+            "subagent_type": "hya-task",
+            "description": "lifecycle member",
+            "depth": 1,
+            "status": "cancelled",
+            "summary": "stopped: shutdown",
+            "directive": "M4SCRIPTmsg_01a224233c0f76b3a06e519c896aa935.",
+            "tool_call": "01a22423-3c37-7033-96bb-09b44da1e242"
+          },
+          {
+            "member": "01a22423-3ca4-725b-abe5-e692f704eda3",
+            "child": "hysec_EVbXxoaW6h3PYhtbbHLT",
+            "subagent_type": "hya-task",
+            "description": "lifecycle member",
+            "depth": 1,
+            "status": "done",
+            "summary": "B_DONE",
+            "directive": "M4SCRIPTmsg_01a224233c84776297949c8ef9ef3841.",
+            "tool_call": "01a22423-3c9f-7386-bc8f-fd9f18804bbd"
+          }
+        ],
+        "handoff": null,
+        "inboxes": {
+          "main": {
+            "len": 7,
+            "cursor": 6,
+            "unread": [
+              "A_AFTER_REVIVAL"
+            ]
+          },
+          "main/hya-task-civilight-eterna": {
+            "len": 5,
+            "cursor": 0,
+            "unread": [
+              "M4SCRIPTmsg_01a224233c0f76b3a06e519c896aa935.",
+              "M4SCRIPTmsg_01a224233d2a72cb95c09360b27d257e.",
+              "M4SCRIPTmsg_01a224233dbb75eda6c6d14b3e7ab374."
+            ]
+          },
+          "main/hya-task-honeyberry": {
+            "len": 1,
+            "cursor": 0,
+            "unread": [
+              "M4SCRIPTmsg_01a224233c84776297949c8ef9ef3841."
+            ]
+          }
+        },
+        "channels": {
+          "DM-3Ltww653": {
+            "kind": "dm",
+            "unit": null,
+            "members": [
+              "main",
+              "main/hya-task-civilight-eterna"
+            ]
+          },
+          "DM-uwcW374c": {
+            "kind": "dm",
+            "unit": null,
+            "members": [
+              "main",
+              "main/hya-task-honeyberry"
+            ]
+          },
+          "announce-dfITR7UQ": {
+            "kind": "group",
+            "unit": "main",
+            "members": [
+              "main"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "session": "hysec_oGQGvs2o97WrQcqvxR2i",
+      "events": [
+        {
+          "seq": 41,
+          "ts_millis": 1795902618734,
+          "event": {
+            "type": "extension",
+            "session": "hysec_oGQGvs2o97WrQcqvxR2i",
+            "bundle": "hya/compaction",
+            "kind": "context_status",
+            "payload": {
+              "tokens": 7979,
+              "source": "estimate",
+              "mode": "auto",
+              "threshold": 160000
+            }
+          }
+        },
+        {
+          "seq": 162,
+          "ts_millis": 1795902618984,
+          "event": {
+            "type": "extension",
+            "session": "hysec_oGQGvs2o97WrQcqvxR2i",
+            "bundle": "hya/compaction",
+            "kind": "context_status",
+            "payload": {
+              "tokens": 8011,
+              "source": "estimate",
+              "mode": "auto",
+              "threshold": 160000
+            }
+          }
+        },
+        {
+          "seq": 181,
+          "ts_millis": 1795902619034,
+          "event": {
+            "type": "extension",
+            "session": "hysec_oGQGvs2o97WrQcqvxR2i",
+            "bundle": "hya/multi-agent",
+            "kind": "handoff_committed",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "generation": 1,
+              "doc": "1. Goal - [mail from main] M4SCRIPTmsg_01a224233c0f76b3a06e519c896aa935.\n2. Current state - A answered mail\n3. Files and code - unknown\n4. Decisions - unknown\n5. Pending tasks - [mail from main] M4SCRIPTmsg_01a224233d2a72cb95c09360b27d257e.\n6. Next step - none\n",
+              "degraded": true
+            }
+          }
+        },
+        {
+          "seq": 211,
+          "ts_millis": 1795902619095,
+          "event": {
+            "type": "extension",
+            "session": "hysec_oGQGvs2o97WrQcqvxR2i",
+            "bundle": "hya/compaction",
+            "kind": "context_status",
+            "payload": {
+              "tokens": 8089,
+              "source": "estimate",
+              "mode": "auto",
+              "threshold": 160000
+            }
+          }
+        },
+        {
+          "seq": 237,
+          "ts_millis": 1795902619144,
+          "event": {
+            "type": "extension",
+            "session": "hysec_oGQGvs2o97WrQcqvxR2i",
+            "bundle": "hya/multi-agent",
+            "kind": "handoff_committed",
+            "payload": {
+              "handle": "main/hya-task-civilight-eterna",
+              "generation": 2,
+              "doc": "1. Goal - [mail from main] M4SCRIPTmsg_01a224233dbb75eda6c6d14b3e7ab374.\n2. Current state - A revived\n3. Files and code - (from generation 1) unknown\n4. Decisions - (from generation 1) unknown\n5. Pending tasks - [mail from main] M4SCRIPTmsg_01a224233dbb75eda6c6d14b3e7ab374.\n6. Next step - none\n",
+              "degraded": true
+            }
+          }
+        }
+      ],
+      "expected": {
+        "roster": {},
+        "archived": {},
+        "members": [],
+        "handoff": {
+          "generation": 2,
+          "doc": "1. Goal - [mail from main] M4SCRIPTmsg_01a224233dbb75eda6c6d14b3e7ab374.\n2. Current state - A revived\n3. Files and code - (from generation 1) unknown\n4. Decisions - (from generation 1) unknown\n5. Pending tasks - [mail from main] M4SCRIPTmsg_01a224233dbb75eda6c6d14b3e7ab374.\n6. Next step - none\n",
+          "degraded": true
+        },
+        "inboxes": {},
+        "channels": {}
+      }
+    },
+    {
+      "session": "hysec_EVbXxoaW6h3PYhtbbHLT",
+      "events": [
+        {
+          "seq": 101,
+          "ts_millis": 1795902618848,
+          "event": {
+            "type": "extension",
+            "session": "hysec_EVbXxoaW6h3PYhtbbHLT",
+            "bundle": "hya/compaction",
+            "kind": "context_status",
+            "payload": {
+              "tokens": 7980,
+              "source": "estimate",
+              "mode": "auto",
+              "threshold": 160000
+            }
+          }
+        },
+        {
+          "seq": 114,
+          "ts_millis": 1795902618881,
+          "event": {
+            "type": "extension",
+            "session": "hysec_EVbXxoaW6h3PYhtbbHLT",
+            "bundle": "hya/multi-agent",
+            "kind": "handoff_committed",
+            "payload": {
+              "handle": "main/hya-task-honeyberry",
+              "generation": 1,
+              "doc": "1. Goal\nComplete the assigned work\n2. Current state\nReady\n3. Files and code\nNone\n4. Decisions\nNone\n5. Pending\nNone\n6. Next step\nAwait new work",
+              "degraded": false
+            }
+          }
+        }
+      ],
+      "expected": {
+        "roster": {},
+        "archived": {},
+        "members": [],
+        "handoff": {
+          "generation": 1,
+          "doc": "1. Goal\nComplete the assigned work\n2. Current state\nReady\n3. Files and code\nNone\n4. Decisions\nNone\n5. Pending\nNone\n6. Next step\nAwait new work",
+          "degraded": false
+        },
+        "inboxes": {},
+        "channels": {}
+      }
+    }
+  ]
+}

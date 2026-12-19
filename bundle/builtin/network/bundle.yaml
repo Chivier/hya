@@ -1,0 +1,29 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya/network
+  version: "0.2.7"
+  publisher: hya
+namespace: network
+runtime:
+  kind: native
+  abi_version: 3
+  required_interfaces:
+    - { interface_id: 6, min_revision: 1 }
+    - { interface_id: 13, min_revision: 1 }
+  crate_dir: native
+  capabilities:
+    - tools
+    - hooks
+    - services
+resources:
+  tools:
+    - id: webfetch
+      path: tools/webfetch.json
+      aliases: [fetch]
+    - id: websearch
+      path: tools/websearch.json
+      aliases: [search]
+assets:
+  - id: config-example
+    path: config.example.yml

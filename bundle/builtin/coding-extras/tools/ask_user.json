@@ -1,0 +1,69 @@
+{
+  "schema_version": 2,
+  "name": "ask_user",
+  "description": "Ask the user one or more structured questions and wait for their answers.",
+  "permission": "tool",
+  "aliases": [
+    {
+      "name": "question",
+      "visibility": "hidden"
+    }
+  ],
+  "prompt_hint": "ask the user structured questions and wait for the answers",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "questions": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "question": {
+              "type": "string"
+            },
+            "header": {
+              "type": "string"
+            },
+            "options": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "label": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "label",
+                  "description"
+                ]
+              }
+            },
+            "multiple": {
+              "type": "boolean"
+            },
+            "allow_custom": {
+              "type": "boolean"
+            },
+            "default": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "question",
+            "header"
+          ]
+        }
+      }
+    },
+    "required": [
+      "questions"
+    ]
+  },
+  "entrypoint": {
+    "native": "ask_user"
+  }
+}

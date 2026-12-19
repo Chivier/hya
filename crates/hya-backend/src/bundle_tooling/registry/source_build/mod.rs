@@ -491,6 +491,30 @@ pub(crate) async fn build(
         inside(&bundle, &format!("{cdir}/Cargo.toml"))?,
         BundleSource::read_directory(&bundle)?,
     );
+    let ws = PathBuf::from(
+        String::from_utf8(
+            checked(
+                tool_cmd(opts.auto_toolchain, tc, "cargo")
+                    .current_dir(&root)
+                    .args([
+                        "locate-project",
+                        "--workspace",
+                        "--message-format",
+                        "plain",
+                        "--manifest-path",
+                    ])
+                    .arg(&manifest),
+                "locate-project",
+            )?
+            .stdout,
+        )?
+        .trim(),
+    )
+    .canonicalize()?;
+    ensure!(ws.starts_with(&root), "Cargo workspace leaves checkout");
+    // The SDK path dependencies, lockfile and Cargo configuration all belong
+    // to the package's workspace, which may be nested below the Git root.
+    let root = ws.parent().context("missing workspace root")?.to_path_buf();
     // Snapshot the bundle before adding any workspace-only files to the checkout.
     let (sdk, layout, sdk_version) = acquire_sdk(sdk_src, opts, &cache, &root).await?;
     if let Some(required) = &override_pin {
@@ -544,27 +568,7 @@ pub(crate) async fn build(
             .args(&patches);
         c
     };
-    let ws = PathBuf::from(
-        String::from_utf8(
-            checked(
-                cargo()
-                    .args([
-                        "locate-project",
-                        "--workspace",
-                        "--message-format",
-                        "plain",
-                        "--manifest-path",
-                    ])
-                    .arg(&manifest),
-                "locate-project",
-            )?
-            .stdout,
-        )?
-        .trim(),
-    )
-    .canonicalize()?;
-    ensure!(ws.starts_with(&root), "Cargo workspace leaves checkout");
-    staging::seed_lock(ws.parent().context("missing workspace root")?, &sdk_lock)?;
+    staging::seed_lock(&root, &sdk_lock)?;
     checked(
         cargo()
             .args([
@@ -730,15 +734,19 @@ where
     Fut: std::future::Future<Output = anyhow::Result<Option<Vec<u8>>>>,
 {
     let sha: [u8; 32] = Sha256::digest(bytes).into();
-    if reg.is_official() && reg.is_https() {
+    if (reg.is_official() || reg.is_snapshot()) && reg.is_https() {
         let purl = super::sigstore_sidecar(url);
         let proof = fetch(purl.clone())
             .await?
             .with_context(|| format!("official ABI SDK requires Sigstore at {purl}"))?;
-        let policy = OfficialPolicy::new(
-            ["https://github.com/chrono-foundry/hya"],
-            "https://github.com/chrono-foundry/hya/.github/workflows/release.yml",
-        );
+        let policy = if reg.is_snapshot() {
+            OfficialPolicy::hya_bundle_release()
+        } else {
+            OfficialPolicy::new(
+                ["https://github.com/chrono-foundry/hya"],
+                "https://github.com/chrono-foundry/hya/.github/workflows/release.yml",
+            )
+        };
         let (verifier, _) = cached_bundle_verifier()?;
         let provenance =
             verifier.verify_artifact_bundle(sha, std::str::from_utf8(&proof)?, &policy)?;

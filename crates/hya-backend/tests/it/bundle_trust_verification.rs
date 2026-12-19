@@ -102,6 +102,30 @@ fn verifies_dsse_and_message_signatures_against_artifact_bytes() {
 }
 
 #[test]
+fn each_advisory_feed_accepts_only_its_own_signer() {
+    let mut catalog = ADVISORY_CLAIMS;
+    catalog[2].1 = "https://github.com/chrono-foundry/hya";
+    catalog[3].1 = "https://github.com/chrono-foundry/hya/.github/workflows/bundle-advisories.yml@refs/tags/advisories-v1";
+    catalog[4].1 = "refs/tags/advisories-v1";
+    let catalog = parse_leaf(leaf_params(catalog)).unwrap();
+    let registry = parse_leaf(leaf_params(ADVISORY_CLAIMS)).unwrap();
+    let (v2, single) = (
+        OfficialPolicy::hya_official_advisories(),
+        OfficialPolicy::hya_catalog_advisories(),
+    );
+    v2.evaluate(&registry).unwrap();
+    single.evaluate(&catalog).unwrap();
+    assert!(matches!(
+        v2.evaluate(&catalog),
+        Err(TrustError::WrongRepository)
+    ));
+    assert!(matches!(
+        single.evaluate(&registry),
+        Err(TrustError::WrongRepository)
+    ));
+}
+
+#[test]
 fn verifies_signed_advisories_and_rejects_yanked_digest() {
     let sha256 = "ab".repeat(32);
     let bytes = json!({

@@ -1,0 +1,18 @@
+{
+  "namespace": "goal/evaluation",
+  "operation": "evaluate",
+  "major": 1,
+  "revision": 2,
+  "encoding": "Packed binary in field order without padding or terminators",
+  "max_bytes_per_message": 24576,
+  "strings": "Strict UTF-8. Empty strings and embedded NUL bytes are valid.",
+  "request": [
+    { "field": "condition_length", "type": "uint32", "byte_order": "little-endian" },
+    { "field": "condition", "type": "string", "bytes": "condition_length" },
+    { "field": "transcript", "type": "string", "bytes": "remainder" }
+  ],
+  "response": [
+    { "field": "met", "type": "uint8", "allowed": { "0": false, "1": true } },
+    { "field": "reason", "type": "string", "bytes": "remainder" }
+  ]
+}

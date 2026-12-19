@@ -1,0 +1,146 @@
+name: Bundle distribution
+on:
+  pull_request:
+    paths:
+      - 'bundle/**'
+      # The SDK inputs: every crate in V3_CRATES of
+      # crates/xtask/src/package_abi_v3_sdk.rs, whose tests keep this list
+      # complete, and the packager itself.
+      - 'crates/hya-bus/**'
+      - 'crates/hya-bundle-sdk/**'
+      - 'crates/hya-native-v3-wire/**'
+      - 'crates/hya-domain/**'
+      - 'crates/hya-proto-build/**'
+      - 'crates/hya-protojson/**'
+      - 'crates/xtask/**'
+      - 'crates/hya-bundle-*/**'
+      - 'crates/hya-native-v3-*/**'
+      - 'crates/hya-backend/src/bundle_tooling/**'
+      - 'proto/hya/native/**'
+      - '.github/workflows/release-bundle.yml'
+  workflow_dispatch:
+  push:
+    tags: ['bundle-v*']
+permissions:
+  contents: read
+concurrency:
+  # A pending run in a group is replaced by a newer one: only a tag push, the
+  # one event that publishes, joins publication.
+  group: bundle-${{ github.event_name == 'push' && 'publication' || github.ref }}
+  cancel-in-progress: false
+jobs:
+  packages:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/setup-bun
+      - name: Install packaging dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/packaging"
+          "$RUNNER_TEMP/packaging/bin/pip" install PyYAML==6.0.3
+          echo "$RUNNER_TEMP/packaging/bin" >> "$GITHUB_PATH"
+          if ! command -v 7z && ! command -v 7zz; then
+            if [[ "$RUNNER_OS" == macOS ]]; then brew install sevenzip; else sudo apt-get install -y 7zip; fi
+          fi
+      - run: bash bundle/scripts/ci.sh '${{ matrix.target }}'
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: bundles-${{ matrix.target }}
+          path: ${{ runner.temp }}/publish/
+          if-no-files-found: error
+  publish:
+    needs: packages
+    if: github.event_name == 'push' && github.repository == 'chrono-foundry/hya' && startsWith(github.ref, 'refs/tags/bundle-v') && vars.BUNDLE_PUBLISH_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    environment: release-bundles
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: Require a green main commit and an unused stable tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^bundle-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(git rev-parse origin/main)" = "$GITHUB_SHA"
+          test "$(gh run list --workflow ci.yml --branch main --event push --commit "$GITHUB_SHA" --limit 1 --json conclusion --jq '.[0].conclusion')" = success
+          pending=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" --jq '.[] | select(.head.repo.full_name == "'"$GITHUB_REPOSITORY"'" and (.head.ref | startswith("catalog/bundle-v"))) | .head.ref')
+          test -z "$pending"
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          if grep -Fxq "$GITHUB_REF_NAME" <<< "$releases"; then exit 1; fi
+          test -s bundle/advisories.json.sigstore.json
+          python3 bundle/scripts/advisories.py --check
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: bundles-*
+          path: dist
+          merge-multiple: true
+      - uses: ./.github/actions/setup-rust
+      - name: Build host verification policy
+        run: |
+          cargo build --locked -p hya-bundle-trust --example verify_distribution
+          target/debug/examples/verify_distribution advisories - bundle/advisories.json
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        id: packages
+        with:
+          subject-path: |
+            dist/*.hyabundle
+            dist/*.tar.gz
+      - name: Generate catalog against published history
+        env:
+          HISTORY_RUN: ${{ vars.BUNDLE_HISTORY_RUN_ID }}
+          GH_TOKEN: ${{ github.token }}
+          PROOF: ${{ steps.packages.outputs.bundle-path }}
+        run: |
+          for file in dist/*.hyabundle dist/*.tar.gz; do cp "$PROOF" "$file.sigstore.json"; done
+          target/debug/examples/verify_distribution release "$GITHUB_REF_NAME" dist/*.hyabundle dist/*.tar.gz
+          if [[ ! -f bundle/registry.json ]]; then
+            # One-time staging artifact, not a third release line. Trust only locked bytes and original proofs.
+            [[ "$HISTORY_RUN" =~ ^[0-9]+$ ]]
+            gh run download "$HISTORY_RUN" --name bundle-history-v1 --dir "$RUNNER_TEMP/history"
+            python3 bundle/scripts/archive-history.py --assets "$RUNNER_TEMP/history" --tag "$GITHUB_REF_NAME" --out dist
+            mapfile -t archives < <(jq -r '.[][] | .artifacts[].filename | "dist/" + .' dist/history.json)
+            target/debug/examples/verify_distribution historical - "${archives[@]}"
+            rm -r "$RUNNER_TEMP/history"
+          fi
+          python3 bundle/scripts/catalog.py dist --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA"
+          (cd dist && sha256sum -- * > SHA256SUMS)
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        id: catalog
+        with:
+          subject-path: bundle/registry.json
+      - name: Publish without changing host Latest, then check downloaded bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROOF: ${{ steps.catalog.outputs.bundle-path }}
+        run: |
+          cp "$PROOF" bundle/registry.json.sigstore.json
+          target/debug/examples/verify_distribution release "$GITHUB_REF_NAME" bundle/registry.json
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest=false --title "Hya Bundles $GITHUB_REF_NAME" --notes "Source: $GITHUB_SHA" dist/* bundle/registry.json bundle/registry.json.sigstore.json
+          gh release download "$GITHUB_REF_NAME" --dir "$RUNNER_TEMP/published"
+          (cd "$RUNNER_TEMP/published" && sha256sum --check "$GITHUB_WORKSPACE/dist/SHA256SUMS")
+          cmp bundle/registry.json "$RUNNER_TEMP/published/registry.json"
+          cmp bundle/registry.json.sigstore.json "$RUNNER_TEMP/published/registry.json.sigstore.json"
+      - name: Propose metadata only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash bundle/scripts/propose.sh registry

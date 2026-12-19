@@ -27,6 +27,9 @@ macro_rules! reg_doc {
     };
 }
 
+mod snapshot;
+const OFFICIAL_CATALOG: &str =
+    "https://raw.githubusercontent.com/chrono-foundry/hya/main/bundle/registry.json";
 pub(crate) const OFFICIAL_REGISTRY_URL: &str =
     "https://raw.githubusercontent.com/chrono-foundry/hya-registry/main";
 const METADATA_LIMIT: usize = 8 * 1024 * 1024;
@@ -38,8 +41,25 @@ pub(crate) struct RegistryClient {
     name: String,
     http: reqwest::Client,
     discovery: Arc<OnceCell<RegistryDiscovery>>,
+    snapshot: Arc<OnceCell<Catalog>>,
     advisories: Arc<OnceCell<Option<Advisories>>>,
 }
+#[derive(Debug, Deserialize)]
+struct Catalog {
+    schema_version: u32,
+    revision: u64,
+    release: Option<CatalogRelease>,
+    index: RegistryIndex,
+    profiles: BTreeMap<String, RegistryProfile>,
+    bundles: BTreeMap<String, RegistryBundleManifest>,
+    advisories_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CatalogRelease {
+    tag: String,
+}
+
 #[derive(Debug)]
 struct Advisories {
     bytes: Vec<u8>,
@@ -149,8 +169,8 @@ reg_doc! {
     #[derive(Clone)] #[serde(deny_unknown_fields)] pub(crate) struct RegistryEntry { pub name: String, pub url: String }
     #[derive(Default)] #[serde(deny_unknown_fields)] pub(crate) struct RegistryConfig { #[serde(default)] official_disabled: bool, #[serde(default)] registries: Vec<RegistryEntry> }
     struct CachedIndex { url: String, etag: String, index: RegistryIndex }
-    struct AdvisoryState { generated_at: DateTime<FixedOffset> }
-    #[derive(Clone)] pub(crate) struct RegistryDiscovery { pub protocol_version: u32, pub name: String, pub index_url: String, pub bundle_url_template: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub profile_url_template: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub advisories_url: Option<String>, #[serde(flatten)] pub extra: Extra }
+    struct AdvisoryState { generated_at: DateTime<FixedOffset>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] catalog: bool }
+    #[derive(Clone)] pub(crate) struct RegistryDiscovery { pub protocol_version: u32, pub name: String, pub index_url: String, pub bundle_url_template: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub profile_url_template: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub advisories_url: Option<String>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub catalog_advisories: bool, #[serde(flatten)] pub extra: Extra }
     #[derive(Clone)] pub(crate) struct RegistryIndex { pub schema_version: u32, pub profiles: Vec<String>, pub bundles: Vec<RegistryIndexEntry>, #[serde(flatten)] pub extra: Extra }
     #[derive(Clone)] pub(crate) struct RegistryIndexEntry { pub id: String, pub summary: String, pub runtime_kind: String, pub trust_tier: String, pub capabilities: Vec<String>, pub latest_version: String, pub tags: Vec<String>, pub supported_targets: Vec<String>, #[serde(flatten)] pub extra: Extra }
     #[derive(Clone)] pub(crate) struct RegistryBundleManifest { pub schema_version: u32, pub id: String, pub publisher: String, pub trust_tier: String, pub versions: Vec<RegistryBundleVersion>, #[serde(flatten)] pub extra: Extra }
@@ -166,6 +186,9 @@ impl RegistryEntry {
         let mut url = Url::parse(&self.url)?;
         validate_url(&url)?;
         ensure!(url.query().is_none(), "registry root URL cannot have query");
+        if url.path().ends_with("/registry.json") {
+            return Ok(url);
+        }
         url.path_segments_mut()
             .map_err(|()| anyhow::anyhow!("invalid URL"))?
             .pop_if_empty()
@@ -288,6 +311,7 @@ impl RegistryClient {
                 .redirect(policy)
                 .build()?,
             discovery: Arc::default(),
+            snapshot: Arc::default(),
             advisories: Arc::default(),
         })
     }
@@ -298,7 +322,7 @@ impl RegistryClient {
         self.root.as_str()
     }
     pub(crate) fn is_official(&self) -> bool {
-        self.name == "official"
+        self.name == "official" || self.root.as_str() == OFFICIAL_CATALOG
     }
     pub(crate) async fn prefetch_advisories(&self, req_signed: bool) -> anyhow::Result<()> {
         let _ = self.advisories(req_signed).await?;
@@ -310,8 +334,22 @@ impl RegistryClient {
     fn is_https(&self) -> bool {
         self.root.scheme() == "https"
     }
+    /// A mirror of a catalog keeps the catalog's feed and says so in its unsigned
+    /// discovery. Only a local root may say it: an HTTPS feed must be fresh, and
+    /// `official` shares its rollback state with the Registry v2 feed.
+    fn catalog_advisories(&self, disc: &RegistryDiscovery) -> bool {
+        self.is_snapshot() || (disc.catalog_advisories && !self.is_https() && !self.is_official())
+    }
     fn cache_dir(&self) -> anyhow::Result<PathBuf> {
-        Ok(hya_cache_dir()?.join("registry").join(&self.name))
+        // A catalog's advisory feed is signed apart from the v2 registry's, so an
+        // official catalog keeps its own cache and rollback state at any URL. The
+        // key holds a byte segment() rejects, so no registry name can share it.
+        let key = if self.is_official() && self.is_snapshot() {
+            "official@catalog"
+        } else {
+            &self.name
+        };
+        Ok(hya_cache_dir()?.join("registry").join(key))
     }
     fn url(&self, path: &str) -> anyhow::Result<Url> {
         let url = self.root.join(path.trim_start_matches('/'))?;
@@ -326,7 +364,9 @@ impl RegistryClient {
         );
         Ok(url)
     }
-    fn record_advisory_ts(&self, ts: DateTime<FixedOffset>) -> anyhow::Result<()> {
+    /// Rollback state is bound to the signer that set it: a state file without
+    /// `catalog`, as released Hya writes it, belongs to the Registry v2 signer.
+    fn record_advisory_ts(&self, ts: DateTime<FixedOffset>, catalog: bool) -> anyhow::Result<()> {
         let dir = self.cache_dir()?;
         std::fs::create_dir_all(&dir)?;
         let lock = std::fs::File::options()
@@ -339,6 +379,17 @@ impl RegistryClient {
         match std::fs::read(&path) {
             Ok(b) => {
                 let st: AdvisoryState = serde_json::from_slice(&b)?;
+                let signer = |c| if c { "catalog" } else { "Registry v2" };
+                ensure!(
+                    st.catalog == catalog,
+                    "registry {} was first used with the {} advisory signer, but this feed \
+                     is signed by the {} signer; to trust the new feed, add the registry \
+                     under a new name or delete {}",
+                    self.name,
+                    signer(st.catalog),
+                    signer(catalog),
+                    path.display()
+                );
                 ensure!(
                     ts >= st.generated_at,
                     "advisory rollback for {}: {ts} < {}",
@@ -352,7 +403,13 @@ impl RegistryClient {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        atomic_json(&path, &AdvisoryState { generated_at: ts })
+        atomic_json(
+            &path,
+            &AdvisoryState {
+                generated_at: ts,
+                catalog,
+            },
+        )
     }
     async fn fetch(&self, url: &Url, etag: Option<&str>, limit: usize) -> anyhow::Result<Fetch> {
         if url.scheme() == "file" {
@@ -366,6 +423,7 @@ impl RegistryClient {
             };
             let root = self
                 .root
+                .join(".")?
                 .to_file_path()
                 .map_err(|()| anyhow::anyhow!("bad root"))?
                 .canonicalize()?;
@@ -433,6 +491,11 @@ impl RegistryClient {
     pub(crate) async fn discovery(&self) -> anyhow::Result<&RegistryDiscovery> {
         self.discovery
             .get_or_try_init(|| async {
+                if self.is_snapshot() {
+                    let mut disc = default_discovery(self.name.clone());
+                    disc.advisories_url = self.catalog().await?.advisories_url.clone();
+                    return Ok(disc);
+                }
                 if let Some(d) = self
                     .json::<RegistryDiscovery>(".well-known/hya-registry-v2.json")
                     .await?
@@ -449,6 +512,9 @@ impl RegistryClient {
             .await
     }
     pub(crate) async fn index(&self) -> anyhow::Result<RegistryIndex> {
+        if self.is_snapshot() {
+            return Ok(self.catalog().await?.index.clone());
+        }
         let url = self.url(&self.discovery().await?.index_url)?;
         let cache = (url.scheme() != "file")
             .then(|| self.cache_dir().map(|d| d.join("index.json")))
@@ -494,6 +560,9 @@ impl RegistryClient {
     }
     pub(crate) async fn bundle(&self, id: &str) -> anyhow::Result<Option<RegistryBundleManifest>> {
         let (pub_, name) = qualified_id(id)?;
+        if self.is_snapshot() {
+            return Ok(self.catalog().await?.bundles.get(id).cloned());
+        }
         let path = self
             .discovery()
             .await?
@@ -513,6 +582,9 @@ impl RegistryClient {
     }
     pub(crate) async fn profile(&self, name: &str) -> anyhow::Result<Option<RegistryProfile>> {
         segment(name)?;
+        if self.is_snapshot() {
+            return Ok(self.catalog().await?.profiles.get(name).cloned());
+        }
         let Some(t) = &self.discovery().await?.profile_url_template else {
             return Ok(None);
         };
@@ -565,16 +637,18 @@ impl RegistryClient {
                 let sig = sig_raw.map(String::from_utf8).transpose()?;
                 let list = if let Some(s) = &sig {
                     let (verifier, _) = cached_bundle_verifier()?;
-                    let list = verifier.verify_advisories(
-                        &bytes,
-                        s,
-                        &OfficialPolicy::hya_official_advisories(),
-                    )?;
+                    let catalog = self.catalog_advisories(disc);
+                    let policy = if catalog {
+                        OfficialPolicy::hya_catalog_advisories()
+                    } else {
+                        OfficialPolicy::hya_official_advisories()
+                    };
+                    let list = verifier.verify_advisories(&bytes, s, &policy)?;
                     let ts = list.generated_at()?;
                     if self.is_https() {
                         check_freshness(ts, Utc::now(), max_age()?)?;
                     }
-                    self.record_advisory_ts(ts)?;
+                    self.record_advisory_ts(ts, catalog)?;
                     list
                 } else {
                     ensure!(!req, "advisories at {url} require a Sigstore bundle");
@@ -1261,6 +1335,7 @@ fn default_discovery(name: String) -> RegistryDiscovery {
         bundle_url_template: "v2/bundles/{publisher}/{name}.json".into(),
         profile_url_template: Some("v2/profiles/{name}.json".into()),
         advisories_url: None,
+        catalog_advisories: false,
         extra: Map::new(),
     }
 }
@@ -1692,13 +1767,30 @@ async fn converge(
 }
 pub(crate) async fn mirror_profile(
     clients: &[RegistryClient],
-    pname: &str,
+    pname: Option<&str>,
+    bundles: Vec<String>,
     target: &ArtifactTarget,
     out: &Path,
 ) -> anyhow::Result<()> {
-    let (pos, mut prof) = find_profile(clients, pname).await?;
-    let client = &clients[pos];
-    let _ = client.discovery().await?;
+    let (client, mut prof) = if let Some(name) = pname {
+        let (pos, profile) = find_profile(clients, name).await?;
+        (&clients[pos], profile)
+    } else {
+        ensure!(
+            !bundles.is_empty() && clients.len() == 1,
+            "specify --profile or --bundle with --registry"
+        );
+        (
+            &clients[0],
+            RegistryProfile {
+                schema_version: 2,
+                name: "selected".into(),
+                bundles,
+                extra: Map::new(),
+            },
+        )
+    };
+    let source = client.discovery().await?;
     let roots: Vec<BundleSpec> = prof
         .bundles
         .iter()
@@ -1769,6 +1861,7 @@ pub(crate) async fn mirror_profile(
     let mut disc = default_discovery("mirror".into());
     if let Some(adv) = client.advisories(false).await? {
         disc.advisories_url = Some("v2/advisories.json".into());
+        disc.catalog_advisories = client.catalog_advisories(source);
         std::fs::write(root.join("v2/advisories.json"), &adv.bytes)?;
         if let Some(s) = &adv.signature {
             std::fs::write(root.join("v2/advisories.json.sigstore.json"), s)?;
@@ -1874,6 +1967,55 @@ mod tests {
         assert!(
             check_prereqs("acme/app", "1.1.0", &["acme/new".into()], Some(&inst), &[]).is_err()
         );
+    }
+
+    #[test]
+    fn official_catalog_and_v2_registry_keep_separate_advisory_state() {
+        let cfg = RegistryConfig::default();
+        let catalog = cfg.clients(Some(OFFICIAL_CATALOG)).unwrap().remove(0);
+        let v2 = cfg.clients(Some(OFFICIAL_REGISTRY_URL)).unwrap().remove(0);
+        assert!(catalog.is_official() && v2.is_official());
+        // Their advisory feeds are signed apart, so neither may roll the other back.
+        assert_ne!(catalog.cache_dir().unwrap(), v2.cache_dir().unwrap());
+        // A catalog configured as the official entry, as HYA_REGISTRY_URL does, at
+        // any URL spelling. Its label stays the configured name, so it selects it.
+        for url in [
+            OFFICIAL_CATALOG,
+            "https://raw.githubusercontent.com/chrono-foundry/hya/refs/heads/main/bundle/registry.json",
+        ] {
+            let cfg = RegistryConfig {
+                official_disabled: false,
+                registries: vec![RegistryEntry {
+                    name: "official".into(),
+                    url: url.into(),
+                }],
+            };
+            let configured = cfg.clients(None).unwrap().remove(0);
+            assert!(configured.is_official());
+            assert_eq!(configured.name(), "official");
+            assert_eq!(cfg.clients(Some(configured.name())).unwrap().len(), 1);
+            assert_eq!(
+                configured.cache_dir().unwrap(),
+                catalog.cache_dir().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn no_registry_name_shares_the_official_catalog_state() {
+        let cfg = RegistryConfig {
+            official_disabled: false,
+            registries: vec![RegistryEntry {
+                name: "official-catalog".into(),
+                url: "https://example.org/v2".into(),
+            }],
+        };
+        let user = cfg.clients(Some("official-catalog")).unwrap().remove(0);
+        let catalog = cfg.clients(Some(OFFICIAL_CATALOG)).unwrap().remove(0);
+        assert!(!user.is_official() && catalog.is_official());
+        let key = catalog.cache_dir().unwrap();
+        assert!(segment(key.file_name().unwrap().to_str().unwrap()).is_err());
+        assert_ne!(user.cache_dir().unwrap(), key);
     }
 
     #[tokio::test]

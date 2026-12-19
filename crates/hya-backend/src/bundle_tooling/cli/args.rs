@@ -92,8 +92,15 @@ pub(crate) enum BundleCommand {
         yes: bool,
     },
     Mirror {
-        #[arg(long)]
-        profile: String,
+        #[arg(
+            long,
+            required_unless_present = "packages",
+            conflicts_with = "packages"
+        )]
+        profile: Option<String>,
+        /// Mirror specific packages from a single registry, including dependencies.
+        #[arg(long = "bundle", value_name = "ID[@VERSION]", requires = "registry")]
+        packages: Vec<String>,
         #[arg(long)]
         target: String,
         #[arg(long)]

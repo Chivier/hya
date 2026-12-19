@@ -1,0 +1,126 @@
+{
+  "commit": "2274c51",
+  "steps": [
+    {
+      "unchanged": 0,
+      "body": "{\"model\":\"claude-opus-4-6\",\"messages\":[{\"role\":\"user\",\"content\":\"First question\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"first reasoning\",\"signature\":\"signed\"},{\"type\":\"text\",\"text\":\"assistant text\"},{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"read\",\"input\":{\"path\":\"example.png\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call_1\",\"content\":[{\"type\":\"text\",\"text\":\"read complete\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"aGVsbG8=\"}}],\"is_error\":false,\"cache_control\":{\"type\":\"ephemeral\"}}]}],\"stream\":true,\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}},\"output_config\":{\"effort\":\"high\"},\"max_tokens\":2048,\"system\":[{\"type\":\"text\",\"text\":\"instructions\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"tools\":[{\"name\":\"read\",\"description\":\"Read a file\",\"input_schema\":{\"type\":\"object\"},\"cache_control\":{\"type\":\"ephemeral\"}}]}",
+      "headers": {
+        "anthropic-beta": "thinking-binding-controls-2026-08-01",
+        "anthropic-version": "2023-06-01",
+        "x-api-key": "fixture-key"
+      }
+    },
+    {
+      "unchanged": 2,
+      "body": "{\"model\":\"claude-opus-4-6\",\"messages\":[{\"role\":\"user\",\"content\":\"First question\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"assistant text\"},{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"read\",\"input\":{\"path\":\"example.png\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call_1\",\"content\":\"read complete\\n\\n[An image is sent to you only in the request right after the call that produced it; later requests, like this one, carry this note instead. This is the normal course, not a failure. To look at the image of this result (image/png), make the call again (for a file: read it again).]\",\"is_error\":false},{\"type\":\"text\",\"text\":\"Second question\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"second reasoning\",\"signature\":\"signed\"},{\"type\":\"text\",\"text\":\"assistant text\",\"cache_control\":{\"type\":\"ephemeral\"}}]}],\"stream\":true,\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}},\"output_config\":{\"effort\":\"high\"},\"max_tokens\":2048,\"system\":[{\"type\":\"text\",\"text\":\"instructions\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"tools\":[{\"name\":\"read\",\"description\":\"Read a file\",\"input_schema\":{\"type\":\"object\"},\"cache_control\":{\"type\":\"ephemeral\"}}]}",
+      "headers": {
+        "anthropic-beta": "thinking-binding-controls-2026-08-01",
+        "anthropic-version": "2023-06-01",
+        "x-api-key": "fixture-key"
+      }
+    },
+    {
+      "unchanged": 3,
+      "body": "{\"model\":\"claude-opus-4-6\",\"messages\":[{\"role\":\"user\",\"content\":\"First question\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"assistant text\"},{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"read\",\"input\":{\"path\":\"example.png\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call_1\",\"content\":\"read complete\\n\\n[An image is sent to you only in the request right after the call that produced it; later requests, like this one, carry this note instead. This is the normal course, not a failure. To look at the image of this result (image/png), make the call again (for a file: read it again).]\",\"is_error\":false},{\"type\":\"text\",\"text\":\"Second question\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"updated reasoning\",\"signature\":\"signed\"},{\"type\":\"text\",\"text\":\"assistant text\"},{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"read\",\"input\":{\"path\":\"example.png\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call_1\",\"content\":[{\"type\":\"text\",\"text\":\"read complete\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"aGVsbG8=\"}}],\"is_error\":false,\"cache_control\":{\"type\":\"ephemeral\"}}]}],\"stream\":true,\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}},\"output_config\":{\"effort\":\"high\"},\"max_tokens\":2048,\"system\":[{\"type\":\"text\",\"text\":\"instructions\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"tools\":[{\"name\":\"read\",\"description\":\"Read a file\",\"input_schema\":{\"type\":\"object\"},\"cache_control\":{\"type\":\"ephemeral\"}}]}",
+      "headers": {
+        "anthropic-beta": "thinking-binding-controls-2026-08-01",
+        "anthropic-version": "2023-06-01",
+        "x-api-key": "fixture-key"
+      }
+    },
+    {
+      "unchanged": 0,
+      "body": "{\"model\":\"claude-opus-4-6\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"compacted summary\"},{\"type\":\"text\",\"text\":\"Continue\",\"cache_control\":{\"type\":\"ephemeral\"}}]}],\"stream\":true,\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"output_config\":{\"effort\":\"high\"},\"max_tokens\":2048,\"system\":[{\"type\":\"text\",\"text\":\"instructions\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"tools\":[{\"name\":\"read\",\"description\":\"Read a file\",\"input_schema\":{\"type\":\"object\"},\"cache_control\":{\"type\":\"ephemeral\"}}]}",
+      "headers": {
+        "anthropic-version": "2023-06-01",
+        "x-api-key": "fixture-key"
+      }
+    }
+  ],
+  "reads": [
+    [
+      {
+        "type": "reasoning_start",
+        "session": "hysec_00000000000000000000",
+        "message": "01920000-0000-7000-8000-000000000000",
+        "part": "part-0",
+        "reason": "high"
+      },
+      {
+        "type": "reasoning_delta",
+        "session": "hysec_00000000000000000000",
+        "message": "01920000-0000-7000-8000-000000000000",
+        "part": "part-0",
+        "delta": "consider"
+      }
+    ],
+    [
+      {
+        "type": "reasoning_end",
+        "session": "hysec_00000000000000000000",
+        "message": "01920000-0000-7000-8000-000000000000",
+        "part": "part-0",
+        "provider_data": {
+          "type": "thinking",
+          "signature": "signed"
+        }
+      },
+      {
+        "type": "tool_input_start",
+        "session": "hysec_00000000000000000000",
+        "message": "01920000-0000-7000-8000-000000000000",
+        "part": "part-1",
+        "call": "call-2",
+        "name": "read"
+      }
+    ],
+    [
+      {
+        "type": "tool_input_delta",
+        "session": "hysec_00000000000000000000",
+        "message": "01920000-0000-7000-8000-000000000000",
+        "part": "part-1",
+        "call": "call-2",
+        "name": "read",
+        "delta": "{\"path\":\"example.png\"}"
+      }
+    ],
+    [
+      {
+        "type": "tool_call_requested",
+        "session": "hysec_00000000000000000000",
+        "message": "01920000-0000-7000-8000-000000000000",
+        "part": "part-1",
+        "call": "call-2",
+        "name": "read",
+        "input": {
+          "path": "example.png"
+        },
+        "provider_data": {
+          "call_id": "call_1"
+        }
+      },
+      {
+        "type": "message_finished",
+        "session": "hysec_00000000000000000000",
+        "message": "01920000-0000-7000-8000-000000000000",
+        "role": "assistant",
+        "finish": "tool_calls",
+        "tokens": {
+          "input": 30,
+          "output": 8,
+          "reasoning": 0,
+          "cache_read": 7,
+          "cache_write": 0,
+          "reasoning_unknown": true
+        }
+      }
+    ]
+  ],
+  "eof": [],
+  "gateway": {
+    "anthropic-version": "2023-06-01",
+    "x-api-key": "fixture-key"
+  },
+  "compact": null
+}

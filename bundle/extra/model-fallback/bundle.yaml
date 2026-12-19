@@ -1,0 +1,20 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya-extra/model-fallback
+  version: "0.1.1"
+  publisher: hya-extra
+check:
+  command: [bun, test, --pass-with-no-tests]
+  timeout_secs: 120
+runtime:
+  kind: js
+  mode: process
+  entry: fallback.ts
+  command: [bun, run, '${BUNDLE_ROOT}/fallback.ts']
+assets:
+  - { id: hya-bus-process, path: hya-bus.ts }
+resources:
+  hooks:
+    - id: model.fallback
+      path: fallback.ts

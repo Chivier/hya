@@ -1,0 +1,52 @@
+{
+  "session": "hysec_aaaaaaaaaaaaaaaaaaaa",
+  "initial": "{}",
+  "steps": [
+    {
+      "bundle": "hya/compaction",
+      "kind": "context_status",
+      "payload": {
+        "tokens": 1200,
+        "source": "estimate",
+        "mode": "auto",
+        "threshold": 4000
+      },
+      "snapshot": "{\"context_status\":{\"tokens\":1200,\"source\":\"estimate\",\"mode\":\"auto\",\"threshold\":4000}}",
+      "overrides": "[]"
+    },
+    {
+      "bundle": "hya/compaction",
+      "kind": "context_evicted",
+      "payload": {
+        "evicted_parts": 2,
+        "parts": [
+          {
+            "part": "00000000-0000-0000-0000-000000000002",
+            "notice": "B"
+          },
+          {
+            "part": "00000000-0000-0000-0000-000000000001",
+            "notice": "A"
+          }
+        ],
+        "tokens_before": 5000,
+        "tokens_after": 1200,
+        "threshold": 4000
+      },
+      "snapshot": "{\"context_status\":{\"tokens\":1200,\"source\":\"estimate\",\"mode\":\"auto\",\"threshold\":4000},\"evicted_parts\":{\"part_00000000000000000000000000000001\":\"A\",\"part_00000000000000000000000000000002\":\"B\"},\"last_eviction\":{\"evicted_parts\":2,\"tokens_before\":5000,\"tokens_after\":1200,\"threshold\":4000}}",
+      "overrides": "[{\"part_id\":\"part_00000000000000000000000000000002\",\"output\":\"B\"},{\"part_id\":\"part_00000000000000000000000000000001\",\"output\":\"A\"}]"
+    },
+    {
+      "bundle": "hya/compaction",
+      "kind": "context_status",
+      "payload": {
+        "tokens": 900,
+        "source": "provider",
+        "mode": "provider",
+        "threshold": 4000
+      },
+      "snapshot": "{\"context_status\":{\"tokens\":900,\"source\":\"provider\",\"mode\":\"provider\",\"threshold\":4000},\"evicted_parts\":{\"part_00000000000000000000000000000001\":\"A\",\"part_00000000000000000000000000000002\":\"B\"},\"last_eviction\":{\"evicted_parts\":2,\"tokens_before\":5000,\"tokens_after\":1200,\"threshold\":4000}}",
+      "overrides": "[]"
+    }
+  ]
+}

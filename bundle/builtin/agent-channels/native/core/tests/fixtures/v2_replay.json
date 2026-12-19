@@ -1,0 +1,140 @@
+{
+  "session": "hysec_aaaaaaaaaaaaaaaaaaaa",
+  "initial": "{}",
+  "steps": [
+    {
+      "bundle": "hya/multi-agent",
+      "kind": "agent_registered",
+      "payload": {
+        "agent_session": "hysec_aaaaaaaaaaaaaaaaaaaa",
+        "handle": "main",
+        "agent_type": "hya-main"
+      },
+      "snapshot": "{\"roster\":{\"main\":{\"handle\":\"main\",\"session\":\"hysec_aaaaaaaaaaaaaaaaaaaa\",\"mode\":\"transient\",\"status\":\"idle\"}}}",
+      "overrides": "[]"
+    },
+    {
+      "bundle": "hya/multi-agent",
+      "kind": "agent_registered",
+      "payload": {
+        "agent_session": "hysec_bbbbbbbbbbbbbbbbbbbb",
+        "handle": "worker",
+        "parent": "main",
+        "agent_type": "hya-task",
+        "mode": "resident"
+      },
+      "snapshot": "{\"roster\":{\"main\":{\"handle\":\"main\",\"session\":\"hysec_aaaaaaaaaaaaaaaaaaaa\",\"mode\":\"transient\",\"status\":\"idle\"},\"main/worker\":{\"handle\":\"main/worker\",\"session\":\"hysec_bbbbbbbbbbbbbbbbbbbb\",\"mode\":\"resident\",\"status\":\"idle\"}}}",
+      "overrides": "[]"
+    },
+    {
+      "bundle": "hya/agent-channels",
+      "kind": "channel_created",
+      "payload": {
+        "channel": "announce-aaaaaaaa",
+        "kind": "group",
+        "unit": "main",
+        "members": [
+          "main",
+          "main/worker"
+        ]
+      },
+      "snapshot": "{\"channels\":{\"announce-aaaaaaaa\":{\"kind\":\"group\",\"unit\":\"main\",\"members\":[\"main\",\"main/worker\"]}},\"roster\":{\"main\":{\"handle\":\"main\",\"session\":\"hysec_aaaaaaaaaaaaaaaaaaaa\",\"mode\":\"transient\",\"status\":\"idle\"},\"main/worker\":{\"handle\":\"main/worker\",\"session\":\"hysec_bbbbbbbbbbbbbbbbbbbb\",\"mode\":\"resident\",\"status\":\"idle\"}}}",
+      "overrides": "[]"
+    },
+    {
+      "bundle": "hya/agent-channels",
+      "kind": "mail_sent",
+      "payload": {
+        "from": "main",
+        "to": {
+          "kind": "channel",
+          "id": "announce-aaaaaaaa"
+        },
+        "kind": "announcement",
+        "body": "first mail"
+      },
+      "snapshot": "{\"mail\":[{\"from\":\"main\",\"to\":{\"kind\":\"channel\",\"id\":\"announce-aaaaaaaa\"},\"kind\":\"announcement\",\"body\":\"first mail\"}],\"inboxes\":{\"main\":[0],\"main/worker\":[0]},\"channels\":{\"announce-aaaaaaaa\":{\"kind\":\"group\",\"unit\":\"main\",\"members\":[\"main\",\"main/worker\"],\"log\":[0]}},\"roster\":{\"main\":{\"handle\":\"main\",\"session\":\"hysec_aaaaaaaaaaaaaaaaaaaa\",\"mode\":\"transient\",\"status\":\"idle\"},\"main/worker\":{\"handle\":\"main/worker\",\"session\":\"hysec_bbbbbbbbbbbbbbbbbbbb\",\"mode\":\"resident\",\"status\":\"idle\"}}}",
+      "overrides": "[]"
+    },
+    {
+      "bundle": "hya/agent-channels",
+      "kind": "mail_consumed",
+      "payload": {
+        "handle": "main/worker",
+        "through": 1
+      },
+      "snapshot": "{\"mail\":[{\"from\":\"main\",\"to\":{\"kind\":\"channel\",\"id\":\"announce-aaaaaaaa\"},\"kind\":\"announcement\",\"body\":\"first mail\"}],\"inboxes\":{\"main\":[0],\"main/worker\":[0]},\"channels\":{\"announce-aaaaaaaa\":{\"kind\":\"group\",\"unit\":\"main\",\"members\":[\"main\",\"main/worker\"],\"log\":[0]}},\"cursors\":{\"main/worker\":1},\"roster\":{\"main\":{\"handle\":\"main\",\"session\":\"hysec_aaaaaaaaaaaaaaaaaaaa\",\"mode\":\"transient\",\"status\":\"idle\"},\"main/worker\":{\"handle\":\"main/worker\",\"session\":\"hysec_bbbbbbbbbbbbbbbbbbbb\",\"mode\":\"resident\",\"status\":\"idle\"}}}",
+      "overrides": "[]"
+    },
+    {
+      "bundle": "hya/multi-agent",
+      "kind": "resident_work_started",
+      "payload": {
+        "actor_session": "hysec_bbbbbbbbbbbbbbbbbbbb",
+        "handle": "main/worker",
+        "epoch": 1,
+        "inbox_through": 1
+      },
+      "snapshot": "{\"mail\":[{\"from\":\"main\",\"to\":{\"kind\":\"channel\",\"id\":\"announce-aaaaaaaa\"},\"kind\":\"announcement\",\"body\":\"first mail\"}],\"inboxes\":{\"main\":[0],\"main/worker\":[0]},\"channels\":{\"announce-aaaaaaaa\":{\"kind\":\"group\",\"unit\":\"main\",\"members\":[\"main\",\"main/worker\"],\"log\":[0]}},\"cursors\":{\"main/worker\":1},\"roster\":{\"main\":{\"handle\":\"main\",\"session\":\"hysec_aaaaaaaaaaaaaaaaaaaa\",\"mode\":\"transient\",\"status\":\"idle\"},\"main/worker\":{\"handle\":\"main/worker\",\"session\":\"hysec_bbbbbbbbbbbbbbbbbbbb\",\"mode\":\"resident\",\"status\":\"busy\",\"resident_work\":{\"epoch\":1,\"inbox_through\":1}}}}",
+      "overrides": "[]"
+    },
+    {
+      "bundle": "hya/multi-agent",
+      "kind": "resident_work_finished",
+      "payload": {
+        "handle": "main/worker",
+        "epoch": 1,
+        "inbox_through": 1
+      },
+      "snapshot": "{\"mail\":[{\"from\":\"main\",\"to\":{\"kind\":\"channel\",\"id\":\"announce-aaaaaaaa\"},\"kind\":\"announcement\",\"body\":\"first mail\"}],\"inboxes\":{\"main\":[0],\"main/worker\":[0]},\"channels\":{\"announce-aaaaaaaa\":{\"kind\":\"group\",\"unit\":\"main\",\"members\":[\"main\",\"main/worker\"],\"log\":[0]}},\"cursors\":{\"main/worker\":1},\"roster\":{\"main\":{\"handle\":\"main\",\"session\":\"hysec_aaaaaaaaaaaaaaaaaaaa\",\"mode\":\"transient\",\"status\":\"idle\"},\"main/worker\":{\"handle\":\"main/worker\",\"session\":\"hysec_bbbbbbbbbbbbbbbbbbbb\",\"mode\":\"resident\",\"status\":\"busy\",\"resident_cursor\":1}}}",
+      "overrides": "[]"
+    },
+    {
+      "bundle": "hya/multi-agent",
+      "kind": "agent_activity_changed",
+      "payload": {
+        "handle": "main/worker",
+        "status": "done"
+      },
+      "snapshot": "{\"mail\":[{\"from\":\"main\",\"to\":{\"kind\":\"channel\",\"id\":\"announce-aaaaaaaa\"},\"kind\":\"announcement\",\"body\":\"first mail\"}],\"inboxes\":{\"main\":[0],\"main/worker\":[0]},\"channels\":{\"announce-aaaaaaaa\":{\"kind\":\"group\",\"unit\":\"main\",\"members\":[\"main\",\"main/worker\"],\"log\":[0]}},\"cursors\":{\"main/worker\":1},\"roster\":{\"main\":{\"handle\":\"main\",\"session\":\"hysec_aaaaaaaaaaaaaaaaaaaa\",\"mode\":\"transient\",\"status\":\"idle\"},\"main/worker\":{\"handle\":\"main/worker\",\"session\":\"hysec_bbbbbbbbbbbbbbbbbbbb\",\"mode\":\"resident\",\"status\":\"done\",\"resident_cursor\":1}}}",
+      "overrides": "[]"
+    },
+    {
+      "bundle": "hya/agent-channels",
+      "kind": "mail_sent",
+      "payload": {
+        "from": "main",
+        "to": {
+          "kind": "channel",
+          "id": "announce-aaaaaaaa"
+        },
+        "body": "done member skips this"
+      },
+      "snapshot": "{\"mail\":[{\"from\":\"main\",\"to\":{\"kind\":\"channel\",\"id\":\"announce-aaaaaaaa\"},\"kind\":\"announcement\",\"body\":\"first mail\"},{\"from\":\"main\",\"to\":{\"kind\":\"channel\",\"id\":\"announce-aaaaaaaa\"},\"kind\":\"message\",\"body\":\"done member skips this\"}],\"inboxes\":{\"main\":[0,1],\"main/worker\":[0]},\"channels\":{\"announce-aaaaaaaa\":{\"kind\":\"group\",\"unit\":\"main\",\"members\":[\"main\",\"main/worker\"],\"log\":[0,1]}},\"cursors\":{\"main/worker\":1},\"roster\":{\"main\":{\"handle\":\"main\",\"session\":\"hysec_aaaaaaaaaaaaaaaaaaaa\",\"mode\":\"transient\",\"status\":\"idle\"},\"main/worker\":{\"handle\":\"main/worker\",\"session\":\"hysec_bbbbbbbbbbbbbbbbbbbb\",\"mode\":\"resident\",\"status\":\"done\",\"resident_cursor\":1}}}",
+      "overrides": "[]"
+    },
+    {
+      "bundle": "hya/multi-agent",
+      "kind": "agent_archived",
+      "payload": {
+        "handle": "main/worker",
+        "child": "hysec_bbbbbbbbbbbbbbbbbbbb"
+      },
+      "snapshot": "{\"mail\":[{\"from\":\"main\",\"to\":{\"kind\":\"channel\",\"id\":\"announce-aaaaaaaa\"},\"kind\":\"announcement\",\"body\":\"first mail\"},{\"from\":\"main\",\"to\":{\"kind\":\"channel\",\"id\":\"announce-aaaaaaaa\"},\"kind\":\"message\",\"body\":\"done member skips this\"}],\"inboxes\":{\"main\":[0,1],\"main/worker\":[0]},\"channels\":{\"announce-aaaaaaaa\":{\"kind\":\"group\",\"unit\":\"main\",\"members\":[\"main\"],\"log\":[0,1]}},\"cursors\":{\"main/worker\":1},\"roster\":{\"main\":{\"handle\":\"main\",\"session\":\"hysec_aaaaaaaaaaaaaaaaaaaa\",\"mode\":\"transient\",\"status\":\"idle\"}},\"archived\":{\"main/worker\":{\"handle\":\"main/worker\",\"session\":\"hysec_bbbbbbbbbbbbbbbbbbbb\"}}}",
+      "overrides": "[]"
+    },
+    {
+      "bundle": "hya/multi-agent",
+      "kind": "agent_registered",
+      "payload": {
+        "agent_session": "hysec_bbbbbbbbbbbbbbbbbbbb",
+        "handle": "worker",
+        "parent": "main",
+        "agent_type": "hya-task",
+        "mode": "resident"
+      },
+      "snapshot": "{\"mail\":[{\"from\":\"main\",\"to\":{\"kind\":\"channel\",\"id\":\"announce-aaaaaaaa\"},\"kind\":\"announcement\",\"body\":\"first mail\"},{\"from\":\"main\",\"to\":{\"kind\":\"channel\",\"id\":\"announce-aaaaaaaa\"},\"kind\":\"message\",\"body\":\"done member skips this\"}],\"inboxes\":{\"main\":[0,1],\"main/worker\":[0]},\"channels\":{\"announce-aaaaaaaa\":{\"kind\":\"group\",\"unit\":\"main\",\"members\":[\"main\",\"main/worker\"],\"log\":[0,1]}},\"cursors\":{\"main/worker\":1},\"roster\":{\"main\":{\"handle\":\"main\",\"session\":\"hysec_aaaaaaaaaaaaaaaaaaaa\",\"mode\":\"transient\",\"status\":\"idle\"},\"main/worker\":{\"handle\":\"main/worker\",\"session\":\"hysec_bbbbbbbbbbbbbbbbbbbb\",\"mode\":\"resident\",\"status\":\"idle\",\"resident_cursor\":1}}}",
+      "overrides": "[]"
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+[package]
+name = "hya-bus-transport"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+model-stream = ["dep:tokio", "dep:tokio-util"]
+
+[dependencies]
+hya-bus = { workspace = true }
+hya-native-v3-wire = { workspace = true }
+tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }

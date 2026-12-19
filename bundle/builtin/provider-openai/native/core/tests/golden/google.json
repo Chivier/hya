@@ -1,0 +1,103 @@
+{
+  "commit": "2274c51",
+  "steps": [
+    {
+      "unchanged": 0,
+      "body": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"First question\"}]},{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"first reasoning\",\"thoughtSignature\":\"signed\"},{\"text\":\"assistant text\"},{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"example.png\"},\"id\":\"call_1\"},\"thoughtSignature\":\"tool-signed\"}]},{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"name\":\"read\",\"response\":{\"result\":\"read complete\\n\\n[The image attached to this result (image/png) is not shown to you. Inspect it with a program instead (an image library, OCR, a conversion to text).]\"},\"id\":\"call_1\"}}]}],\"systemInstruction\":{\"parts\":[{\"text\":\"instructions\"}]},\"tools\":[{\"functionDeclarations\":[{\"name\":\"read\",\"description\":\"Read a file\",\"parameters\":{\"type\":\"object\"}}]}],\"generationConfig\":{\"temperature\":0.20000000298023224,\"maxOutputTokens\":2048,\"thinkingConfig\":{\"thinkingLevel\":\"high\",\"includeThoughts\":true}}}",
+      "headers": {
+        "x-goog-api-key": "fixture-key"
+      }
+    },
+    {
+      "unchanged": 2,
+      "body": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"First question\"}]},{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"first reasoning\",\"thoughtSignature\":\"signed\"},{\"text\":\"assistant text\"},{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"example.png\"},\"id\":\"call_1\"},\"thoughtSignature\":\"tool-signed\"}]},{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"name\":\"read\",\"response\":{\"result\":\"read complete\\n\\n[The image attached to this result (image/png) is not shown to you. Inspect it with a program instead (an image library, OCR, a conversion to text).]\"},\"id\":\"call_1\"}},{\"text\":\"Second question\"}]},{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"second reasoning\",\"thoughtSignature\":\"signed\"},{\"text\":\"assistant text\"}]}],\"systemInstruction\":{\"parts\":[{\"text\":\"instructions\"}]},\"tools\":[{\"functionDeclarations\":[{\"name\":\"read\",\"description\":\"Read a file\",\"parameters\":{\"type\":\"object\"}}]}],\"generationConfig\":{\"temperature\":0.20000000298023224,\"maxOutputTokens\":2048,\"thinkingConfig\":{\"thinkingLevel\":\"high\",\"includeThoughts\":true}}}",
+      "headers": {
+        "x-goog-api-key": "fixture-key"
+      }
+    },
+    {
+      "unchanged": 3,
+      "body": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"First question\"}]},{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"first reasoning\",\"thoughtSignature\":\"signed\"},{\"text\":\"assistant text\"},{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"example.png\"},\"id\":\"call_1\"},\"thoughtSignature\":\"tool-signed\"}]},{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"name\":\"read\",\"response\":{\"result\":\"read complete\\n\\n[The image attached to this result (image/png) is not shown to you. Inspect it with a program instead (an image library, OCR, a conversion to text).]\"},\"id\":\"call_1\"}},{\"text\":\"Second question\"}]},{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"updated reasoning\",\"thoughtSignature\":\"signed\"},{\"text\":\"assistant text\"},{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"example.png\"},\"id\":\"call_1\"},\"thoughtSignature\":\"tool-signed\"}]},{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"name\":\"read\",\"response\":{\"result\":\"read complete\\n\\n[The image attached to this result (image/png) is not shown to you. Inspect it with a program instead (an image library, OCR, a conversion to text).]\"},\"id\":\"call_1\"}}]}],\"systemInstruction\":{\"parts\":[{\"text\":\"instructions\"}]},\"tools\":[{\"functionDeclarations\":[{\"name\":\"read\",\"description\":\"Read a file\",\"parameters\":{\"type\":\"object\"}}]}],\"generationConfig\":{\"temperature\":0.20000000298023224,\"maxOutputTokens\":2048,\"thinkingConfig\":{\"thinkingLevel\":\"high\",\"includeThoughts\":true}}}",
+      "headers": {
+        "x-goog-api-key": "fixture-key"
+      }
+    },
+    {
+      "unchanged": 0,
+      "body": "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"compacted summary\"},{\"text\":\"Continue\"}]}],\"systemInstruction\":{\"parts\":[{\"text\":\"instructions\"}]},\"tools\":[{\"functionDeclarations\":[{\"name\":\"read\",\"description\":\"Read a file\",\"parameters\":{\"type\":\"object\"}}]}],\"generationConfig\":{\"temperature\":0.20000000298023224,\"maxOutputTokens\":2048,\"thinkingConfig\":{\"thinkingLevel\":\"high\",\"includeThoughts\":true}}}",
+      "headers": {
+        "x-goog-api-key": "fixture-key"
+      }
+    }
+  ],
+  "reads": [
+    [
+      {
+        "type": "reasoning_start",
+        "session": "hysec_00000000000000000000",
+        "message": "01920000-0000-7000-8000-000000000000",
+        "part": "part-0",
+        "reason": "high"
+      },
+      {
+        "type": "reasoning_delta",
+        "session": "hysec_00000000000000000000",
+        "message": "01920000-0000-7000-8000-000000000000",
+        "part": "part-0",
+        "delta": "consider"
+      },
+      {
+        "type": "reasoning_end",
+        "session": "hysec_00000000000000000000",
+        "message": "01920000-0000-7000-8000-000000000000",
+        "part": "part-0",
+        "provider_data": {
+          "type": "google_thought",
+          "thought_signature": "signed"
+        }
+      },
+      {
+        "type": "tool_input_start",
+        "session": "hysec_00000000000000000000",
+        "message": "01920000-0000-7000-8000-000000000000",
+        "part": "part-1",
+        "call": "call-2",
+        "name": "read"
+      },
+      {
+        "type": "tool_call_requested",
+        "session": "hysec_00000000000000000000",
+        "message": "01920000-0000-7000-8000-000000000000",
+        "part": "part-1",
+        "call": "call-2",
+        "name": "read",
+        "input": {
+          "path": "example.png"
+        },
+        "provider_data": {
+          "call_id": "call_1",
+          "thought_signature": "tool-signed"
+        }
+      },
+      {
+        "type": "message_finished",
+        "session": "hysec_00000000000000000000",
+        "message": "01920000-0000-7000-8000-000000000000",
+        "role": "assistant",
+        "finish": "tool_calls",
+        "tokens": {
+          "input": 30,
+          "output": 8,
+          "reasoning": 3,
+          "cache_read": 0,
+          "cache_write": 0
+        }
+      }
+    ]
+  ],
+  "eof": [],
+  "gateway": {
+    "x-goog-api-key": "fixture-key"
+  },
+  "compact": null
+}

@@ -1,0 +1,51 @@
+{
+  "default": [
+    "hya/coding-extras",
+    "hya/multi-agent",
+    "hya/network",
+    "hya/core-skills",
+    "hya/core-commands",
+    "hya/core-agents",
+    "hya/agent-channels",
+    "hya/goal",
+    "hya/loop",
+    "hya/workflow",
+    "hya/plan",
+    "hya/basic-tui-components",
+    "hya/compaction",
+    "hya/workspace-files",
+    "hya/session-title",
+    "hya/provider-anthropic",
+    "hya/provider-google",
+    "hya/provider-openai",
+    "hya/provider-grok",
+    "hya/direct-shell",
+    "hya/openai-oauth"
+  ],
+  "minimal": [
+    "hya/core-agents",
+    "hya/core-skills",
+    "hya/core-commands",
+    "hya/basic-tui-components",
+    "hya/provider-anthropic",
+    "hya/provider-google",
+    "hya/provider-openai",
+    "hya/provider-grok",
+    "hya/coding-extras",
+    "hya/workspace-files",
+    "hya/openai-oauth"
+  ],
+  "providers": [
+    "hya/provider-anthropic",
+    "hya/provider-google",
+    "hya/provider-openai",
+    "hya/provider-grok",
+    "hya/openai-oauth"
+  ],
+  "tui": [
+    "hya/core-agents",
+    "hya/core-skills",
+    "hya/core-commands",
+    "hya/basic-tui-components"
+  ]
+}

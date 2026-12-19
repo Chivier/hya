@@ -1,0 +1,21 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya-extra/jev-model-router
+  version: "0.1.1"
+  publisher: hya-extra
+check:
+  command: [bun, test, --pass-with-no-tests]
+  timeout_secs: 120
+# hya-bus uses the host process v1 transport for this Bun entry point.
+runtime:
+  kind: js
+  mode: process
+  entry: router.ts
+  command: [bun, run, '${BUNDLE_ROOT}/router.ts']
+assets:
+  - { id: hya-bus-process, path: hya-bus.ts }
+resources:
+  hooks:
+    - id: chat.params
+      path: router.ts
