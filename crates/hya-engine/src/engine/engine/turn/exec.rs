@@ -1243,7 +1243,6 @@ impl OwnedGate {
                 let outcome = match &res {
                     Err(_) => AuditOutcome::Denied,
                     Ok((_, w, _)) if !w.is_empty() => AuditOutcome::Pending,
-                    Ok(_) if dec.is_denied() => AuditOutcome::Denied,
                     Ok(_) => AuditOutcome::Allowed,
                 };
                 let mut ev = AuditDecision::new(env.generation, Some(&dec), Some(perm), outcome);
@@ -1361,7 +1360,8 @@ impl OwnedGate {
                     let Some(slot) = &slots[idx] else { continue };
                     let ef = slot.effects();
                     // Only a call that will run its tool waits for other calls. An
-                    // unknown tool, rejected input, a hook veto or a refusal ends at once.
+                    // unknown tool, rejected input or a hook veto fails its preparation,
+                    // and every refusal (policy, hook or user) is a consent error.
                     let runs = slot.consent.as_ref().is_some_and(Result::is_ok)
                         && slot.prepared.as_ref().is_ok_and(|p| p.tool.is_ok());
                     let local_conflict = runs
@@ -2118,13 +2118,16 @@ impl OwnedGate {
                 final_auth = audit.ran(r.call.call, ev, state.mixed_audit.is_some());
             } else if matches!(r.result, Err(ToolError::Permission(_)))
                 && let Some(init) = audit.initial.get(&r.call.call)
-                && init.outcome == AuditOutcome::Pending
+                && init.outcome != AuditOutcome::Allowed
             {
+                // Refused before dispatch: by the decision it was denied under, or
+                // by the answer to its prompt.
                 let mut d = init.clone();
-                (d.outcome, d.source) = (AuditOutcome::Denied, PermissionSource::User);
-                d.groups.clear();
-                final_auth = Some(Box::new(d.authorization()));
-                audit.actual.insert(r.call.call, d);
+                if d.outcome == AuditOutcome::Pending {
+                    (d.outcome, d.source) = (AuditOutcome::Denied, PermissionSource::User);
+                    d.groups.clear();
+                }
+                final_auth = audit.ran(r.call.call, d, state.mixed_audit.is_some());
             }
         } else if ctx.own_call
             && let Some(ev) = r.actual

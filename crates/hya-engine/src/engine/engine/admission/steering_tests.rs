@@ -15,7 +15,8 @@ use crate::provider::{
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::tool::host_runtime::{HookPoint, HostError, NativeHook};
 use crate::tool::{
-    PermissionPlane, PermissionPolicy, Tool, ToolCtx, ToolError, ToolPermission,
+    Action, Decision, PermissionInterceptor, PermissionModel, PermissionPlane, PermissionPolicy,
+    PermissionRuleSpec, PermissionToolCall, Resource, Tool, ToolCtx, ToolError, ToolPermission,
     host_runtime::TurnStart,
 };
 use hya_domain::domain::{Event, MessageId, Projection, Role, SessionId};
@@ -750,30 +751,166 @@ impl NativeHook for Veto {
     }
 }
 
+/// Rejects every permission prompt before the user sees it, as a permission
+/// hook can.
+struct RejectingHook;
+
+impl PermissionInterceptor for RejectingHook {
+    fn intercept<'a>(
+        &'a self,
+        _: Option<SessionId>,
+        _: Option<&'a Arc<PermissionToolCall>>,
+        _: Action,
+        _: &'a Resource,
+    ) -> futures::future::BoxFuture<'a, Option<Decision>> {
+        Box::pin(async {
+            Some(Decision::Reject {
+                feedback: Some("hook refusal".into()),
+            })
+        })
+    }
+}
+
+/// How the test answers the prompts of a row.
+#[derive(Clone, Copy)]
+enum Answer {
+    Reject,
+    Approve,
+    /// Drops the prompt unanswered, as a client that goes away does.
+    Drop,
+}
+
+/// The permissions a row runs under.
+#[derive(Clone, Copy)]
+struct Perm {
+    mode: PermissionModel,
+    deny: &'static [&'static str],
+    allow: &'static [&'static str],
+    hook: bool,
+    answer: Answer,
+}
+
+const PROMPT: Perm = Perm {
+    mode: PermissionModel::Default,
+    deny: &[],
+    allow: &[],
+    hook: false,
+    answer: Answer::Reject,
+};
+
+const ASK_TOOL: &str = r#"["ask_tool",{}]"#;
+
 /// Calls that end without running their tool, with a word of their error.
-const CANNOT_RUN: [(&str, &str, &str); 4] = [
-    ("unknown tool", r#"["no_such_tool",{}]"#, "no_such_tool"),
+const CANNOT_RUN: [(&str, &str, Perm, &str); 8] = [
+    (
+        "unknown tool",
+        r#"["no_such_tool",{}]"#,
+        PROMPT,
+        "no_such_tool",
+    ),
     (
         "input rejected on resolution",
         r#"["bash",{}]"#,
+        PROMPT,
         "command must be a string",
     ),
     (
         "vetoed by a hook",
         r#"["hold_unknown",{"veto":true}]"#,
+        PROMPT,
         "vetoed",
     ),
+    ("refused by the user", ASK_TOOL, PROMPT, "permission denied"),
     (
-        "refused permission",
-        r#"["ask_tool",{}]"#,
+        "prompt dropped unanswered",
+        ASK_TOOL,
+        Perm {
+            answer: Answer::Drop,
+            ..PROMPT
+        },
+        "unavailable",
+    ),
+    // The user would approve: only the hook refuses.
+    (
+        "refused by a permission hook",
+        ASK_TOOL,
+        Perm {
+            hook: true,
+            answer: Answer::Approve,
+            ..PROMPT
+        },
+        "hook refusal",
+    ),
+    (
+        "denied by a deny rule",
+        ASK_TOOL,
+        Perm {
+            deny: &["ask_tool"],
+            ..PROMPT
+        },
+        "blocked by deny rule ask_tool",
+    ),
+    (
+        "denied by dont_ask",
+        ASK_TOOL,
+        Perm {
+            mode: PermissionModel::DontAsk,
+            ..PROMPT
+        },
         "permission denied",
     ),
 ];
 
-/// Makes `call` while `hold_unknown` runs: in the same batch, or after a
-/// steer detached `hold_unknown`. Returns the call's error if it arrived
-/// within two seconds, while `hold_unknown` still ran.
-async fn error_while_held(call: &str, steered: bool) -> Option<String> {
+/// Calls that run their tool, and so wait for the held call.
+const RUNS: [(&str, Perm); 2] = [
+    // The user would refuse: only the rule allows.
+    (
+        "allowed by a rule",
+        Perm {
+            allow: &["ask_tool"],
+            ..PROMPT
+        },
+    ),
+    (
+        "approved by the user",
+        Perm {
+            answer: Answer::Approve,
+            ..PROMPT
+        },
+    ),
+];
+
+/// How the call made after the held one ended: `Err` with its error, `Ok`
+/// when it completed, `None` while it has not ended. The held call is the
+/// first tool call in both columns.
+fn probe_end(p: &Projection) -> Option<Result<(), String>> {
+    let state = p
+        .session
+        .messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .filter_map(|p| match p {
+            hya_domain::domain::PartProjection::Tool { state, .. } => Some(state),
+            _ => None,
+        })
+        .nth(1)?;
+    match state {
+        hya_domain::domain::ToolPartState::Completed { .. } => Some(Ok(())),
+        hya_domain::domain::ToolPartState::Error { message, .. } => Some(Err(message.clone())),
+        _ => None,
+    }
+}
+
+/// Makes `call` under `perm` while `hold_unknown` runs: in the same batch, or
+/// after a steer detached `hold_unknown`. Returns how the call ended within
+/// two seconds, while `hold_unknown` still ran, and how it ended after the
+/// release. An error within the two seconds also counts only if the model got
+/// it before the release.
+async fn while_held(
+    call: &str,
+    steered: bool,
+    perm: Perm,
+) -> (Option<Result<(), String>>, Option<Result<(), String>>) {
     let dir = tempfile::tempdir().unwrap();
     let held = Arc::new(UnknownTool::default());
     let registry = stand_in_registry();
@@ -784,7 +921,18 @@ async fn error_while_held(call: &str, steered: bool) -> Option<String> {
         .register_with_permission(Arc::new(Quick("ask_tool")), ToolPermission::Tool)
         .unwrap();
     let (tx, mut requests) = mpsc::unbounded_channel();
-    let (plane, mut asks) = PermissionPlane::new(PermissionPolicy::default());
+    let rules = |r: &[&str]| r.iter().map(|s| (*s).to_owned()).collect();
+    let policy = PermissionPolicy::compile(PermissionRuleSpec {
+        default_mode: perm.mode,
+        deny: rules(perm.deny),
+        allow: rules(perm.allow),
+        ..Default::default()
+    })
+    .unwrap();
+    let (mut plane, mut asks) = PermissionPlane::new(policy);
+    if perm.hook {
+        plane = plane.append_interceptor(Arc::new(RejectingHook));
+    }
     let engine = SessionEngine::new(
         crate::store::SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(HeldModel(tx)))),
@@ -831,41 +979,32 @@ async fn error_while_held(call: &str, steered: bool) -> Option<String> {
                 SteerOutcome::Injected { .. }
             ));
         }
-        let failed = async {
+        let ended = async {
             loop {
-                let projected = engine.read_projection_shared(s).await.unwrap();
-                let error = projected
-                    .session
-                    .messages
-                    .iter()
-                    .flat_map(|m| &m.parts)
-                    .find_map(|p| match p {
-                        hya_domain::domain::PartProjection::Tool {
-                            state: hya_domain::domain::ToolPartState::Error { message, .. },
-                            ..
-                        } => Some(message.clone()),
-                        _ => None,
-                    });
-                if let Some(error) = error {
-                    break error;
+                if let Some(end) = probe_end(&engine.read_projection_shared(s).await.unwrap()) {
+                    break end;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
-        let refuse = async {
+        let answer = async {
             while let Some(ask) = asks.recv().await {
-                let reject = crate::tool::Decision::Reject { feedback: None };
-                ask.reply.send(reject).unwrap();
+                let _ = match perm.answer {
+                    Answer::Reject => ask.reply.send(Decision::Reject { feedback: None }),
+                    Answer::Approve => ask.reply.send(Decision::AllowOnce),
+                    Answer::Drop => Ok(()),
+                };
             }
         };
-        let error = tokio::select! {
-            e = failed => Some(e),
-            () = refuse => None,
+        let during = tokio::select! {
+            e = ended => Some(e),
+            () = answer => None,
             () = tokio::time::sleep(Duration::from_secs(2)) => None,
         };
         // After a steer the model also gets the error before the release: its
         // third request follows `run` and the steer.
         let answered = !steered
+            || during.as_ref().is_none_or(Result::is_ok)
             || tokio::time::timeout(Duration::from_secs(2), async {
                 for _ in 0..3 {
                     requests.recv().await.unwrap();
@@ -874,27 +1013,35 @@ async fn error_while_held(call: &str, steered: bool) -> Option<String> {
             .await
             .is_ok();
         held.release.notify_one();
-        error.filter(|_| answered)
+        during.filter(|_| answered)
     };
-    let (result, error) = tokio::join!(run, control);
+    let (result, during) = tokio::join!(run, control);
     assert_eq!(result.unwrap(), FinishReason::Stop);
-    error
+    let after = probe_end(&engine.read_projection_shared(s).await.unwrap());
+    (during, after)
 }
 
 /// A call that will not run does not wait for another call: not for a call
-/// of its batch, nor for an execution a steer detached.
+/// of its batch, nor for an execution a steer detached. A call that runs
+/// still waits for both.
 #[tokio::test]
 async fn a_call_that_cannot_run_returns_its_error_at_once() {
-    tokio::time::timeout(Duration::from_secs(60), async {
+    tokio::time::timeout(Duration::from_secs(90), async {
         let mut failed = Vec::new();
-        for (row, call, word) in CANNOT_RUN {
-            for steered in [true, false] {
-                let error = error_while_held(call, steered).await;
-                if !error
-                    .as_deref()
-                    .is_some_and(|e| e.to_lowercase().contains(word))
+        for steered in [true, false] {
+            for (row, call, perm, word) in CANNOT_RUN {
+                let (during, _) = while_held(call, steered, perm).await;
+                if !during
+                    .as_ref()
+                    .is_some_and(|e| e.as_ref().is_err_and(|e| e.to_lowercase().contains(word)))
                 {
-                    failed.push(format!("{row} (steered: {steered}): {error:?}"));
+                    failed.push(format!("{row} (steered: {steered}): {during:?}"));
+                }
+            }
+            for (row, perm) in RUNS {
+                let ends = while_held(ASK_TOOL, steered, perm).await;
+                if ends != (None, Some(Ok(()))) {
+                    failed.push(format!("{row} (steered: {steered}): {ends:?}"));
                 }
             }
         }

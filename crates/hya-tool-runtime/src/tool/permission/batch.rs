@@ -460,7 +460,6 @@ impl CallApproval {
             }
         }
     }
-    getters! { pub fn is_denied -> bool: |s| s.0.iter().any(|c| c.mode == Mode::Deny); }
     pub fn rule_ids(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
         self.0
             .iter()
@@ -475,13 +474,19 @@ impl CallApproval {
     ) -> Result<(Vec<GroupedAsk>, ParkedApproval, CallConsent), PermissionError> {
         self.park_with_consent(plane, CallConsent::default()).await
     }
+    /// The prompts this call waits for, or its refusal: a denied check refuses
+    /// the call before anything is asked.
     pub async fn park_with_consent(
         &self,
         plane: &PermissionPlane,
         mut consent: CallConsent,
     ) -> Result<(Vec<GroupedAsk>, ParkedApproval, CallConsent), PermissionError> {
-        if self.is_denied() {
-            return Ok((Vec::new(), ParkedApproval(Vec::new()), consent));
+        if let Some(c) = self.0.iter().find(|c| c.mode == Mode::Deny) {
+            return Err(denied_with_reason(
+                c.action.clone(),
+                c.resource.clone(),
+                c.deny_reason.as_deref().map(str::to_owned),
+            ));
         }
         let (mut asks, mut waiting): (Vec<GroupedAsk>, Vec<(Vec<Check>, _, _)>) =
             (Vec::new(), Vec::new());
@@ -560,13 +565,6 @@ impl CallApproval {
         consent: &mut CallConsent,
         parked: bool,
     ) -> Result<Option<PermissionPlane>, PermissionError> {
-        if parked && let Some(c) = self.0.iter().find(|c| c.mode == Mode::Deny) {
-            return Err(denied_with_reason(
-                c.action.clone(),
-                c.resource.clone(),
-                c.deny_reason.as_deref().map(str::to_owned),
-            ));
-        }
         for c in &self.0 {
             if c.mode == Mode::Ask && consent.covers(c) {
                 continue;
