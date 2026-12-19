@@ -9,7 +9,10 @@ use crate::core_kernel::CoreError;
 use crate::engine::test_support::{runtime, stand_in_registry};
 use crate::engine::{ClaimedUserTool, DrivenTurn, DrivenTurnAdmission, EventBus, FencedSidecars};
 use crate::provider::ProviderRouter;
-use crate::tool::{PermissionPlane, PermissionPolicy, ToolPermission, host_runtime::TurnStart};
+use crate::tool::{
+    NestedAgentRunRequest, PermissionModel, PermissionPlane, PermissionPolicy, Tool, ToolCtx,
+    ToolError, ToolPermission, host_runtime::TurnStart,
+};
 use hya_domain::domain::{FinishReason, MessageId, Role, SessionId};
 use serde_json::json;
 use std::sync::Arc;
@@ -22,7 +25,8 @@ use tokio_util::sync::CancellationToken;
 /// first; the target is then compared with the running turn's public id
 /// before steerability. Targets: P the running turn's public id, X an earlier
 /// turn, Z an id unknown to the session, N a prompt recorded under key `k1`,
-/// `note` the direct shell turn's note row.
+/// `note` the direct shell turn's note row. The nested state steers the child
+/// session a `resident` turn started through nested tools.
 const ENGINE_STEER_ROWS: &[(&str, &str, Option<&str>, &str, &str)] = &[
     ("idle", "X", None, "redirect", "noActiveTurn"),
     ("idle", "Z", None, "redirect", "noActiveTurn"),
@@ -49,7 +53,44 @@ const ENGINE_STEER_ROWS: &[(&str, &str, Option<&str>, &str, &str)] = &[
     ("prompt", "Z", None, "redirect", "turnMismatch"),
     ("prompt", "N", Some("k1"), "redirect", "replayed"),
     ("prompt", "P", None, "redirect", "injected"),
+    ("nested", "P", None, "redirect", "notSteerable"),
+    ("nested", "Z", None, "redirect", "turnMismatch"),
 ];
+
+/// Starts a `reviewer` child through nested tools and reports its status.
+struct SpawnChild;
+
+impl Tool for SpawnChild {
+    fn name(&self) -> &str {
+        "spawn_child"
+    }
+    fn schema(&self) -> hya_domain::domain::ToolSchema {
+        hya_domain::domain::ToolSchema {
+            name: self.name().into(),
+            description: "start a child".into(),
+            input_schema: json!({"type":"object"}),
+            output_schema: None,
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        _: serde_json::Value,
+    ) -> futures::future::BoxFuture<'a, Result<serde_json::Value, ToolError>> {
+        Box::pin(async move {
+            let req = NestedAgentRunRequest {
+                agent: "reviewer".into(),
+                prompt: "start".into(),
+                description: None,
+                model: None,
+                effort: None,
+                timeout_secs: None,
+            };
+            let out = ctx.nested.run_agent(req).await?;
+            Ok(json!({ "status": out.status }))
+        })
+    }
+}
 
 async fn admit_prompt(engine: &SessionEngine, s: SessionId, text: &str) -> AdmittedTurn {
     engine
@@ -79,13 +120,16 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
         registry
             .register_with_permission(held.clone(), ToolPermission::ReadOnly)
             .unwrap();
+        registry
+            .register_with_permission(Arc::new(SpawnChild), ToolPermission::Task)
+            .unwrap();
         let (tx, mut requests) = mpsc::unbounded_channel();
         let engine = Arc::new(
             SessionEngine::new(
                 crate::store::SessionStore::connect_memory().await.unwrap(),
                 Arc::new(ProviderRouter::new().with(Arc::new(HeldModel(tx)))),
                 runtime(registry),
-                PermissionPlane::new(PermissionPolicy::default()).0,
+                PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0,
                 EventBus::default(),
             )
             .with_pure_context(true),
@@ -121,7 +165,10 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
                 .unwrap(),
         );
         let (z, mut failed) = (MessageId::new(), Vec::new());
-        let check = async |state: &str, p: Option<MessageId>, note: Option<MessageId>| {
+        let check = async |state: &str,
+                           s: SessionId,
+                           p: Option<MessageId>,
+                           note: Option<MessageId>| {
             let mut failed = Vec::new();
             for &(_, target, key, text, want) in ENGINE_STEER_ROWS.iter().filter(|r| r.0 == state) {
                 let id = match target {
@@ -153,20 +200,20 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
             }
             failed
         };
-        failed.extend(check("idle", None, None).await);
+        failed.extend(check("idle", s, None, None).await);
 
         let command = admit_prompt(&engine, s, "start").await;
-        failed.extend(check("command", Some(command.prompt()), None).await);
+        failed.extend(check("command", s, Some(command.prompt()), None).await);
         drop(command);
 
         let stopping = admit_prompt(&engine, s, "start").await;
         stopping.enable_steering();
         assert!(engine.cancel_user_turn(s));
-        failed.extend(check("stopping", Some(stopping.prompt()), None).await);
+        failed.extend(check("stopping", s, Some(stopping.prompt()), None).await);
         drop(stopping);
 
         let lease = engine.try_begin_turn(s).unwrap();
-        failed.extend(check("no id", None, None).await);
+        failed.extend(check("no id", s, None, None).await);
         drop(lease);
 
         let lease = engine.try_begin_session_turn(s).await.unwrap();
@@ -201,7 +248,7 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
         );
         let control = async {
             requests.recv().await.unwrap();
-            let rows = check("driven", Some(last_user_row(&engine, s).await), None).await;
+            let rows = check("driven", s, Some(last_user_row(&engine, s).await), None).await;
             cancel.cancel();
             rows
         };
@@ -219,7 +266,7 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
         let control = async {
             held.entered.notified().await;
             let note = last_user_row(&engine, s).await;
-            let rows = check("shell", Some(m), Some(note)).await;
+            let rows = check("shell", s, Some(m), Some(note)).await;
             held.release.notify_one();
             rows
         };
@@ -234,10 +281,33 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
             engine.run_admitted_turn(prompt, &agent, CancellationToken::new(), &[], None, None);
         let control = async {
             requests.recv().await.unwrap();
-            check("prompt", Some(p), None).await
+            check("prompt", s, Some(p), None).await
         };
         let (run, rows) = tokio::join!(run, control);
         assert_eq!(run.unwrap(), FinishReason::Stop);
+        failed.extend(rows);
+
+        // A child the prompt starts through nested tools runs its own prompt.
+        while requests.try_recv().is_ok() {}
+        let parent = admit_prompt(&engine, s, "spawn").await;
+        let cancel = CancellationToken::new();
+        let run = engine.run_admitted_turn(parent, &agent, cancel.clone(), &[], None, None);
+        let control = async {
+            requests.recv().await.unwrap();
+            requests.recv().await.unwrap();
+            let child = engine.list_child_sessions(s).await.unwrap()[0];
+            let rows = check(
+                "nested",
+                child,
+                Some(last_user_row(&engine, child).await),
+                None,
+            )
+            .await;
+            cancel.cancel();
+            rows
+        };
+        let (run, rows) = tokio::join!(run, control);
+        assert_eq!(run.unwrap(), FinishReason::Cancelled);
         failed.extend(rows);
 
         assert!(failed.is_empty(), "failing cells:\n{}", failed.join("\n"));

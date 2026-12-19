@@ -555,16 +555,24 @@ impl TurnNestedTools {
             })
             .await
             .map_err(core_err)?;
+        // The child's turn holds the session from before its prompt is visible.
+        let lease = self
+            .engine
+            .try_begin_session_turn(child)
+            .await
+            .map_err(core_err)?;
         self.engine
             .capture_session_bundle_hooks(child, &self.binding, &sid)
             .await;
-        self.engine
+        let prompt = self
+            .engine
             .admit_user_prompt_with_binding(None, child, req.prompt, &self.binding, &sid)
             .await
             .map_err(core_err)?;
+        lease.set_prompt(prompt);
         let child_cancel = self.base.cancel.child_token();
         let _guard = child_cancel.clone().drop_guard();
-        let handle = (self.spawn_child)(&self.tc, child, spec, child_cancel.clone());
+        let handle = (self.spawn_child)(&self.tc, lease, spec, child_cancel.clone());
         let out = |status: &str, report: String| NestedAgentRunOutcome {
             handle: child.to_string(),
             session: child.to_string(),

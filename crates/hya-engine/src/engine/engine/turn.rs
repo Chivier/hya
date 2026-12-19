@@ -52,15 +52,17 @@ use invocation::TurnContext;
 
 fn spawn_child(
     parent: &TurnContext,
-    child: SessionId,
+    lease: TurnLease,
     spec: AgentSpec,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<Result<FinishReason, CoreError>> {
     let engine = parent.engine.clone();
-    let binding = parent.binding.clone();
+    let activation = TurnActivation::Bound(parent.binding.clone());
     tokio::spawn(deadline::inherit(async move {
+        let child = lease.session();
+        let req = TurnRequestContext::new(cancel, &[], None, None, None).with_lease(lease);
         engine
-            .run_bound_turn(child, &spec, binding, cancel, None)
+            .run_turn_with_external_dirs_and_claim(child, &spec, activation, req)
             .await
     }))
 }

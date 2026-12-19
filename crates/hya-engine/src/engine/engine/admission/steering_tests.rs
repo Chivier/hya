@@ -86,6 +86,7 @@ impl Provider for HeldModel {
     ) -> Result<EventStream, ProviderError> {
         let steps = match user_texts(&req).last().copied() {
             Some("run") => Some(FakeStep::tool_round("hold_unknown", json!({}))),
+            Some("spawn") => Some(FakeStep::tool_round("spawn_child", json!({}))),
             Some("redirect" | "done") => Some(FakeStep::text_round("answer")),
             Some("refuse") => Some(vec![
                 FakeStep::Text("no".into()),
