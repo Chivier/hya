@@ -9,7 +9,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let policy = match kind.as_str() {
         "historical" => OfficialPolicy::hya_official_bundles(),
         "release" => OfficialPolicy::hya_bundle_release(),
-        "advisories" => OfficialPolicy::hya_official_advisories(),
+        "advisories" => OfficialPolicy::hya_catalog_advisories(),
         _ => return Err("unknown proof kind".into()),
     };
     let expected = args.next().ok_or("expected tag or -")?;

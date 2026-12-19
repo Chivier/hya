@@ -611,11 +611,12 @@ impl RegistryClient {
                 let sig = sig_raw.map(String::from_utf8).transpose()?;
                 let list = if let Some(s) = &sig {
                     let (verifier, _) = cached_bundle_verifier()?;
-                    let list = verifier.verify_advisories(
-                        &bytes,
-                        s,
-                        &OfficialPolicy::hya_official_advisories(),
-                    )?;
+                    let policy = if self.is_snapshot() {
+                        OfficialPolicy::hya_catalog_advisories()
+                    } else {
+                        OfficialPolicy::hya_official_advisories()
+                    };
+                    let list = verifier.verify_advisories(&bytes, s, &policy)?;
                     let ts = list.generated_at()?;
                     if self.is_https() {
                         check_freshness(ts, Utc::now(), max_age()?)?;

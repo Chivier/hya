@@ -1131,7 +1131,33 @@ async fn signed_bundle_snapshot_install() {
             .to_string()
             .contains("incomplete bundle index")
     );
+    // A catalog's advisories are bound to their own signer: the Registry v2
+    // feed, though newer and officially signed, cannot drop the catalog's yank.
+    let publish_feed = |generated_at: &str, advisories: Value, identity| {
+        let data = serde_json::to_vec(
+            &json!({"schema_version":1,"generated_at":generated_at,"advisories":advisories}),
+        )
+        .unwrap();
+        write(&root.join("advisories.json"), &data);
+        write(
+            &root.join("advisories.json.sigstore.json"),
+            signer.sign_fixture(&data, identity, true),
+        );
+    };
+    let yank = json!([{"bundle_id":"acme/snap","version":"1.0.0",
+        "sha256":catalog["bundles"]["acme/snap"]["versions"][0]["artifacts"][0]["sha256"],
+        "severity":"high","reason":"test yank"}]);
+    publish_feed("2026-01-02T00:00:00Z", yank, adv);
     publish(&catalog, claims);
+    let error = cli(&args).await.unwrap_err();
+    assert!(format!("{error:#}").contains("was yanked"), "{error:#}");
+    publish_feed("2026-01-03T00:00:00Z", json!([]), ADVISORY_CLAIMS);
+    let error = cli(&args).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("unexpected Fulcio source repository URI"),
+        "{error:#}"
+    );
+    publish_feed("2026-01-03T00:00:00Z", json!([]), adv);
     cli(&args).await.unwrap();
     cli(&direct).await.unwrap();
     let installed = records().await;

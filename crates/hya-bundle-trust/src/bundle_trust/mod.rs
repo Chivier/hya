@@ -176,10 +176,19 @@ impl OfficialPolicy {
         policy.release = Some(("release-bundle.yml", "bundle-v"));
         policy
     }
+    /// Advisories of a Registry v2 root.
     pub fn hya_official_advisories() -> Self {
-        let mut policy = Self::new(
+        Self::new(
             [REGISTRY],
             format!("{REGISTRY}/.github/workflows/release-advisories.yml"),
+        )
+    }
+    /// Advisories of a single-file catalog. Each feed has its own signer, so
+    /// one source cannot serve the other's newer feed to drop its yanks.
+    pub fn hya_catalog_advisories() -> Self {
+        let mut policy = Self::new(
+            [HYA],
+            format!("{HYA}/.github/workflows/bundle-advisories.yml"),
         );
         policy.release = Some(("bundle-advisories.yml", "advisories-v"));
         policy
