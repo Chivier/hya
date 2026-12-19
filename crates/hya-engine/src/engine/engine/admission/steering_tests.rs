@@ -677,3 +677,52 @@ async fn a_detached_call_records_the_approval_it_ran_under_once() {
     .await
     .unwrap();
 }
+
+/// The daemon compares the requested turn with the active one before asking
+/// whether that turn can be steered (`SteerTurn` always names a target).
+#[tokio::test]
+async fn a_steer_compares_its_target_before_steerability() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        for (steerable, named) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (engine, s, agent, ended, mut requests) = fixture().await;
+            let stale = ended.prompt();
+            drop(ended);
+            let admitted = engine
+                .admit_turn::<CoreError>(s, TurnStart::IfIdle, &CancellationToken::new(), async {
+                    engine.admit_user_prompt(s, "start".into()).await.map(Some)
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            if steerable {
+                admitted.enable_steering();
+            }
+            let target = if named { admitted.prompt() } else { stale };
+            let cancel = CancellationToken::new();
+            let run = engine.run_admitted_turn(admitted, &agent, cancel.clone(), &[], None, None);
+            let steer = async {
+                requests.recv().await.unwrap();
+                let outcome = engine
+                    .steer_turn(s, target, "redirect".into(), vec![], None)
+                    .await
+                    .unwrap();
+                if !matches!(outcome, SteerOutcome::Injected { .. }) {
+                    cancel.cancel();
+                }
+                outcome
+            };
+            let (_, outcome) = tokio::join!(run, steer);
+            let row = format!("steerable={steerable} named={named}: {outcome:?}");
+            match (steerable, named) {
+                (true, true) => assert!(
+                    matches!(outcome, SteerOutcome::Injected { turn, .. } if turn == target),
+                    "{row}"
+                ),
+                (false, true) => assert_eq!(outcome, SteerOutcome::NotSteerable, "{row}"),
+                (_, false) => assert_eq!(outcome, SteerOutcome::TurnMismatch, "{row}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}

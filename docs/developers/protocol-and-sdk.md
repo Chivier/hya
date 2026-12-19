@@ -87,7 +87,7 @@ The response `outcome` is one of:
 | `injected` | The user message was admitted into the target turn; `messageId` is its message id. It is recorded and replayable, not necessarily read by the model yet. The original prompt keeps ownership of the turn, usage, and final state. |
 | `noActiveTurn` | No admitted turn is accepting input on this session (for example after the prompt ended, or after its run ended with a refusal or an error while it still waits for background work). |
 | `turnMismatch` | A turn is active, but its public id is not the requested target. |
-| `notSteerable` | The active turn is not a steerable user prompt (for example an exclusive command or direct shell turn). |
+| `notSteerable` | The requested turn is active but is not a steerable user prompt (for example an exclusive command or direct shell turn). |
 
 An accepted steer is recorded as a regular user message preceded by an `Event::Extension` with bundle `hya.steer`, kind `applied`, and payload `{turnId, messageId, assistantId, clientMessageId, digest}`. Transcript replay keeps the steer message and its assistant segment attached to the origin `turnId`; `GetTurn`/`WaitTurn` accept the steer's `messageId` as an alias for that origin turn. A prompt that `CreateTurn` recorded under a `clientMessageId` is not a steer: it is preceded by kind `opened` with payload `{turnId, clientMessageId, digest}`, where `turnId` is the prompt's own message id. Completion notices are recorded the same way with kind `delivered` and payload `{turnId, assistantId, noticeId, executionId}`, where `noticeId` is the `[Execution updates]` message that carried the notice; a refused turn leaves that message out of model context with the rest of the turn.
 

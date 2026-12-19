@@ -70,10 +70,13 @@ impl SessionEngine {
                 .cancel_where(s, FinishCause::UserCancel, |_| true);
         }
         self.prepare_turn_runtime(&lease).await?;
-        Ok(admit.await?.map(|prompt| AdmittedTurn {
-            lease,
-            prompt,
-            step: None,
+        Ok(admit.await?.map(|prompt| {
+            lease.set_prompt(prompt);
+            AdmittedTurn {
+                lease,
+                prompt,
+                step: None,
+            }
         }))
     }
 }

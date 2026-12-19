@@ -257,11 +257,11 @@ impl SessionEngine {
     ) -> Receipt {
         self.ensure_external_turn_allowed(s).await?;
         let digest = input_digest(&text, &mut attachments)?;
-        let inbox = {
+        let active = {
             let state = lock(&self.turn_gate.state);
-            state.active.get(&s).map(|t| t.steering.clone())
+            state.active.get(&s).map(|t| (t.prompt, t.steering.clone()))
         };
-        let guard = match inbox.as_ref().and_then(Option::as_ref) {
+        let guard = match active.as_ref().and_then(|(_, inbox)| inbox.as_ref()) {
             Some(inbox) => Some(inbox.writer.lock().await),
             None => None,
         };
@@ -271,11 +271,15 @@ impl SessionEngine {
                 return outcome;
             }
         }
-        let inbox = match &inbox {
+        // The target is compared first: only a steer for the active turn is NotSteerable.
+        let inbox = match &active {
             None => return Ok(SteerOutcome::NoActiveTurn),
-            Some(None) => return Ok(SteerOutcome::NotSteerable),
-            Some(Some(inbox)) if turn != inbox.turn => return Ok(SteerOutcome::TurnMismatch),
-            Some(Some(inbox)) => inbox,
+            Some((prompt, None)) if *prompt == Some(turn) => {
+                return Ok(SteerOutcome::NotSteerable);
+            }
+            Some((_, None)) => return Ok(SteerOutcome::TurnMismatch),
+            Some((_, Some(inbox))) if turn != inbox.turn => return Ok(SteerOutcome::TurnMismatch),
+            Some((_, Some(inbox))) => inbox,
         };
         let (reply, received) = oneshot::channel();
         let mut reply = Some(reply);

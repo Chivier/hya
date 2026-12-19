@@ -24,6 +24,8 @@ pub(super) struct ActiveTurn {
     pub(super) cancel: CancellationToken,
     pub(super) cause: Option<FinishCause>,
     pub(super) message: Option<MessageId>,
+    /// The public turn id clients name this turn by: its admitted user message.
+    pub(super) prompt: Option<MessageId>,
     pub(super) answers_prompt: bool,
     pub(super) steering: Option<Arc<super::steering::Steering>>,
     message_lock: Arc<tokio::sync::Mutex<()>>,
@@ -193,6 +195,7 @@ impl TurnGate {
                 cancel: CancellationToken::new(),
                 cause: None,
                 message: None,
+                prompt: None,
                 answers_prompt: false,
                 steering: None,
                 message_lock: Arc::default(),
@@ -394,6 +397,9 @@ impl TurnLease {
     }
     pub(crate) fn set_message(&self, m: MessageId, ap: bool) {
         self.edit(|t| (t.message, t.answers_prompt) = (Some(m), ap));
+    }
+    pub(crate) fn set_prompt(&self, prompt: MessageId) {
+        self.edit(|t| t.prompt = Some(prompt));
     }
     pub(crate) fn set_binding(&self, b: TurnBinding) {
         self.edit(|t| t.binding = Some(b));
