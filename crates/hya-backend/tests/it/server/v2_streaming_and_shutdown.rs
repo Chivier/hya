@@ -6,7 +6,7 @@
 
 use crate::test_store::TestLog as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::provider_test_support::{FakeProvider, FakeStep};
@@ -663,7 +663,9 @@ async fn a_steer_during_shutdown_resumes_no_settling_prompt() {
 /// Holds a session deletion in its close hook, after deletion stopped the
 /// session's writers and before it removes the log, and a steer with the text
 /// `redirect` in its user-message hook, inside `SteerTurn` after its entry checks.
-/// Signals `stopping` when a stop, such as a deletion, reaches the session's turn.
+/// Signals `stopping` when a stop, such as a deletion, reaches the session's
+/// `turn.stop` hooks, and with `hold_stop` holds the first one there, as a
+/// bundle's hook can, until `stop_release`.
 #[derive(Default)]
 struct Held {
     closing: Notify,
@@ -671,6 +673,8 @@ struct Held {
     steering: Notify,
     steer: Notify,
     stopping: Notify,
+    hold_stop: AtomicBool,
+    stop_release: Notify,
 }
 
 impl hya_backend::engine::NativeHook for Held {
@@ -680,8 +684,13 @@ impl hya_backend::engine::NativeHook for Held {
         _: hya_backend::tool::host_runtime::NativeTurnStopInput,
     ) -> futures::future::BoxFuture<'a, Result<bool, hya_backend::tool::host_runtime::HostError>>
     {
-        self.stopping.notify_one();
-        Box::pin(async { Ok(false) })
+        Box::pin(async move {
+            self.stopping.notify_one();
+            if self.hold_stop.swap(false, Ordering::SeqCst) {
+                self.stop_release.notified().await;
+            }
+            Ok(false)
+        })
     }
     fn session_close<'a>(
         &'a self,
@@ -930,17 +939,7 @@ async fn a_resumed_steer_held_when_deletion_or_shutdown_begins_is_withdrawn() {
                 .unwrap();
         }
         let after = steer().await.unwrap();
-        let written = engine
-            .replay(sid)
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|e| match &e.event {
-                Event::Extension { bundle, .. } => bundle == "hya.steer",
-                Event::TextDelta { delta, .. } => delta == "redirect",
-                _ => false,
-            })
-            .count();
+        let written = steer_events(&engine, sid).await;
         if delete {
             hook.release.notify_one();
         }
@@ -962,6 +961,92 @@ async fn a_resumed_steer_held_when_deletion_or_shutdown_begins_is_withdrawn() {
         std::fs::remove_dir_all(dir).unwrap();
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The `hya.steer` records and `redirect` user text in the session's log.
+async fn steer_events(engine: &SessionEngine, session: SessionId) -> usize {
+    engine
+        .replay(session)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| match &e.event {
+            Event::Extension { bundle, .. } => bundle == "hya.steer",
+            Event::TextDelta { delta, .. } => delta == "redirect",
+            _ => false,
+        })
+        .count()
+}
+
+/// A keyed steer to a running prompt, held in its user-message hook while a
+/// deletion is still in the session's `turn.stop` hooks, is withdrawn: it and
+/// the retries of its key during and after the hold answer session_busy, and
+/// no steer is written.
+async fn a_steer_held_while_deletion_stops_the_turn_is_withdrawn() {
+    let dir = support::tempdir("held-delete-steer");
+    let (gate, entered) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+    let store = SessionStore::connect_memory().await.unwrap();
+    let (engine, _) = crate::server::harness::engine_on(
+        store.clone(),
+        GatedProvider::with_entered(Arc::clone(&gate), Arc::clone(&entered)),
+        crate::common::policy(&[], &[]),
+    );
+    let hook = Arc::new(Held::default());
+    let engine = Arc::new((*engine).clone().with_hooks(hook.clone()));
+    let state = state_of(store, Arc::clone(&engine), dir.clone()).build();
+    let app = router(state.clone());
+    let session = create_session(&app, &dir).await;
+    let sid: SessionId = session.parse().unwrap();
+    let running = start_turn(&app, &session, json!({"prompt": {"text": "run"}})).await;
+    tokio::time::timeout(Duration::from_secs(5), entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let steer = || {
+        let (app, path) = (
+            app.clone(),
+            format!("/v2/sessions/{session}/turns/{running}/steer"),
+        );
+        let body = json!({"prompt": {"text": "redirect"}, "clientMessageId": "K"});
+        tokio::spawn(async move { crate::server::harness::post(&app, &path, body).await })
+    };
+    let first = steer();
+    tokio::time::timeout(Duration::from_secs(5), hook.steering.notified())
+        .await
+        .unwrap();
+    hook.hold_stop.store(true, Ordering::SeqCst);
+    let deleted = tokio::spawn(public_delete(state.clone(), sid, false));
+    tokio::time::timeout(Duration::from_secs(5), hook.stopping.notified())
+        .await
+        .unwrap();
+    let during = steer().await.unwrap();
+    hook.steer.notify_one();
+    let first = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("the held steer is answered")
+        .unwrap();
+    let after = steer().await.unwrap();
+    let written = steer_events(&engine, sid).await;
+    hook.stop_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), hook.closing.notified())
+        .await
+        .unwrap();
+    hook.release.notify_one();
+    deleted.await.unwrap().unwrap();
+    gate.add_permits(10);
+    let busy = (StatusCode::CONFLICT, json!("session_busy"));
+    let mut failures = Vec::new();
+    for (row, (status, body)) in [("first", first), ("during", during), ("after", after)] {
+        if (status, body["error"]["code"].clone()) != busy {
+            failures.push(format!("{row}: got {status} {body}, want {busy:?}"));
+        }
+    }
+    if written != 0 {
+        failures.push(format!("{written} steer events written"));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A follow prompt settling on background work takes steers, but not while
@@ -2048,6 +2133,7 @@ async fn v2_streaming_and_shutdown_suite_1() {
     a_steer_during_shutdown_resumes_no_settling_prompt().await;
     a_steer_during_deletion_or_shutdown_answers_a_recorded_key_first().await;
     a_resumed_steer_held_when_deletion_or_shutdown_begins_is_withdrawn().await;
+    a_steer_held_while_deletion_stops_the_turn_is_withdrawn().await;
     cancel_ends_a_prompt_waiting_for_service_work().await;
     awaited_background_job_holds_the_turn_until_cancel_stops_it().await;
     awaited_turn_waits_only_for_its_own_child_sessions().await;

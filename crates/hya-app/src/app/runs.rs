@@ -562,6 +562,11 @@ impl SessionRuns<'_> {
             .runs
             .begin_delete(sessions.clone())
             .ok_or_else(|| ApiError::new(Code::SessionBusy, "session busy"))?;
+        // Like a drain, cancel the tree's turns before any hook runs, so a
+        // steer that a hook holds meanwhile is withdrawn rather than injected.
+        for &s in &sessions {
+            self.engine.cancel_user_turn(s);
+        }
         let settle = async {
             for &s in &sessions {
                 self.cancel_run(s).await;
