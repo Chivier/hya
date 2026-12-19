@@ -24,7 +24,9 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: bundle-${{ github.ref_type == 'tag' && 'publication' || github.ref }}
+  # A pending run in a group is replaced by a newer one: only a tag push, the
+  # one event that publishes, joins publication.
+  group: bundle-${{ github.event_name == 'push' && 'publication' || github.ref }}
   cancel-in-progress: false
 jobs:
   packages:
