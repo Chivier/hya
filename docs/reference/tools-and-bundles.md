@@ -311,7 +311,7 @@ See [Subagents & Workflows](../guide/subagents-and-workflows.md) for usage patte
 | Tool | Bundle | Default permission | What it does |
 | --- | --- | --- | --- |
 | `plan_exit` | `hya/plan` | Interactive *(alias `plan`)* | Submit a completed plan from `hya-plan` for user approval before editing files (auto-hidden in headless runs). |
-| `goal_complete` | `hya/goal` | Allow | Report that the active goal is complete. The goal's reviewer agent then checks the workspace and returns its verdict as the tool result. Fails when the session has no active goal. |
+| `goal_complete` | `hya/goal` | Allow | Submit a completion report for the active goal. The tool acknowledges receipt. After the worker ends its turn, the reviewer checks the workspace against the goal and the latest report. Fails if the session has no active goal. |
 | `webfetch` | `hya/network` | Ask *(alias `fetch`)* | Fetch an HTTP(S) URL as `markdown`, `text`, or `html` (5 MiB cap; blocks loopback and private IPs by default). |
 | `websearch` | `hya/network` | Ask *(alias `search`)* | Search the web via Exa (default) or Parallel. |
 | `workflow` | `hya/workflow` | Allow / Ask | Inspect or run multi-stage `*.hya.md` Workflow DAGs (`list`, `info`, `select`, `run`, `state`). |
