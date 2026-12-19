@@ -724,12 +724,8 @@ async fn a_steer_is_answered_by_the_host_turn_and_its_target() {
         });
         let session = requests.recv().await.unwrap();
         let proj = engine.read_projection(session).await.unwrap();
-        let users = proj
-            .session
-            .messages
-            .iter()
-            .filter(|m| m.role == Role::User);
-        let p = users.last().unwrap().id;
+        let mut messages = proj.session.messages.iter();
+        let p = messages.rfind(|m| m.role == Role::User).unwrap().id;
         for &(_, target, want) in HOST_STEER_ROWS.iter().filter(|r| r.0 == state) {
             let id = if target == "P" { p } else { MessageId::new() };
             let got = match engine
