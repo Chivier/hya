@@ -638,10 +638,15 @@ async fn spawn_turn_run(
             )));
             return;
         }
-        // A prompt or command is public from when its turn holds the session.
+        // A prompt or command is public from when its turn holds the session,
+        // and so is the key a prompt is recorded under.
         let public = match &admission {
-            Admission::Prompt { message, .. } => Some((*message, true)),
-            Admission::Command { message, .. } => Some((*message, false)),
+            Admission::Prompt {
+                message,
+                client_message_id,
+                ..
+            } => Some((*message, true, client_message_id.clone())),
+            Admission::Command { message, .. } => Some((*message, false, None)),
             Admission::Restore => None,
         };
         let step = match &admission {
@@ -656,8 +661,9 @@ async fn spawn_turn_run(
             },
         };
         let publish = admit(&st, session, admission, &agent, explicit_model.as_ref());
+        let steerable = matches!(public, Some((_, true, _)));
         let claimed = match public {
-            Some((prompt, steerable)) => {
+            Some((prompt, steerable, key)) => {
                 st.engine
                     .admit_prompt_turn(
                         session,
@@ -665,6 +671,7 @@ async fn spawn_turn_run(
                         &run.token(),
                         prompt,
                         steerable,
+                        key,
                         publish,
                     )
                     .await
@@ -684,7 +691,7 @@ async fn spawn_turn_run(
                 return;
             }
         };
-        let (prompt, steerable) = (admitted_turn.prompt(), public.is_some_and(|p| p.1));
+        let prompt = admitted_turn.prompt();
         let completion = run.admitted(prompt, steerable);
         let outcomes = st.engine.watch_turn_outcomes(session);
         // Following a command waits for its work, but must never reopen it as a prompt.

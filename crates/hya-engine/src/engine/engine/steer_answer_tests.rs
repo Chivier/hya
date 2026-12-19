@@ -76,20 +76,24 @@ const ENGINE_STEER_ROWS: &[(&str, &str, Option<&str>, &str, &str)] = &[
     ("queued key", "X", Some("q1"), "redirect", "invalid"),
     ("queued key", "Z", Some("q1"), "redirect", "invalid"),
     ("queued key", "P", Some("q1"), "redirect", "injected"),
-    // The prompt P is recorded under key q2 and held in its user-message hook
-    // before the record is written.
+    // The prompt P is admitted under key q2 and held in its user-message hook
+    // before the record is written. The key names a prompt, which no steer
+    // is, so every steer with it is invalid at once, the hook still held.
     ("keyed admitting", "X", Some("q2"), "done", "invalid"),
     ("keyed admitting", "P", Some("q2"), "redirect", "invalid"),
-    ("keyed admitting", "P", Some("q2"), "done", "replayed"),
+    ("keyed admitting", "P", Some("q2"), "done", "invalid"),
+    // The prompt P keyed q3 holds the session before its admission goes on.
+    ("keyed early", "X", Some("q3"), "done", "invalid"),
+    ("keyed early", "P", Some("q3"), "done", "invalid"),
 ];
 
 /// Holds the first user message after `armed` is set in its user-message
 /// hook until `release`, as a bundle's hook can.
 #[derive(Default)]
-struct HoldUserText {
-    armed: AtomicBool,
-    entered: Notify,
-    release: Notify,
+pub(super) struct HoldUserText {
+    pub(super) armed: AtomicBool,
+    pub(super) entered: Notify,
+    pub(super) release: Notify,
 }
 
 impl NativeHook for HoldUserText {
@@ -379,6 +383,7 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
                         &CancellationToken::new(),
                         p,
                         steerable,
+                        None,
                         async {
                             engine
                                 .admit_user_prompt_with_id(s, p, "done".into())
@@ -461,6 +466,7 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
                     &CancellationToken::new(),
                     p,
                     true,
+                    None,
                     async {
                         engine
                             .admit_user_prompt_with_id(s, p, "done".into())
@@ -512,6 +518,7 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
                     &CancellationToken::new(),
                     p,
                     true,
+                    Some("q2".into()),
                     async {
                         let key = "q2".to_owned();
                         engine
@@ -529,15 +536,107 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
         };
         let control = async {
             hold.entered.notified().await;
-            let release = async {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                hold.release.notify_one();
-            };
-            tokio::join!(check("keyed admitting", s, Some(p), None), release).0
+            // Every row is answered while the hook still holds the prompt.
+            let rows = tokio::time::timeout(
+                Duration::from_secs(5),
+                check("keyed admitting", s, Some(p), None),
+            );
+            let rows = rows
+                .await
+                .unwrap_or_else(|_| vec!["keyed admitting: a steer waits for the hook".into()]);
+            hold.release.notify_one();
+            rows
         };
         let (run, rows) = tokio::join!(admitted, control);
         run.unwrap();
         failed.extend(rows);
+
+        // The keyed prompt P holds the session; its admission has not reached
+        // the record yet. P's key names it from then on, whatever the target.
+        let (entered, gate) = (Notify::new(), Notify::new());
+        let p = MessageId::new();
+        let admit_keyed = |p: MessageId, key: &'static str| {
+            let (entered, gate, engine, agent) = (&entered, &gate, &engine, &agent);
+            async move {
+                let admitted = engine
+                    .admit_prompt_turn::<CoreError>(
+                        s,
+                        TurnStart::IfIdle,
+                        &CancellationToken::new(),
+                        p,
+                        true,
+                        Some(key.into()),
+                        async {
+                            entered.notify_one();
+                            gate.notified().await;
+                            engine
+                                .admit_user_prompt_with_key(s, p, "done".into(), vec![], key.into())
+                                .await
+                                .map(Some)
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                engine
+                    .run_admitted_turn(admitted, agent, CancellationToken::new(), &[], None, None)
+                    .await
+            }
+        };
+        let control = async {
+            entered.notified().await;
+            let rows = check("keyed early", s, Some(p), None).await;
+            gate.notify_one();
+            rows
+        };
+        let (run, rows) = tokio::join!(admit_keyed(p, "q3"), control);
+        run.unwrap();
+        failed.extend(rows);
+        while requests.try_recv().is_ok() {}
+
+        // A steer keyed q4 for P in that window writes nothing: P alone is
+        // recorded under q4, and the steer's retry stays invalid.
+        let p = MessageId::new();
+        let control = async {
+            entered.notified().await;
+            let mut steer = std::pin::pin!(engine.steer_turn(
+                s,
+                p,
+                "redirect".into(),
+                vec![],
+                Some("q4".into())
+            ));
+            tokio::select! {
+                biased;
+                first = &mut steer => { gate.notify_one(); first }
+                () = until(&[1]) => { gate.notify_one(); steer.await }
+            }
+        };
+        let (run, first) = tokio::join!(admit_keyed(p, "q4"), control);
+        run.unwrap();
+        let retry = engine
+            .steer_turn(s, p, "redirect".into(), vec![], Some("q4".into()))
+            .await;
+        let proj = engine.read_projection_shared(s).await.unwrap();
+        let records: Vec<_> = proj.extensions["hya.steer"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["payload"]["clientMessageId"] == "q4")
+            .map(|e| e["kind"].as_str().unwrap().to_owned())
+            .collect();
+        for (cell, got) in [("first steer", &first), ("its retry", &retry)] {
+            if !matches!(got, Err(CoreError::Invalid(_))) {
+                failed.push(format!(
+                    "keyed early P q4 redirect, {cell}: {got:?}, want invalid"
+                ));
+            }
+        }
+        if records != ["opened"] {
+            failed.push(format!(
+                "keyed early: records under q4 {records:?}, want [\"opened\"]"
+            ));
+        }
 
         assert!(failed.is_empty(), "failing cells:\n{}", failed.join("\n"));
     })

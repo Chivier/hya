@@ -66,7 +66,10 @@ impl SessionEngine {
     /// Admit a turn that `admit` publishes as `prompt`. The prompt is its
     /// public id from when the turn holds the session, and a `steerable`
     /// prompt's inbox opens then, so a steer naming the prompt is answered as
-    /// for the running turn while the admission completes.
+    /// for the running turn while the admission completes. So does the
+    /// `clientMessageId` `key` that `admit` records the prompt under: a steer
+    /// with that key is `invalid_argument` until the record answers it.
+    #[allow(clippy::too_many_arguments)]
     pub async fn admit_prompt_turn<E: From<CoreError>>(
         &self,
         s: SessionId,
@@ -74,9 +77,10 @@ impl SessionEngine {
         c: &CancellationToken,
         prompt: MessageId,
         steerable: bool,
+        key: Option<String>,
         admit: impl std::future::Future<Output = Result<Option<MessageId>, E>>,
     ) -> Result<Option<AdmittedTurn>, E> {
-        self.admit_leased_turn(s, start, c, Some((prompt, steerable)), admit)
+        self.admit_leased_turn(s, start, c, Some((prompt, steerable, key)), admit)
             .await
     }
 
@@ -85,7 +89,7 @@ impl SessionEngine {
         s: SessionId,
         start: TurnStart,
         c: &CancellationToken,
-        public: Option<(MessageId, bool)>,
+        public: Option<(MessageId, bool, Option<String>)>,
         admit: impl std::future::Future<Output = Result<Option<MessageId>, E>>,
     ) -> Result<Option<AdmittedTurn>, E> {
         self.bundle_root(s).await?;
@@ -96,8 +100,8 @@ impl SessionEngine {
             },
             TurnStart::IfIdle => self.try_begin_turn(s)?,
         };
-        if let Some((prompt, steerable)) = public {
-            lease.set_prompt(prompt);
+        if let Some((prompt, steerable, key)) = public {
+            lease.set_keyed_prompt(prompt, key);
             if steerable {
                 lease.enable_steering(prompt);
             }

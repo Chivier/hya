@@ -122,6 +122,8 @@ fn input_digest(text: &str, attachments: &mut [PromptAttachment]) -> Result<Stri
 impl SessionEngine {
     /// Admit a prompt turn as the steering input `client_message_id`, so a
     /// retried steer with that key replays this turn instead of injecting it.
+    /// Publish the key with the prompt ([`Self::admit_prompt_turn`]) so a
+    /// steer with it is refused while this admission runs.
     pub async fn admit_user_prompt_with_key(
         &self,
         s: SessionId,
@@ -132,8 +134,16 @@ impl SessionEngine {
     ) -> Result<MessageId, CoreError> {
         self.ensure_external_turn_allowed(s).await?;
         let digest = input_digest(&text, &mut attachments)?;
-        // Hold the inbox writer through the commit, as a steer does, so a
-        // steer with this key waits for the record instead of missing it.
+        let taken =
+            || CoreError::Invalid("clientMessageId already identifies another input".into());
+        // A key the session recorded fails before the hooks see the prompt.
+        if keyed(&*self.read_projection_shared(s).await?, &client_message_id).is_some() {
+            return Err(taken());
+        }
+        let (binding, agent) = self.admission_binding(s).await?;
+        let text = self.user_text_after_hooks(&binding, &agent, s, text).await;
+        // One key, one record: check the records and the steers queued in
+        // this turn under the inbox writer that orders their commits.
         let inbox = lock(&self.turn_gate.state)
             .active
             .get(&s)
@@ -142,13 +152,16 @@ impl SessionEngine {
             Some(inbox) => Some(inbox.writer.lock().await),
             None => None,
         };
-        if keyed(&*self.read_projection_shared(s).await?, &client_message_id).is_some() {
-            return Err(CoreError::Invalid(
-                "clientMessageId already identifies another input".into(),
-            ));
+        let queued = inbox.as_ref().is_some_and(|i| {
+            let state = lock(&i.state);
+            state
+                .inputs
+                .iter()
+                .any(|i| i.client.as_ref() == Some(&client_message_id))
+        });
+        if queued || keyed(&*self.read_projection_shared(s).await?, &client_message_id).is_some() {
+            return Err(taken());
         }
-        let (binding, agent) = self.admission_binding(s).await?;
-        let text = self.user_text_after_hooks(&binding, &agent, s, text).await;
         let batch = Delivery {
             inputs: vec![Input {
                 message,
@@ -196,7 +209,11 @@ impl SessionEngine {
                 cancel,
                 turn,
                 false,
+                None,
                 async {
+                    // This lease excludes every other writer of a keyed record,
+                    // and no inbox is open until it is admitted: the key found
+                    // free here stays free until the commit below.
                     let proj = self.read_projection_shared(s).await?;
                     if let Some(key) = client_message_id.as_deref()
                         && let Some(retry) = recorded(&proj, turn, key, &digest)
@@ -292,9 +309,10 @@ impl SessionEngine {
         let digest = input_digest(&text, &mut attachments)?;
         let active = {
             let state = lock(&self.turn_gate.state);
-            state.active.get(&s).map(|t| (t.prompt, t.steering.clone()))
+            let active = state.active.get(&s);
+            active.map(|t| (t.prompt, t.steering.clone(), t.key.clone()))
         };
-        let guard = match active.as_ref().and_then(|(_, inbox)| inbox.as_ref()) {
+        let guard = match active.as_ref().and_then(|(_, inbox, _)| inbox.as_ref()) {
             Some(inbox) => Some(inbox.writer.lock().await),
             None => None,
         };
@@ -303,12 +321,21 @@ impl SessionEngine {
             if let Some(outcome) = recorded(&proj, turn, key, &digest) {
                 return outcome;
             }
+            // The prompt the running turn admits under this key is not a steer.
+            if active
+                .as_ref()
+                .is_some_and(|(_, _, k)| k.as_deref() == Some(key))
+            {
+                return Err(CoreError::Invalid(
+                    "clientMessageId already identifies another input".into(),
+                ));
+            }
         }
         // A key still queued in the inbox names that input, like a recorded
         // one: the same request joins it, other content or target is invalid.
         let (reply, received) = oneshot::channel();
         let mut reply = Some(reply);
-        if let (Some(key), Some((_, Some(inbox)))) = (client_message_id.as_deref(), &active) {
+        if let (Some(key), Some((_, Some(inbox), _))) = (client_message_id.as_deref(), &active) {
             let mut state = lock(&inbox.state);
             if let Some(entry) = state
                 .inputs
@@ -326,12 +353,14 @@ impl SessionEngine {
         // Then the target: only a steer for the active turn is NotSteerable.
         let inbox = match &active {
             None => return Ok(SteerOutcome::NoActiveTurn),
-            Some((prompt, None)) if *prompt == Some(turn) => {
+            Some((prompt, None, _)) if *prompt == Some(turn) => {
                 return Ok(SteerOutcome::NotSteerable);
             }
-            Some((_, None)) => return Ok(SteerOutcome::TurnMismatch),
-            Some((_, Some(inbox))) if turn != inbox.turn => return Ok(SteerOutcome::TurnMismatch),
-            Some((_, Some(inbox))) => inbox,
+            Some((_, None, _)) => return Ok(SteerOutcome::TurnMismatch),
+            Some((_, Some(inbox), _)) if turn != inbox.turn => {
+                return Ok(SteerOutcome::TurnMismatch);
+            }
+            Some((_, Some(inbox), _)) => inbox,
         };
         if let Some(reply) = reply {
             let (binding, agent) = self.admission_binding(s).await?;

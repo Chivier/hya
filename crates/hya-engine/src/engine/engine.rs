@@ -38,6 +38,8 @@ pub(super) mod session_state;
 mod sidecars;
 #[cfg(test)]
 mod steer_answer_tests;
+#[cfg(test)]
+mod steer_key_tests;
 pub use handle::SessionEngine;
 pub use sidecars::{DrivenTurnEnd, FencedSidecars};
 pub(super) mod shell;
