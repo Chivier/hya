@@ -591,6 +591,18 @@ async fn daemon_timeouts_leave_turn_waits_and_streams_unbounded() {
     rel.send(()).unwrap();
     wait.await.unwrap().unwrap();
 
+    let steer = {
+        let sdk = sdk.clone();
+        tokio::spawn(async move { sdk.steer_turn(&pb::SteerTurnRequest::default()).await })
+    };
+    let rel = rx.recv().await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert!(!steer.is_finished());
+    tokio::time::resume();
+    rel.send(()).unwrap();
+    steer.await.unwrap().unwrap();
+
     for global in [false, true] {
         let sdk = sdk.clone();
         let call = tokio::spawn(async move {

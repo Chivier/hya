@@ -111,6 +111,13 @@ Errors that are protocol-defined use JSON-RPC errors instead of an outcome:
   Requests for different sessions are independent and proceed concurrently.
   Waiting requests do not block the ACP message loop, `session/cancel`, or
   other session traffic.
+- **Settling prompt:** after the prompt's own model run ends and before its
+  response, for example while a background-job wake-up turn holds the session,
+  the daemon queues the steer and answers when the prompt resumes and applies
+  it. The adapter sets no timeout on that wait, so the response comes when the
+  input is applied (`injected`) or withdrawn, for example by Stop, and
+  `failed` never reports a queued input that is applied later. Later steers
+  wait behind it.
 - **Stop:** `session/cancel` follows the existing hard-cancel path and is
   never queued behind steering. A steer that arrives after Stop returns
   `promptRequired` when opted in, `failed` / `turnMismatch` when it carried an

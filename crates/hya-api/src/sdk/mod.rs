@@ -140,7 +140,9 @@ impl Tx {
             enc(&r.session),
             enc(&r.turn)
         );
-        self.send(Method::POST, &p, None, Some(r), false).await
+        // The daemon answers once it applies the input, which can wait for a
+        // settling turn; a timeout would report an input as failed and apply it.
+        self.send(Method::POST, &p, None, Some(r), true).await
     }
 
     async fn respond(
