@@ -2528,21 +2528,20 @@ impl TurnBinding {
             }
             valias[k].insert(alias.clone(), canon);
         }
-        let (mut pm0, mut mtools) = assign_kind(bid, ns, 0, by_kind, &ids[0], &valias[0], Some(2))?;
+        let (pm0, mut mtools) = assign_kind(bid, ns, 0, by_kind, &ids[0], &valias[0], Some(2))?;
         let (mut pm1, _) = assign_kind(bid, ns, 1, by_kind, &ids[1], &valias[1], None)?;
         let (pm2, mut mmcps) = assign_kind(bid, ns, 2, by_kind, &ids[2], &valias[2], Some(0))?;
         if let Some(dup) = pm0.keys().find(|n| pm2.contains_key(*n)) {
             return Err(coll(bid, dup.clone()));
         }
-        // First validate the agent's own references, then remove every
-        // public spelling of a withheld tool, including explicit aliases.
-        // Keep the original advertise filter (empty means advertise all).
-        let (mut withheld_names, mut withheld_mcps) = (BTreeSet::new(), BTreeSet::new());
+        // The tools and the public names of MCP servers withheld from above;
+        // removed once the agent's own names are known to be valid.
+        let (mut tools0, mut withheld_mcps) = (BTreeSet::new(), BTreeSet::new());
         let mut skill_facade = ids[0].contains("harness:tool/skill");
         if let Some(denied) = policy.inherited_denials.as_deref() {
             // Match each tool by every key a spawner may have refused it
             // under, and by every name it answers to here.
-            let tools0: BTreeSet<String> = pm0
+            tools0 = pm0
                 .iter()
                 .filter(|(name, id)| {
                     let c = &by_kind[0][id.as_str()];
@@ -2555,15 +2554,6 @@ impl TurnBinding {
                 })
                 .map(|(_, id)| id.clone())
                 .collect();
-            pm0.retain(|name, id| {
-                if tools0.contains(id) {
-                    mtools.remove(name);
-                    withheld_names.insert(name.clone());
-                    return false;
-                }
-                true
-            });
-            // Removed below, once the tools each server expands to are known.
             withheld_mcps = pm2
                 .iter()
                 .filter(|(_, id)| denied.contains(*id))
@@ -2667,7 +2657,18 @@ impl TurnBinding {
             e.name = pname.clone();
             skills.push(e);
         }
-        // A withheld MCP server takes the tools it expands to with it.
+        // Every name now has one owner. Remove every public spelling of a
+        // withheld tool, including explicit aliases, and a withheld MCP
+        // server with the tools it expands to. Keep the original advertise
+        // filter (empty means advertise all).
+        let mut withheld_names = BTreeSet::new();
+        for (name, id) in &pm0 {
+            if tools0.contains(id) {
+                tools.remove(name);
+                mtools.remove(name);
+                withheld_names.insert(name.clone());
+            }
+        }
         for srv in withheld_mcps {
             mmcps.remove(&srv);
             let exp = mcp_exp.remove(&srv).unwrap_or_default();
