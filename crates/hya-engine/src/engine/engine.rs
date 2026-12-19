@@ -36,6 +36,8 @@ mod session_hooks;
 mod session_instructions_tests;
 pub(super) mod session_state;
 mod sidecars;
+#[cfg(test)]
+mod steer_answer_tests;
 pub use handle::SessionEngine;
 pub use sidecars::{DrivenTurnEnd, FencedSidecars};
 pub(super) mod shell;

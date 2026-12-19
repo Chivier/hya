@@ -1,7 +1,7 @@
 mod submit;
 
 #[cfg(test)]
-mod steering_tests;
+pub(super) mod steering_tests;
 
 use std::path::PathBuf;
 use std::sync::Arc;
