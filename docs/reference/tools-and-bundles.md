@@ -286,14 +286,13 @@ disable = ["hya/hashline"]
 
 ### `hya/coding-extras` (Search, Patching, Questions, LSP & Formatters)
 
-Provides 7 workspace tools plus the `lsp-formatter` background service (runs configured formatters and collects LSP error diagnostics automatically after every `write` or `edit`).
+Provides 6 workspace tools plus the `lsp-formatter` background service (runs configured formatters and collects LSP error diagnostics automatically after every `write` or `edit`).
 
 | Tool | Default permission | What it does |
 | --- | --- | --- |
 | `ls` | Allow | Compact directory tree listing (respects ignore files). |
 | `glob` | Allow | Fast breadth-first filename glob search (up to 100 matches). |
 | `find` | Allow | Structured file and directory search. |
-| `apply_patch` | Ask *(alias `patch`)* | Multi-file unified patch application (advertised automatically to `gpt*` / `*codex*` models). |
 | `ask_user` | Interactive *(alias `question`)* | Structured multiple-choice or free-text prompt (auto-hidden in headless runs). |
 | `lsp` | Allow | Query language servers (`goToDefinition`, `findReferences`, `hover`, `documentSymbol`, `workspaceSymbol`, `goToImplementation`, `prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`). |
 | `project_activity` | Allow | Summarize recent work across sessions in the active Project. |
@@ -317,7 +316,7 @@ See [Subagents & Workflows](../guide/subagents-and-workflows.md) for usage patte
 
 | Tool | Bundle | Default permission | What it does |
 | --- | --- | --- | --- |
-| `plan_exit` | `hya/plan` | Interactive *(alias `plan`)* | Submit a completed plan from `hya-plan` for user approval before editing files (auto-hidden in headless runs). |
+| `plan_exit` | `hya/plan` | Interactive *(alias `plan`)* | Show the user the full text of the required `plan` argument and ask for approval (auto-hidden in headless runs). In a `/plan` run, approval starts the implementation by the session's own agent. In a session that runs `hya-plan` itself, the tool cannot switch agents: switch with `/agent` after approving. |
 | `goal_complete` | `hya/goal` | Allow | Submit a completion report for the active goal. The tool acknowledges receipt. After the worker ends its turn, the reviewer checks the workspace against the goal and the latest report. Fails if the session has no active goal. |
 | `webfetch` | `hya/network` | Ask *(alias `fetch`)* | Fetch an HTTP(S) URL as `markdown`, `text`, or `html` (5 MiB cap; blocks loopback and private IPs by default). |
 | `websearch` | `hya/network` | Ask *(alias `search`)* | Search the web via Exa (default) or Parallel. |
@@ -333,12 +332,12 @@ See [Subagents & Workflows](../guide/subagents-and-workflows.md) for usage patte
 | --- | --- | --- | --- | --- |
 | `hya-main` | `hya/core-agents` | Main *(default)* | Full toolset (`can_spawn: ["*"]`) | Everyday coding, debugging, refactoring, and delegating subtasks. |
 | `hya-bare` | Core runtime | Main *(`--bare` default)* | Core `hya-bare` tools only | Minimal single-agent kernel mode with zero bundles. |
-| `hya-plan` | `hya/plan` | Main | Read-only (denies `write`, `edit`, `apply_patch`, `bash`) + `plan_exit` | Explore code and draft an implementation plan for approval. |
+| `hya-plan` | `hya/plan` | Main | Read-only (denies `write`, `edit`, `bash`) + `plan_exit` | Explore code and draft an implementation plan for approval. |
 | `hya-task` | `hya/multi-agent` | Subagent *(default)* | Full toolset | Focused implementation, testing, or multi-step subtasks via `task`. |
 | `hya-scout` | `hya/multi-agent` | Subagent | Read-only (denies file edits, `bash`, `task`, `archive`) | Fast parallel codebase search and inspection. |
-| `hya-reviewer` | `hya/multi-agent` | Subagent | Read-only + `bash` (denies `write`, `edit`, `apply_patch`) | Code review and running test/lint commands without editing files. |
+| `hya-reviewer` | `hya/multi-agent` | Subagent | Read-only + `bash` (denies `write`, `edit`) | Code review and running test/lint commands without editing files. |
 
-*(Internal private agents — `hya-title` in `hya/core-agents`, `hya-goal-guide` and `hya-goal-verifier` in `hya/goal`, and `hya-pir-*` in `hya/workflow` — run automatically behind session titling, `hya goal`, and `plan-impl-review`.)*
+*(Internal private agents — `hya-title` in `hya/core-agents`, `hya-goal-guide` and `hya-goal-verifier` in `hya/goal`, `hya-loop-verifier` in `hya/loop`, and `hya-pir-*` in `hya/workflow` — run automatically behind session titling, `hya goal`, `hya loop`, and `plan-impl-review`.)*
 
 ---
 
@@ -359,13 +358,13 @@ Install any profile with `hya bundle install --profile <name> -y` (see [Profiles
 
 | Bundle ID | Runtime | What it provides |
 | --- | --- | --- |
-| `hya/coding-extras` | Native ABI v3 | `ls`, `glob`, `find`, `apply_patch`, `ask_user`, `lsp`, `project_activity`, plus post-edit formatter/LSP hooks. |
+| `hya/coding-extras` | Native ABI v3 | `ls`, `glob`, `find`, `ask_user`, `lsp`, `project_activity`, plus post-edit formatter/LSP hooks. The `apply_patch` tool is switched off for now. |
 | `hya/multi-agent` | Native ABI v3 + TUI v2 | Subagent supervisor, `task`/`wait`/`report`/`archive`/`list_agents`/`search_agent`, `hya-task`/`hya-scout`/`hya-reviewer`, and `/subagents` UI panes. |
 | `hya/agent-channels` | Native ABI v3 + static + TUI v2 | Team mailbox (`send`, `list_channel`), `channel://` URI handler, unread-mail steering hook, and mail status badge. |
 | `hya/network` | Native ABI v3 | `webfetch` and `websearch` tools with SSRF protection and Exa/Parallel search. |
-| `hya/plan` | Native ABI v3 + TUI v2 | Read-only `hya-plan` agent, `plan_exit` approval tool, and plan card renderer. |
+| `hya/plan` | Native ABI v3 + TUI v2 | Read-only `hya-plan` agent, `plan_exit` approval tool, `/plan` command, and plan card renderer. |
 | `hya/goal` | Native ABI v3 + TUI v2 | Autonomous `hya goal` driver, `goal_complete` tool, `hya-goal-verifier` reviewer agent, `/goal` command, and goal skills. |
-| `hya/loop` | Native ABI v3 | Autonomous `hya loop` (`--until` / `--while`) verifier/planner driver. |
+| `hya/loop` | Native ABI v3 + TUI v2 | Autonomous `hya loop` (`--until` / `--while`) driver, `hya-loop-verifier` agent, planner, and `/loop` command. |
 | `hya/workflow` | Native ABI v3 + TUI v2 | Durable `*.hya.md` Workflow DAG engine, `workflow` tool, `hya workflow` CLI, `/workflow` TUI pane, and `plan-impl-review`. |
 | `hya/compaction` | Native ABI v3 | Automatic 80% context window `Rewriter` (`shake` + `remote` summarization) before kernel `Rewrite`. |
 | `hya/workspace-files` | Native ABI v3 | Workspace file search, Git diff/worktree APIs, and `references` directory mounts. |

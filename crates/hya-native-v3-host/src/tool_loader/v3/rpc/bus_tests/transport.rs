@@ -433,3 +433,73 @@ async fn driver_wait_hands_off_queued_and_running_calls_even_on_early_terminal()
         }
     }
 }
+
+// Advisory cancellation signals the bundle and reverse-bus borrowers without
+// expiring the non-conduit tool scope before its terminal callback.
+#[tokio::test]
+async fn advisory_cancel_keeps_non_conduit_tool_scope_until_terminal() {
+    use crate::tool::{PermissionPlane, PermissionPolicy, ToolCtx};
+
+    let ep = Incoming::for_test(CallOptions::default()).endpoint;
+    let driver = Driver::default();
+    let table = ffi::BundleTable {
+        abi_major: 3,
+        struct_size: size_of::<ffi::BundleTable>() as u32,
+        ctx: ptr::from_ref(&driver).cast_mut().cast(),
+        bootstrap_encoding: ffi::ENCODING_PROTOBUF,
+        call: Some(run),
+        cancel: None,
+        conduit_notify: None,
+        grant: None,
+        release_handles: None,
+        finish: None,
+        invoke: None,
+        cancel_call: None,
+        binary_driver: None,
+        json_driver: None,
+    };
+    let out = Arc::new(Outbound::new(table, run, &ep));
+    let expired = CancellationToken::new();
+    let tool = Arc::new(ToolScope {
+        ctx: ToolCtx::new(
+            std::env::temp_dir(),
+            PermissionPlane::new(PermissionPolicy::default()).0,
+            CancellationToken::new(),
+        ),
+        name: "test".into(),
+        metadata: Default::default(),
+        expired: expired.clone(),
+        reserve: None,
+        extend: None,
+        effects: Default::default(),
+        reverse_calls: Default::default(),
+        permit: Default::default(),
+    });
+    let scope = Scope {
+        session: Some(SessionId::new()),
+        ..Scope::for_tool(tool.clone())
+    };
+    let opts = call_opts(driver::ID, driver::RUN.id.method, ffi::ENCODING_PROTOBUF);
+    let call = out
+        .invoke_scoped(
+            next_call_id().unwrap(),
+            opts,
+            Payload::default(),
+            None,
+            Some(scope),
+            false,
+        )
+        .unwrap();
+    out.cancel(call.id());
+    assert!(!expired.is_cancelled());
+    assert!(tool.check_active().is_ok());
+    assert!(
+        lock(&ep.scopes)[&call.id()]
+            .bus_lifetime
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    );
+    driver.finish(&ep);
+    assert!(expired.is_cancelled());
+    assert_eq!(call.wait().await.code, ffi::STATUS_UNAVAILABLE);
+}

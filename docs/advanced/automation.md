@@ -144,7 +144,7 @@ See [Projects & Permissions](../guide/projects-and-permissions.md) for rule synt
 
 ## 2. Judge-verified autopilot (`hya goal`)
 
-The official `hya/goal` bundle gives the worker a `goal_complete` tool. When the worker believes it has met the goal, it submits a summary of up to 2,048 characters. The private `hya-goal-verifier` agent receives the goal and that report in a new session. It can read the actual files and run checks under the host's permissions.
+The official `hya/goal` bundle gives the worker a `goal_complete` tool. When the worker believes it has met the goal, it submits a summary of up to 2,048 characters. The private `hya-goal-verifier` agent receives the goal and that report in a new session. It can read the actual files and run checks under the host's permissions. It has no direct file editing tools, and its instructions limit shell use to inspection and verification.
 
 The tool confirms receipt and asks the worker to end its turn. If the worker submits several reports in one turn, the reviewer receives only the last one. Review starts after the turn ends, so it covers any changes the worker made after submitting the report.
 
@@ -183,9 +183,9 @@ EOF
 
 ## 3. Command-verified autopilot (`hya loop`)
 
-When a deterministic shell command—a test suite, typechecker, linter, or migration check—can tell you whether the job is done via its exit code, **`hya loop`** (from the `hya/loop` bundle) pairs that shell gate with an independent verifier.
+**`hya loop`** (from the `hya/loop` bundle) can use a shell command's exit code to decide when to stop. A passing command ends the run immediately. For rounds that need further evaluation, the default `hya-loop-verifier` agent inspects the workspace in its own child session. It has no direct file editing tools and is instructed to use the shell only for inspection and verification. Each round's worker starts in a fresh session and receives the target again together with the planner's step. Inside the TUI, `/loop <target> [--until <cmd>]` starts the same run from the open session.
 
-- **`--until "<cmd>"`** keeps iterating while `<cmd>` exits `1`, and stops once `<cmd>` exits `0` and the verifier confirms the `--target` is met.
+- **`--until "<cmd>"`** keeps iterating while `<cmd>` exits `1`, and stops once `<cmd>` exits `0`.
 - **`--while "<cmd>"`** inverts the check—continuing while `<cmd>` exits `0` and stopping when it exits `1`.
 - **`--max-iterations <N>`** (alias for `--budget <N>`, clamped to `1..=100`) bounds total iterations.
 
