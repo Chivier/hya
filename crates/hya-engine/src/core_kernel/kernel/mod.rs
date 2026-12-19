@@ -201,8 +201,6 @@ fn step_finished(s: SessionId, m: MessageId, step: u32, finish: FR, err: Option<
         error: err,
     }
 }
-const PREEMPT_SKIPPED: &str = "steered";
-
 fn preempted(pre: Option<&CancellationToken>) -> bool {
     pre.is_some_and(CancellationToken::is_cancelled)
 }
@@ -234,7 +232,7 @@ async fn seal_preempt(
     events.extend(
         calls
             .iter()
-            .map(|call| call.skipped_event(session, message, PREEMPT_SKIPPED)),
+            .map(|call| call.skipped_event(session, message, round::PREEMPT_SKIPPED)),
     );
     emit.emit(session, events).await?;
     if let Some(cut) = cut {
@@ -370,7 +368,7 @@ async fn execute_calls(
         events.extend(
             remaining
                 .iter()
-                .map(|call| call.skipped_event(session, scope.message, PREEMPT_SKIPPED)),
+                .map(|call| call.skipped_event(session, scope.message, round::PREEMPT_SKIPPED)),
         );
         emit.emit(session, events).await?;
     } else if !before.is_empty() {

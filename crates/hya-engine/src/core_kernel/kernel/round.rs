@@ -1,4 +1,4 @@
-use super::{PREEMPT_SKIPPED, emit::Emit};
+use super::emit::Emit;
 use crate::{
     core_kernel::error::CoreError,
     provider::{EventStream, ProviderError, router::BatchEventStream},
@@ -60,6 +60,7 @@ impl ToolCall {
         )
     }
 }
+pub(super) const PREEMPT_SKIPPED: &str = "steered";
 pub struct Round {
     pub tool_calls: Vec<ToolCall>,
     pub finish: FinishReason,
