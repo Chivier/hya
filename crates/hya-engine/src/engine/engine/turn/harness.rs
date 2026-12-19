@@ -245,7 +245,7 @@ impl SessionEngine {
             };
             let guard = self.turn_gate.message_guard(session).await;
             if cancel.is_cancelled() {
-                batch.acknowledge(inbox.turn, Err(CoreError::Cancelled));
+                batch.withdraw();
                 break Ok(FinishReason::Cancelled);
             }
             let checkpoints = checkpoints.unwrap_or_else(|e| {

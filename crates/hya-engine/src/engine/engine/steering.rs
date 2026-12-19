@@ -101,6 +101,13 @@ impl Delivery {
             }
         }
     }
+
+    /// Stop withdrew the inputs before their commit, as in `Steering::close`.
+    pub(super) fn withdraw(self) {
+        for reply in self.inputs.into_iter().flat_map(|i| i.replies) {
+            let _ = reply.send(Ok(SteerOutcome::NoActiveTurn));
+        }
+    }
 }
 
 impl Steering {

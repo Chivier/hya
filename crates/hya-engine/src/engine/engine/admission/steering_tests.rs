@@ -551,3 +551,41 @@ async fn keyed_prompt_records_its_key_without_a_steer() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn stop_after_the_harness_took_a_steer_withdraws_it_like_other_stops() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (engine, s, agent, admitted, mut requests) = fixture().await;
+        let turn = admitted.prompt();
+        let run =
+            engine.run_admitted_turn(admitted, &agent, CancellationToken::new(), &[], None, None);
+        let stop = async {
+            requests.recv().await.unwrap();
+            let inbox = super::super::locks::lock(&engine.turn_gate.state).active[&s]
+                .steering
+                .clone()
+                .unwrap();
+            // Hold the message lock so the harness waits after taking the batch.
+            let guard = engine.turn_gate.message_guard(s).await.unwrap();
+            let first = inbox.preempt();
+            let steer = engine.steer_turn(s, turn, "redirect".into(), vec![], None);
+            tokio::pin!(steer);
+            // Taking the batch renews the preempt token in the same locked step.
+            while !(first.is_cancelled() && !inbox.preempt().is_cancelled()) {
+                tokio::select! {
+                    r = &mut steer => panic!("steer answered before Stop: {r:?}"),
+                    () = tokio::time::sleep(Duration::from_millis(5)) => {}
+                }
+            }
+            assert!(super::super::locks::lock(&inbox.state).inputs.is_empty());
+            assert!(engine.cancel_user_turn_matching(s, turn));
+            drop(guard);
+            steer.await
+        };
+        let (run, receipt) = tokio::join!(run, stop);
+        assert_eq!(run.unwrap(), FinishReason::Cancelled);
+        assert_eq!(receipt.unwrap(), SteerOutcome::NoActiveTurn);
+    })
+    .await
+    .unwrap();
+}
