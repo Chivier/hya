@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks"
-import { batch, createMemo, createSignal, type Accessor, type Setter } from "solid-js"
+import { batch, createMemo, createSignal, untrack, type Accessor, type Setter } from "solid-js"
 import { stripTerminalControls, type WebInfo } from "../cli"
 import { type PermissionModeInfo, type RespondBody, type GroupResponse, type AgentModelState, type BackgroundJob, type AgentSummary, type AttachmentPart, type Bootstrap, type BundleSummary, type CatalogDiagnostic, type CommandSummary, type ForkSource, type Interaction, type McpServerStatus, type MessageError, type MessageInfo, type MessagePart, type ModelSummary, type PermissionGroupMember, type ProjectInfo, type PromptAttachment, type ProviderSummary, type RevertedFile, type SavedRule, type ServerGenerationAvailable, type SessionInfo, type SkillDiagnostic, type SkillListing, type SkillSummary, type StreamEvent, type TodoItem, type TokenUsage, type ToolCallPart, type UpdateProgress, type VcsStatus, type SessionPlacement, type SessionRevert } from "../client"
 import { apiOperationNames, operations } from "../apiOperations"
@@ -930,7 +930,17 @@ const writeSinks = new AsyncLocalStorage<WriteSink>()
 export function createAppStore() {
   const initial = initialState(), signals = Object.fromEntries(Object.entries(initial).map(([k, v]) => [k, createSignal(v, { equals: (a, b) => (a === null || typeof a !== "object") && Object.is(a, b) })])) as unknown as Signals
   const fold = new TranscriptOverlay(), [overlayRev, setOverlayRev] = createSignal(0)
-  const set = <K extends keyof StateFields>(k: K, v: StateFields[K]) => { writeSinks.getStore()?.(k, v); (signals[k][1] as (val: StateFields[K]) => void)(v) }
+  // Whether the selected session's transcript was read since it was opened, so
+  // that /steer can tell rows not read yet from the session's start; `failed`
+  // holds the error of a read that failed before any was applied. Each change
+  // wakes the waiters; selecting another session or none, by any writer, clears it.
+  let transcript = { read: false, failed: undefined as { error: unknown } | undefined, changed: Promise.withResolvers<void>() }
+  const setTranscript = (read: boolean, failed?: { error: unknown }) => { const prev = transcript; transcript = { read, failed, changed: Promise.withResolvers() }; prev.changed.resolve() }
+  const set = <K extends keyof StateFields>(k: K, v: StateFields[K]) => {
+    writeSinks.getStore()?.(k, v)
+    if (k === "selected" && (v as SessionInfo | undefined)?.id !== untrack(signals.selected[0])?.id) setTranscript(false)
+    ;(signals[k][1] as (val: StateFields[K]) => void)(v)
+  }
   const flushOverlay = () => batch(() => { set("cursor", fold.lastSeq); setOverlayRev((r) => r + 1) })
   const mergedTranscript = createMemo(() => { overlayRev(); return fold.messages(signals.messages[0]()) }), finishedMessages = createMemo(() => new Set(signals.messages[0]().filter((m) => m.finish).map((m) => m.id)))
   const waitingCallIds = createMemo<ReadonlySet<string>>(() => {
@@ -1006,12 +1016,6 @@ export function createAppStore() {
     if (asked) upsertAsk({ ...asked, ...(asked.session ? {} : e.session ? { session: e.session } : {}), type: asked.type || (e.questionRequested ? "INTERACTION_TYPE_QUESTION" : "INTERACTION_TYPE_PERMISSION") })
     if (e.interactionResolved?.request) resolveInteraction(e.interactionResolved.request)
   }
-  // Whether the selected session's transcript was read since it was opened, so
-  // that /steer can tell rows not read yet from the session's start; `failed`
-  // holds the error of a read that failed before any was applied. Each change
-  // wakes the waiters.
-  let transcript = { read: false, failed: undefined as { error: unknown } | undefined, changed: Promise.withResolvers<void>() }
-  const setTranscript = (read: boolean, failed?: { error: unknown }) => { const prev = transcript; transcript = { read, failed, changed: Promise.withResolvers() }; prev.changed.resolve() }
   const resetSession = (session: SessionInfo | undefined) => {
     setTranscript(false)
     fold.reset(session?.lastSeq ?? "0"); noticedMode = session?.permissionMode || defaultMode

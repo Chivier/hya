@@ -418,9 +418,21 @@ describe("Steering from the TUI", () => {
   // or during which the user opens s2 exits as finding the target does when it
   // reaches the start, fails, or the user left; a session /new created has no
   // rows to read and exits as reaching the start.
+  // Every other writer of the selection or the session rows acts while s1's
+  // read is held. One that selects another session or none (/new, closing,
+  // deleting s1 here or elsewhere) ends /steer as the user leaving does; a
+  // server handoff aborts the read as a server switch does; the rest (opening
+  // s1 again, reconnecting, a session list refresh, renaming s1, quitting)
+  // keep s1 selected, and /steer goes on once its read loads.
   type SteerStep = "target" | "health" | "steer"
+  const leavingWriters = ["/new", "closed", "deleted in the picker", "deleted in the picker, no session left", "deleted elsewhere"] as const
+  const stayingWriters = ["reopened", "a reconnect", "the session list refreshes", "renamed", "the TUI quits", "a handoff"] as const
+  type Writer = typeof leavingWriters[number] | typeof stayingWriters[number]
   type Load = "loaded" | "loading then loaded" | "loading then loaded empty" | "loading then failed" | "loading then selection changed" | "loaded, events arrive during reads"
     | "loaded, a read in flight" | "loaded, a later read failed" | "created by /new, never read" | "failed to load before /steer" | "queued behind s2's read" | "queued behind s2's failed read" | "loading then a server switch"
+    | `loading then ${Writer}`
+  // Writers that post their own status after /steer has ended; its notice stays in the transcript.
+  const writerStatus: Partial<Record<Load, string>> = { "loading then deleted in the picker": "Deleted session s1", "loading then deleted elsewhere": "Session s1 was deleted elsewhere; opened a new session" }
   const clientErrors = ["400 invalid_argument", "404 session_not_found", "404 without code", "405", "501", "409 session_busy", "500", "network failure", "timeout"]
   const stepResults: Record<SteerStep, string[]> = {
     target: ["found", "start reached", ...clientErrors],
@@ -429,8 +441,8 @@ describe("Steering from the TUI", () => {
   }
   const expectedSteerCell = (load: Load, step: SteerStep, result: string, left: boolean): { sent: boolean; draft: string; status: string[]; shown: boolean; steers: string[] } => {
     if (load === "loading then loaded empty" || load === "created by /new, never read") return expectedSteerCell("loaded", "target", "start reached", false)
-    if (load === "loading then failed" || load === "failed to load before /steer" || load === "loading then a server switch") return expectedSteerCell("loaded", "target", result, false)
-    if (load === "loading then selection changed") return expectedSteerCell("loaded", "target", "found", true)
+    if (load === "loading then failed" || load === "failed to load before /steer" || load === "loading then a server switch" || load === "loading then a handoff") return expectedSteerCell("loaded", "target", result, false)
+    if (load === "loading then selection changed" || leavingWriters.some((w) => load === `loading then ${w}`)) return expectedSteerCell("loaded", "target", "found", true)
     // Each other state but `loaded` has s1's read load the target, or had it loaded.
     if (load !== "loaded" && load !== "loading then loaded") return expectedSteerCell("loaded", "target", "found", false)
     const goesOn = result === "found" || result === "steering"
@@ -469,6 +481,8 @@ describe("Steering from the TUI", () => {
     ...(["loaded, a read in flight", "loaded, a later read failed", "created by /new, never read", "queued behind s2's read", "queued behind s2's failed read"] as const).map((load) => ({ load, step: "target" as const, result: "", left: false })),
     { load: "failed to load before /steer", step: "target", result: "500", left: false },
     { load: "loading then a server switch", step: "target", result: "its read aborted", left: false },
+    ...leavingWriters.map((w) => ({ load: `loading then ${w}` as const, step: "target" as const, result: "", left: true })),
+    ...stayingWriters.map((w) => ({ load: `loading then ${w}` as const, step: "target" as const, result: w === "a handoff" ? "its read aborted" : "", left: false })),
   ]
   for (const { load, step, result, left } of tableRows) {
     const steps = load === "loaded" || load === "loading then loaded"
@@ -543,6 +557,26 @@ describe("Steering from the TUI", () => {
           read.resolve()
           expect(await switching).toBe(true)
         }
+        let writer: Promise<unknown> | undefined
+        const sessionsPicker = async () => { await app.controller.submit("/sessions", "command"); const picker = app.store.state.picker!; return { picker, s1: picker.rows.find((r) => r.id === "s1")! } }
+        if (load === "loading then /new") writer = app.controller.newSession()
+        else if (load === "loading then closed") app.store.closeSession()
+        else if (load === "loading then deleted in the picker" || load === "loading then deleted in the picker, no session left") {
+          if (load.endsWith("no session left")) await app.controller.deleteSession("s2")
+          const { picker, s1 } = await sessionsPicker()
+          writer = Promise.resolve(picker.onAction!("delete", s1))
+        } else if (load === "loading then deleted elsewhere") app.backend.emitGlobal({ session: "s1", sessionDeleted: {} })
+        else if (load === "loading then reopened") writer = app.controller.openSession("s1")
+        else if (load === "loading then a reconnect") writer = app.controller.reconnect()
+        else if (load === "loading then the session list refreshes") writer = app.controller.refresh()
+        else if (load === "loading then renamed") { const { picker, s1 } = await sessionsPicker(); writer = Promise.resolve(picker.onAction!("rename", s1, "Renamed")) }
+        else if (load === "loading then the TUI quits") app.controller.dispose()
+        else if (load === "loading then a handoff") {
+          const synced = spyOn(app.store, "syncSession")
+          app.backend.emitGlobal({ serverStopping: { reason: "handoff" } })
+          await app.waitFor(() => synced.mock.calls.length > 0, "the handoff reads s1 from the new server")
+        }
+        if (leavingWriters.some((w) => load === `loading then ${w}`)) await app.waitFor(() => app.store.state.selected?.id !== "s1", "the writer leaves s1")
         read.resolve()
         // The read the server switch reopens s1 with holds the first opening
         // until /steer has answered.
@@ -555,17 +589,21 @@ describe("Steering from the TUI", () => {
         // SteerTurn goes out while the reads held until it are still pending;
         // with events, the read pending at /steer was released when it started.
         if (inFlight) await app.waitFor(() => readsAtSteer !== undefined, "SteerTurn while later reads are pending")
-        await pending
+        expect(await Promise.race([pending.then(() => "ended"), Bun.sleep(2_000).then(() => "still waiting")])).toBe("ended")
+        await writer
         if (inFlight) {
           await app.waitFor(() => reads.answered >= (events ? 5 : 1), "the reads events asked for")
           expect(readsAtSteer?.answered).toBe(events ? 1 : 0)
         }
         if (want.draft) await app.waitFor(() => app.controller.ui.composerInput?.text === want.draft, "draft restored").catch(() => undefined)
+        const notice = app.store.state.dividers.filter((d) => d.id.startsWith("notice-")).at(-1)?.text, after = writerStatus[load]
+        if (after) expect(app.store.state.status).toBe(after)
+        const status = after ? notice ?? "" : app.store.state.status
         const got = {
           sent: app.backend.calls.some((c) => c.method === "POST" && c.path.endsWith("/steer")),
           draft: app.controller.ui.composerInput?.text ?? "",
-          status: app.store.state.status,
-          shown: app.store.state.dividers.filter((d) => d.id.startsWith("notice-")).at(-1)?.text === app.store.state.status,
+          status,
+          shown: notice === status,
           steers: app.store.state.steers.map((r): string => r.phase),
         }
         expect({ ...got, status: want.status.every((s) => got.status.includes(s)) && got.status !== "Steering…" ? want.status : got.status }).toEqual(want)
