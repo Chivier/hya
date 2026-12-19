@@ -31,10 +31,10 @@ The packaged SDK must provide layout 4 and advertise `binary_driver` in the `sdk
 
 ## Reproduce the test
 
-The [fixture](goal-evaluator/native/src/lib.rs) recognizes a fixed goal and assistant response plus a JSON-only test prompt for detecting unintended retries. It cannot evaluate general completion. It lives outside the release inventory. Use an isolated checkout with an installed layout 4 SDK from the host under test. Follow the SDK setup in the [repository guide](../../README.md). From the root of this checkout, run the following commands on macOS or Linux.
+The [fixture](goal-evaluator/native/src/lib.rs) recognizes a fixed goal and assistant response plus a JSON-only test prompt for detecting unintended retries. It cannot evaluate general completion. It lives outside the release inventory. It needs the host and the layout 4 SDK built from this checkout; follow the setup in the [bundle guide](../../README.md). From the `bundle/` directory of this checkout, run the following commands on macOS or Linux.
 
 ```sh
-export HOST=/absolute/path/to/hya
+export HOST="$(cd .. && pwd)"
 export HYA_BIN="$HOST/target/debug/hya"
 export PACKAGES="$PWD/target/goal-bus-test"
 bash tests/hya-bus/build.sh "$HOST/target/debug/xtask" "$PACKAGES"

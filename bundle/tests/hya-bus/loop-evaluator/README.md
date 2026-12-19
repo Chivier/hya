@@ -30,11 +30,12 @@ feature and a live grant.
 ## Local verification
 
 This provider accepts only scripted test data and remains outside the inventory.
-Use a disposable checkout with a layout 4 SDK. From the bundles repository root
-on macOS or Linux, run the following with the matching host build.
+It needs the host and the layout 4 SDK built from this checkout; follow the
+setup in the [bundle guide](../../../README.md). From the `bundle/` directory
+of this checkout, on macOS or Linux, run:
 
 ```sh
-export HOST=/absolute/path/to/hya
+export HOST="$(cd .. && pwd)"
 export PACKAGES="$PWD/target/loop-bus-test"
 bash tests/hya-bus/loop-evaluator/build.sh "$HOST/target/debug/xtask" "$PACKAGES"
 cd "$HOST"
