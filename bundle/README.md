@@ -82,15 +82,13 @@ a missing provider after revocation, and succeed again after reauthorization.
 The JavaScript check needs 7-Zip and Bun. It extracts each process into its
 own directory before exercising the installed adapter and reverse calls.
 
-The compatibility job tests older SDKs separately. The released 0.67.0 SDK
-uses layout 3 without the directory. Some experimental layout 3 archives
-already include the facade. For SDKs without it the setup script generates
-a local re-export of the original SDK inside the unpacked build directory.
-The import path stays the same and directory calls remain disabled.
-Use the original archive via `HYA_ABI_SDK_ARCHIVE` for host source builds.
-The prepared legacy build directory contains an extra crate and cannot be
-used as a pristine `HYA_ABI_SDK_DIR`. Keep separate Cargo target directories
-when comparing SDKs that share package versions.
+This repository builds only against the layout 4 SDK packaged from the same
+checkout. `scripts/setup-abi-sdk.sh` and `scripts/test-bus-drivers.py` run
+`prepare-bus-sdk.py --require-release`, which stops with an error for any other
+layout or an SDK without `binary_driver`. No job here builds against an older
+SDK. Without the flag the script still writes a local `hya-bus` re-export into
+an unpacked layout 3 SDK that lacks it, such as the released 0.67.0 SDK, with
+directory calls disabled; only `scripts/test-bus-gates.py` uses that path.
 
 Run `scripts/check-bus.py` after both package builds in a single-target output
 directory. It matches package IDs, runtime kinds, source directories and
