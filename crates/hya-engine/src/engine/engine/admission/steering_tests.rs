@@ -4,7 +4,10 @@ use super::super::SessionEngine;
 use super::super::steering::{BUNDLE, SteerOutcome};
 use super::super::{AdmittedTurn, AgentSpec, fixture};
 use crate::core_kernel::CoreError;
-use crate::engine::hooks::{NativeToolBeforeInput, NativeToolBeforeOutcome};
+use crate::engine::hooks::{
+    NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeToolBeforeInput,
+    NativeToolBeforeOutcome,
+};
 use crate::engine::{
     EventBus,
     test_support::{runtime, stand_in_registry},
@@ -1148,6 +1151,30 @@ const USER_CALLS: [(&str, &str, Perm, Option<&str>); 4] = [
     ("user call allowed", "ask_tool", PROMPT, None),
 ];
 
+/// Runs a user's `!` command as a call of the tool it names, on the path
+/// `out`, as a bundle's `command.execute.before` hook can.
+struct RunNamedTool;
+
+impl NativeHook for RunNamedTool {
+    fn id(&self) -> &str {
+        "run-named-tool"
+    }
+    fn hook_points(&self) -> &[HookPoint] {
+        &[HookPoint::CommandExecuteBefore]
+    }
+    fn command_execute_before<'a>(
+        &'a self,
+        i: NativeCommandBeforeInput,
+    ) -> futures::future::BoxFuture<'a, Result<NativeCommandBeforeOutcome, HostError>> {
+        Box::pin(async move {
+            Ok(NativeCommandBeforeOutcome::ExecuteUserTool {
+                tool: i.text,
+                input: json!({"path": "out"}),
+            })
+        })
+    }
+}
+
 /// Makes a user's own call of `tool` under `perm` in one session while a model
 /// call of another session writes the same declared path. Returns how the
 /// call ended within two seconds, while the other call still ran, and how it
@@ -1196,7 +1223,8 @@ async fn user_call_while_written(tool: &str, perm: Perm) -> (Option<String>, Str
         plane,
         EventBus::default(),
     )
-    .with_pure_context(true);
+    .with_pure_context(true)
+    .with_hooks(Arc::new(RunNamedTool));
     let agent = fixture::agent("resident", "fake", dir.path().to_path_buf());
     let project = || {
         fixture::project(
@@ -1224,16 +1252,14 @@ async fn user_call_while_written(tool: &str, perm: Perm) -> (Option<String>, Str
     let control = async {
         held.entered.notified().await;
         let call = async {
+            let claimed = engine.claim_shell_command(b, tool.into()).await.unwrap();
             let out = engine
                 .run_claimed_shell(
                     b,
                     MessageId::new(),
                     &agent,
                     None,
-                    crate::engine::ClaimedUserTool {
-                        tool: hya_domain::domain::ToolName::new(tool),
-                        input: json!({"path": "out"}),
-                    },
+                    claimed,
                     CancellationToken::new(),
                     None,
                 )
