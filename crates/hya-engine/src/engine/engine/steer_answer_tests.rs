@@ -38,7 +38,7 @@ const ENGINE_STEER_ROWS: &[(&str, &str, Option<&str>, &str, &str)] = &[
     ("idle", "N", Some("k1"), "redirect", "replayed"),
     ("idle", "N", Some("k1"), "other", "invalid"),
     ("idle", "Z", Some("k1"), "redirect", "invalid"),
-    // An exclusive command or a restore turn: admitted without an inbox.
+    // A command or a restore turn: admitted without an inbox.
     ("command", "P", None, "redirect", "notSteerable"),
     ("command", "X", None, "redirect", "turnMismatch"),
     ("command", "Z", None, "redirect", "turnMismatch"),
