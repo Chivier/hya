@@ -123,6 +123,7 @@ An agent's `resource_view` decides which tools, skills and MCP servers it is off
 
 - With no `allow` list the agent gets everything in its tool plane, including the tools of every bundle installed later. `deny` then removes entries.
 - With an `allow` list the agent gets only what the list names. Skills and MCP servers are left out unless listed. `harness:skill/*` selects every skill when the agent keeps `harness:tool/skill`; without that tool, or when its `deny` removes it, the wildcard selects only the skills of the agent's own bundle.
+- `harness:tool/<name>` names the tool that answers to `<name>` in the agent's plane, also a plugin tool that takes over a builtin's name or has it as an alias.
 - An `allow` entry `harness:tool/<name>` for a tool that is not installed selects nothing, so an agent can list tools from optional bundles. A `deny` entry is skipped only when a known bundle declares the tool; a name that no known bundle declares is an error, because a mistyped `deny` would remove nothing.
 - The harness adds its coordination tools on its own: `report` for subagents, `wait`, `send` and `list_channel`, plus `task` and `archive` for an agent with `can_spawn`. Do not list them.
 

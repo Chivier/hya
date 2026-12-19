@@ -3115,16 +3115,11 @@ impl TurnBinding {
                 Ok(h) => h,
                 Err(BE::UnknownResourceReference { .. })
                     if r.strip_prefix("harness:tool/").is_some_and(|n| {
-                        let present = by_kind[0]
-                            .iter()
-                            .filter(|(id, _)| id.starts_with("harness:tool/"))
-                            .any(|(_, c)| c.short == n || c.aliases.iter().any(|a| a == n));
-                        !present
-                            && (self.place.known_bundle_tools.contains(n)
-                                || bundles
-                                    .bundles()
-                                    .iter()
-                                    .any(|b| b.tools().iter().any(|t| t.local_id == n)))
+                        self.place.known_bundle_tools.contains(n)
+                            || bundles
+                                .bundles()
+                                .iter()
+                                .any(|b| b.tools().iter().any(|t| t.local_id == n))
                     }) =>
                 {
                     continue;
@@ -3653,9 +3648,20 @@ fn resolve_ref(
                 plane: policy.plane.as_str().into(),
             });
         }
-        return by_kind[k]
-            .contains_key(r)
-            .then(|| (k, r.into()))
+        if by_kind[k].contains_key(r) {
+            return Ok((k, r.into()));
+        }
+        // `harness:tool/<name>` also means the tool that answers to the name
+        // here, such as an export that takes over a builtin's name.
+        return r
+            .strip_prefix("harness:tool/")
+            .and_then(|n| {
+                by_kind[0].iter().find(|(id, c)| {
+                    id.starts_with("harness:tool/")
+                        && (c.short == n || c.aliases.iter().any(|a| a == n))
+                })
+            })
+            .map(|(id, _)| (0, id.clone()))
             .ok_or_else(|| unknown_ref(bid, KIND[k], r));
     }
     let hits: Vec<_> = by_kind
