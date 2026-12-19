@@ -773,7 +773,7 @@ impl Session {
     async fn begin_steer<'a>(
         &'a self,
         ticket: u64,
-        cancel: &agent_client_protocol::RequestCancellation,
+        cancel: &CancellationToken,
     ) -> Result<SteerSlot<'a>> {
         loop {
             let notified = self.steer_wake.notified();
@@ -1094,7 +1094,12 @@ impl Agent {
         self.work.spawn(async move {
             let rc = rp.cancellation();
             let run = async {
-                s.rebind(true, true).await?;
+                // Reattaching editor MCP servers waits for the daemon to start them.
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Ok(PromptResponse::new(StopReason::Cancelled)),
+                    r = s.rebind(true, true) => r?,
+                }
                 run_turn(&s, c.clone(), kind, wants, &cancel, &prompt).await
             };
             tokio::pin!(run);
@@ -1137,10 +1142,12 @@ impl Agent {
         // in the FIFO or probing the daemon: a later prompt must not inherit it.
         let active = s.active_prompt();
         let ticket = s.next_steer_ticket();
-        let agent = self.clone();
+        let (agent, cancel) = (self.clone(), self.shutdown.child_token());
         self.work.spawn(async move {
-            let cancel = rp.cancellation();
-            let result = steer_request(&agent, s, ticket, input, active, client, cancel).await;
+            let rc = rp.cancellation();
+            let run = steer_request(&agent, s, ticket, input, active, client, &cancel);
+            tokio::pin!(run);
+            let result = tokio::select! { biased; () = rc.cancelled() => { cancel.cancel(); run.await } r = &mut run => r };
             let _ = rp.respond_with_result(result);
         });
         Ok(())
@@ -1997,7 +2004,7 @@ async fn start_new_turn(
     prompt: pb::PromptTurn,
     client_message_id: Option<String>,
     client: Editor,
-    rpc: &agent_client_protocol::RequestCancellation,
+    stop: &CancellationToken,
 ) -> Result<Value> {
     // Confirm idle under the same admission slot a `session/prompt` checks,
     // so a racing prompt cannot run a parallel turn.
@@ -2011,11 +2018,16 @@ async fn start_new_turn(
         *active = Some(state.clone());
     }
     // Like `session/prompt`, a new turn needs the editor MCP servers on the current daemon.
-    if let Err(e) = s.rebind(true, true).await {
+    let rebound = tokio::select! {
+        biased;
+        () = stop.cancelled() => Err(Error::request_cancelled()),
+        r = s.rebind(true, true) => r,
+    };
+    if let Err(e) = rebound {
         release_active(s, &state);
         return Err(e);
     }
-    if rpc.is_cancelled() {
+    if stop.is_cancelled() {
         release_active(s, &state);
         return Err(Error::request_cancelled());
     }
@@ -2056,6 +2068,7 @@ async fn start_new_turn(
     Ok(json!({"outcome": "startedNewTurn"}))
 }
 
+/// `cancel` fires when the editor cancels the request or the agent shuts down.
 #[allow(clippy::too_many_arguments)]
 async fn steer_request(
     agent: &Arc<Agent>,
@@ -2064,9 +2077,9 @@ async fn steer_request(
     input: SteerInput,
     active: Option<Arc<ActivePrompt>>,
     client: Editor,
-    cancel: agent_client_protocol::RequestCancellation,
+    cancel: &CancellationToken,
 ) -> Result<Value> {
-    let _slot = s.begin_steer(ticket, &cancel).await?;
+    let _slot = s.begin_steer(ticket, cancel).await?;
     if cancel.is_cancelled() {
         return Err(Error::request_cancelled());
     }
@@ -2146,7 +2159,7 @@ async fn steer_request(
                 if input.prompt_required {
                     return Ok(steer_prompt_required());
                 }
-                return start_new_turn(agent, &s, prompt, input.client_message_id, client, &cancel)
+                return start_new_turn(agent, &s, prompt, input.client_message_id, client, cancel)
                     .await;
             };
             if p.stopped() {
@@ -2165,7 +2178,7 @@ async fn steer_request(
                 if input.prompt_required {
                     return Ok(steer_prompt_required());
                 }
-                return start_new_turn(agent, &s, prompt, input.client_message_id, client, &cancel)
+                return start_new_turn(agent, &s, prompt, input.client_message_id, client, cancel)
                     .await;
             }
         },
@@ -2176,7 +2189,14 @@ async fn steer_request(
         prompt: Some(prompt.clone()),
         client_message_id: input.client_message_id.clone(),
     };
-    let response = match sdk.steer_turn(&request).await {
+    // The daemon can hold a steer without bound. A cancelled request still gets
+    // its outcome; after shutdown nobody is left to answer.
+    let sent = tokio::select! {
+        biased;
+        () = agent.shutdown.cancelled() => return Err(Error::request_cancelled()),
+        r = sdk.steer_turn(&request) => r,
+    };
+    let response = match sent {
         Ok(r) => r,
         Err(SdkError::Api { code, .. }) if code == "session_not_found" => {
             return Err(unk(&s.id));
@@ -2213,7 +2233,7 @@ async fn steer_request(
             if s.active_prompt().is_some() {
                 return Ok(steer_failed("sessionBusy"));
             }
-            start_new_turn(agent, &s, prompt, input.client_message_id, client, &cancel).await
+            start_new_turn(agent, &s, prompt, input.client_message_id, client, cancel).await
         }
         "turnMismatch" => Ok(steer_failed("turnMismatch")),
         "notSteerable" => Ok(steer_failed("notSteerable")),
@@ -5287,6 +5307,49 @@ mod tests {
         assert!(lock(&mock.creates).is_empty());
         drop(editor);
         let _ = task.await;
+    }
+
+    /// `hya acp` exits after the editor leaves although the daemon still holds
+    /// a steer for a turn that another client started. The steer queued behind
+    /// it ends too, without reaching the daemon or starting a turn.
+    #[tokio::test]
+    async fn shutdown_does_not_wait_for_a_steer_the_daemon_holds() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health.store(true, Relaxed);
+        mock.block_first.store(true, Relaxed);
+        let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+        lock(&agent.sessions).insert(SessionId::new("S"), steering_session(&agent, "S", None));
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+        rpc_send(
+            &editor,
+            Some(2),
+            "_session/steering",
+            steering_call("S", "held", json!({"hya":{"expectedTurnId":"U1"}})),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.started.notified())
+            .await
+            .unwrap();
+        rpc_send(
+            &editor,
+            Some(3),
+            "_session/steering",
+            steering_call("S", "queued", json!({})),
+        );
+        // The adapter has read the queued steer once it answers the next RPC.
+        rpc_send(&editor, Some(4), "_unknown", json!({}));
+        let _ = rpc_recv(&mut editor, 4).await;
+        drop(editor);
+        let _ = task.await;
+        // The shutdown sequence of `run`.
+        agent.shutdown.cancel();
+        agent.work.close();
+        let ended = tokio::time::timeout(Duration::from_secs(2), agent.work.wait()).await;
+        mock.gate.notify_one();
+        assert!(ended.is_ok(), "shutdown waited for the held steer");
+        assert_eq!(lock(&mock.calls).len(), 1);
+        assert!(lock(&mock.creates).is_empty());
     }
 
     #[tokio::test]

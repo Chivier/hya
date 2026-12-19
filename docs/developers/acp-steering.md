@@ -126,7 +126,8 @@ Errors that are protocol-defined use JSON-RPC errors instead of an outcome:
   it. The adapter sets no timeout on that wait, so the response comes when the
   input is applied (`injected`) or withdrawn, for example by Stop, and
   `failed` never reports a queued input that is applied later. Later steers
-  wait behind it. A prompt whose run ended with a refusal or an error takes no
+  wait behind it. When the editor closes the connection, `hya acp` exits
+  without waiting for that answer. A prompt whose run ended with a refusal or an error takes no
   more input: the steer returns `promptRequired` when opted in, `failed` /
   `turnMismatch` with an explicit target, or `failed` / `sessionBusy`.
 - **Stop:** `session/cancel` follows the existing hard-cancel path and is
