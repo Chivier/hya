@@ -131,7 +131,7 @@ An agent's `resource_view` decides which tools, skills and MCP servers it is off
 A spawned session is also limited by the sessions above it, through every generation. Each session above counts as its own agent, because every turn of a session, fenced or not, runs as that agent. A child is refused:
 
 - every tool the session that spawned it was refused;
-- every tool the spawning agent's `deny` names, and every tool the child knows by a name of a denied tool, such as a plugin tool that replaces a denied builtin;
+- every tool the spawning agent's `deny` names, and every tool the child knows by a name of a denied tool, such as a plugin tool that replaces a denied builtin. An MCP server is refused as a whole and only by its id, whatever names the child gives its tools;
 - every other tool the spawning agent's view leaves out, unless the spawning agent names the child's agent in `can_spawn`. Naming an agent there hands it the view its own `resource_view` grants. `can_spawn: ["*"]` names no agent.
 
 `hya-plan` names only `hya-scout`, so a `hya-task` started from it cannot write, and neither can anything that `hya-task` starts. An orchestrator that names its workers gives each one the tools its own `allow` list grants. Two things are outside the last rule: the coordination tools above, and tools the spawning agent could never have been offered, such as a tool private to the child's own bundle. Name in `can_spawn` only agents you trust with their full view.
