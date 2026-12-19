@@ -146,6 +146,8 @@ See [Projects & Permissions](../guide/projects-and-permissions.md) for rule synt
 
 The official `hya/goal` bundle gives the worker a `goal_complete` tool. When the worker believes it has met the goal, it submits a summary of up to 2,048 characters. The private `hya-goal-verifier` agent receives the goal and that report in a new session. It can read the actual files and run checks under the host's permissions. It has no direct file editing tools, and its instructions limit shell use to inspection and verification.
 
+The tool confirms receipt and asks the worker to end its turn. If the worker submits several reports in one turn, the reviewer receives only the last one. Review starts after the turn ends, so it covers any changes the worker made after submitting the report.
+
 Only an affirmative review completes the goal. When the worker ends a round without reporting, it gets a reminder. A rejection, failed review or missing verdict also leaves the goal open. None of these paths reads the worker's transcript to decide completion. The run can stop on repeated activity, cancellation, the time limit or the iteration cap (six by default).
 
 ```sh
