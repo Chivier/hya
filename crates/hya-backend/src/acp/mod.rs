@@ -2077,7 +2077,12 @@ async fn steer_request(
                 return Ok(steer_stopped(input.prompt_required, expected));
             }
             if !p.steerable {
-                return Ok(steer_failed("notSteerable"));
+                // A non-steerable prompt has no public turn an explicit target can match.
+                return Ok(steer_failed(if expected {
+                    "turnMismatch"
+                } else {
+                    "notSteerable"
+                }));
             }
             let mut rx = p.target.subscribe();
             let mut state = rx.borrow().clone();
@@ -4908,6 +4913,16 @@ mod tests {
         let wire = rpc_recv(&mut editor, 6).await;
         assert_eq!(wire["result"]["outcome"], "failed", "{wire}");
         assert_eq!(wire["result"]["reason"], "notSteerable");
+        // A command prompt has no turn an explicit target can match.
+        rpc_send(
+            &editor,
+            Some(11),
+            "_session/steering",
+            steering_call("command", "x", json!({"hya":{"expectedTurnId":"U9"}})),
+        );
+        let wire = rpc_recv(&mut editor, 11).await;
+        assert_eq!(wire["result"]["outcome"], "failed", "{wire}");
+        assert_eq!(wire["result"]["reason"], "turnMismatch");
         rpc_send(
             &editor,
             Some(7),
