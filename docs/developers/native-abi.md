@@ -56,10 +56,10 @@ Steps from separate calls may overlap. Within each step, use the callbacks seria
 
 ### 1. Get `hya-bundle-sdk`
 
-Select an exact [SDK release](https://github.com/chrono-foundry/hya/releases/tag/sdk-v1.0.0), not a host tag. Each `sdk-vX.Y.Z` publishes `sdk-manifest.json`, `SHA256SUMS`, and a `.sigstore.json` proof for each file. Verify the selection before extracting it. For example, with Cosign and the GitHub CLI:
+Select an exact [SDK release](https://github.com/chrono-foundry/hya/releases/tag/sdk-v2.0.0), not a host tag. Each `sdk-vX.Y.Z` publishes `sdk-manifest.json`, `SHA256SUMS`, and a `.sigstore.json` proof for each file. Verify the selection before extracting it. For example, with Cosign and the GitHub CLI:
 
 ```sh
-version=1.0.0
+version=2.0.0
 tag=sdk-v$version
 target=$(rustc -vV | awk '/^host: /{print $2}')
 archive=hya-abi-v3-sdk-$version-$target.tar.gz
@@ -127,7 +127,7 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-hya-bundle-sdk = { version = "1", path = "../sdk/crates/hya-bundle-sdk" }
+hya-bundle-sdk = { version = "2", path = "../sdk/crates/hya-bundle-sdk" }
 ```
 
 Implement `BundleAuthor` and a managed `tools::Tool` in `src/lib.rs`:
