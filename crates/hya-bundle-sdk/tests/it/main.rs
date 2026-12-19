@@ -1,5 +1,6 @@
 //! SDK behavior shared by migrated bundle unit suites.
 #![allow(clippy::unwrap_used)]
+mod bus;
 
 use std::sync::{Arc, Mutex};
 

@@ -586,6 +586,35 @@ unsafe extern "C" fn drain_conduit(
 }
 
 unsafe extern "C" fn ignore_cancel(_: *mut c_void, _: u64) {}
+
+// A nonzero canary for bytes that a shorter host table does not expose.
+unsafe extern "C" fn untouched_binary(
+    _: *mut c_void,
+    _: Handle,
+    _: u32,
+    _: Bytes,
+    _: Bytes,
+    _: Bytes,
+    _: BinaryEmitFn,
+    _: *mut c_void,
+) -> StatusCode {
+    STATUS_UNIMPLEMENTED
+}
+
+unsafe extern "C" fn untouched_json(
+    _: *mut c_void,
+    _: Handle,
+    _: u32,
+    _: StatusCode,
+    _: Bytes,
+    _: Bytes,
+    _: Option<JsonGetFn>,
+    _: BinaryEmitFn,
+    _: *mut c_void,
+) -> StatusCode {
+    STATUS_UNIMPLEMENTED
+}
+
 unsafe extern "C" fn ignore_log(_: *mut c_void, _: u32, _: Bytes, _: Bytes, _: Bytes) {}
 unsafe extern "C" fn reverse_call(
     ctx: *mut c_void,
@@ -1078,6 +1107,45 @@ pub fn run_worker_with_profile(path: &Path, profile: HostProfile) -> Result<(), 
         "entry wrote a partial tail field"
     );
     assert_eq!(fin_short, Some(STATUS_OK));
+
+    // Probe the previous host's exact allocation, then both edges of a
+    // partial binary_driver pointer. A frozen peer may report its own size.
+    let start = offset_of!(BundleTable, binary_driver);
+    for cap in [
+        start,
+        start + 1,
+        start + size_of::<Option<BinaryDriverFn>>() - 1,
+    ] {
+        let mut out = output_table(cap);
+        out.binary_driver = Some(untouched_binary);
+        assert_eq!(unsafe { entry(&host.table, &mut out) }, STATUS_OK);
+        let finished = finish_table(&out);
+        assert!((start..=cap).contains(&(out.struct_size as usize)));
+        assert!(out.cancel_call.is_some());
+        assert!(
+            out.binary_driver
+                .is_some_and(|f| ptr::fn_addr_eq(f, untouched_binary as BinaryDriverFn)),
+            "entry wrote an incomplete binary_driver slot"
+        );
+        assert_eq!(finished, Some(STATUS_OK));
+    }
+    // Frozen tables may end at cancel_call or binary_driver. Neither may
+    // expose any part of json_driver unless the host has the complete slot.
+    let json = offset_of!(BundleTable, json_driver);
+    for cap in [json, json + 1, json + size_of::<Option<JsonDriverFn>>() - 1] {
+        let mut out = output_table(cap);
+        out.json_driver = Some(untouched_json);
+        assert_eq!(unsafe { entry(&host.table, &mut out) }, STATUS_OK);
+        let finished = finish_table(&out);
+        assert!((start..=cap).contains(&(out.struct_size as usize)));
+        assert!(out.cancel_call.is_some());
+        assert!(
+            out.json_driver
+                .is_some_and(|f| ptr::fn_addr_eq(f, untouched_json as JsonDriverFn)),
+            "entry wrote an incomplete json_driver slot"
+        );
+        assert_eq!(finished, Some(STATUS_OK));
+    }
     let mut table = output_table(size_of::<BundleTable>());
     assert_eq!(unsafe { entry(&host.table, &mut table) }, STATUS_OK);
     host.bundle.set(table).unwrap();

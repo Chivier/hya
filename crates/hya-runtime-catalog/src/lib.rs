@@ -10,6 +10,7 @@ pub mod bundle_apis;
 pub mod catalog_scope;
 pub mod chat_params;
 pub mod hooks;
+pub mod hya_bus;
 pub mod permission_mode;
 pub mod runtime_registry;
 mod source;

@@ -50,7 +50,15 @@ impl LoadedV3 {
 
     /// Whether the bundle negotiated a reverse interface.
     pub fn granted(&self, id: u32) -> bool {
-        self.grants.iter().any(|g| g.interface_id == id)
+        self.granted_revision(id).is_some()
+    }
+
+    /// Negotiated revision of a reverse interface, if granted.
+    pub fn granted_revision(&self, id: u32) -> Option<u32> {
+        self.grants
+            .iter()
+            .find(|g| g.interface_id == id)
+            .map(|g| g.revision)
     }
 }
 

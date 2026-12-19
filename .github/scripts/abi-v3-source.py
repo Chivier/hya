@@ -17,14 +17,17 @@ def write_json(path, data):
     path.write_text(json.dumps(data) + "\n")
 
 
-def registry(root):
+def registry(root, entry):
     source = root / "source"
     shutil.copytree(FIXTURE / "native/src", source / "native/src")
     suffix = "dylib" if sys.platform == "darwin" else "so"
-    (source / "bundle.yaml").write_text((FIXTURE / "bundle.yaml").read_text().replace(
-        "crate_dir: native", f"crate_dir: native\n  library: native/example.{suffix}"
-    ))
-    (source / "native/Cargo.toml").write_text("""
+    manifest = (FIXTURE / "bundle.yaml").read_text()
+    if entry == "hya-bundle-sdk":
+        manifest = manifest.replace("crate_dir: native", f"crate_dir: native\n  library: native/example.{suffix}")
+    (source / "bundle.yaml").write_text(manifest)
+    # Compile the exact same source against either public crate. The old
+    # import name also verifies that re-exported macros remain hygienic.
+    (source / "native/Cargo.toml").write_text(f"""
 [package]
 name = "hya-cli-driver-example"
 version = "1.0.0"
@@ -32,7 +35,7 @@ edition = "2024"
 [lib]
 crate-type = ["cdylib"]
 [dependencies]
-hya-bundle-sdk = "0.1"
+hya-bundle-sdk = {{ package = "{entry}", version = "0.1" }}
 """)
 
     def git(*args):
@@ -62,8 +65,8 @@ hya-bundle-sdk = "0.1"
     return reg
 
 
-def check(root, host, sdk, mode):
-    reg = registry(root)
+def check(root, host, sdk, mode, entry):
+    reg = registry(root, entry)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HYA_", "XDG_"))}
     env.setdefault("CARGO_HOME", str(Path.home() / ".cargo"))
     if "RUSTUP_HOME" not in env and shutil.which("rustup"):
@@ -106,7 +109,7 @@ def check(root, host, sdk, mode):
         actual = run(*args)
         if actual != expected:
             raise RuntimeError(f"{args}: {actual!r}, expected {expected!r}")
-    print(f"PASS {mode}: driver and BundleApi")
+    print(f"PASS {mode} {entry}: driver and BundleApi")
 
 
 if __name__ == "__main__":
@@ -114,6 +117,7 @@ if __name__ == "__main__":
     parser.add_argument("--host", type=Path, required=True)
     parser.add_argument("--sdk", type=Path, required=True)
     parser.add_argument("--source", choices=("directory", "archive", "registry"), default="registry")
+    parser.add_argument("--entry", choices=("hya-bus", "hya-bundle-sdk"), default="hya-bundle-sdk")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory() as scratch:
-        check(Path(scratch).resolve(), options.host.resolve(), options.sdk.resolve(), options.source)
+        check(Path(scratch).resolve(), options.host.resolve(), options.sdk.resolve(), options.source, options.entry)

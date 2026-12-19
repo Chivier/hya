@@ -138,6 +138,17 @@ class ClassifyPathsTests(unittest.TestCase):
             "crates/hya-native-v3-transport/src/conduit.rs",
             "crates/hya-native-v3-host/tests/fixtures/v3_rpc.c",
             "crates/hya-bundle-sdk/src/test_host/conduits.rs",
+            "crates/hya-bus/src/lib.rs",
+            "crates/hya-app/tests/fixtures/bus/roundtrip.rs",
+            "crates/hya-abi-v3-conformance/tests/fixtures/bus/client.rs",
+            "tests/fixtures/bus_contract.rs",
+            "crates/hya-app/src/app/native_v3/bus/provider.rs",
+            "crates/hya-app/src/app/native_rpc/instance.rs",
+            "crates/hya-app/src/app/native_generation/bus.rs",
+            "crates/hya-app/src/app/host_runtime/bus/policy.rs",
+            "crates/hya-runtime-catalog/src/hya_bus.rs",
+            "crates/hya-runtime-catalog/src/runtime_registry/directory.rs",
+            "crates/hya-engine/src/engine/engine/hya_bus.rs",
             "crates/hya-native-v3-wire/src/ffi.rs",
             "crates/hya-app/src/app/native_rpc.rs",
             "crates/hya-app/src/app/native_generation.rs",
@@ -678,6 +689,31 @@ class WorkflowTests(unittest.TestCase):
         commands = runpy.run_path(str(REPO / "scripts/check-changed.py"))["commands"]
         cmds = [cmd for _, cmd in commands(["packages/hya-tui/src/app.tsx"])]
         self.assertTrue(any("repo_rules boundary" in cmd for cmd in cmds), cmds)
+
+    def test_bus_changes_build_app_peers_before_testing(self) -> None:
+        commands = runpy.run_path(str(REPO / "scripts/check-changed.py"))["commands"]
+        ci = repo_text(".github/workflows/ci.yml")
+        for path in (
+            "crates/hya-bus/src/lib.rs",
+            "crates/hya-bundle-sdk/src/bus/binary.rs",
+            "crates/hya-runtime-catalog/src/hya_bus.rs",
+            "crates/hya-runtime-catalog/src/runtime_registry/directory.rs",
+            "crates/hya-engine/src/engine/engine/hya_bus.rs",
+            "crates/hya-app/tests/fixtures/bus/roundtrip.rs",
+            "crates/hya-abi-v3-conformance/tests/fixtures/bus/client.rs",
+            "tests/fixtures/bus_contract.rs",
+            "crates/hya-native-v3-host/src/tool_loader/v3/bus.rs",
+            "proto/hya/native/v3/handshake.proto",
+        ):
+            with self.subTest(path=path):
+                cmds = [cmd for _, cmd in commands([path])]
+                build = next(cmd for cmd in cmds if cmd.startswith("cargo build -p hya-app "))
+                tests = next(cmd for cmd in cmds if "cargo test -p hya-app " in cmd)
+                self.assertIn("-p hya-abi-v3-conformance", build)
+                self.assertLess(cmds.index(build), cmds.index(tests))
+                for peer in ("test_v3_host_peer", "test_v3_provider_peer", "test_bus_client", "test_bus_a", "test_bus_b"):
+                    self.assertIn(f"--example {peer}", build)
+                    self.assertIn(f"--example {peer}", ci)
 
     def test_local_checks_cover_embedded_build_and_test_inputs(self) -> None:
         commands = runpy.run_path(str(REPO / "scripts/check-changed.py"))["commands"]

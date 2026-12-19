@@ -1,7 +1,7 @@
 //! Attach a negotiated native generation to runtime services, scoped APIs and hooks.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -12,7 +12,9 @@ use crate::engine::{
     PushService, ServiceLease, SourceApi,
 };
 use crate::tool::handle::{DynamicUriContent, DynamicUriCtx, DynamicUriHandler, HandleError};
-use crate::tool::host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver};
+use crate::tool::host_runtime::{
+    BinaryDriverReport, BinaryDriverRequest, DriverReport, DriverRequest, HostError, NativeDriver,
+};
 use crate::tool_loader::{
     Attachment, HostRpc, Incoming, LoadedV3, Reply, V3LoadError, wire_finish_cause,
 };
@@ -32,6 +34,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app::host_runtime::AppHostRuntime;
 
+pub(crate) mod bus;
+mod driver_args;
 mod hooks;
 mod rewrite;
 
@@ -75,6 +79,24 @@ pub(super) fn load_read_only(
 #[cfg(test)]
 pub(super) mod fixture;
 
+/// A service-bound observer cannot replay events sent before its conduit exists.
+/// Load it during preparation so the normal eager START precedes publication.
+fn needs_eager_start(desc: &w::handshake::DescribeResponse, services: &[Arc<Service>]) -> bool {
+    use w::handshake::registration::Descriptor;
+
+    desc.registrations.iter().any(|registration| {
+        let Some(Descriptor::Hook(hook)) = &registration.descriptor else {
+            return false;
+        };
+        hook.health_service_handle
+            .is_some_and(|id| services.iter().any(|s| s.handle == id))
+            && hook
+                .interests
+                .iter()
+                .any(|row| row.mode == b::HookMode::Observe as i32)
+    })
+}
+
 pub(crate) async fn load_generation_async(
     source: &RuntimeBundle,
     host: &Arc<AppHostRuntime>,
@@ -85,22 +107,26 @@ pub(crate) async fn load_generation_async(
 ) -> anyhow::Result<(Arc<Negotiated>, Registrations, Vec<Arc<Service>>)> {
     let gen_ = match preload {
         Some(g) => g,
-        None => match Negotiated::try_load_cached(source, official)? {
+        None => match Negotiated::cached_for_host(source, official, host.bus_enabled())? {
             Some(c) => Arc::new(c),
             None => {
                 let source = source.clone();
-                tokio::task::spawn_blocking(move || Negotiated::load(&source, official))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("join native v3 load task: {e}"))??
-                    .into()
+                let offer_bus = host.bus_enabled();
+                tokio::task::spawn_blocking(move || {
+                    Negotiated::load_for_host(&source, official, offer_bus)
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("join native v3 load task: {e}"))??
+                .into()
             }
         },
     };
     let (gen_, regs, svcs) =
         attach_generation(source.bundle(), host, official, gen_, skip_services)?;
-    if (!svcs.is_empty() || gen_.loaded.granted(host::stream_governor::ID))
-        && !(defer_cached_services && gen_.loaded.get_if_loaded().is_none())
-    {
+    let deferred = defer_cached_services
+        && gen_.loaded.get_if_loaded().is_none()
+        && !needs_eager_start(&gen_.loaded.description, &svcs);
+    if !deferred && (!svcs.is_empty() || gen_.loaded.granted(host::stream_governor::ID)) {
         gen_.loaded
             .get_or_load_async()
             .await
@@ -127,6 +153,35 @@ fn attach_generation(
         Some(host.clone()),
         Some(Arc::new(move |i| ev.subscribe_native_events(i))),
     );
+    anyhow::ensure!(
+        host.bus_enabled()
+            || !gen_
+                .loaded
+                .description
+                .requires
+                .iter()
+                .any(|r| r.interface == crate::tool_loader::BUS_INTERFACE.0),
+        "required hya-bus interface is disabled"
+    );
+    let directory = (gen_
+        .loaded
+        .description
+        .requires
+        .iter()
+        .chain(&gen_.loaded.description.optional)
+        .any(|r| r.interface == crate::tool_loader::BUS_INTERFACE.0)
+        && host.bus_enabled())
+    .then(|| {
+        Arc::new(bus::Directory {
+            host: host.clone(),
+            caller: Arc::downgrade(&gen_.loaded),
+        })
+    });
+    let rpc = if let Some(directory) = &directory {
+        crate::tool_loader::with_bus(rpc, directory.clone())
+    } else {
+        rpc
+    };
     let rpc = rewrites.offer(leases.offer(rpc, host.clone()));
     let (rpc, governor) = if official {
         let inst = governor::Instance::for_bundle(&bundle.identity().id);
@@ -140,8 +195,14 @@ fn attach_generation(
     } else {
         (rpc, None)
     };
-    let (mut regs, svcs) =
-        collect_exports(bundle, &gen_.loaded, &leases, &rewrites, skip_services)?;
+    let (mut regs, svcs) = collect_exports(
+        bundle,
+        &gen_.loaded,
+        &leases,
+        &rewrites,
+        skip_services,
+        directory.as_ref(),
+    )?;
     gen_.runtime
         .set(rpc)
         .map_err(|_| anyhow::anyhow!("runtime already attached for {}", bundle.identity().id))?;
@@ -368,6 +429,14 @@ pub(crate) struct Service {
 }
 
 impl Service {
+    #[cfg(test)]
+    pub(super) fn leases_drained(&self) -> bool {
+        self.leases.upgrade().is_none_or(|leases| {
+            let state = lock(&leases.0);
+            state.live.is_empty() && state.held.is_empty()
+        })
+    }
+
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
@@ -458,6 +527,7 @@ impl PushService for Service {
 }
 
 struct Driver {
+    directory: Option<Arc<bus::Directory>>,
     peer: Peer,
     handle: u64,
     name: String,
@@ -467,17 +537,28 @@ impl NativeDriver for Driver {
         &self.name
     }
     box_async! { self;
+        run_binary(req: BinaryDriverRequest, cancel: CancellationToken) -> Result<BinaryDriverReport, HostError> {
+            let directory = self.directory.as_ref().ok_or_else(|| HostError::Unavailable("hya-bus disabled".into()))?;
+            directory.run_binary(&self.peer, self.handle, req, cancel).await
+        }
         run(req: DriverRequest, cancel: CancellationToken) -> Result<DriverReport, HostError> {
             let model = req.model.as_ref().map(|m| {
                 let (p, n) = m.as_str().split_once('/').filter(|(p, n)| !p.is_empty() && !n.is_empty())
                     .ok_or_else(|| HostError::InvalidInput(format!("driver model `{m}` must have the form provider/model")))?;
                 Ok::<_, HostError>(w::ModelRef { provider: p.into(), model: n.into(), reasoning: None })
             }).transpose()?;
+            let mut req = req;
+            if let Some(directory) = &self.directory
+                && driver_args::can_project(&req)
+                && let Some(report) = directory.try_json(&self.peer, self.handle, &mut req, &cancel).await?
+            {
+                return Ok(report);
+            }
             let mut pkt = Packet::new(b::RunRequest {
                 handle: self.handle, session: req.session.to_string(), agent: req.agent.map(|a| a.to_string()),
-                model, workdir: req.workdir.as_os_str().as_bytes().to_vec(), args: None, read_only: false,
+                model, workdir: req.workdir.into_os_string().into_vec(), args: None, read_only: false,
             });
-            pkt.message.args = attach_json(&mut pkt, &req.args)?;
+            pkt.message.args = driver_args::attach(&mut pkt, req.args)?;
             let r = self.peer.call(driver::RUN, pkt, Some(req.session), Some(&cancel)).await?.message;
             Ok(DriverReport { stdout: r.stdout, stderr: r.stderr, exit_code: r.exit_code })
         }
@@ -538,6 +619,7 @@ fn collect_exports(
     leases: &Arc<Leases>,
     rewrites: &Arc<rewrite::Scopes>,
     skip_services: bool,
+    directory: Option<&Arc<bus::Directory>>,
 ) -> Result<(Registrations, Vec<Arc<Service>>), HostError> {
     let (mut regs, mut svcs, mut names, peer) = (
         Registrations::default(),
@@ -581,6 +663,7 @@ fn collect_exports(
                     handle: exp.handle,
                 })),
             _ => regs.drivers.push(Arc::new(Driver {
+                directory: directory.cloned(),
                 peer: peer.clone(),
                 handle: exp.handle,
                 name: exp.name.clone(),

@@ -49,7 +49,7 @@ r1 = ["crates/hya-plugin-bun", "crates/hya-plugin-claude", "crates/hya-abi-v3-co
 r2 = ["crates/hya-api", "proto"]
 entry = ["crates/hya-backend"]
 clients = ["packages/hya-tui", "packages/hya-tui-web", "packages/hya-tui-sdk"]
-bundle_sdk = ["crates/hya-bundle-sdk"]
+bundle_sdk = ["crates/hya-bundle-sdk", "crates/hya-bus"]
 repo_tooling = ["crates/xtask", "crates/hya-e2e"]
 
 # Production and build dependencies between host groups are checked in rings.rs.

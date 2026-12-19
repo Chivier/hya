@@ -229,6 +229,8 @@ Hya resolves bundles in order from highest to lowest priority:
 
 Installing, upgrading, or removing a `.hyabundle` publishes a new immutable runtime generation into the running daemon automatically (and editing project bundles or TOML configs on disk can be picked up immediately via `hya bundle refresh`, `hya server reload`, or `/reload` in the TUI). Active sessions and subagents they spawn stay pinned to their old generation — including native ABI v3 `cdylib` instances, `ProjectionReducer`s, tools, commands, skills, and TUI extensions — while newly created sessions, interrupted-and-restarted sessions, and explicitly `/reload`ed sessions pick up the new generation cleanly. Use `hya --bundles <spec>` for per-run selection or `hya --bare` to disable all bundles (see [Bundle Profiles & Code Mode](../advanced/profiles-and-bundles.md)).
 
+For native plugin-to-plugin calls, use [hya-bus](hya-bus.md). The directory follows the same session reload boundary. A policy refresh can withdraw an authorized route without waiting for a new session.
+
 ## Publishing to a Static Registry v2 Catalog
 
 Any static HTTPS host (GitHub Pages, S3/R2, Cloudflare Pages, or an internal server) can serve a **Registry v2** catalog using plain JSON files and relative URLs:

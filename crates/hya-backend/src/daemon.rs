@@ -545,9 +545,14 @@ pub(crate) async fn cmd_serve(
         let _ = crate::app::config::state_profile()?;
         let _ = relay::host_config(&db, &rf);
         let yolo = flags.yolo;
-        let cfg = crate::app::resolve_runtime(flags.model.clone(), flags.runtime.clone())
-            .await?
-            .with_yolo(yolo);
+        let cfg = crate::app::runtime::resolve_for_process(
+            flags.model.clone(),
+            flags.runtime.clone(),
+            crate::tool::host_runtime::HostProcessKind::Server,
+            crate::app::bundle_registry::installed(),
+        )
+        .await?
+        .with_yolo(yolo);
         crate::app::startup_trace::mark("runtime_resolved", None);
         let ho = perform_successor_handoff_prepare(
             &ctl_sock,
@@ -611,9 +616,14 @@ pub(crate) async fn cmd_serve(
             Some(c) => c,
             None => {
                 crate::app::config::first_run_config_bootstrap()?;
-                let c = crate::app::resolve_runtime(flags.model.clone(), flags.runtime.clone())
-                    .await?
-                    .with_yolo(yolo);
+                let c = crate::app::runtime::resolve_for_process(
+                    flags.model.clone(),
+                    flags.runtime.clone(),
+                    crate::tool::host_runtime::HostProcessKind::Server,
+                    crate::app::bundle_registry::installed(),
+                )
+                .await?
+                .with_yolo(yolo);
                 crate::app::startup_trace::mark("runtime_resolved", None);
                 c
             }

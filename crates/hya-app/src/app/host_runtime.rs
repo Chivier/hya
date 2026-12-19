@@ -79,12 +79,14 @@ pub(crate) struct AppHostRuntime {
     probe_account: OnceLock<Box<ProbeAccount>>,
     #[cfg(all(unix, feature = "native-v3"))]
     governor: super::governor::Control,
+    #[cfg(all(unix, feature = "native-v3"))]
+    pub(super) bus: Arc<bus::Access>,
     #[cfg(test)]
     declared_hooks: std::sync::RwLock<BTreeSet<String>>,
     pub(crate) fenced_sidecars: Arc<FencedSidecars>,
 }
 
-struct HostContextFuture<F> {
+pub(super) struct HostContextFuture<F> {
     handle: tokio::runtime::Handle,
     future: std::mem::ManuallyDrop<F>,
 }
@@ -133,13 +135,33 @@ impl AppHostRuntime {
             probe_account: OnceLock::new(),
             #[cfg(all(unix, feature = "native-v3"))]
             governor,
+            #[cfg(all(unix, feature = "native-v3"))]
+            bus: Arc::new(bus::Access::new(bus::Policy::from_path(None))),
             #[cfg(test)]
             declared_hooks: Default::default(),
             fenced_sidecars: Arc::default(),
         }
     }
 
+    #[cfg(all(unix, feature = "native-v3"))]
+    pub(crate) fn with_bus_policy(mut self, path: Option<std::path::PathBuf>) -> Self {
+        self.bus = Arc::new(bus::Access::new(bus::Policy::from_path(path)));
+        self
+    }
+
+    #[cfg(all(unix, feature = "native-v3"))]
+    pub(crate) fn bus_enabled(&self) -> bool {
+        self.bus.policy.enabled()
+    }
+
     pub(crate) fn with_runtime_context(mut self, context: HostRuntimeContext) -> Self {
+        #[cfg(all(unix, feature = "native-v3"))]
+        if matches!(
+            context.process_kind,
+            crate::tool::host_runtime::HostProcessKind::Server
+        ) {
+            self.bus = Arc::new(bus::Access::new(bus::Policy::from_env()));
+        }
         self.runtime_context = Some(context);
         self
     }
@@ -183,7 +205,7 @@ impl AppHostRuntime {
             .and_then(Weak::upgrade)
             .ok_or_else(|| unavail("session engine is not attached"))
     }
-    fn on_host<F: Future>(&self, future: F) -> HostContextFuture<F> {
+    pub(super) fn on_host<F: Future>(&self, future: F) -> HostContextFuture<F> {
         let obs = self
             .engine
             .get()
@@ -269,6 +291,8 @@ macro_rules! host_async {
 }
 
 mod accounts;
+#[cfg(all(unix, feature = "native-v3"))]
+pub(super) mod bus;
 mod catalog;
 mod commit;
 mod extensions;

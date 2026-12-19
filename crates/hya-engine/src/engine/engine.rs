@@ -12,6 +12,7 @@ mod grant_dispatch_tests;
 mod handle;
 mod hook_captures;
 mod host_runtime;
+mod hya_bus;
 mod lineage;
 mod locks;
 mod observers;

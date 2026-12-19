@@ -8,6 +8,7 @@ Most customizations take nothing more than a Markdown file or a few lines of TOM
 
 | Goal | Mechanism | What you write | Guide |
 | --- | --- | --- | --- |
+| Connect two native plugins through a versioned contract | hya-bus | A capability provider and a session-scoped consumer | [hya-bus](hya-bus.md) |
 | Set rules that apply to **every** chat in a repo | `AGENTS.md` | Markdown in `<repo>/AGENTS.md` or `~/.config/hya/AGENTS.md` | [Context, Memory & AGENTS.md](../guide/context-and-memory.md) |
 | Share domain playbooks loaded **only when needed** | `SKILL.md` | Markdown in `.hya/skills/<name>/SKILL.md` | [Authoring Skills, Commands & Workflows](authoring-skills-and-workflows.md#writing-skills-skillmd) |
 | Save a reusable prompt shortcut like `/review-pr` | Slash Commands | Markdown template in `.hya/commands/<name>.md` | [Authoring Skills, Commands & Workflows](authoring-skills-and-workflows.md#custom-slash-commands-hyacommandsnamemd) |

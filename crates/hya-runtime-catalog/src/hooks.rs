@@ -20,7 +20,7 @@ pub use hya_domain::domain::hook_matcher::{HookMatcher, HookMode};
 use hya_domain::domain::{Envelope, ModelRef, SessionId};
 use serde_json::Value;
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::path::Path;
 #[cfg(test)]
@@ -182,6 +182,12 @@ pub struct HookEntry {
     scoped_hook: Option<Arc<dyn ScopedHook>>,
 }
 impl HookEntry {
+    /// Identity only for comparisons while the entries remain alive. Like
+    /// Arc::ptr_eq, this ignores trait-object metadata.
+    pub(crate) fn identity(&self) -> *const () {
+        Arc::as_ptr(&self.hook).cast()
+    }
+
     pub fn new(hook: Arc<dyn NativeHook>) -> Self {
         Self {
             hook,
@@ -323,6 +329,14 @@ impl HookChain {
     }
     pub fn scope_pin(&self) -> Option<crate::catalog_scope::ScopePin> {
         self.scope_pin.clone()
+    }
+    /// Preserve every process entry and the first occurrence of each added
+    /// identity. Admission and point checks must occur *after* deduplication.
+    pub(crate) fn with_distinct_hooks(&self, extra: impl Iterator<Item = HookEntry>) -> Self {
+        let mut entries = self.entries.clone();
+        let mut seen: HashSet<_> = entries.iter().map(HookEntry::identity).collect();
+        entries.extend(extra.filter(|entry| seen.insert(entry.identity())));
+        Self::new(entries)
     }
     pub fn of_hooks(hooks: impl IntoIterator<Item = Arc<dyn NativeHook>>) -> Self {
         Self::new(hooks.into_iter().map(HookEntry::new).collect())
@@ -788,6 +802,26 @@ mod tests {
             })
         }
     }
+    #[test]
+    fn hya_bus_chain_preserves_process_duplicates_and_first_admission() {
+        let process = TestHook::named("process");
+        let repeated = TestHook::named("same");
+        let later = TestHook::named("same");
+        let prefix = HookChain::of_hooks([Arc::clone(&process), Arc::clone(&process)]);
+        let entries = [
+            HookEntry::new(process),
+            HookEntry::scoped(Arc::clone(&repeated), &["test/hook/event".into()]),
+            HookEntry::new(Arc::clone(&repeated)),
+            HookEntry::new(Arc::clone(&later)),
+        ];
+        let actual = prefix.with_distinct_hooks(entries.into_iter());
+        assert_eq!(actual.entries().len(), 4);
+        assert!(Arc::ptr_eq(actual.entries()[2].hook(), &repeated));
+        assert!(!actual.entries()[2].admits("test/bundle:point"));
+        assert!(Arc::ptr_eq(actual.entries()[3].hook(), &later));
+        assert!(actual.entries()[3].admits("test/bundle:point"));
+    }
+
     impl NativeHook for TestHook {
         fn id(&self) -> &str {
             self.name

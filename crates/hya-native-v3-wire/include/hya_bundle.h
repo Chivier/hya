@@ -110,6 +110,9 @@ extern "C" {
 #define HYA_V3_INTERFACE_INTERACTIONS 15
 #define HYA_V3_INTERACTIONS_LIST_INTERACTIONS 1
 #define HYA_V3_INTERACTIONS_RESPOND_INTERACTION 2
+#define HYA_V3_INTERFACE_CAPABILITY_DIRECTORY 16
+#define HYA_V3_CAPABILITY_DIRECTORY_DISCOVER 1
+#define HYA_V3_CAPABILITY_DIRECTORY_INVOKE 2
 #define HYA_V3_INTERFACE_HANDSHAKE 100
 #define HYA_V3_HANDSHAKE_DESCRIBE 1
 #define HYA_V3_HANDSHAKE_NEGOTIATE 2
@@ -149,6 +152,8 @@ extern "C" {
 #define HYA_V3_POST_WRITE_NORMALIZE 1
 #define HYA_V3_INTERFACE_COMMIT_OBSERVER 111
 #define HYA_V3_COMMIT_OBSERVER_COMMITTED 1
+#define HYA_V3_INTERFACE_CAPABILITY_PROVIDER 112
+#define HYA_V3_CAPABILITY_PROVIDER_EXECUTE 1
 #define HYA_V3_INTERFACE_PROTOCOL 201
 #define HYA_V3_PROTOCOL_ENCODE 1
 #define HYA_V3_PROTOCOL_OPEN_DECODER 2
@@ -493,6 +498,79 @@ typedef struct hya_v3_host_table {
     hya_v3_conduit_drain_batch_fn conduit_drain_batch;
 } hya_v3_host_table_t;
 
+/* Optional unary binary Driver. Check struct_size and the pointer first.
+ * Called on the host task with an exported Driver handle and a 32-byte
+ * schema digest. Both steps are synchronous, pure and bounded. No I/O,
+ * waits, retaining inputs, calling other host functions or scheduling work.
+ * The host keeps the generation live until the step returns. Steps may run
+ * concurrently. The host may omit FINISH on failure or cancellation.
+ *
+ * BEGIN receives an empty provider. Emit a protobuf InvokeCapabilityRequest
+ * containing exact (matching schema) and optional preferred_provider, with
+ * an empty payload field. Pass the business bytes separately. The host
+ * validates and executes the request with the current session and grants.
+ * FINISH receives the selected UTF-8 provider and the service reply. Emit
+ * an empty route and the transformed reply. All payloads use the same schema.
+ * Routes and provider names are bounded by HYA_V3_BINARY_MAX_ROUTE.
+ * Both steps borrow up to HYA_V3_BUS_MAX_PAYLOAD business bytes directly.
+ * HYA_V3_BINARY_MAX_PAYLOAD is the legacy inline RPC threshold. Earlier
+ * peers may reject larger inputs. Never replay a dispatched invocation.
+ *
+ * On success call emit exactly once before returning OK. On error return a
+ * non-OK code without emitting. Inputs expire on step return. The two emit
+ * slices are borrowed only until emit returns. Never retain user or emit. */
+enum {
+    HYA_V3_BINARY_BEGIN = 1,
+    HYA_V3_BINARY_FINISH = 2,
+    HYA_V3_BINARY_MAX_ROUTE = 4096,
+    HYA_V3_BINARY_MAX_PAYLOAD = 24576,
+    HYA_V3_BUS_MAX_PAYLOAD = 16777216
+};
+
+typedef void (*hya_v3_binary_emit_fn)(void *user, hya_v3_bytes_t route,
+    hya_v3_bytes_t payload);
+typedef hya_v3_status_code_t (*hya_v3_binary_driver_fn)(void *ctx,
+    hya_v3_handle_t handle, uint32_t phase, hya_v3_bytes_t schema,
+    hya_v3_bytes_t provider, hya_v3_bytes_t payload, hya_v3_binary_emit_fn emit,
+    void *user);
+
+/* Optional JSON Driver for one exact directory invocation. Independently
+ * check struct_size and the pointer. Both steps obey the binary Driver's
+ * lifetime, concurrency and purity rules. The only callbacks permitted here
+ * are get during BEGIN and emit once on success. Never retain their pointers.
+ *
+ * BEGIN takes OK status, empty provider and payload, and non-null get.
+ * get(user, key, out) reads a top-level member by UTF-8 key (at most
+ * HYA_V3_BINARY_MAX_ROUTE bytes). It returns MISSING, TEXT, TRUE, FALSE or
+ * OTHER (including null). Only TEXT writes a borrowed UTF-8 value to out.
+ * Text stays live until BEGIN returns, even across subsequent lookups.
+ * Call get and emit serially on the thread running this step.
+ * Emit the same payload-free protobuf route and separate business payload
+ * as binary BEGIN, with the same size limits. Only an unmatched BEGIN may
+ * return UNIMPLEMENTED without emitting to request ordinary Driver.Run.
+ *
+ * FINISH takes null get. OK status carries a nonempty UTF-8 provider and
+ * the reply bytes, bounded by HYA_V3_BINARY_MAX_ROUTE and HYA_V3_BUS_MAX_PAYLOAD.
+ * A directory error carries its non-OK status and two empty slices. Emit
+ * an empty route and UTF-8 stdout (at most HYA_V3_JSON_MAX_STDOUT bytes).
+ * Never retry or fall back after selecting a route. */
+enum {
+    HYA_V3_JSON_BEGIN = 1,
+    HYA_V3_JSON_FINISH = 2,
+    HYA_V3_JSON_MISSING = 0,
+    HYA_V3_JSON_TEXT = 1,
+    HYA_V3_JSON_TRUE = 2,
+    HYA_V3_JSON_FALSE = 3,
+    HYA_V3_JSON_OTHER = 4,
+    HYA_V3_JSON_MAX_STDOUT = 262144
+};
+
+typedef uint32_t (*hya_v3_json_get_fn)(void *user, hya_v3_bytes_t key, hya_v3_bytes_t *out);
+typedef hya_v3_status_code_t (*hya_v3_json_driver_fn)(void *ctx,
+    hya_v3_handle_t handle, uint32_t phase, hya_v3_status_code_t status,
+    hya_v3_bytes_t provider, hya_v3_bytes_t payload, hya_v3_json_get_fn get,
+    hya_v3_binary_emit_fn emit, void *user);
+
 typedef struct hya_v3_bundle_table {
     uint32_t abi_major;
     uint32_t struct_size;
@@ -506,6 +584,8 @@ typedef struct hya_v3_bundle_table {
     hya_v3_finish_fn finish;
     hya_v3_invoke_fn invoke;
     hya_v3_cancel_call_fn cancel_call;
+    hya_v3_binary_driver_fn binary_driver;
+    hya_v3_json_driver_fn json_driver;
 } hya_v3_bundle_table_t;
 
 /* Fixed v3.0 prefixes. Future fields append after these prefixes. */

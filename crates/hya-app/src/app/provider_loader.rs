@@ -22,6 +22,18 @@ pub(super) async fn load_from_file(
     active: &ActiveBundles,
     file: &std::path::Path,
 ) -> anyhow::Result<StartupProviders> {
+    load_for_host(active, file, false).await
+}
+
+/// The catalog and the runtime must agree on bus intent, including for
+/// providers that also export a driver.
+pub(super) async fn load_for_host(
+    active: &ActiveBundles,
+    file: &std::path::Path,
+    offer_bus: bool,
+) -> anyhow::Result<StartupProviders> {
+    #[cfg(not(all(unix, feature = "native-v3")))]
+    let _ = offer_bus;
     let mut native_specs = Vec::new();
     let mut process_specs = Vec::new();
     // A bundle that fails to load is skipped and reported as unavailable.
@@ -73,7 +85,7 @@ pub(super) async fn load_from_file(
     {
         let mut misses = Vec::new();
         for (id, b, off) in native_specs {
-            match Negotiated::try_load_cached(&b, off) {
+            match Negotiated::cached_for_host(&b, off, offer_bus) {
                 Ok(Some(neg)) => {
                     bundles.insert(
                         id,
@@ -87,7 +99,7 @@ pub(super) async fn load_from_file(
         if !misses.is_empty() {
             let tasks = misses.into_iter().map(|(id, b, off)| {
                 tokio::task::spawn_blocking(move || {
-                    let res = Negotiated::load_eager_with_pending(&b, off);
+                    let res = Negotiated::load_eager_with_pending(&b, off, offer_bus);
                     (id, b, off, res)
                 })
             });

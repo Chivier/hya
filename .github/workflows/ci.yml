@@ -210,6 +210,7 @@ jobs:
             --example conformance_v3 \
             --example test_v3_host_peer \
             --example test_v3_provider_peer \
+            --example test_bus_client --example test_bus_a --example test_bus_b \
             --example native_v3 \
             --features xtask/codegen
           cargo test --locked --no-run -p hya-backend --lib
@@ -218,6 +219,9 @@ jobs:
           test -x "${CARGO_TARGET_DIR}/debug/xtask"
           test -x "${CARGO_TARGET_DIR}/debug/hya-abi-v3-conformance"
           test -f "${CARGO_TARGET_DIR}/debug/examples/libnative_v3.so"
+          for peer in test_v3_host_peer test_v3_provider_peer test_bus_client test_bus_a test_bus_b; do
+            test -f "${CARGO_TARGET_DIR}/debug/examples/lib${peer}.so"
+          done
       # Frontend-only cold cache miss: build only the core binaries and fixtures
       # needed for the standalone `tui` PTY gate.
       - name: build hya and xtask binaries
@@ -274,6 +278,8 @@ jobs:
           "$RUNNER_TEMP/ci-bins/xtask" package-abi-v3-sdk --out "$sdk"
           python3 .github/scripts/abi-v3-source.py --host "$RUNNER_TEMP/ci-bins/hya" \
             --sdk "$sdk"/hya-abi-v3-sdk-*.tar.gz --source registry
+          python3 .github/scripts/abi-v3-source.py --host "$RUNNER_TEMP/ci-bins/hya" \
+            --sdk "$sdk"/hya-abi-v3-sdk-*.tar.gz --source archive --entry hya-bus
       - name: generated v2 API and relay drift check
         if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
         run: |

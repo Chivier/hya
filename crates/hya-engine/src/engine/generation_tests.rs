@@ -510,3 +510,5 @@ async fn wait_free_generation_reads_scale_under_concurrent_publications() {
     assert!(total >= 100_000);
     assert!(engine.current_generation_id() >= 65);
 }
+
+mod hya_bus;

@@ -841,3 +841,25 @@ message CommitNotice {
   uint64 receipt_id = 1;
   uint64 staging_token = 2;
 }
+
+// The host chooses the export. The caller never supplies a handle.
+service CapabilityProvider {
+  option (hya.native.v3.interface_id) = 112;
+
+  rpc Execute(ExecuteCapabilityRequest) returns (ExecuteCapabilityResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+}
+
+// As for Invoke, an attached payload replaces the inline bytes. Requests
+// using this form require DescribeResponse.bus_attachments.
+message ExecuteCapabilityRequest {
+  uint64 handle = 1;
+  CapabilitySpec exact = 2;
+  bytes payload = 3;
+}
+
+message ExecuteCapabilityResponse {
+  CapabilitySpec exact = 1;
+  bytes payload = 2;
+}

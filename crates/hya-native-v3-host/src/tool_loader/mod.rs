@@ -16,7 +16,7 @@ pub use v3::{
     wire_actor_claim, wire_model_ref,
 };
 #[cfg(unix)]
-pub use v3::{Attachment, ToolBatchMetrics};
+pub use v3::{Attachment, BUS_INTERFACE, BusContext, BusHost, ToolBatchMetrics, with_bus};
 #[cfg(unix)]
 pub use v3::{TEARDOWN_DEADLINE, v3_event_kind, wire_finish_cause};
 #[cfg(unix)]

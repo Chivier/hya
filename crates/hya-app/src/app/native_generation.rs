@@ -1,4 +1,5 @@
 //! Negotiate a native descriptor and provider codecs before binding a live host.
+pub(super) mod bus;
 pub(crate) mod descriptor_cache;
 pub(super) mod model_provider;
 
@@ -62,11 +63,14 @@ struct Offers {
 }
 
 impl Offers {
-    fn new(bundle: &Bundle, official: bool) -> Self {
+    fn new(bundle: &Bundle, official: bool, offer_bus: bool) -> Self {
         let runtime = Arc::new(OnceLock::new());
         let oauth = Arc::new(model_provider::Flows::default());
         let rt = Arc::clone(&runtime);
         let mut interfaces = RUNTIME_HOST_INTERFACES.to_vec();
+        if offer_bus {
+            interfaces.push(crate::tool_loader::BUS_INTERFACE);
+        }
         interfaces.push((
             "hya.native.v3.host.RewriteHost",
             host::rewrite_host::ID,
@@ -113,13 +117,44 @@ impl Negotiated {
         granted: Vec<u32>,
         eager: Option<Arc<LoadedV3>>,
         offers: Offers,
+        official: bool,
     ) -> anyhow::Result<Self> {
         let Offers {
             runtime,
             oauth,
             rpc,
         } = offers;
-        let loaded = Arc::new(LazyLoaded::new(source, desc, granted, eager, rpc));
+        bus::validate(
+            &desc,
+            source
+                .bundle()
+                .runtime()
+                .is_some_and(|r| r.capabilities.contains(&Cap::Apis)),
+        )?;
+        let loaded = Arc::new(LazyLoaded::new(desc, granted, eager, {
+            let source = source.clone();
+            move |lazy| {
+                let raw = load_raw(&source, rpc.clone()).map_err(|e| e.to_string())?;
+                if raw.description.capability_offers != lazy.description.capability_offers
+                    || (!lazy.description.capability_offers.is_empty()
+                        && (raw.description.exports != lazy.description.exports
+                            || raw.description.requires != lazy.description.requires
+                            || raw.description.optional != lazy.description.optional))
+                {
+                    lazy.bus.invalidate();
+                    if let Some(pending) = descriptor_cache::prepare_entry(
+                        source.bundle(),
+                        official,
+                        &raw.description,
+                        granted_of(&raw),
+                    ) {
+                        descriptor_cache::store_batch(vec![pending]);
+                    }
+                    return Err("hya-bus descriptor changed during activation".into());
+                }
+                Ok(raw)
+            }
+        }));
         let kinds = model_provider::registrations(source.bundle(), &loaded, &oauth)?;
         Ok(Self {
             loaded,
@@ -128,8 +163,17 @@ impl Negotiated {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn load(source: &RuntimeBundle, official: bool) -> anyhow::Result<Self> {
-        let (neg, pending) = Self::load_eager_with_pending(source, official)?;
+        Self::load_for_host(source, official, false)
+    }
+
+    pub(crate) fn load_for_host(
+        source: &RuntimeBundle,
+        official: bool,
+        offer_bus: bool,
+    ) -> anyhow::Result<Self> {
+        let (neg, pending) = Self::load_eager_with_pending(source, official, offer_bus)?;
         if let Some(p) = pending {
             descriptor_cache::store_batch(vec![p]);
         }
@@ -139,23 +183,33 @@ impl Negotiated {
     pub(crate) fn load_eager_with_pending(
         source: &RuntimeBundle,
         official: bool,
+        offer_bus: bool,
     ) -> anyhow::Result<(Self, Option<descriptor_cache::PendingDescriptor>)> {
         let bundle = source.bundle();
-        let offers = Offers::new(bundle, official);
+        let offers = Offers::new(bundle, official, offer_bus);
         let raw = Arc::new(load_raw(source, offers.rpc.clone())?);
         let granted = granted_of(&raw);
         let pending =
             descriptor_cache::prepare_entry(bundle, official, &raw.description, granted.clone());
         let desc = Arc::new(raw.description.clone());
         Ok((
-            Self::assemble(source, desc, granted, Some(raw), offers)?,
+            Self::assemble(source, desc, granted, Some(raw), offers, official)?,
             pending,
         ))
     }
 
+    #[cfg(test)]
     pub(crate) fn try_load_cached(
         source: &RuntimeBundle,
         official: bool,
+    ) -> anyhow::Result<Option<Self>> {
+        Self::cached_for_host(source, official, false)
+    }
+
+    pub(crate) fn cached_for_host(
+        source: &RuntimeBundle,
+        official: bool,
+        offer_bus: bool,
     ) -> anyhow::Result<Option<Self>> {
         let bundle = source.bundle();
         crate::tool_loader::check_bundle_v3_compatibility(bundle)?;
@@ -165,13 +219,14 @@ impl Negotiated {
         let Some(c) = descriptor_cache::lookup(bundle, official) else {
             return Ok(None);
         };
-        let offers = Offers::new(bundle, official);
+        let offers = Offers::new(bundle, official, offer_bus);
         Ok(Some(Self::assemble(
             source,
             c.description,
             c.granted_interfaces,
             None,
             offers,
+            official,
         )?))
     }
 }

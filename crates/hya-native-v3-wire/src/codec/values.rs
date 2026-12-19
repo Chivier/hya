@@ -14,19 +14,7 @@ pub const INLINE_TEXT_BYTES: usize = 1024;
 /// Default cumulative inline text budget across a single encoded packet.
 pub const PACKET_INLINE_TEXT_BUDGET: usize = 16 * 1024;
 
-/// Attachment storage the codec reads and fills.
-pub trait CodecAttachment: Sized {
-    /// Wrap bytes the receiver may keep beyond the call.
-    fn owned(media: u32, bytes: Vec<u8>) -> Self;
-    /// Wrap bytes the receiver only reads during the call.
-    fn borrowed(media: u32, bytes: Vec<u8>) -> Self {
-        Self::owned(media, bytes)
-    }
-    /// Wire media tag.
-    fn media(&self) -> u32;
-    /// Attached bytes.
-    fn bytes(&self) -> &[u8];
-}
+pub use crate::rpc::CodecAttachment;
 
 fn err(code: u32, msg: impl Into<String>) -> CallError {
     CallError {

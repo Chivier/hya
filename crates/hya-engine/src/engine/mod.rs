@@ -1,5 +1,5 @@
 pub use hya_runtime_catalog::{
-    BARE_AGENT_ID, MAIN_AGENT_ID, PushService, RuntimeSourceOwner, agent_catalog, hooks,
+    BARE_AGENT_ID, MAIN_AGENT_ID, PushService, RuntimeSourceOwner, agent_catalog, hooks, hya_bus,
     permission_mode, runtime_registry,
 };
 pub mod attachments;

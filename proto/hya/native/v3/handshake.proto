@@ -83,6 +83,7 @@ message ConduitGrant {
 // Describe is side-effect free. A missing required interface fails load. The host starts services only after Negotiate succeeds.
 service Handshake {
   option (hya.native.v3.interface_id) = 100;
+  option (hya.native.v3.interface_revision) = 2;
 
   rpc Describe(Empty) returns (DescribeResponse) {
     option (hya.native.v3.method_id) = 1;
@@ -111,6 +112,17 @@ message DescribeResponse {
   repeated Registration registrations = 9;
   repeated string declared_points = 10;
   Concurrency concurrency = 11;
+  repeated CapabilityOffer capability_offers = 12;
+  // The provider accepts Execute payloads in a single opaque attachment.
+  // A host must not send an attached request to a legacy provider.
+  bool bus_attachments = 13;
+}
+
+// One row per supported revision. References an explicit Export of 112@1.
+message CapabilityOffer {
+  uint64 handle = 1;
+  CapabilitySpec spec = 2;
+  bool needs_start = 3;
 }
 
 message NegotiateRequest {

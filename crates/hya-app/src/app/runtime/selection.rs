@@ -203,6 +203,41 @@ pub async fn resolve_runtime(
     resolve_runtime_at(&config::active_config_path(), model_override, flags, source).await
 }
 
+/// Match provider preload to the server's bus policy.
+pub async fn resolve_for_process(
+    model_override: Option<String>,
+    flags: RuntimeFlags,
+    kind: crate::tool::host_runtime::HostProcessKind,
+    source: InstalledSource,
+) -> anyhow::Result<RuntimeConfig> {
+    #[cfg(all(unix, feature = "native-v3"))]
+    let offer_bus = matches!(kind, crate::tool::host_runtime::HostProcessKind::Server)
+        && crate::app::host_runtime::bus::Policy::configured();
+    #[cfg(not(all(unix, feature = "native-v3")))]
+    let offer_bus = {
+        let _ = kind;
+        false
+    };
+    resolve_with_bus(model_override, flags, offer_bus, source).await
+}
+
+/// CLI drivers opt in explicitly. Ordinary CLI invocations keep this disabled.
+pub async fn resolve_with_bus(
+    model_override: Option<String>,
+    flags: RuntimeFlags,
+    offer_bus: bool,
+    source: InstalledSource,
+) -> anyhow::Result<RuntimeConfig> {
+    resolve_runtime_at_with_bus(
+        &config::active_config_path(),
+        model_override,
+        flags,
+        source,
+        offer_bus,
+    )
+    .await
+}
+
 /// Resolve an application using a specific config.toml. The selected file is
 /// also used by provider edits, bundle reloads and permission refreshes. Process
 /// defaults such as HYA_PROFILE and credential storage remain in effect.
@@ -211,6 +246,16 @@ pub async fn resolve_runtime_at(
     model_override: Option<String>,
     flags: RuntimeFlags,
     source: InstalledSource,
+) -> anyhow::Result<RuntimeConfig> {
+    resolve_runtime_at_with_bus(config_file, model_override, flags, source, false).await
+}
+
+async fn resolve_runtime_at_with_bus(
+    config_file: &Path,
+    model_override: Option<String>,
+    flags: RuntimeFlags,
+    source: InstalledSource,
+    offer_bus: bool,
 ) -> anyhow::Result<RuntimeConfig> {
     let config_file = std::path::absolute(config_file)?;
     let (overridden, parsed) = (
@@ -227,8 +272,12 @@ pub async fn resolve_runtime_at(
             .map_or_else(Default::default, |p| p.builtin_bundles().clone())
     });
     let active_bundles = resolve_profile_bundles(&selection, flags.pure, &source, &profile).await?;
-    let startup =
-        crate::app::provider_loader::load_from_file(&active_bundles, &config_file).await?;
+    let startup = crate::app::provider_loader::load_for_host(
+        &active_bundles,
+        &config_file,
+        !flags.pure && offer_bus,
+    )
+    .await?;
     let kinds = Arc::clone(&startup.kinds);
     let perm_settings = parsed
         .as_ref()

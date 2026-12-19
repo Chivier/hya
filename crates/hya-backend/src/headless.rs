@@ -38,14 +38,33 @@ impl Drop for HeadlessRt {
 #[derive(Clone, Copy)]
 enum Launch {
     FreshRun,
+    Driver,
     Configured,
     Offline,
+}
+
+impl Launch {
+    fn driver_policy(
+        self,
+        pure: bool,
+        path: Option<std::ffi::OsString>,
+    ) -> Option<std::path::PathBuf> {
+        if pure || !matches!(self, Self::Driver) {
+            return None;
+        }
+        path.map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+    }
 }
 
 impl HeadlessRt {
     async fn start(store: SessionStore, flags: RunFlags, launch: Launch) -> Result<Self> {
         let (explicit_model, exit_store) = (flags.model.is_some(), store.clone());
         let res = async {
+            let driver_policy = launch.driver_policy(
+                flags.runtime.pure,
+                std::env::var_os("HYA_BUS_DRIVER_POLICY"),
+            );
             let (mut rt, yolo, proj_plugins) = if matches!(launch, Launch::Offline) {
                 let sel = crate::app::builtin_selection_for(
                     flags.runtime.bare,
@@ -59,11 +78,17 @@ impl HeadlessRt {
                 (rt, false, false)
             } else {
                 crate::app::config::first_run_config_bootstrap()?;
-                let rt = crate::app::resolve_runtime(flags.model, flags.runtime).await?;
+                let rt = crate::app::runtime::resolve_with_bus(
+                    flags.model,
+                    flags.runtime,
+                    driver_policy.is_some(),
+                    crate::app::bundle_registry::installed(),
+                )
+                .await?;
                 crate::app::startup_trace::mark("runtime_resolved", None);
                 (rt, flags.yolo, true)
             };
-            if matches!(launch, Launch::FreshRun) {
+            if matches!(launch, Launch::FreshRun | Launch::Driver) {
                 rt.settings.set_headless();
             }
             let rt = rt.with_yolo(yolo);
@@ -73,7 +98,7 @@ impl HeadlessRt {
                 project_plugins: proj_plugins,
                 ..Default::default()
             };
-            let built = crate::app::build_session_engine(
+            let built = crate::app::runtime::build_session_engine_with_driver_policy(
                 store,
                 rt.router,
                 &agent,
@@ -81,6 +106,7 @@ impl HeadlessRt {
                 rt.plugins,
                 (rt.permission, rt.settings),
                 build,
+                driver_policy,
             )
             .await?;
             Ok::<_, anyhow::Error>((built, agent, rt.default_agent))
@@ -968,7 +994,7 @@ pub(crate) async fn cmd_driver(
     let mut sigs = Signals::install()?;
     let st = open_store("").await?;
     let mut rt = race_start(&mut sigs, &st, || {
-        HeadlessRt::start(st.clone(), flags, Launch::FreshRun)
+        HeadlessRt::start(st.clone(), flags, Launch::Driver)
     })
     .await?;
     let session = match rt.open_session(None, "headless").await {
@@ -1229,6 +1255,22 @@ pub(crate) fn print_api_report(bundle: &str, api: &str, body: serde_json::Value)
 mod tests {
     use super::*;
     use hya_domain::domain::EventSeq;
+
+    #[test]
+    fn only_explicit_session_drivers_can_use_a_bus_policy() {
+        let path = std::env::temp_dir().join("driver-policy.json");
+        let policy = || Some(path.clone().into_os_string());
+        for mode in [Launch::Configured, Launch::FreshRun, Launch::Offline] {
+            assert_eq!(mode.driver_policy(false, policy()), None);
+        }
+        assert_eq!(Launch::Driver.driver_policy(true, policy()), None);
+        assert_eq!(Launch::Driver.driver_policy(false, None), None);
+        assert_eq!(
+            Launch::Driver.driver_policy(false, Some("relative.json".into())),
+            None
+        );
+        assert_eq!(Launch::Driver.driver_policy(false, policy()), Some(path));
+    }
 
     #[tokio::test]
     async fn second_interrupt_kills_stdio_process_group() {
