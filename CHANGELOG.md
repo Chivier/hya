@@ -1,22 +1,22 @@
-# 0.67.2
+# 0.67.3
 
-## Editor integrations
+## Steering
 
-- **Keep each step of a turn separate in ACP editors (#627).** When one prompt runs several model calls, progress messages, tool calls and the final answer now appear in the order they happened instead of being merged into the first assistant message, with the tool calls left below it. Each assistant text and reasoning part has its own stable `messageId`, the same during streaming and after `session/load`.
+- **Correct a running turn without stopping it (#632).** `/steer <message>` in the TUI delivers a correction into the turn that is running. ACP editors use `_session/steering`, and other clients use `Turn.SteerTurn` over HTTP or gRPC, or `Sdk::steer_turn` in the Rust client. Steering interrupts thinking and streaming. A tool that has already started keeps running in the background, and the agent is told in the same turn when it finishes; the `job` tool lists, waits for and stops such executions. Enter still queues a follow-up for the next turn, and `Esc` still stops the turn. A daemon that supports steering lists `steering` in `capabilities` of `GET /v2/health`.
+- **Send a prompt or a steer at most once (#632).** An optional `clientMessageId` on `CreateTurn` and `SteerTurn` names one input. Repeating the same key returns the original receipt instead of delivering the input again.
+- **Tool calls that cannot start no longer wait for other calls (#632).** A call to an unknown tool, with rejected input, blocked by a hook or refused permission returns its error at once. Calls that declare conflicting targets are now ordered across sessions and workspace roots.
 
-## Performance
+## Agents and tools
 
-In a 300-round headless stress run with a scripted provider, these changes cut Hya's CPU time by about 36% and wall time by about 28%, with no change in peak memory.
+- **Subagents stay within the limits of the session that spawned them (#631).** A spawned session is refused every tool its spawner was refused, through every generation, unless the spawning agent names the child's agent in `can_spawn`. Before, a read-only agent such as `hya-plan` could spawn `hya-task`, and the child could write files.
+- **Allow lists name tools as the agent sees them (#631).** `allow: harness:tool/<name>` selects the tool that answers to `<name>`, also when a plugin has taken over a builtin's name. `harness:skill/*` selects every skill only for an agent that keeps the `skill` tool; otherwise it selects the skills of the agent's own bundle. A view that gives one name to two tools is now a manifest error.
+- **Every turn runs as the session's own agent (#631, #635).** `RunTurn` rejects a request that names another agent with `INVALID_ARGUMENT`, and a `!` shell turn ignores `ShellTurn.agent`. Hooks, admission and the tool view of a shell turn are those of the session's agent.
 
-- **Keep large session stores fast (#607, #608, #609, #618, #619, #626).** Session listings, session costs and usage reports, file lookups for @-mentions, file reads, LSP queries and TUI hydration no longer fold every session's full history. A session tree is read with one query instead of one per session. Cached sessions are updated in place after each write instead of being copied or re-read from disk. The first listing on a large database no longer blocks writes in other sessions. A session that keeps a removed or disabled bundle no longer holds up other sessions while that bundle's reducer runs.
-- **Run headless sessions without re-reading their logs (#621).** `hya exec` no longer re-reads the whole session log when it exits or falls behind, and `hya exec --continue` finds the newest session without paging through all of them.
-- **Spend less time between model rounds (#610, #611, #622, #623).** Hya no longer re-measures the transcript when a bundle only records its own state. Large tool outputs are trimmed off the async workers. Waiting for a background job to end no longer scans `/proc` every 15 ms. Background job output is split into lines in one pass.
-- **Watch workspaces per directory (#624).** A change in one workspace no longer invalidates the caches of sessions in other workspaces. One 3-second deadline now bounds the scan of a whole workspace. A workspace that cannot be watched falls back to checking the files Hya already knows about, with retries at growing intervals instead of every 30 seconds. Unreadable directories are skipped instead of failing the workspace every round.
-- **Keep the TUI responsive during long turns (#606, #615).** The transcript no longer pages back to the start of the turn on every refresh, and subagent transcripts are reloaded once per burst of events. Git branch and change status is read with one `git status` call, at most once per burst of finished messages.
-- **Serve remote and paired clients with less overhead (#613, #614, #616, #617).** A paired relay bridge reuses one relay connection for all of its streams instead of a full handshake per connection. Remote visitor streams reload their access scope only for sessions outside it. The terminal replay buffer is trimmed in 2 MiB steps instead of on every read.
-- **Start bundle commands faster (#612, #620).** Bundle CLI commands are listed from the bundle cache instead of re-verifying every installed bundle. ACP checks only retry events when it looks for retry notices.
-- **Read the end of the daemon log directly (#625).** `hya server logs` reads backward from the end of the file instead of reading the whole log.
+## Bundles and SDK
 
-## Claude plugins
+- **Let native bundles call each other through the host (#604, #630).** With hya-bus, a bundle discovers and invokes an operation by its contract, without knowing which bundle provides it. The host picks a provider from the session's catalog and checks the policy on every call. Routes are closed until a policy file grants them. See `docs/developers/hya-bus.md`.
+- **The SDK has its own version and releases (#629, #632).** The Hya SDK is released from `sdk-v*` tags, independent of host versions, with signed Native, tools, TUI and Rust client archives. This tree carries SDK 2.0.0: 1.0.0 is the first independent SDK, and 2.0.0 adds the steering calls to the Rust client. See `sdk/CHANGELOG.md` for the migration.
+- **`hya/hashline` is switched off for now (#629).** The Hashline override of the file tools is disabled, also where it is already installed, and the built-in `read`, `edit` and `write` are used instead. Its record and history stay in place.
+- **Install bundles from one catalog file (#633).** `hya bundle install --registry <url>/registry.json --profile default` reads a registry's index, manifests and profiles from a single signed file. `hya bundle mirror --bundle <id>@<version>` exports pinned versions as an offline mirror. The official bundles are now also built in this repository under `bundle/`. The default registry is unchanged.
 
-- **Run matching hooks together (#605).** Hook commands that match the same event now start at the same time, as in Claude Code, and their output is parsed in one pass. Commands can no longer rely on running in order, and one failing command no longer stops the others. For `PreToolUse`, any command that fails or blocks still blocks the tool.
+The `/goal`, `/loop` and `/plan` commands and the goal reviewer described in the documentation need the next official bundle release.
