@@ -406,14 +406,23 @@ describe("Steering from the TUI", () => {
   // - only 405, 501 or a 404 without an API code from the health probe or
   //   SteerTurn mean the server lacks steering; a 404 session_not_found means
   //   the session is gone; only a sent steer can have an unknown delivery.
+  // A second dimension is s1's transcript when /steer runs: `loaded`, or s1 was
+  // just opened from s2 and its read is in flight. /steer waits for that read:
+  // one that loads goes on to the steps; one that loads an empty session,
+  // fails, or during which the user opens s2 exits as finding the target does
+  // when it reaches the start, fails, or the user left.
   type SteerStep = "target" | "health" | "steer"
+  type Load = "loaded" | "loading then loaded" | "loading then loaded empty" | "loading then failed" | "loading then selection changed"
   const clientErrors = ["400 invalid_argument", "404 session_not_found", "404 without code", "405", "501", "409 session_busy", "500", "network failure", "timeout"]
   const stepResults: Record<SteerStep, string[]> = {
     target: ["found", "start reached", ...clientErrors],
     health: ["steering", "no steering", ...clientErrors],
     steer: ["injected", "noActiveTurn", "turnMismatch", "notSteerable", "unknown outcome", ...clientErrors],
   }
-  const expectedSteerCell = (step: SteerStep, result: string, left: boolean) => {
+  const expectedSteerCell = (load: Load, step: SteerStep, result: string, left: boolean): { sent: boolean; draft: string; status: string[]; shown: boolean; steers: string[] } => {
+    if (load === "loading then loaded empty") return expectedSteerCell("loaded", "target", "start reached", false)
+    if (load === "loading then failed") return expectedSteerCell("loaded", "target", result, false)
+    if (load === "loading then selection changed") return expectedSteerCell("loaded", "target", "found", true)
     const goesOn = result === "found" || result === "steering"
     const sent = step === "steer" || (goesOn && !left)
     const accepted = sent && (result === "injected" || goesOn)
@@ -440,24 +449,32 @@ describe("Steering from the TUI", () => {
     if (!/^\d{3}$/.test(code!)) return undefined
     return api === "without" || !api ? new Response(null, { status: Number(code) }) : errorResponse(Number(code), api, `${api} from the server`)
   }
-  const tableRows = (Object.keys(stepResults) as SteerStep[]).flatMap((step) => stepResults[step]!.flatMap((result) => [false, true].map((left) => ({ step, result, left }))))
-  for (const { step, result, left } of tableRows) {
-    test(`/steer table · ${step} returns ${result}${left ? " after the user left s1" : ""}`, async () => {
-      const want = expectedSteerCell(step, result, left)
-      const gate = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>()
+  const stepRows = (Object.keys(stepResults) as SteerStep[]).flatMap((step) => stepResults[step]!.flatMap((result) => [false, true].map((left) => ({ step, result, left }))))
+  const tableRows: { load: Load; step: SteerStep; result: string; left: boolean }[] = [
+    ...(["loaded", "loading then loaded"] as const).flatMap((load) => stepRows.map((row) => ({ load, ...row }))),
+    { load: "loading then loaded empty", step: "target", result: "", left: false },
+    ...clientErrors.map((result) => ({ load: "loading then failed" as const, step: "target" as const, result, left: false })),
+    { load: "loading then selection changed", step: "target", result: "", left: true },
+  ]
+  for (const { load, step, result, left } of tableRows) {
+    const steps = load === "loaded" || load === "loading then loaded"
+    test(`/steer table · s1 ${load}${steps ? ` · ${step} returns ${result}${left ? " after the user left s1" : ""}` : result ? ` · ${result}` : ""}`, async () => {
+      const want = expectedSteerCell(load, step, result, left)
+      const gate = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>(), read = Promise.withResolvers<void>(), reading = Promise.withResolvers<void>()
       let armed = false
       const user = (id: string): MessageInfo => ({ id, role: "ROLE_USER", parts: [{ id: `${id}p`, text: { text: "first" } }], finish: "FINISH_REASON_STOP" })
       const loop = Array.from({ length: 120 }, (_, i): MessageInfo => ({ id: `A${i}`, role: "ROLE_ASSISTANT", parts: [], finish: "FINISH_REASON_TOOL_CALLS" }))
       // Finding the target awaits only when no user row is in the loaded tail.
-      const s1 = step !== "target" ? [user("U1")] : result === "start reached" ? loop : [user("U1"), ...loop]
+      const s1 = load === "loading then loaded empty" ? [] : !steps || step !== "target" ? [user("U1")] : result === "start reached" ? loop : [user("U1"), ...loop]
       const held = async (reply: () => Response | undefined) => { entered.resolve(); if (left) await gate.promise; return reply() }
       const app = await renderApp({
-        startup: { continue: false, session: "s1" },
+        startup: { continue: false, session: load === "loaded" ? "s1" : "s2" },
         seed: {
           sessions: ["s1", "s2"].map((id) => ({ id, agent: "hya-main", workdir: "/workspace", projectId: "prj_work", busy: true, lastSeq: "5" })),
           messages: { s1, s2: [user("B1")] },
           onRequest: async (method, path) => {
             if (!armed) return undefined
+            if (load !== "loaded" && path.startsWith("/v2/sessions/s1/messages?tail=")) { reading.resolve(); await read.promise; return load === "loading then failed" ? stepReply(result) : undefined }
             if (step === "target" && path.startsWith("/v2/sessions/s1/messages?before=")) return held(() => stepReply(result))
             if (path === "/v2/health") return step === "health" ? held(() => stepReply(result) ?? jsonResponse({ ok: true, capabilities: result === "steering" ? ["steering"] : [] })) : jsonResponse({ ok: true, capabilities: ["steering"] })
             if (method === "POST" && path === "/v2/sessions/s1/turns/U1/steer") {
@@ -471,9 +488,20 @@ describe("Steering from the TUI", () => {
       })
       try {
         armed = true
+        // s1 is opened from s2 and /steer runs while its transcript read is held.
+        const opening = load === "loaded" ? undefined : app.controller.openSession("s1").catch(() => false)
+        if (opening) await reading.promise
         const pending = app.controller.submit("/steer use a shorter timeout", "command")
-        if (left) {
-          await entered.promise
+        if (load === "loading then selection changed") {
+          const switching = app.controller.openSession("s2")
+          await app.waitFor(() => app.store.state.selected?.id === "s2")
+          read.resolve()
+          expect(await switching).toBe(true)
+        }
+        read.resolve()
+        await opening
+        // A /steer that exits before its step never reaches it.
+        if (steps && left && await Promise.race([entered.promise.then(() => true), pending.then(() => false)])) {
           expect(await app.controller.openSession("s2")).toBe(true)
           gate.resolve()
         }
@@ -489,7 +517,7 @@ describe("Steering from the TUI", () => {
         expect({ ...got, status: want.status.every((s) => got.status.includes(s)) && got.status !== "Steering…" ? want.status : got.status }).toEqual(want)
         expect(app.backend.calls.some((c) => c.path.includes("/cancel"))).toBe(false)
       } finally {
-        gate.resolve()
+        gate.resolve(); read.resolve()
         await app.dispose()
       }
     })

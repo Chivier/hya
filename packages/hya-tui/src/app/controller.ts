@@ -732,7 +732,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
       }
     })()
   }
-  return { refreshMessages, loadOlderMessages, scheduleRefresh: () => refreshLater.schedule(), startStream, startGlobalStream, stopSessionStream, stopGlobalStream: () => globalAbort?.abort(), deleteSession: async (id: string) => { selfDeleting.add(id); setTimeout(() => selfDeleting.delete(id), 20_000); await client.deleteSession(id) }, dispose: () => { closing = true; clearReconcileTimer(); stopSessionStream(); globalAbort?.abort(); refreshLater.cancel(); projectsRefreshLater.cancel(); catalogRefreshLater.cancel(); sessionListRefreshLater.cancel(); sessionRefreshLater.cancel(); vcsRefreshLater.cancel(); pendingSessionPatches.clear(); if (flushTimer) { clearTimeout(flushTimer); flushTimer = undefined } }, get closing() { return closing }, get streamReady() { return streamReady } }
+  return { refreshMessages, loadOlderMessages, scheduleRefresh: () => refreshLater.schedule(), startStream, startGlobalStream, stopSessionStream, stopGlobalStream: () => globalAbort?.abort(), deleteSession: async (id: string) => { selfDeleting.add(id); setTimeout(() => selfDeleting.delete(id), 20_000); await client.deleteSession(id) }, dispose: () => { closing = true; clearReconcileTimer(); stopSessionStream(); globalAbort?.abort(); refreshLater.cancel(); projectsRefreshLater.cancel(); catalogRefreshLater.cancel(); sessionListRefreshLater.cancel(); sessionRefreshLater.cancel(); vcsRefreshLater.cancel(); pendingSessionPatches.clear(); if (flushTimer) { clearTimeout(flushTimer); flushTimer = undefined } }, get closing() { return closing }, get streamReady() { return streamReady }, get messagesInFlight() { return messagesInFlight } }
 }
 
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`
@@ -1338,7 +1338,11 @@ export function createController({ client, store, directory, remote: startedRemo
   // With no user row loaded, /steer reads earlier pages as the TUI does for
   // its own running prompt, until one shows or the session's start is reached.
   async function loadSteerTarget(session: string) {
-    while (!store.state.turnId && !store.state.mergedTranscript.some((m) => m.role === "ROLE_USER") && store.state.hasOlderMessages && store.state.olderMessagesCursor) {
+    const found = () => !!store.state.turnId || store.state.mergedTranscript.some((m) => m.role === "ROLE_USER")
+    // A session just opened shows no rows until its transcript read lands, which
+    // is not its start: wait for the read in flight instead of starting another.
+    if (!found()) await subscriptions.messagesInFlight
+    while (!found() && store.state.selected?.id === session && store.state.hasOlderMessages && store.state.olderMessagesCursor) {
       const before = store.state.olderMessagesCursor
       const page = await client.listMessagesTail(session, { before, limit: 50 })
       if (!store.prependMessages(session, page.messages, { hasOlder: page.hasMore, olderCursor: page.nextCursor }) || !page.messages.length || page.nextCursor === before) return
