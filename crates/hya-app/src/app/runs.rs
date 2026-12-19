@@ -60,12 +60,40 @@ pub struct PendingTurn {
     pub settlement: Option<Arc<SettlementControl>>,
 }
 
+type SteerAnswer = Result<SteerOutcome, crate::core_kernel::CoreError>;
+
 /// One steer queued for the settlement phase of a follow prompt.
 pub struct SettlementInput {
     pub text: String,
     pub attachments: Vec<PromptAttachment>,
     pub client_message_id: Option<String>,
-    pub reply: oneshot::Sender<Result<SteerOutcome, crate::core_kernel::CoreError>>,
+    pub reply: SettlementReply,
+}
+
+/// The answer to one settlement input. Its key stays held in the settlement
+/// until the answer is sent or the input is dropped unanswered.
+pub struct SettlementReply {
+    tx: Option<oneshot::Sender<SteerAnswer>>,
+    key: Option<(Arc<Mutex<Vec<String>>>, String)>,
+}
+
+impl SettlementReply {
+    pub fn send(mut self, answer: SteerAnswer) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(answer);
+        }
+    }
+}
+
+impl Drop for SettlementReply {
+    fn drop(&mut self) {
+        if let Some((keys, key)) = self.key.take() {
+            let mut keys = lock(&keys);
+            if let Some(i) = keys.iter().position(|k| *k == key) {
+                keys.swap_remove(i);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -79,19 +107,44 @@ struct SettlementState {
 pub struct SettlementControl {
     tx: mpsc::UnboundedSender<SettlementInput>,
     state: Mutex<SettlementState>,
+    /// The keys of accepted inputs not yet answered, one entry per input.
+    keys: Arc<Mutex<Vec<String>>>,
 }
 
 impl SettlementControl {
-    pub fn submit(&self, input: SettlementInput) -> bool {
+    pub fn submit(
+        &self,
+        text: String,
+        attachments: Vec<PromptAttachment>,
+        client_message_id: Option<String>,
+        reply: oneshot::Sender<SteerAnswer>,
+    ) -> bool {
         let mut st = lock(&self.state);
         if st.closed {
             return false;
         }
+        let key = client_message_id.clone().map(|key| {
+            lock(&self.keys).push(key.clone());
+            (self.keys.clone(), key)
+        });
+        let input = SettlementInput {
+            text,
+            attachments,
+            client_message_id,
+            reply: SettlementReply {
+                tx: Some(reply),
+                key,
+            },
+        };
         if self.tx.send(input).is_err() {
             return false;
         }
         st.unprocessed += 1;
         true
+    }
+    /// Whether an accepted input that is not answered yet holds `key`.
+    pub fn holds(&self, key: &str) -> bool {
+        lock(&self.keys).iter().any(|k| k == key)
     }
     pub fn received(&self) {
         let mut st = lock(&self.state);
@@ -236,6 +289,7 @@ impl RunRegistry {
         let control = Arc::new(SettlementControl {
             tx,
             state: Mutex::default(),
+            keys: Arc::default(),
         });
         p.settlement = Some(control.clone());
         Some((control, rx))
@@ -639,12 +693,7 @@ mod tests {
         let (control, mut rx) = runs.open_settlement(s, turn).ok_or("settlement open")?;
         let submit = |text: &str| {
             let (reply, _received) = oneshot::channel();
-            control.submit(SettlementInput {
-                text: text.into(),
-                attachments: Vec::new(),
-                client_message_id: None,
-                reply,
-            })
+            control.submit(text.into(), Vec::new(), None, reply)
         };
         assert!(submit("first"));
         assert!(!control.try_close());

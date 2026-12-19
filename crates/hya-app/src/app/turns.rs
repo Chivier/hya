@@ -246,6 +246,16 @@ impl Turns<'_> {
         // running: another target is a mismatch, and the pending turn answers
         // by whether it takes input.
         let pending = self.runs.pending_turn(session);
+        // A key its settlement accepted for the pending turn names that input
+        // before the target is compared: the engine has not seen it yet.
+        if let (Some(p), Some(key)) = (&pending, &client_message_id)
+            && p.turn != target
+            && p.settlement.as_ref().is_some_and(|c| c.holds(key))
+        {
+            return Err(CoreError::Invalid(
+                "clientMessageId already identifies another input".into(),
+            ));
+        }
         let own = pending.as_ref().filter(|p| p.turn == target);
         let settlement = own.and_then(|p| p.settlement.clone());
         // Once the prompt's own run has ended, every steer goes through the
@@ -281,12 +291,7 @@ impl Turns<'_> {
             .clone()
             .map(|key| (key, text.clone(), attachments.clone()));
         let (reply, received) = tokio::sync::oneshot::channel();
-        let answer = if control.submit(SettlementInput {
-            text,
-            attachments,
-            client_message_id,
-            reply,
-        }) {
+        let answer = if control.submit(text, attachments, client_message_id, reply) {
             received.await.unwrap_or(Ok(SteerOutcome::NoActiveTurn))
         } else {
             Ok(SteerOutcome::NoActiveTurn)
@@ -930,7 +935,7 @@ async fn resume_settlement_steer(
         } = input;
         let resumed = loop {
             if !wait_settlement_idle(st, session, cancel, deleted).await {
-                let _ = reply.send(Ok(SteerOutcome::NoActiveTurn));
+                reply.send(Ok(SteerOutcome::NoActiveTurn));
                 return result;
             }
             match st
@@ -954,14 +959,14 @@ async fn resume_settlement_steer(
         let admitted = match resumed {
             Ok((outcome, admitted)) => {
                 let injected = matches!(&outcome, SteerOutcome::Injected { .. });
-                let _ = reply.send(Ok(outcome));
+                reply.send(Ok(outcome));
                 match admitted {
                     Some(admitted) if injected => admitted,
                     _ => continue,
                 }
             }
             Err(error) => {
-                let _ = reply.send(Err(error));
+                reply.send(Err(error));
                 continue;
             }
         };
@@ -994,7 +999,7 @@ async fn resume_settlement_steer(
             };
             match receipt {
                 Ok(SteerOutcome::Injected { .. }) | Err(_) => {
-                    let _ = input.reply.send(receipt);
+                    input.reply.send(receipt);
                 }
                 Ok(_) => next = Some(input),
             }
@@ -1007,7 +1012,7 @@ async fn resume_settlement_steer(
         }
         if ends_turn(&res) {
             if let Some(input) = next.take() {
-                let _ = input.reply.send(Ok(SteerOutcome::NoActiveTurn));
+                input.reply.send(Ok(SteerOutcome::NoActiveTurn));
             }
             return Some(res);
         }

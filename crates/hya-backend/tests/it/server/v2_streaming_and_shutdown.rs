@@ -1260,6 +1260,131 @@ async fn a_recorded_steer_key_replays_before_any_check_of_live_state() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A steer keyed K that a settling follow prompt P accepted names that input
+/// until it is answered, before it reaches the engine: the same key with
+/// another target is `invalid_argument` at once, the same request replays the
+/// receipt, and other content is `invalid_argument`. In the first row the
+/// steer waits behind another turn that holds the session; in the second the
+/// resume holds the session and the steer waits in its user-message hook.
+async fn a_steer_key_a_settling_prompt_accepted_names_that_input() {
+    const ROWS: [(&str, &str); 2] = [
+        ("queued behind another turn", "look"),
+        ("held in its user-message hook", "redirect"),
+    ];
+    let mut failures = Vec::new();
+    for (row, text) in ROWS {
+        let dir = support::tempdir("settling-key");
+        let gate = Arc::new(Semaphore::new(1));
+        let store = SessionStore::connect_memory().await.unwrap();
+        let (engine, _) = crate::server::harness::engine_on(
+            store.clone(),
+            GatedProvider::new(Arc::clone(&gate)),
+            crate::common::policy(&[], &[]),
+        );
+        let held = Arc::new(Held::default());
+        let engine = Arc::new((*engine).clone().with_hooks(held.clone()));
+        let state = state_of(store, Arc::clone(&engine), dir.clone()).build();
+        let app = router(state.clone());
+        let session = create_session(&app, &dir).await;
+        let sid: SessionId = session.parse().unwrap();
+        let work = |on: bool| {
+            engine.set_transient_state(
+                "test/team",
+                sid,
+                hya_backend::engine::BACKGROUND_WORK_KEY,
+                on.then_some(Value::Bool(true)),
+            );
+        };
+        work(true);
+        let turn = start_turn(
+            &app,
+            &session,
+            json!({"prompt": {"text": "go"}, "awaitBackgroundWork": true}),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while engine.turn_active(sid) || engine.turn_released_at(sid).is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let hold = if row.starts_with("queued") {
+            Some(engine.try_begin_session_turn(sid).await.unwrap())
+        } else {
+            None
+        };
+        let steer = |target: &str, text: &str| {
+            let (app, path) = (
+                app.clone(),
+                format!("/v2/sessions/{session}/turns/{target}/steer"),
+            );
+            let body = json!({"prompt": {"text": text}, "clientMessageId": "K"});
+            tokio::spawn(async move { crate::server::harness::post(&app, &path, body).await })
+        };
+        let answer = |(status, body): (StatusCode, Value)| {
+            if status == StatusCode::OK {
+                (
+                    status,
+                    json!([body["outcome"], body["turnId"], body["messageId"]]),
+                )
+            } else {
+                (status, body["error"]["code"].clone())
+            }
+        };
+        let first = steer(&turn, text);
+        let other = MessageId::new().to_string();
+        let invalid = (StatusCode::BAD_REQUEST, json!("invalid_argument"));
+        let mismatch = if hold.is_some() {
+            // Until the settlement accepts the first steer, the key names nothing.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let got = answer(steer(&other, text).await.unwrap());
+                    if got.0 != StatusCode::OK {
+                        return got;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or((StatusCode::OK, json!("turnMismatch for 5s")))
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), held.steering.notified())
+                .await
+                .unwrap();
+            answer(steer(&other, text).await.unwrap())
+        };
+        assert!(!first.is_finished(), "{row}: the first steer waits");
+        if mismatch != invalid {
+            failures.push(format!(
+                "{row} · other target: got {mismatch:?}, want {invalid:?}"
+            ));
+        }
+        let (same, changed) = (steer(&turn, text), steer(&turn, "other"));
+        drop(hold);
+        held.steer.notify_one();
+        let first = answer(first.await.unwrap());
+        assert_eq!(first.1[0], json!("injected"), "{row}: {first:?}");
+        for (cell, got, want) in [
+            ("same request", answer(same.await.unwrap()), first.clone()),
+            (
+                "other content",
+                answer(changed.await.unwrap()),
+                invalid.clone(),
+            ),
+        ] {
+            if got != want {
+                failures.push(format!("{row} · {cell}: got {got:?}, want {want:?}"));
+            }
+        }
+        work(false);
+        gate.add_permits(10);
+        wait_turn(&app, &session, &turn).await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A follow prompt settling on background work takes steers, but not while
 /// its session is being deleted: such a steer is refused like a new turn and
 /// starts no model request, so nothing is written after the deletion.
@@ -2346,6 +2471,7 @@ async fn v2_streaming_and_shutdown_suite_1() {
     a_resumed_steer_held_when_deletion_or_shutdown_begins_is_withdrawn().await;
     a_steer_held_while_deletion_stops_the_turn_is_withdrawn().await;
     a_recorded_steer_key_replays_before_any_check_of_live_state().await;
+    a_steer_key_a_settling_prompt_accepted_names_that_input().await;
     cancel_ends_a_prompt_waiting_for_service_work().await;
     awaited_background_job_holds_the_turn_until_cancel_stops_it().await;
     awaited_turn_waits_only_for_its_own_child_sessions().await;
