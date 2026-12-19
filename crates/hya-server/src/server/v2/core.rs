@@ -1091,14 +1091,14 @@ pub(super) async fn steer_turn(
             .steer_turn_request(&req)
             .await
             .map(Json)
-            .map_err(drain::error);
+            .map_err(drain::steer_error);
     }
     if !forwarded && let Some(peer) = st.draining_peers.peer_for_session(s) {
         return drain::client(peer.drain_url())?
             .steer_turn_request(&req)
             .await
             .map(Json)
-            .map_err(drain::error);
+            .map_err(drain::steer_error);
     }
     Ok(st
         .turns()

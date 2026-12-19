@@ -60,6 +60,18 @@ pub(super) fn error(error: ClientError) -> V2Error {
     }
 }
 
+// A peer from before SteerTurn has no such route: its 404 without a hya code
+// means nothing was recorded, so answer as a daemon that shuts down does.
+pub(super) fn steer_error(e: ClientError) -> V2Error {
+    match e {
+        ClientError::Api { code, .. } if code == "404" => V2Error::new(
+            Code::SessionBusy,
+            "the daemon that owns this session during the handoff predates steering",
+        ),
+        e => error(e),
+    }
+}
+
 // A predecessor only finishes the turns it already admitted. It shares the
 // bundle registry, which the upgrade may have rewritten for this binary, so a
 // new turn there can fail to resolve its catalog. Take an idle session back

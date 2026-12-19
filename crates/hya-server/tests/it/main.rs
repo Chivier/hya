@@ -396,6 +396,125 @@ async fn handoff_uses_only_the_injected_peer_and_pins() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A steer for a session whose turn runs on a predecessor from before
+/// steering was not recorded: it is answered as on a daemon that shuts down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_steer_on_a_predecessor_without_steering_is_session_busy() -> anyhow::Result<()> {
+    use hya_domain::domain::SessionId;
+    use hya_session::handoff::{DrainingPeer, PeerDirectory, ReloadUnpinResult};
+    use std::sync::OnceLock;
+
+    struct Peer {
+        url: String,
+        session: OnceLock<SessionId>,
+    }
+
+    #[async_trait]
+    impl DrainingPeer for Peer {
+        fn instance_id(&self) -> &str {
+            "previous"
+        }
+        fn drain_url(&self) -> &str {
+            &self.url
+        }
+        async fn cancel_session(&self, _: SessionId) -> anyhow::Result<bool> {
+            unreachable!()
+        }
+        async fn unpin_and_reload_session(
+            &self,
+            _: SessionId,
+            _: bool,
+        ) -> anyhow::Result<ReloadUnpinResult> {
+            unreachable!()
+        }
+    }
+
+    struct Directory(Arc<Peer>);
+    impl PeerDirectory for Directory {
+        fn peer_for_session(&self, s: SessionId) -> Option<Arc<dyn DrainingPeer>> {
+            (self.0.session.get() == Some(&s)).then(|| self.0.clone() as Arc<dyn DrainingPeer>)
+        }
+        fn all_drain_urls(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn pinned_session_count(&self) -> usize {
+            usize::from(self.0.session.get().is_some())
+        }
+    }
+
+    // The predecessor has no steer route; one turn's route stands for an
+    // answer that carries a hya error code.
+    let coded = axum::routing::post(|| async {
+        (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({"error": {"code": "not_found", "message": "no turn"}})),
+        )
+    });
+    let previous = axum::Router::new().route("/v2/sessions/{id}/turns/coded/steer", coded);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, previous).await });
+    let runtime = offline_runtime(None, Arc::new(ProviderKinds::core()), Default::default())
+        .with_flags(RuntimeFlags {
+            pure: true,
+            bare: true,
+            ..Default::default()
+        });
+    let app = PreparedServer::build(Journal::default(), runtime).await?;
+    let peer = Arc::new(Peer {
+        url,
+        session: OnceLock::new(),
+    });
+    let mut service = ServerRuntime::assemble(app, |b| {
+        b.with_draining_peers(Arc::new(Directory(peer.clone())))
+    })?;
+    {
+        let state = service.app_state();
+        let mut sessions = pb::session_client::SessionClient::new(V2Grpc::new(state.clone()));
+        let s = sessions
+            .create_session(pb::CreateSessionRequest {
+                kind: pb::SessionKind::Temporary as i32,
+                ..Default::default()
+            })
+            .await?
+            .into_inner()
+            .session
+            .ok_or_else(|| anyhow::anyhow!("missing session"))?
+            .id;
+        assert!(peer.session.set(s.parse()?).is_ok());
+        let (_, health) = get(state, "/v2/health").await?;
+        assert_eq!(health["capabilities"][0], hya_api::CAPABILITY_STEERING);
+        for (turn, status, code) in [
+            ("T1", StatusCode::CONFLICT, "session_busy"),
+            ("coded", StatusCode::NOT_FOUND, "not_found"),
+        ] {
+            let steer = Request::post(format!("/v2/sessions/{s}/turns/{turn}/steer"))
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"prompt": {"text": "x"}, "clientMessageId": "k"})
+                        .to_string(),
+                ))?;
+            let res = router(state.clone()).oneshot(steer).await?;
+            let answer = (
+                res.status(),
+                serde_json::from_slice::<serde_json::Value>(
+                    &to_bytes(res.into_body(), 65536).await?,
+                )?,
+            );
+            assert_eq!(
+                (answer.0, &answer.1["error"]["code"]),
+                (status, &serde_json::Value::from(code)),
+                "{turn}: {answer:?}"
+            );
+        }
+    }
+    service.drain(ShutdownReason::Stop, || {}).await;
+    service.finish_shutdown().await?;
+    server.abort();
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_only_version_control_is_shared_by_http_and_grpc() -> anyhow::Result<()> {
     use hya_app::app::{

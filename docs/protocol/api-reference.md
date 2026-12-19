@@ -1146,7 +1146,9 @@ id). Never starts a new turn. While the session is being deleted or the
 daemon shuts down, the call fails with `session_busy` (HTTP 409), unless
 its `client_message_id` is already recorded: that replays its receipt, or
 fails with `invalid_argument` for other content or another target. A
-steer already injected keeps its `injected` answer.
+steer already injected keeps its `injected` answer. During a daemon
+handoff, a steer for a session whose turn still runs on a daemon from
+before steering support also fails with `session_busy`.
 
 
 ## Messages
