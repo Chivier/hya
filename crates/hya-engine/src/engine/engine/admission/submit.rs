@@ -132,6 +132,16 @@ impl SessionEngine {
     ) -> Result<MessageId, CoreError> {
         self.ensure_external_turn_allowed(s).await?;
         let digest = input_digest(&text, &mut attachments)?;
+        // Hold the inbox writer through the commit, as a steer does, so a
+        // steer with this key waits for the record instead of missing it.
+        let inbox = lock(&self.turn_gate.state)
+            .active
+            .get(&s)
+            .and_then(|t| t.steering.clone());
+        let _writer = match &inbox {
+            Some(inbox) => Some(inbox.writer.lock().await),
+            None => None,
+        };
         if keyed(&*self.read_projection_shared(s).await?, &client_message_id).is_some() {
             return Err(CoreError::Invalid(
                 "clientMessageId already identifies another input".into(),
@@ -294,7 +304,26 @@ impl SessionEngine {
                 return outcome;
             }
         }
-        // The target is compared first: only a steer for the active turn is NotSteerable.
+        // A key still queued in the inbox names that input, like a recorded
+        // one: the same request joins it, other content or target is invalid.
+        let (reply, received) = oneshot::channel();
+        let mut reply = Some(reply);
+        if let (Some(key), Some((_, Some(inbox)))) = (client_message_id.as_deref(), &active) {
+            let mut state = lock(&inbox.state);
+            if let Some(entry) = state
+                .inputs
+                .iter_mut()
+                .find(|i| i.client.as_deref() == Some(key))
+            {
+                if entry.digest != digest || turn != inbox.turn {
+                    return Err(CoreError::Invalid(
+                        "clientMessageId already identifies another input".into(),
+                    ));
+                }
+                entry.replies.extend(reply.take());
+            }
+        }
+        // Then the target: only a steer for the active turn is NotSteerable.
         let inbox = match &active {
             None => return Ok(SteerOutcome::NoActiveTurn),
             Some((prompt, None)) if *prompt == Some(turn) => {
@@ -304,23 +333,6 @@ impl SessionEngine {
             Some((_, Some(inbox))) if turn != inbox.turn => return Ok(SteerOutcome::TurnMismatch),
             Some((_, Some(inbox))) => inbox,
         };
-        let (reply, received) = oneshot::channel();
-        let mut reply = Some(reply);
-        if let Some(key) = client_message_id.as_deref() {
-            let mut state = lock(&inbox.state);
-            if let Some(entry) = state
-                .inputs
-                .iter_mut()
-                .find(|i| i.client.as_deref() == Some(key))
-            {
-                if entry.digest != digest {
-                    return Err(CoreError::Invalid(
-                        "clientMessageId already identifies another input".into(),
-                    ));
-                }
-                entry.replies.extend(reply.take());
-            }
-        }
         if let Some(reply) = reply {
             let (binding, agent) = self.admission_binding(s).await?;
             let text = self.user_text_after_hooks(&binding, &agent, s, text).await;

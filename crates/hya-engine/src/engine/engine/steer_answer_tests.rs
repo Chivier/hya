@@ -7,10 +7,12 @@ use super::admission::steering_tests::{HeldModel, UnknownTool};
 use super::steering::SteerOutcome;
 use super::{AdmittedTurn, SessionEngine, fixture, locks::lock};
 use crate::core_kernel::CoreError;
+use crate::engine::hooks::NativeMessageUserBeforeInput;
 use crate::engine::test_support::{runtime, stand_in_registry};
 use crate::engine::{ClaimedUserTool, DrivenTurn, DrivenTurnAdmission, EventBus, FencedSidecars};
 use crate::provider::ProviderRouter;
 use crate::provider_test_support::{FakeProvider, FakeStep};
+use crate::tool::host_runtime::{HookPoint, HostError, NativeHook};
 use crate::tool::{
     NestedAgentRunRequest, PermissionModel, PermissionPlane, PermissionPolicy, Tool, ToolCtx,
     ToolError, ToolPermission, host_runtime::TurnStart,
@@ -18,6 +20,7 @@ use crate::tool::{
 use hya_domain::domain::{FinishReason, MessageId, Role, SessionId};
 use serde_json::json;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -67,7 +70,48 @@ const ENGINE_STEER_ROWS: &[(&str, &str, Option<&str>, &str, &str)] = &[
     ("command admitting", "X", None, "redirect", "turnMismatch"),
     ("nested", "P", None, "redirect", "notSteerable"),
     ("nested", "Z", None, "redirect", "turnMismatch"),
+    // A steer keyed q1 for P waits in the inbox while the admission holds. Its
+    // key is looked up before the target; the same request joins it, last.
+    ("queued key", "P", Some("q1"), "other", "invalid"),
+    ("queued key", "X", Some("q1"), "redirect", "invalid"),
+    ("queued key", "Z", Some("q1"), "redirect", "invalid"),
+    ("queued key", "P", Some("q1"), "redirect", "injected"),
+    // The prompt P is recorded under key q2 and held in its user-message hook
+    // before the record is written.
+    ("keyed admitting", "X", Some("q2"), "done", "invalid"),
+    ("keyed admitting", "P", Some("q2"), "redirect", "invalid"),
+    ("keyed admitting", "P", Some("q2"), "done", "replayed"),
 ];
+
+/// Holds the first user message after `armed` is set in its user-message
+/// hook until `release`, as a bundle's hook can.
+#[derive(Default)]
+struct HoldUserText {
+    armed: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+impl NativeHook for HoldUserText {
+    fn id(&self) -> &str {
+        "hold-user-text"
+    }
+    fn hook_points(&self) -> &[HookPoint] {
+        &[HookPoint::MessageUserBefore]
+    }
+    fn message_user_before<'a>(
+        &'a self,
+        input: NativeMessageUserBeforeInput,
+    ) -> futures::future::BoxFuture<'a, Result<String, HostError>> {
+        Box::pin(async move {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(input.text)
+        })
+    }
+}
 
 /// Starts a `reviewer` child through nested tools and reports its status.
 struct SpawnChild;
@@ -136,6 +180,7 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
             .register_with_permission(Arc::new(SpawnChild), ToolPermission::Task)
             .unwrap();
         let (tx, mut requests) = mpsc::unbounded_channel();
+        let hold = Arc::new(HoldUserText::default());
         let engine = Arc::new(
             SessionEngine::new(
                 crate::store::SessionStore::connect_memory().await.unwrap(),
@@ -144,7 +189,8 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
                 PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0,
                 EventBus::default(),
             )
-            .with_pure_context(true),
+            .with_pure_context(true)
+            .with_hooks(hold.clone()),
         );
         let agent = fixture::agent("resident", "fake", dir.path().to_path_buf());
         let s = engine
@@ -194,9 +240,8 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
                     .steer_turn(s, id, text.into(), vec![], key.map(Into::into))
                     .await
                 {
-                    Ok(SteerOutcome::Injected { turn, message }) if (turn, message) == (n, n) => {
-                        "replayed"
-                    }
+                    // The receipt of a prompt recorded under the key.
+                    Ok(SteerOutcome::Injected { turn, message }) if turn == message => "replayed",
                     Ok(SteerOutcome::Injected { turn, .. }) if Some(turn) == p => "injected",
                     Ok(SteerOutcome::NoActiveTurn) => "noActiveTurn",
                     Ok(SteerOutcome::TurnMismatch) => "turnMismatch",
@@ -382,6 +427,117 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
             failed.extend(rows);
             while requests.try_recv().is_ok() {}
         }
+
+        // The admission publishes P and waits while a steer keyed q1 is queued.
+        let (published, release) = (Notify::new(), Notify::new());
+        let p = MessageId::new();
+        let replies = || {
+            let inbox = lock(&engine.turn_gate.state)
+                .active
+                .get(&s)
+                .and_then(|t| t.steering.clone());
+            inbox.map_or_else(Vec::new, |i| {
+                lock(&i.state)
+                    .inputs
+                    .iter()
+                    .map(|i| i.replies.len())
+                    .collect()
+            })
+        };
+        let until = async |want: &[usize]| {
+            for _ in 0..200 {
+                if replies() == want {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("inbox replies {:?}, want {want:?}", replies());
+        };
+        let admitted = async {
+            let admitted = engine
+                .admit_prompt_turn::<CoreError>(
+                    s,
+                    TurnStart::IfIdle,
+                    &CancellationToken::new(),
+                    p,
+                    true,
+                    async {
+                        engine
+                            .admit_user_prompt_with_id(s, p, "done".into())
+                            .await?;
+                        published.notify_one();
+                        release.notified().await;
+                        Ok(Some(p))
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            engine
+                .run_admitted_turn(admitted, &agent, CancellationToken::new(), &[], None, None)
+                .await
+        };
+        let control = async {
+            published.notified().await;
+            let first = engine.steer_turn(s, p, "redirect".into(), vec![], Some("q1".into()));
+            let rows = async {
+                until(&[1]).await;
+                check("queued key", s, Some(p), None).await
+            };
+            // The last row joins the queued input; then the admission goes on.
+            let joined = async {
+                until(&[2]).await;
+                release.notify_one();
+            };
+            let (first, rows, ()) = tokio::join!(first, rows, joined);
+            assert!(
+                matches!(first, Ok(SteerOutcome::Injected { turn, .. }) if turn == p),
+                "{first:?}"
+            );
+            rows
+        };
+        let (run, rows) = tokio::join!(admitted, control);
+        run.unwrap();
+        failed.extend(rows);
+        while requests.try_recv().is_ok() {}
+
+        // The admission records P under key q2 and is held in its hook.
+        hold.armed.store(true, Ordering::SeqCst);
+        let p = MessageId::new();
+        let admitted = async {
+            let admitted = engine
+                .admit_prompt_turn::<CoreError>(
+                    s,
+                    TurnStart::IfIdle,
+                    &CancellationToken::new(),
+                    p,
+                    true,
+                    async {
+                        let key = "q2".to_owned();
+                        engine
+                            .admit_user_prompt_with_key(s, p, "done".into(), vec![], key)
+                            .await
+                            .map(Some)
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            engine
+                .run_admitted_turn(admitted, &agent, CancellationToken::new(), &[], None, None)
+                .await
+        };
+        let control = async {
+            hold.entered.notified().await;
+            let release = async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                hold.release.notify_one();
+            };
+            tokio::join!(check("keyed admitting", s, Some(p), None), release).0
+        };
+        let (run, rows) = tokio::join!(admitted, control);
+        run.unwrap();
+        failed.extend(rows);
 
         assert!(failed.is_empty(), "failing cells:\n{}", failed.join("\n"));
     })
