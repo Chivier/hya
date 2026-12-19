@@ -556,13 +556,22 @@ impl TurnNestedTools {
             })
             .await
             .map_err(core_err)?;
+        let out = |status: &str, report: String| NestedAgentRunOutcome {
+            handle: child.to_string(),
+            session: child.to_string(),
+            status: status.into(),
+            report,
+        };
         // The child's turn holds the session, with its prompt as public id,
         // from before the prompt is visible.
-        let lease = self
-            .engine
-            .try_begin_session_turn(child)
-            .await
-            .map_err(|e| self.refused(e))?;
+        let lease = match self.engine.try_begin_session_turn(child).await {
+            Ok(lease) => lease,
+            Err(e) if overloaded(&e) => return Err(self.refused(e)),
+            Err(_) if self.base.cancel.is_cancelled() => {
+                return Ok(out("cancelled", String::new()));
+            }
+            Err(e) => return Ok(out("failed", e.to_string())),
+        };
         let prompt = MessageId::new();
         lease.set_prompt(prompt);
         self.engine
@@ -582,12 +591,6 @@ impl TurnNestedTools {
         let child_cancel = self.base.cancel.child_token();
         let _guard = child_cancel.clone().drop_guard();
         let handle = (self.spawn_child)(&self.tc, lease, spec, child_cancel.clone());
-        let out = |status: &str, report: String| NestedAgentRunOutcome {
-            handle: child.to_string(),
-            session: child.to_string(),
-            status: status.into(),
-            report,
-        };
         let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(600).min(1800));
         let res = match tokio::time::timeout(timeout, handle).await {
             Ok(Ok(r)) => r,
