@@ -1627,8 +1627,16 @@ fn inherited_refusals_follow_the_executable() {
     let (hj, read) = ("harness:tool/net__jsfetch", "harness:tool/read");
     // Spawner, its bundle, allow, deny, and which of [kshell, net__jsfetch,
     // srv__lookup] it refuses a child it does not name and one it names.
+    type Row<'a> = (
+        &'a str,
+        &'a str,
+        &'a [&'a str],
+        &'a [&'a str],
+        [bool; 3],
+        [bool; 3],
+    );
     let (t, f) = (true, false);
-    let spawners: [(&str, &str, &[&str], &[&str], [bool; 3], [bool; 3]); 9] = [
+    let spawners: [Row<'_>; 9] = [
         ("ks-h", "kit", &[hk, srv], &[], [f, f, f], [f, f, f]),
         ("ks-b", "kit", &[bk, srv], &[], [f, f, f], [f, f, f]),
         // Tools outside the spawner's plane or private to the child's
