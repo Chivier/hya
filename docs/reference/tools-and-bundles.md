@@ -44,7 +44,9 @@ own session waits for them. Conflicting declared targets are ordered across sess
 workspace roots too: a call waits for another session's call to end when their targets
 overlap and either one writes. A call that cannot start, because its tool is unknown,
 its input is rejected before the tool starts, a hook blocks it or permission is refused,
-returns its error without waiting for other calls. Nested calls from one Code Mode
+returns its error without waiting for other calls; it waits only for a free slot when its
+batch already runs as many calls as `admission.session_tools` allows (or `admission.tools`
+for its depth, when lower). Nested calls from one Code Mode
 program or native tool call follow the same dependency rules.
 
 A background job can continue after its shell call returns. If a post-write
@@ -233,12 +235,15 @@ not started return `{"status":"skipped","reason":"steered"}`.
   same turn, with a line
   `execution <id> <tool>: <status> in <ms>ms; <media type>, <bytes> bytes; artifact://…`
   (`artifact_unavailable: <reason>` when the result could not be stored, and
-  `; error: <summary>` for a failure). The model reads the result with `read`.
-  The turn stays open until every detached execution has reported. If the turn
-  ends with a refusal or an error instead, its detached executions are stopped
-  with it and no notice is delivered.
-- **Status.** `running`, `succeeded`, `failed`, `cancelled`, or `lost` (the turn
-  that owned it stopped first).
+  `; error: <summary>` for a failure). A `lost` execution's line is
+  `<id> lost: execution owner stopped; do not retry automatically`. The model
+  reads the result with `read`. The turn stays open until every detached
+  execution has reported. If the turn is stopped or ends with a refusal or an
+  error instead, its detached executions are stopped with it and no notice is
+  delivered.
+- **Status.** `running`, `succeeded`, `failed`, `cancelled`, or `lost` (it ended
+  without reporting a result, for example in a crash; a stopped turn cancels
+  its executions instead).
 - **`job` tool.** `list` adds one `<id>  <status>  <tool>` line per execution and
   `metadata.executions` (`id`, `status`, `tool`, `running`).
   `{"op":"wait","ids":["exec-…"]}` returns when one of them ends or the timeout
@@ -248,8 +253,9 @@ not started return `{"status":"skipped","reason":"steered"}`.
   `metadata.requested` and `metadata.executions`; the result still arrives as a
   notice. `input` accepts bash jobs only, and one call cannot mix `exec-` IDs
   with bash job IDs.
-- **Record.** The server process keeps executions in memory: `list` shows running
-  ones and up to 256 recently finished ones, not those from before a restart. The
+- **Record.** The server process keeps executions in memory: `list` shows this
+  session's detached executions that are running or among the 256 most recently
+  finished ones, a limit all sessions share, and not those from before a restart. The
   session log records `hya.steer` extension events `detached`
   (`executionId`, `callId`), `finished` (`turnId`, `executionId`, `status`,
   `tool`, `durationMs`, `artifact`, `notice`), `delivered` (`turnId`,
