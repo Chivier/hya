@@ -207,6 +207,8 @@ Hya imports `agents/*.md`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`, an
 
 Tool hook `matcher` values follow Claude Code: `""` or `*` matches every tool, a list of names separated by `|` or `,` matches those names exactly, and any other value is an unanchored JavaScript regular expression (`mcp__.*`, `^Notebook`). A plugin whose matcher is not a valid regular expression is rejected.
 
+As in Claude Code, all commands that match one hook event start at once, so a command must not depend on another running first. For `PreToolUse`, any command that fails or vetoes blocks the tool call.
+
 ### Single-file catalogs (`registry.json`)
 
 A catalog is one `registry.json` file that holds a registry's index, every bundle manifest, and its distribution profiles. When the path of a `--registry` URL, of a registry saved with `hya bundle registry add`, or of `HYA_REGISTRY_URL` ends in `/registry.json`, `install`, `upgrade`, `search`, `info`, and `mirror` read that one file instead of a Registry v2 directory. Package downloads and their checks are the same as for Registry v2.
