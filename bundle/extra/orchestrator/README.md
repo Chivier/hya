@@ -12,7 +12,7 @@ agent `advertise`/`handoff` and process `timeout_ms` support. The bundle
 packages a main-agent prompt and three specialised worker prompts.
 
 ```sh
-cargo run -p xtask -- package-bundle bundles/extra/orchestrator orchestrator.hyabundle
+cargo run -p xtask -- package-bundle bundle/extra/orchestrator orchestrator.hyabundle
 hya bundle install orchestrator.hyabundle
 hya
 ```

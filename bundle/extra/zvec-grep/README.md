@@ -14,7 +14,7 @@ when to reach for semantic search instead of `grep`/`rg`.
 ## Package and install
 
 ```sh
-cargo run -p xtask -- package-bundle bundles/extra/zvec-grep zvec-grep.hyabundle
+cargo run -p xtask -- package-bundle bundle/extra/zvec-grep zvec-grep.hyabundle
 hya bundle install zvec-grep.hyabundle
 ```
 

@@ -42,7 +42,7 @@ SDK; that TypeScript path mapping is not packaged runtime code.
 From the repository root, with the existing SDK development dependencies:
 
 ```sh
-cd bundles/extra/disk-inspector
+cd bundle/extra/disk-inspector
 ../../../packages/hya-tui-sdk/node_modules/.bin/tsc --noEmit
 bun test ./test
 bun run build
@@ -63,11 +63,11 @@ printf '%s\n' \
   | bun run backend/main.ts
 ```
 
-To package and install using `xtask` from the `hya` repository:
+To package and install from the repository root:
 
 ```sh
 mkdir -p "$HOME/data/hya-plugins/disk-inspector"
-xtask package-bundle bundles/extra/disk-inspector \
+cargo run -p xtask -- package-bundle bundle/extra/disk-inspector \
   "$HOME/data/hya-plugins/disk-inspector/disk-inspector.hyabundle"
 hya bundle install \
   "$HOME/data/hya-plugins/disk-inspector/disk-inspector.hyabundle"

@@ -14,7 +14,7 @@ provider/model and its prompt cache stays warm.
 ## Package and install
 
 ```sh
-cargo run -p xtask -- package-bundle bundles/extra/jev-model-router jev-model-router.hyabundle
+cargo run -p xtask -- package-bundle bundle/extra/jev-model-router jev-model-router.hyabundle
 hya bundle install jev-model-router.hyabundle
 ```
 
