@@ -396,10 +396,11 @@ async fn handoff_uses_only_the_injected_peer_and_pins() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A steer for a session whose turn runs on a predecessor from before
-/// steering was not recorded: it is answered as on a daemon that shuts down.
+/// A steer, or a keyed prompt, for a session whose turn runs on a predecessor
+/// from before steering was not recorded: it is answered as on a daemon that
+/// shuts down. The predecessor's own answers pass through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_steer_on_a_predecessor_without_steering_is_session_busy() -> anyhow::Result<()> {
+async fn a_key_a_predecessor_without_steering_cannot_take_is_session_busy() -> anyhow::Result<()> {
     use hya_domain::domain::SessionId;
     use hya_session::handoff::{DrainingPeer, PeerDirectory, ReloadUnpinResult};
     use std::sync::OnceLock;
@@ -420,12 +421,17 @@ async fn a_steer_on_a_predecessor_without_steering_is_session_busy() -> anyhow::
         async fn cancel_session(&self, _: SessionId) -> anyhow::Result<bool> {
             unreachable!()
         }
+        // Its session tree is busy.
         async fn unpin_and_reload_session(
             &self,
             _: SessionId,
             _: bool,
         ) -> anyhow::Result<ReloadUnpinResult> {
-            unreachable!()
+            Ok(ReloadUnpinResult {
+                unpinned: false,
+                busy: true,
+                unpinned_sessions: Vec::new(),
+            })
         }
     }
 
@@ -450,7 +456,45 @@ async fn a_steer_on_a_predecessor_without_steering_is_session_busy() -> anyhow::
             axum::Json(serde_json::json!({"error": {"code": "not_found", "message": "no turn"}})),
         )
     });
-    let previous = axum::Router::new().route("/v2/sessions/{id}/turns/coded/steer", coded);
+    // Its CreateTurn rejects the first field it does not know, as serde does,
+    // and otherwise answers for the busy tree. The key `recorded` stands for
+    // a peer that knows keys and has recorded this one.
+    const FIELDS: &[&str] = &[
+        "session",
+        "await_background_work",
+        "awaitBackgroundWork",
+        "prompt",
+        "command",
+        "shell",
+    ];
+    let turns = axum::routing::post(
+        |axum::Json(body): axum::Json<serde_json::Map<String, serde_json::Value>>| async move {
+            let (status, code, message) =
+                if body.get("clientMessageId") == Some(&serde_json::json!("recorded")) {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "invalid_argument",
+                        "clientMessageId already identifies another input".to_owned(),
+                    )
+                } else if let Some(f) = body.keys().find(|k| !FIELDS.contains(&k.as_str())) {
+                    let e = <serde_json::Error as serde::de::Error>::unknown_field(f, FIELDS);
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "invalid_argument",
+                        format!("invalid request body: {e}"),
+                    )
+                } else {
+                    (StatusCode::CONFLICT, "session_busy", "busy".to_owned())
+                };
+            (
+                status,
+                axum::Json(serde_json::json!({"error": {"code": code, "message": message}})),
+            )
+        },
+    );
+    let previous = axum::Router::new()
+        .route("/v2/sessions/{id}/turns/coded/steer", coded)
+        .route("/v2/sessions/{id}/turns", turns);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
     let server = tokio::spawn(async move { axum::serve(listener, previous).await });
@@ -484,18 +528,45 @@ async fn a_steer_on_a_predecessor_without_steering_is_session_busy() -> anyhow::
         assert!(peer.session.set(s.parse()?).is_ok());
         let (_, health) = get(state, "/v2/health").await?;
         assert_eq!(health["capabilities"][0], hya_api::CAPABILITY_STEERING);
-        for (turn, status, code) in [
-            ("T1", StatusCode::CONFLICT, "session_busy"),
-            ("coded", StatusCode::NOT_FOUND, "not_found"),
+        let key = serde_json::json!({"prompt": {"text": "x"}, "clientMessageId": "k"});
+        for (path, body, status, code) in [
+            (
+                "turns/T1/steer",
+                key.clone(),
+                StatusCode::CONFLICT,
+                "session_busy",
+            ),
+            (
+                "turns/coded/steer",
+                key.clone(),
+                StatusCode::NOT_FOUND,
+                "not_found",
+            ),
+            ("turns", key, StatusCode::CONFLICT, "session_busy"),
+            (
+                "turns",
+                serde_json::json!({"prompt": {"text": "x"}, "awaitBackgroundWork": true, "clientMessageId": "k"}),
+                StatusCode::CONFLICT,
+                "session_busy",
+            ),
+            (
+                "turns",
+                serde_json::json!({"prompt": {"text": "x"}, "awaitBackgroundWork": true}),
+                StatusCode::CONFLICT,
+                "session_busy",
+            ),
+            (
+                "turns",
+                serde_json::json!({"prompt": {"text": "x"}, "clientMessageId": "recorded"}),
+                StatusCode::BAD_REQUEST,
+                "invalid_argument",
+            ),
         ] {
-            let steer = Request::post(format!("/v2/sessions/{s}/turns/{turn}/steer"))
+            let req = Request::post(format!("/v2/sessions/{s}/{path}"))
                 .header("host", "localhost")
                 .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({"prompt": {"text": "x"}, "clientMessageId": "k"})
-                        .to_string(),
-                ))?;
-            let res = router(state.clone()).oneshot(steer).await?;
+                .body(Body::from(body.to_string()))?;
+            let res = router(state.clone()).oneshot(req).await?;
             let answer = (
                 res.status(),
                 serde_json::from_slice::<serde_json::Value>(
@@ -505,8 +576,14 @@ async fn a_steer_on_a_predecessor_without_steering_is_session_busy() -> anyhow::
             assert_eq!(
                 (answer.0, &answer.1["error"]["code"]),
                 (status, &serde_json::Value::from(code)),
-                "{turn}: {answer:?}"
+                "{path} {body}: {answer:?}"
             );
+            if code == "invalid_argument" {
+                assert_eq!(
+                    answer.1["error"]["message"],
+                    "clientMessageId already identifies another input"
+                );
+            }
         }
     }
     service.drain(ShutdownReason::Stop, || {}).await;

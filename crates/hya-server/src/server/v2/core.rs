@@ -1003,7 +1003,7 @@ pub(super) async fn create_turn(
             .create_turn_request(&req)
             .await
             .map(|r| Json(r).into_response())
-            .map_err(drain::error);
+            .map_err(drain::create_turn_error);
     }
     if st.is_draining() {
         req.session = id;

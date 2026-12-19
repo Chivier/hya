@@ -136,7 +136,9 @@ message CreateTurnRequest {
   // so a later `SteerTurn` with the same key and content that targets this
   // turn returns this turn as its receipt (`injected`, with
   // `message_id` equal to `turn_id`) instead of delivering the input again.
-  // A key the session already recorded fails with `invalid_argument`.
+  // A key the session already recorded fails with `invalid_argument`. During
+  // a daemon handoff, a keyed prompt that the handoff forwards to a daemon
+  // from before steering support fails with `session_busy` (HTTP 409).
   optional string client_message_id = 6;
 }
 
