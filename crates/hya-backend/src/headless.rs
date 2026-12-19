@@ -418,8 +418,14 @@ pub(crate) async fn create_turn_awaiting_work(
         client_message_id,
     };
     match sdk.create_turn_request(&req).await {
+        // Only the field such a daemon names as unknown counts: its message
+        // lists every field it knows after that, so another unknown field
+        // mentions this one too.
         Err(SdkError::Api { code, message })
-            if code == "invalid_argument" && message.contains("awaitBackgroundWork") =>
+            if code == "invalid_argument"
+                && ["awaitBackgroundWork", "await_background_work"]
+                    .iter()
+                    .any(|f| message.contains(&format!("unknown field `{f}`"))) =>
         {
             Ok(None)
         }

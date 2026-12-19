@@ -4506,6 +4506,8 @@ mod tests {
         block_health: AtomicBool,
         block_session: AtomicBool,
         block_first: AtomicBool,
+        /// The `CreateTurnRequest` fields of an older daemon.
+        create_fields: Mutex<Option<&'static [&'static str]>>,
         started: Notify,
         gate: Notify,
     }
@@ -4605,15 +4607,31 @@ mod tests {
                 post(
                     |State(m): State<Arc<SteerMock>>,
                      RoutePath(session): RoutePath<String>,
-                     Json(req): Json<pb::CreateTurnRequest>| async move {
-                        lock(&m.creates).push(req);
-                        Json(pb::CreateTurnResponse {
+                     Json(body): Json<serde_json::Map<String, Value>>| async move {
+                        // An older daemon rejects the first field it does not know.
+                        let unknown = lock(&m.create_fields).and_then(|known| {
+                            let field = body.keys().find(|k| !known.contains(&k.as_str()))?;
+                            Some(<serde_json::Error as serde::de::Error>::unknown_field(
+                                field, known,
+                            ))
+                        });
+                        lock(&m.creates).push(serde_json::from_value(Value::Object(body)).unwrap());
+                        if let Some(e) = unknown {
+                            let message = format!(
+                                "invalid request body: Failed to deserialize the JSON body into the target type: {e}"
+                            );
+                            return Err((
+                                axum::http::StatusCode::BAD_REQUEST,
+                                Json(json!({"error":{"code":"invalid_argument","message":message}})),
+                            ));
+                        }
+                        Ok(Json(pb::CreateTurnResponse {
                             turn: Some(pb::TurnInfo {
                                 id: "N1".into(),
                                 session,
                                 ..Default::default()
                             }),
-                        })
+                        }))
                     },
                 ),
             )
@@ -4906,6 +4924,88 @@ mod tests {
         );
         drop(editor);
         let _ = task.await;
+    }
+
+    /// Only a daemon that names `awaitBackgroundWork` as an unknown field
+    /// predates it. One that cannot take the key, such as a handoff peer from
+    /// before steering, refuses only the key: later prompts still await their
+    /// background work.
+    #[tokio::test]
+    async fn only_an_unknown_await_background_work_field_turns_it_off() {
+        const BEFORE_KEYS: &[&str] = &[
+            "session",
+            "await_background_work",
+            "awaitBackgroundWork",
+            "prompt",
+            "command",
+            "shell",
+        ];
+        const BEFORE_BOTH: &[&str] = &["session", "prompt", "command", "shell"];
+        // (daemon fields, key, whether it is refused, awaitBackgroundWork of
+        // each create it sends, and of a later unkeyed create)
+        for (fields, key, refused, sent, later) in [
+            (BEFORE_KEYS, Some("k"), true, &[true][..], true),
+            (BEFORE_BOTH, None, false, &[true, false], false),
+            (BEFORE_BOTH, Some("k"), true, &[true, false], false),
+        ] {
+            let row = format!("{fields:?} {key:?}");
+            let mock = Arc::new(SteerMock::default());
+            mock.health
+                .store(true, std::sync::atomic::Ordering::Release);
+            lock(&mock.create_fields).replace(fields);
+            let agent = Arc::new(Agent {
+                backend: Arc::new(Backend {
+                    spec: None,
+                    url: Mutex::new(spawn_steer_mock(mock.clone()).await),
+                    no_follow: AtomicBool::default(),
+                }),
+                ..Default::default()
+            });
+            for id in ["idle", "other"] {
+                lock(&agent.sessions)
+                    .insert(SessionId::new(id), steering_session(&agent, id, None));
+            }
+            let (mut editor, task) = start_rpc(agent.clone()).await;
+            rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+            let _ = rpc_recv(&mut editor, 1).await;
+            let meta = key.map_or(json!({}), |k| json!({"hya": {"clientMessageId": k}}));
+            rpc_send(
+                &editor,
+                Some(2),
+                "_session/steering",
+                steering_call("idle", "x", meta),
+            );
+            let wire = rpc_recv(&mut editor, 2).await;
+            if refused {
+                assert_eq!(wire["error"]["code"], -32602, "{row}: {wire}");
+                let data = wire["error"]["data"].as_str().unwrap_or_default();
+                assert!(
+                    data.contains("unknown field `clientMessageId`"),
+                    "{row}: {wire}"
+                );
+            } else {
+                assert_eq!(wire["result"]["outcome"], "startedNewTurn", "{row}: {wire}");
+            }
+            let creates: Vec<_> = lock(&mock.creates)
+                .drain(..)
+                .map(|c| (c.await_background_work, c.client_message_id))
+                .collect();
+            let want: Vec<_> = sent.iter().map(|&a| (a, key.map(str::to_owned))).collect();
+            assert_eq!(creates, want, "{row}");
+            rpc_send(
+                &editor,
+                Some(3),
+                "_session/steering",
+                steering_call("other", "y", json!({})),
+            );
+            let wire = rpc_recv(&mut editor, 3).await;
+            assert_eq!(wire["result"]["outcome"], "startedNewTurn", "{row}: {wire}");
+            let last = lock(&mock.creates).last().map(|c| c.await_background_work);
+            assert_eq!(last, Some(later), "{row}");
+            assert_eq!(agent.backend.no_follow.load(Relaxed), !later, "{row}");
+            drop(editor);
+            let _ = task.await;
+        }
     }
 
     #[tokio::test]
