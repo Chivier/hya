@@ -2085,11 +2085,16 @@ async fn steer_request(
                 return Ok(steer_stopped(input.prompt_required, expected));
             }
             if !p.steerable {
-                // A non-steerable prompt has no public turn an explicit target can match.
-                return Ok(steer_failed(if expected {
-                    "turnMismatch"
-                } else {
+                // The target is compared first: only a steer for this prompt's turn is notSteerable.
+                let named = match (&input.expected_turn_id, &*p.target.borrow()) {
+                    (None, _) => true,
+                    (Some(expected), SteerTarget::Bound(turn)) => expected == turn,
+                    (Some(_), _) => false,
+                };
+                return Ok(steer_failed(if named {
                     "notSteerable"
+                } else {
+                    "turnMismatch"
                 }));
             }
             let mut rx = p.target.subscribe();
@@ -4926,7 +4931,7 @@ mod tests {
         let wire = rpc_recv(&mut editor, 6).await;
         assert_eq!(wire["result"]["outcome"], "failed", "{wire}");
         assert_eq!(wire["result"]["reason"], "notSteerable");
-        // A command prompt has no turn an explicit target can match.
+        // A command still being admitted has no turn an explicit target can match.
         rpc_send(
             &editor,
             Some(11),
@@ -4970,6 +4975,54 @@ mod tests {
             lock(&mock.calls).is_empty(),
             "unconsumed steers must not call the daemon"
         );
+        drop(editor);
+        let _ = task.await;
+    }
+
+    /// Target binding compares `expectedTurnId` with the bound turn before
+    /// asking whether that turn can be steered.
+    #[tokio::test]
+    async fn steering_compares_the_target_before_steerability() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health.store(true, Relaxed);
+        let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+        let rows = [
+            (true, None, "injected"),
+            (true, Some("U1"), "injected"),
+            (true, Some("U0"), "turnMismatch"),
+            (false, None, "notSteerable"),
+            (false, Some("U1"), "notSteerable"),
+            (false, Some("U0"), "turnMismatch"),
+        ];
+        for (id, (steerable, expected, want)) in (2..).zip(rows) {
+            let active = bound_prompt(CancellationToken::new(), steerable, "U1");
+            lock(&agent.sessions).insert(
+                SessionId::new("S"),
+                steering_session(&agent, "S", Some(active)),
+            );
+            let calls = lock(&mock.calls).len();
+            let meta = json!({"hya": {"expectedTurnId": expected}});
+            rpc_send(
+                &editor,
+                Some(id),
+                "_session/steering",
+                steering_call("S", "x", meta),
+            );
+            let wire = rpc_recv(&mut editor, id).await;
+            let row = format!("steerable={steerable} expected={expected:?}: {wire}");
+            if want == "injected" {
+                assert_eq!(wire["result"]["outcome"], "injected", "{row}");
+                assert_eq!(lock(&mock.calls).len(), calls + 1, "{row}");
+            } else {
+                assert_eq!(wire["result"]["outcome"], "failed", "{row}");
+                assert_eq!(wire["result"]["reason"], want, "{row}");
+                assert_eq!(lock(&mock.calls).len(), calls, "{row}");
+            }
+        }
+        assert!(lock(&mock.creates).is_empty());
         drop(editor);
         let _ = task.await;
     }

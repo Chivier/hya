@@ -100,7 +100,10 @@ Errors that are protocol-defined use JSON-RPC errors instead of an outcome:
   it cannot drift into a prompt that starts later. The target is that prompt's
   public turn ID; if the prompt is still being admitted, the request waits for
   its binding. If `expectedTurnId` is supplied and differs, the result is
-  `failed` / `turnMismatch` and nothing is written. An explicit
+  `failed` / `turnMismatch` and nothing is written. The target is compared
+  before steerability: `failed` / `notSteerable` answers only a request that
+  omits `expectedTurnId` or names the active turn, when that turn cannot be
+  redirected. An explicit
   `expectedTurnId` that no longer matches an active turn is also `failed` /
   `turnMismatch` and never falls back to a new turn. Without a local active
   prompt but with an explicit `expectedTurnId`, the target is passed to the
