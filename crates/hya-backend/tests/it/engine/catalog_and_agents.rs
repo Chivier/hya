@@ -1418,6 +1418,64 @@ async fn agent_resource_view_optional_allow_and_inherited_denials() {
     assert_eq!(offered("listed", mixed).await, [true, false, false]);
 }
 
+/// On the full plane `harness:skill/*` selects every skill only for an agent
+/// that keeps the skill tool; without it, only its own bundle's skills.
+fn all_skills_wildcard_follows_the_skill_tool() {
+    let dir = TestDir::new("all-skills-wildcard");
+    dir.write_skill("proj");
+    let view = |allow: &str, deny: &str| format!("{{ allow: [{allow}], deny: [{deny}] }}");
+    let (wild, read, skill) = (
+        "'harness:skill/*'",
+        "'harness:tool/read'",
+        "'harness:tool/skill'",
+    );
+    let yaml = format!(
+        "schema_version: 2\nkind: Bundle\nidentity: {{ id: acme/full, version: 1.0.0, publisher: acme }}\ntool_plane: full\nresources:\n  skills: [{{ id: own, path: resources/skills/own.md }}]\nagents:\n  - {{ id: wild-listed, role: main, resource_view: {} }}\n  - {{ id: wild-denied, role: main, resource_view: {} }}\n  - {{ id: wild-control, role: main, resource_view: {} }}\n  - {{ id: wild-named, role: main, resource_view: {} }}\n",
+        view(&format!("{wild}, {read}"), ""),
+        view(&format!("{wild}, {read}, {skill}"), skill),
+        view(&format!("{wild}, {read}, {skill}"), ""),
+        view("'harness:skill/proj'", ""),
+    );
+    let mut prepared = prepare_package(BundleSource::new(
+        "full",
+        vec![
+            SourceFile::new("bundle.yaml", yaml),
+            SourceFile::new(
+                "resources/skills/own.md",
+                "---\nname: own\ndescription: own skill\n---\nown body\n",
+            ),
+        ],
+    ))
+    .unwrap();
+    prepared.set_verified_trust(hya_backend::bundle::TrustTier::Official);
+    let rt = local_runtime(
+        support::stand_in_registry(),
+        catalog_from_verified(&[&prepared]),
+    );
+    let binding = rt.bind_turn(dir.path()).unwrap();
+    let skills = |id: &str| {
+        binding
+            .agent_resource_policy(id)
+            .and_then(|p| binding.compile_agent_resources(&p))
+            .map(|v| {
+                v.skills()
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .collect::<BTreeSet<_>>()
+            })
+    };
+    let own = ["bundle:acme/full/skill/own", "own"].map(String::from);
+    assert_eq!(skills("wild-listed").unwrap(), BTreeSet::from(own.clone()));
+    assert_eq!(skills("wild-denied").unwrap(), BTreeSet::from(own.clone()));
+    let all = [&own[..], &["harness:skill/proj".into(), "proj".into()]].concat();
+    assert_eq!(skills("wild-control").unwrap(), BTreeSet::from_iter(all));
+    // Naming a harness skill without the skill tool is a manifest mistake.
+    assert!(matches!(
+        skills("wild-named"),
+        Err(BundleError::InvalidManifest { ref detail, .. }) if detail.contains("skill tool facade")
+    ));
+}
+
 async fn fenced_turn_and_its_spawns_are_limited_by_the_sessions_agent() {
     let dir = TestDir::new("fenced-inherited");
     let calls = Arc::new(AtomicUsize::new(0));
@@ -5100,6 +5158,7 @@ async fn catalog_and_agents_suite_3() {
 async fn catalog_and_agents_suite_4() {
     agent_resource_view_canonical_allow_deny_alias_and_mcp_dispatch().await;
     agent_resource_view_optional_allow_and_inherited_denials().await;
+    all_skills_wildcard_follows_the_skill_tool();
     fenced_turn_and_its_spawns_are_limited_by_the_sessions_agent().await;
     agent_effort_precedence_between_round_updates_and_corrupt_propagation().await;
     #[cfg(target_os = "linux")]
