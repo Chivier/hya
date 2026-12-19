@@ -64,10 +64,12 @@ responses arriving out of order. Commands, direct shell turns, and manual
 compaction are not executed as ordinary user steering; they return `failed`
 with `reason: "notSteerable"`, also when no turn is running. Text that starts
 with a command name is a command, including the TUI-only `/help`, `/model`,
-`/clear`, and `/sessions`, which `session/prompt` rejects with `-32602`. A
-request whose `clientMessageId` the session already recorded is answered by
-that record instead, whatever its text: the same content returns the original
-receipt and other content, such as a command, returns `-32602`.
+`/clear`, and `/sessions`, which `session/prompt` rejects with `-32602`. Text
+sent with an image is never a command: it is steered or starts a turn as
+ordinary input, and `session/prompt` runs it as a prompt. A request whose
+`clientMessageId` the session already recorded is answered by that record
+instead, whatever its text: the same content returns the original receipt and
+other content, such as a command, returns `-32602`.
 
 ## Outcomes
 
