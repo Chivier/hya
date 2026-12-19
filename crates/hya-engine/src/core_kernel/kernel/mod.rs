@@ -247,6 +247,24 @@ async fn seal_preempt(
     }
     Ok(())
 }
+/// Close a failed round a steer supersedes, as `seal_preempt` does a preempted one.
+async fn seal_failed(
+    emit: &dyn Emit,
+    session: SessionId,
+    message: MessageId,
+    unfinished_step: Option<u32>,
+    failure: &Failure,
+) -> Result<(), CoreError> {
+    let events: Vec<E> = unfinished_step
+        .map(|step| step_finished(session, message, step, FR::Stop, None))
+        .into_iter()
+        .chain(failure.superseded.iter().cloned())
+        .collect();
+    if !events.is_empty() {
+        emit.emit(session, events).await?;
+    }
+    Ok(())
+}
 async fn execute_calls(
     scope: &Scope<'_>,
     model: &ModelRef,
@@ -529,6 +547,7 @@ pub async fn drive(
                         step_started: false,
                         saw_tool_call: false,
                         saw_text: false,
+                        superseded: Vec::new(),
                     }
                 }
                 Ok(Some((stream, served))) => {
@@ -553,8 +572,7 @@ pub async fn drive(
                         Ok(r) => break (r, served),
                         Err(f) => {
                             if !cancel.is_cancelled() && preempted(pre) {
-                                let ev = step_finished(session, message, step, FR::Stop, None);
-                                emit.emit(session, vec![ev]).await?;
+                                seal_failed(emit, session, message, Some(step), &f).await?;
                                 harness.reclaim_request(req);
                                 return Ok(FR::Stop);
                             }
@@ -564,10 +582,8 @@ pub async fn drive(
                 }
             };
             if !cancel.is_cancelled() && preempted(pre) {
-                if failure.step_started {
-                    let ev = step_finished(session, message, step, FR::Stop, None);
-                    emit.emit(session, vec![ev]).await?;
-                }
+                let started = failure.step_started.then_some(step);
+                seal_failed(emit, session, message, started, &failure).await?;
                 harness.reclaim_request(req);
                 return Ok(FR::Stop);
             }
@@ -578,6 +594,7 @@ pub async fn drive(
             }
             if !harness.failed(&failure).await? {
                 if !cancel.is_cancelled() && preempted(pre) {
+                    seal_failed(emit, session, message, None, &failure).await?;
                     harness.reclaim_request(req);
                     return Ok(FR::Stop);
                 }
@@ -810,7 +827,7 @@ mod tests {
         use futures::StreamExt as _;
         use futures::future::BoxFuture;
         use hya_domain::domain::context::ReasoningReplayPolicy;
-        use hya_domain::domain::{EventSeq, PartId, Role, ToolName};
+        use hya_domain::domain::{EventSeq, PartId, Role, ToolName, ToolPartState};
         use hya_session::store::StoreError;
         use hya_session::store::ports::{ProjectionRead, WorkspaceExclusions};
         use std::collections::VecDeque;
@@ -945,6 +962,7 @@ mod tests {
             reclaims: usize,
             failed_calls: usize,
             failed_cancels: bool,
+            failed_gives_up: bool,
             end_step_calls: usize,
             observations: bool,
             observation_after_end: bool,
@@ -967,6 +985,7 @@ mod tests {
                     reclaims: 0,
                     failed_calls: 0,
                     failed_cancels: false,
+                    failed_gives_up: false,
                     end_step_calls: 0,
                     observations: false,
                     observation_after_end: false,
@@ -1115,7 +1134,8 @@ mod tests {
                 if self.failed_cancels {
                     self.preempt.cancel();
                 }
-                Box::pin(async { Ok(true) })
+                let retry = !self.failed_gives_up;
+                Box::pin(async move { Ok(retry) })
             }
             fn collected<'a>(&'a mut self, _: &'a Round) -> BoxFuture<'a, Result<(), CoreError>> {
                 Box::pin(async { Ok(()) })
@@ -1433,6 +1453,76 @@ mod tests {
                     .filter(|e| matches!(e, E::StepStarted { .. }))
                     .count(),
                 1
+            );
+        }
+
+        #[tokio::test]
+        async fn preempt_after_a_failed_round_closes_its_tool_parts() {
+            let (session, message, journal, watches, routing, cancel) = fixture("failed").await;
+            let token = CancellationToken::new();
+            let mut h = FakeHarness::new(token.clone());
+            // The steer lands while the harness handles a failure it does not retry.
+            (h.failed_cancels, h.failed_gives_up) = (true, true);
+            let (text, open, done) = (PartId::new(), PartId::new(), PartId::new());
+            let calls = [call(ToolCallId::new(), done, "alpha", json!({"a": 1}))];
+            let mut events = vec![
+                crate::events::text_start(session, message, text),
+                crate::events::text_delta(session, message, text, "checking".into()),
+                crate::events::text_end(session, message, text),
+            ];
+            events.extend(requested(session, message, &calls));
+            events.pop(); // The stream breaks before its final frame.
+            events.push(crate::events::tool_input_start(
+                session,
+                message,
+                open,
+                ToolCallId::new(),
+                ToolName::new("bash"),
+            ));
+            h.opens.push_back(OpenPlan::Stream {
+                events: vec![
+                    Ok(events),
+                    Err(ProviderError::StreamInterrupted("reset".into())),
+                ],
+                cancel_at_end: false,
+            });
+            let scope = Scope {
+                watches: &watches,
+                store: &journal as &dyn WorkspaceStorage,
+                emit: &journal,
+                complete: None,
+                provider: &routing,
+                session,
+                message,
+            };
+            assert_eq!(drive_ok(drive(&scope, &mut h, &cancel).await), FR::Stop);
+            assert_eq!(h.failed_calls, 1);
+            let events = journal.events();
+            assert_eq!(skipped_calls(&events), vec![calls[0].call]);
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, E::PartDeleted { part, .. } if *part == open))
+            );
+            let proj = journal
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .proj
+                .clone();
+            let Some(row) = proj.session.messages.iter().find(|r| r.id == message) else {
+                panic!("the segment row exists");
+            };
+            assert!(
+                row.parts.iter().all(|p| !matches!(
+                    p,
+                    PartProjection::Tool {
+                        state: ToolPartState::Pending { .. } | ToolPartState::Running { .. },
+                        ..
+                    }
+                )),
+                "{:?}",
+                row.parts
             );
         }
 

@@ -1,4 +1,4 @@
-use super::emit::Emit;
+use super::{PREEMPT_SKIPPED, emit::Emit};
 use crate::{
     core_kernel::error::CoreError,
     provider::{EventStream, ProviderError, router::BatchEventStream},
@@ -77,6 +77,8 @@ pub struct Failure {
     pub step_started: bool,
     pub saw_tool_call: bool,
     pub saw_text: bool,
+    /// Closes the tool parts the failed round committed if a steer supersedes it.
+    pub(crate) superseded: Vec<E>,
 }
 pub trait CompleteText: Send + Sync {
     fn complete<'a>(
@@ -104,6 +106,7 @@ struct State {
     saw_reason: bool,
     cut: Option<DeadlineCut>,
     preempted: bool,
+    superseded: Vec<E>,
 }
 impl State {
     /// A steer supersedes the reply unless the provider already ended it with a
@@ -311,6 +314,7 @@ pub(super) async fn collect_priced_batches(
             step_started: true,
             saw_tool_call: !b.calls.is_empty(),
             saw_text: b.saw_text,
+            superseded: b.superseded,
         }),
     }
 }
@@ -400,6 +404,16 @@ impl Live {
         }
     }
 }
+/// Tool inputs the provider started but never completed into a call.
+fn incomplete_inputs(calls: &[ToolCall], batch: &[E]) -> Vec<PartId> {
+    batch
+        .iter()
+        .filter_map(|event| match event {
+            E::ToolInputStart { part, .. } if !calls.iter().any(|c| c.part == *part) => Some(*part),
+            _ => None,
+        })
+        .collect()
+}
 fn preempted(preempt: Option<&CancellationToken>) -> bool {
     preempt.is_some_and(CancellationToken::is_cancelled)
 }
@@ -476,13 +490,22 @@ async fn drain(
                 }
                 live.flush_all(emit);
                 b.persist_open(s, m, &mut batch);
+                // A steer can still supersede the failure, as it does a preempted round.
+                let skipped = b
+                    .calls
+                    .iter()
+                    .map(|c| c.skipped_event(s, m, PREEMPT_SKIPPED));
+                let deleted =
+                    incomplete_inputs(&b.calls, &batch)
+                        .into_iter()
+                        .map(|part| E::PartDeleted {
+                            session: s,
+                            message: m,
+                            part,
+                        });
+                b.superseded = skipped.chain(deleted).collect();
                 if !batch.is_empty() {
-                    let outgoing = std::mem::take(&mut batch);
-                    emit.emit(s, outgoing).await?;
-                }
-                if !cancel.is_cancelled() && preempted(preempt) {
-                    b.preempt();
-                    return Ok(());
+                    emit.emit(s, batch).await?;
                 }
                 return Err(error.into());
             }
@@ -643,9 +666,9 @@ async fn drain(
         }));
     }
     if b.preempted {
-        let completed: std::collections::HashSet<PartId> = b.calls.iter().map(|c| c.part).collect();
+        let open = incomplete_inputs(&b.calls, &batch);
         batch.retain(
-            |event| !matches!(event, E::ToolInputStart { part, .. } if !completed.contains(part)),
+            |event| !matches!(event, E::ToolInputStart { part, .. } if open.contains(part)),
         );
     }
     if !b.calls.is_empty() && b.finish != Some(FinishReason::Cancelled) && !b.preempted {
