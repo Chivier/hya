@@ -1117,6 +1117,158 @@ const RUNS: [(&str, Perm); 2] = [
     ),
 ];
 
+/// A user's own call of a tool that writes the path another session's call
+/// writes, with a word of its error, or `None` when it runs and so waits.
+/// `ask_mcp` prompts a user's call too; `ask_tool` does not.
+const USER_CALLS: [(&str, &str, Perm, Option<&str>); 4] = [
+    (
+        "user call denied by a deny rule",
+        "ask_tool",
+        Perm {
+            deny: &["ask_tool"],
+            ..PROMPT
+        },
+        Some("blocked by deny rule ask_tool"),
+    ),
+    (
+        "user call denied by dont_ask",
+        "ask_tool",
+        Perm {
+            mode: PermissionModel::DontAsk,
+            ..PROMPT
+        },
+        Some("permission denied"),
+    ),
+    (
+        "user call refused at its prompt",
+        "ask_mcp",
+        PROMPT,
+        Some("permission denied"),
+    ),
+    ("user call allowed", "ask_tool", PROMPT, None),
+];
+
+/// Makes a user's own call of `tool` under `perm` in one session while a model
+/// call of another session writes the same declared path. Returns how the
+/// call ended within two seconds, while the other call still ran, and how it
+/// ended after the release.
+async fn user_call_while_written(tool: &str, perm: Perm) -> (Option<String>, String) {
+    use hya_domain::domain::effects::{EffectClass, EffectSelector, Exclusivity};
+    let dir = tempfile::tempdir().unwrap();
+    let writes = || {
+        Some(EffectSelector {
+            effect_class: EffectClass::WorkspaceWrite,
+            exclusivity: Some(Exclusivity::Concurrent),
+            read_set: vec![],
+            write_set: vec!["/path".into()],
+        })
+    };
+    let held = Arc::new(UnknownTool::default());
+    let registry = stand_in_registry();
+    let tools: [(Arc<dyn Tool>, ToolPermission); 3] = [
+        (held.clone(), ToolPermission::Tool),
+        (Arc::new(Quick("ask_tool")), ToolPermission::Tool),
+        (Arc::new(Quick("ask_mcp")), ToolPermission::Mcp),
+    ];
+    for (tool, permission) in tools {
+        registry
+            .register_resolved(
+                crate::tool::ResolvedTool::new(tool, permission).with_effect_selector(writes()),
+                &[],
+                None,
+            )
+            .unwrap();
+    }
+    let (tx, _requests) = mpsc::unbounded_channel();
+    let rules = |r: &[&str]| r.iter().map(|s| (*s).to_owned()).collect();
+    let policy = PermissionPolicy::compile(PermissionRuleSpec {
+        default_mode: perm.mode,
+        deny: rules(perm.deny),
+        allow: rules(&["hold_unknown"]),
+        ..Default::default()
+    })
+    .unwrap();
+    let (plane, mut asks) = PermissionPlane::new(policy);
+    let engine = SessionEngine::new(
+        crate::store::SessionStore::connect_memory().await.unwrap(),
+        Arc::new(ProviderRouter::new().with(Arc::new(HeldModel(tx)))),
+        runtime(registry),
+        plane,
+        EventBus::default(),
+    )
+    .with_pure_context(true);
+    let agent = fixture::agent("resident", "fake", dir.path().to_path_buf());
+    let project = || {
+        fixture::project(
+            None,
+            agent.name.clone(),
+            agent.model.clone(),
+            agent.workdir.to_string_lossy().into_owned(),
+        )
+    };
+    let (a, b) = (
+        engine.create(project()).await.unwrap(),
+        engine.create(project()).await.unwrap(),
+    );
+    let admitted = engine
+        .admit_turn::<CoreError>(a, TurnStart::IfIdle, &CancellationToken::new(), async {
+            engine
+                .admit_user_prompt(a, r#"call [["hold_unknown",{"path":"out"}]]"#.into())
+                .await
+                .map(Some)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let run = engine.run_admitted_turn(admitted, &agent, CancellationToken::new(), &[], None, None);
+    let control = async {
+        held.entered.notified().await;
+        let call = async {
+            let out = engine
+                .run_claimed_shell(
+                    b,
+                    MessageId::new(),
+                    &agent,
+                    None,
+                    crate::engine::ClaimedUserTool {
+                        tool: hya_domain::domain::ToolName::new(tool),
+                        input: json!({"path": "out"}),
+                    },
+                    CancellationToken::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+            format!("{:?} {}", out.finish, out.error.unwrap_or_default())
+        };
+        tokio::pin!(call);
+        let ends = async {
+            let during = tokio::select! {
+                e = &mut call => Some(e),
+                () = tokio::time::sleep(Duration::from_secs(2)) => None,
+            };
+            held.release.notify_one();
+            let after = match &during {
+                Some(e) => e.clone(),
+                None => call.await,
+            };
+            (during, after)
+        };
+        let answer = async {
+            while let Some(ask) = asks.recv().await {
+                let _ = ask.reply.send(Decision::Reject { feedback: None });
+            }
+        };
+        tokio::select! {
+            ends = ends => ends,
+            () = answer => unreachable!("the engine keeps its prompt channel"),
+        }
+    };
+    let (result, ends) = tokio::join!(run, control);
+    assert_eq!(result.unwrap(), FinishReason::Stop);
+    ends
+}
+
 /// How the call made after the held one ended: `Err` with its error, `Ok`
 /// when it completed, `None` while it has not ended. The held call is the
 /// first tool call in both columns.
@@ -1259,8 +1411,8 @@ async fn while_held(
 }
 
 /// A call that will not run does not wait for another call: not for a call
-/// of its batch, nor for an execution a steer detached. A call that runs
-/// still waits for both.
+/// of its batch, nor for an execution a steer detached, nor, made by the
+/// user, for another session's call. A call that runs still waits for each.
 #[tokio::test]
 async fn a_call_that_cannot_run_returns_its_error_at_once() {
     tokio::time::timeout(Duration::from_secs(90), async {
@@ -1280,6 +1432,18 @@ async fn a_call_that_cannot_run_returns_its_error_at_once() {
                 if ends != (None, Some(Ok(()))) {
                     failed.push(format!("{row} (steered: {steered}): {ends:?}"));
                 }
+            }
+        }
+        for (row, tool, perm, word) in USER_CALLS {
+            let (during, after) = user_call_while_written(tool, perm).await;
+            let ok = match word {
+                Some(word) => during
+                    .as_ref()
+                    .is_some_and(|e| e.to_lowercase().contains(word)),
+                None => during.is_none() && after.starts_with("Stop"),
+            };
+            if !ok {
+                failed.push(format!("{row}: within 2s {during:?}, at the end {after}"));
             }
         }
         assert!(failed.is_empty(), "failing rows:\n{}", failed.join("\n"));

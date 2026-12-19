@@ -600,6 +600,8 @@ struct Slot {
     call: ToolCall,
     prepared: Result<PreparedCall, String>,
     consent: Option<Result<CallConsent, PermissionError>>,
+    /// The decision a user's own call was refused under before it was scheduled.
+    refused: Option<AuditDecision>,
 }
 
 impl Slot {
@@ -1203,6 +1205,7 @@ impl OwnedGate {
                         .unwrap_or_else(|| unreachable!("prepared call")),
                     call,
                     consent: Some(Ok(CallConsent::default())),
+                    refused: None,
                 })
             })
             .collect();
@@ -1269,6 +1272,49 @@ impl OwnedGate {
                         parked.push(wait_for_approval(idx, w, c));
                     }
                     Err(e) => slot.consent = Some(Err(e)),
+                }
+            }
+        }
+        if ctx.own_call {
+            // A user's own call is announced and settles its permission, prompt
+            // included, before it waits for other calls: a refusal becomes its
+            // consent error, as the approval pass makes it for the model's calls.
+            for slot in slots.iter_mut().flatten() {
+                let Ok(p) = &mut slot.prepared else { continue };
+                if ctx.cancel.is_cancelled() {
+                    break;
+                }
+                ctx.commit_durable(vec![Event::ToolCallRequested {
+                    session: ctx.session,
+                    message: ctx.message,
+                    part: slot.call.part,
+                    call: slot.call.call,
+                    name: ToolName::new(slot.call.name.as_str()),
+                    input: p.input.clone(),
+                    provider_data: None,
+                }])
+                .await?;
+                let (Ok((resolved, inv)), Some(Ok(consent))) = (&p.tool, &mut slot.consent) else {
+                    continue;
+                };
+                let mut decided = None;
+                if let Err(ToolError::Permission(e)) = env
+                    .authorize(
+                        &ctx,
+                        slot.call.call,
+                        resolved,
+                        inv,
+                        &p.input,
+                        &mut p.approval,
+                        consent,
+                        &mut None,
+                        &mut decided,
+                        &ctx.cancel,
+                        &preempt,
+                    )
+                    .await
+                {
+                    (slot.consent, slot.refused) = (Some(Err(e)), decided);
                 }
             }
         }
@@ -1492,6 +1538,7 @@ impl OwnedGate {
                             call,
                             prepared: Ok(prep),
                             consent: None,
+                            refused: None,
                         });
                     }
                     Ok(Progress::Skipped) => {
@@ -1657,6 +1704,7 @@ impl OwnedGate {
             mut call,
             prepared,
             consent,
+            refused,
         }: Slot,
         env: Arc<StepEnv>,
         jobs: TaskTracker,
@@ -1685,18 +1733,6 @@ impl OwnedGate {
             call.raw_input = None;
         }
         call.input = input;
-        if ctx.own_call {
-            ctx.commit_durable(vec![Event::ToolCallRequested {
-                session: ctx.session,
-                message: ctx.message,
-                part: call.part,
-                call: call.call,
-                name: ToolName::new(call.name.as_str()),
-                input: call.input.clone(),
-                provider_data: None,
-            }])
-            .await?;
-        }
         let effect = effects.as_ref().map(|e| e.effect_class);
         let mut after_hooks = tool_hooks
             .as_deref()
@@ -1709,7 +1745,7 @@ impl OwnedGate {
         let nested_overload = Arc::new(AtomicBool::new(false));
         let mut fcap = FileCapture::default();
         let (mut ends_turn, mut notices, mut ran_mutating) = (false, Notices::Allowed, false);
-        let (mut deferred, mut actual) = (None, None);
+        let (mut deferred, mut actual) = (None, refused);
         let (mut result, mut policy) = (Err(ToolError::Cancelled), ToolResultPolicy::Default);
         let mut dispatched = false;
         let mut preempt_skipped = false;
