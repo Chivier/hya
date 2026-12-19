@@ -2645,6 +2645,9 @@ impl TurnBinding {
                         tools.insert(pname.clone(), res.clone());
                     }
                     CandKind::Mcp(res) => {
+                        if tools.contains_key(pname) {
+                            return Err(coll(bid, pname.clone()));
+                        }
                         tools.insert(pname.clone(), res.clone());
                     }
                     CandKind::Skill(_) => return Err(unknown_ref(bid, KIND[k], cid)),
