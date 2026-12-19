@@ -4719,18 +4719,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn steering_maps_four_outcomes_and_api_errors() {
+    async fn steering_maps_api_errors() {
         let mock = Arc::new(SteerMock::default());
         mock.health
             .store(true, std::sync::atomic::Ordering::Release);
-        for (outcome, turn, msg) in [
-            ("injected", "U1", "U2"),
-            ("noActiveTurn", "", ""),
-            ("turnMismatch", "U1", ""),
-            ("notSteerable", "", ""),
-        ] {
-            lock(&mock.replies).push_back((outcome.into(), turn.into(), msg.into()));
-        }
         let url = spawn_steer_mock(mock.clone()).await;
         let agent = steering_agent(url);
         let active = bound_prompt(CancellationToken::new(), true, "U1");
@@ -4741,34 +4733,6 @@ mod tests {
         let (mut editor, task) = start_rpc(agent).await;
         rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
         let _ = rpc_recv(&mut editor, 1).await;
-        let wants = [
-            ("injected", json!({}), "injected", None),
-            (
-                "noActiveTurn",
-                json!({"steering":{"idleBehavior":"promptRequired"}}),
-                "promptRequired",
-                Some("noRunningTurn"),
-            ),
-            ("turnMismatch", json!({}), "failed", Some("turnMismatch")),
-            ("notSteerable", json!({}), "failed", Some("notSteerable")),
-        ];
-        for (n, (reply, meta, expected, reason)) in wants.into_iter().enumerate() {
-            let id = n as u64 + 2;
-            let _ = reply;
-            rpc_send(
-                &editor,
-                Some(id),
-                "_session/steering",
-                steering_call("S", "steer", meta),
-            );
-            let wire = rpc_recv(&mut editor, id).await;
-            assert_eq!(wire["result"]["outcome"], expected, "{wire}");
-            if let Some(reason) = reason {
-                assert_eq!(wire["result"]["reason"], reason, "{wire}");
-            } else {
-                assert_eq!(wire["result"]["_meta"]["hya"]["messageId"], "U2");
-            }
-        }
         lock(&mock.failure).replace((400, "invalid_argument".into(), "bad image".into()));
         rpc_send(
             &editor,
@@ -4994,32 +4958,97 @@ mod tests {
         let _ = task.await;
     }
 
-    /// Target binding compares `expectedTurnId` with the bound turn before
-    /// asking whether that turn can be steered.
+    /// What `_session/steering` answers by the local prompt (none, a steerable
+    /// or a non-steerable prompt bound to U1, or one being stopped), the
+    /// request (`expectedTurnId` U1 or U0, `pr` for `idleBehavior:
+    /// "promptRequired"`, `key` for a `clientMessageId` recorded in U1), and the
+    /// daemon's `SteerTurn` reply ("-": nothing may be sent). `want` is the
+    /// outcome, the `failed` reason, or the JSON-RPC error code. The target is
+    /// compared before steerability, and a recorded key goes to the daemon,
+    /// which replays its receipt.
+    const ACP_STEER_ROWS: &[(&str, &str, &str, &str)] = &[
+        ("none", "", "-", "startedNewTurn"),
+        ("none", "pr", "-", "promptRequired"),
+        ("none", "U1", "injected", "injected"),
+        ("none", "U0", "noActiveTurn", "turnMismatch"),
+        ("none", "U0 pr", "noActiveTurn", "turnMismatch"),
+        ("none", "U0", "turnMismatch", "turnMismatch"),
+        ("none", "U0", "notSteerable", "notSteerable"),
+        ("none", "key", "injected", "injected"),
+        ("none", "key", "invalid", "-32602"),
+        ("steerable", "", "injected", "injected"),
+        ("steerable", "U1", "injected", "injected"),
+        ("steerable", "U0", "-", "turnMismatch"),
+        ("steerable", "", "noActiveTurn", "sessionBusy"),
+        ("steerable", "pr", "noActiveTurn", "promptRequired"),
+        ("steerable", "U1", "noActiveTurn", "turnMismatch"),
+        ("steerable", "", "turnMismatch", "turnMismatch"),
+        ("steerable", "U1", "notSteerable", "notSteerable"),
+        ("steerable", "key", "injected", "injected"),
+        ("command", "", "-", "notSteerable"),
+        ("command", "U1", "-", "notSteerable"),
+        ("command", "U0", "-", "turnMismatch"),
+        ("command", "pr", "-", "notSteerable"),
+        ("command", "key", "injected", "injected"),
+        ("stopped", "", "-", "stopped"),
+        ("stopped", "pr", "-", "promptRequired"),
+        ("stopped", "U1", "-", "turnMismatch"),
+        ("stopped", "key", "injected", "injected"),
+    ];
+
     #[tokio::test]
-    async fn steering_compares_the_target_before_steerability() {
+    async fn steering_answers_by_the_local_prompt_the_target_and_the_daemon() {
         let mock = Arc::new(SteerMock::default());
         mock.health.store(true, Relaxed);
+        lock(&mock.recorded).push(json!({"kind":"applied","payload":{"turnId":"U1","messageId":"U2","clientMessageId":"C2"}}));
         let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
         let (mut editor, task) = start_rpc(agent.clone()).await;
         rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
         let _ = rpc_recv(&mut editor, 1).await;
-        let rows = [
-            (true, None, "injected"),
-            (true, Some("U1"), "injected"),
-            (true, Some("U0"), "turnMismatch"),
-            (false, None, "notSteerable"),
-            (false, Some("U1"), "notSteerable"),
-            (false, Some("U0"), "turnMismatch"),
-        ];
-        for (id, (steerable, expected, want)) in (2..).zip(rows) {
-            let active = bound_prompt(CancellationToken::new(), steerable, "U1");
-            lock(&agent.sessions).insert(
-                SessionId::new("S"),
-                steering_session(&agent, "S", Some(active)),
-            );
-            let calls = lock(&mock.calls).len();
-            let meta = json!({"hya": {"expectedTurnId": expected}});
+        let mut failed = Vec::new();
+        for (id, &(local, request, reply, want)) in (2..).zip(ACP_STEER_ROWS) {
+            let words: Vec<_> = request.split_whitespace().collect();
+            let expected = words.iter().copied().find(|w| w.starts_with('U'));
+            let (prompt_required, keyed) = (words.contains(&"pr"), words.contains(&"key"));
+            let active = match local {
+                "none" => None,
+                "stopped" => {
+                    let cancel = CancellationToken::new();
+                    cancel.cancel();
+                    Some(bound_prompt(cancel, true, "U1"))
+                }
+                _ => Some(bound_prompt(
+                    CancellationToken::new(),
+                    local == "steerable",
+                    "U1",
+                )),
+            };
+            lock(&agent.sessions)
+                .insert(SessionId::new("S"), steering_session(&agent, "S", active));
+            lock(&mock.replies).clear();
+            lock(&mock.failure).take();
+            match reply {
+                "-" => {}
+                "invalid" => {
+                    let error = "clientMessageId already identifies another input";
+                    lock(&mock.failure).replace((400, "invalid_argument".into(), error.into()));
+                }
+                outcome => {
+                    let message = if outcome == "injected" { "U2" } else { "" };
+                    lock(&mock.replies).push_back((outcome.into(), "U1".into(), message.into()));
+                }
+            }
+            let (calls, creates) = (lock(&mock.calls).len(), lock(&mock.creates).len());
+            let mut meta = json!({"hya": {}});
+            if let Some(expected) = expected {
+                meta["hya"]["expectedTurnId"] = json!(expected);
+            }
+            if keyed {
+                meta["hya"]["clientMessageId"] = json!("C2");
+            }
+            if prompt_required {
+                meta["steering"] = json!({"idleBehavior": "promptRequired"});
+            }
             rpc_send(
                 &editor,
                 Some(id),
@@ -5027,17 +5056,28 @@ mod tests {
                 steering_call("S", "x", meta),
             );
             let wire = rpc_recv(&mut editor, id).await;
-            let row = format!("steerable={steerable} expected={expected:?}: {wire}");
-            if want == "injected" {
-                assert_eq!(wire["result"]["outcome"], "injected", "{row}");
-                assert_eq!(lock(&mock.calls).len(), calls + 1, "{row}");
-            } else {
-                assert_eq!(wire["result"]["outcome"], "failed", "{row}");
-                assert_eq!(wire["result"]["reason"], want, "{row}");
-                assert_eq!(lock(&mock.calls).len(), calls, "{row}");
+            let got = match wire["result"]["outcome"].as_str() {
+                Some("failed") => wire["result"]["reason"].as_str().unwrap_or("").to_owned(),
+                Some(outcome) => outcome.to_owned(),
+                None => wire["error"]["code"].to_string(),
+            };
+            let sent: Vec<_> = lock(&mock.calls)[calls..]
+                .iter()
+                .map(|(_, turn, _)| turn.clone())
+                .collect();
+            let want_sent = match reply {
+                "-" => Vec::new(),
+                _ => vec![expected.unwrap_or("U1").to_owned()],
+            };
+            let created = lock(&mock.creates).len() - creates;
+            if got != want || sent != want_sent || created != usize::from(want == "startedNewTurn")
+            {
+                failed.push(format!(
+                    "{local} [{request}] reply={reply}: {got}, sent {sent:?}, created {created}; want {want}"
+                ));
             }
         }
-        assert!(lock(&mock.creates).is_empty());
+        assert!(failed.is_empty(), "failing cells:\n{}", failed.join("\n"));
         drop(editor);
         let _ = task.await;
     }
