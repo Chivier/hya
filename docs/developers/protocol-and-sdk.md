@@ -89,6 +89,8 @@ The answer is decided in this order: a `clientMessageId` the session already rec
 | `turnMismatch` | Something runs, but not the target: an earlier or unknown turn, a steer's `messageId`, the note row of a direct shell turn, or any target while compaction runs. |
 | `notSteerable` | The target is the running turn, but it is not a steerable user prompt: an exclusive command, a restore, a direct shell turn, or a turn a bundle or the host runtime started, such as a background-job wake-up turn. |
 
+While the session is being deleted or the daemon is shutting down, `SteerTurn` fails with `409 session_busy`, like `CreateTurn`, also for a steer accepted earlier that has not reached its turn yet.
+
 An accepted steer is recorded as a regular user message preceded by an `Event::Extension` with bundle `hya.steer`, kind `applied`, and payload `{turnId, messageId, assistantId, clientMessageId, digest}`. Transcript replay keeps the steer message and its assistant segment attached to the origin `turnId`; `GetTurn`/`WaitTurn` accept the steer's `messageId` as an alias for that origin turn. A prompt that `CreateTurn` recorded under a `clientMessageId` is not a steer: it is preceded by kind `opened` with payload `{turnId, clientMessageId, digest}`, where `turnId` is the prompt's own message id. Completion notices are recorded the same way with kind `delivered` and payload `{turnId, assistantId, noticeId, executionId}`, where `noticeId` is the `[Execution updates]` message that carried the notice; a refused turn leaves that message out of model context with the rest of the turn.
 
 Probe support before exposing steering:

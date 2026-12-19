@@ -169,8 +169,9 @@ impl Turns<'_> {
         client_message_id: Option<String>,
     ) -> Result<pb::SteerTurnResponse, ApiError> {
         require_session(self.catalog.engine, session).await?;
-        // Like a new turn, a steer may not start work on a session being deleted.
-        if self.runs.deleting(session) {
+        // Like a new turn, a steer may not start work on a session being
+        // deleted or on a daemon that is shutting down.
+        if self.runs.deleting(session) || self.runs.draining() {
             return Err(ApiError::session_busy());
         }
         let target = turn
@@ -254,9 +255,11 @@ impl Turns<'_> {
         } else {
             Ok(SteerOutcome::NoActiveTurn)
         };
-        // Deletion began after this steer was accepted and kept the prompt
-        // from resuming.
-        if !matches!(answer, Ok(SteerOutcome::Injected { .. })) && self.runs.deleting(session) {
+        // Deletion or shutdown began after this steer was accepted and kept
+        // the prompt from resuming.
+        if !matches!(answer, Ok(SteerOutcome::Injected { .. }))
+            && (self.runs.deleting(session) || self.runs.draining())
+        {
             return Err(ApiError::session_busy());
         }
         let outcome = answer?;
