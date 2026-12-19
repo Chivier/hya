@@ -398,7 +398,9 @@ impl TurnLease {
     pub(crate) fn set_message(&self, m: MessageId, ap: bool) {
         self.edit(|t| (t.message, t.answers_prompt) = (Some(m), ap));
     }
-    pub(crate) fn set_prompt(&self, prompt: MessageId) {
+    /// Record the turn's public id, the user message it admitted. A steer that
+    /// names it is answered as not steerable unless the turn has an inbox.
+    pub fn set_prompt(&self, prompt: MessageId) {
         self.edit(|t| t.prompt = Some(prompt));
     }
     pub(crate) fn set_binding(&self, b: TurnBinding) {

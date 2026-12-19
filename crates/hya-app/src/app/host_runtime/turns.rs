@@ -307,6 +307,9 @@ impl AppHostRuntime {
                 )
                 .await
                 .map_err(map_turn)?;
+            if let Some(lease) = &lease {
+                lease.set_prompt(id);
+            }
             fenced.then_some(id)
         } else if fenced || has_adm {
             None
@@ -315,11 +318,11 @@ impl AppHostRuntime {
                 .read_projection_shared(session)
                 .await
                 .map_err(map_core)?;
-            p.session
-                .messages
-                .last()
-                .filter(|m| m.role == Role::User)
-                .map(|m| m.id)
+            let answered = p.session.messages.last().filter(|m| m.role == Role::User);
+            if let (Some(lease), Some(m)) = (&lease, answered) {
+                lease.set_prompt(m.id);
+            }
+            answered.map(|m| m.id)
         };
         let adm_err: Arc<Mutex<Option<HostError>>> = Arc::default();
         let starter = starter

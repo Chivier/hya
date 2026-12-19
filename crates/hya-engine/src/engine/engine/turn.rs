@@ -289,7 +289,12 @@ impl SessionEngine {
                     .as_ref()
                     .map_or_else(|| cancel.clone(), |lease| lease.bind_cancel(&cancel));
                 match admit(admission_cancel).await? {
-                    Some(p) => admitted_prompt = Some(p),
+                    Some(p) => {
+                        if let Some(lease) = &lease {
+                            lease.set_prompt(p);
+                        }
+                        admitted_prompt = Some(p);
+                    }
                     None => return Ok(DrivenTurnEnd::Skipped),
                 }
             }
@@ -362,7 +367,10 @@ impl SessionEngine {
         }
         if let Some(admit) = admission {
             match admit(cancel.clone()).await {
-                Ok(Some(p)) => admitted_prompt = Some(p),
+                Ok(Some(p)) => {
+                    lease.set_prompt(p);
+                    admitted_prompt = Some(p);
+                }
                 Ok(None) => return Ok(DrivenTurnEnd::Skipped),
                 Err(e) => {
                     return self
