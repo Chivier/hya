@@ -661,14 +661,18 @@ async fn a_steer_during_shutdown_resumes_no_settling_prompt() {
 }
 
 /// Holds a session deletion in its close hook, after deletion stopped the
-/// session's writers and before it removes the log.
-struct HeldClose {
+/// session's writers and before it removes the log, and a steer with the text
+/// `redirect` in its user-message hook, inside `SteerTurn` after its entry checks.
+#[derive(Default)]
+struct Held {
     closing: Notify,
     release: Notify,
+    steering: Notify,
+    steer: Notify,
 }
 
-impl hya_backend::engine::NativeHook for HeldClose {
-    crate::doubles::hook!("held-close", SessionClose);
+impl hya_backend::engine::NativeHook for Held {
+    crate::doubles::hook!("held", SessionClose, MessageUserBefore);
     fn session_close<'a>(
         &'a self,
         _: hya_backend::tool::host_runtime::NativeSessionCloseInput,
@@ -680,6 +684,130 @@ impl hya_backend::engine::NativeHook for HeldClose {
             Ok(())
         })
     }
+    fn message_user_before<'a>(
+        &'a self,
+        input: hya_backend::engine::hooks::NativeMessageUserBeforeInput,
+    ) -> futures::future::BoxFuture<'a, Result<String, hya_backend::tool::host_runtime::HostError>>
+    {
+        Box::pin(async move {
+            if input.text == "redirect" {
+                self.steering.notify_one();
+                self.steer.notified().await;
+            }
+            Ok(input.text)
+        })
+    }
+}
+
+/// What `SteerTurn` answers once the session is being deleted or the daemon
+/// shuts down. A recorded key replays its receipt, or conflicts, as in every
+/// state. Any other steer is refused like a new turn.
+async fn a_steer_during_deletion_or_shutdown_answers_a_recorded_key_first() {
+    let mut failures = Vec::new();
+    for delete in [true, false] {
+        let stop = if delete { "delete" } else { "shutdown" };
+        let dir = support::tempdir("stop-steer");
+        let (gate, entered) = (Arc::new(Semaphore::new(1)), Arc::new(Semaphore::new(0)));
+        let store = SessionStore::connect_memory().await.unwrap();
+        let (engine, _) = crate::server::harness::engine_on(
+            store.clone(),
+            GatedProvider::with_entered(Arc::clone(&gate), Arc::clone(&entered)),
+            crate::common::policy(&[], &[]),
+        );
+        let hook = Arc::new(Held::default());
+        let engine = Arc::new((*engine).clone().with_hooks(hook.clone()));
+        let state = state_of(store, Arc::clone(&engine), dir.clone()).build();
+        let app = router(state.clone());
+        let session = create_session(&app, &dir).await;
+        let sid: SessionId = session.parse().unwrap();
+        // A prompt recorded under key K has ended; a second prompt runs.
+        let keyed = start_turn(
+            &app,
+            &session,
+            json!({"prompt": {"text": "go"}, "clientMessageId": "K"}),
+        )
+        .await;
+        wait_turn(&app, &session, &keyed).await;
+        let running = start_turn(&app, &session, json!({"prompt": {"text": "run"}})).await;
+        tokio::time::timeout(Duration::from_secs(5), entered.acquire_many(2))
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        let steer = |turn: &str, body: Value| {
+            let (app, path) = (
+                app.clone(),
+                format!("/v2/sessions/{session}/turns/{turn}/steer"),
+            );
+            tokio::spawn(async move { crate::server::harness::post(&app, &path, body).await })
+        };
+        let deleted = if delete {
+            let deleted = tokio::spawn(public_delete(state.clone(), sid, false));
+            tokio::time::timeout(Duration::from_secs(5), hook.closing.notified())
+                .await
+                .unwrap();
+            Some(deleted)
+        } else {
+            state
+                .stop_for_restart(Duration::from_secs(5))
+                .await
+                .unwrap();
+            None
+        };
+        assert!(
+            !engine.turn_active(sid),
+            "{stop} stopped the running prompt"
+        );
+        let replay = (StatusCode::OK, json!(["injected", keyed, keyed]));
+        let busy = (StatusCode::CONFLICT, json!("session_busy"));
+        let rows = [
+            (
+                "recorded key",
+                steer(
+                    &keyed,
+                    json!({"prompt": {"text": "go"}, "clientMessageId": "K"}),
+                ),
+                replay,
+            ),
+            (
+                "recorded key, other content",
+                steer(
+                    &keyed,
+                    json!({"prompt": {"text": "other"}, "clientMessageId": "K"}),
+                ),
+                (StatusCode::BAD_REQUEST, json!("invalid_argument")),
+            ),
+            (
+                "new key",
+                steer(
+                    &running,
+                    json!({"prompt": {"text": "again"}, "clientMessageId": "N"}),
+                ),
+                busy,
+            ),
+        ];
+        for (row, answer, want) in rows {
+            let (status, body) = answer.await.unwrap();
+            let got = if status == StatusCode::OK {
+                (
+                    status,
+                    json!([body["outcome"], body["turnId"], body["messageId"]]),
+                )
+            } else {
+                (status, body["error"]["code"].clone())
+            };
+            if got != want {
+                failures.push(format!("{stop} · {row}: got {got:?}, want {want:?}"));
+            }
+        }
+        if let Some(deleted) = deleted {
+            hook.release.notify_one();
+            deleted.await.unwrap().unwrap();
+        }
+        gate.add_permits(10);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// A follow prompt settling on background work takes steers, but not while
@@ -694,10 +822,7 @@ async fn a_steer_during_deletion_resumes_no_settling_prompt() {
         GatedProvider::with_entered(Arc::clone(&gate), Arc::clone(&entered)),
         crate::common::policy(&[], &[]),
     );
-    let hook = Arc::new(HeldClose {
-        closing: Notify::new(),
-        release: Notify::new(),
-    });
+    let hook = Arc::new(Held::default());
     let engine = Arc::new((*engine).clone().with_hooks(hook.clone()));
     let state = state_of(store, Arc::clone(&engine), dir.clone()).build();
     let app = router(state.clone());
@@ -1767,6 +1892,7 @@ async fn v2_streaming_and_shutdown_suite_1() {
     delete_session_stops_background_job().await;
     a_steer_during_deletion_resumes_no_settling_prompt().await;
     a_steer_during_shutdown_resumes_no_settling_prompt().await;
+    a_steer_during_deletion_or_shutdown_answers_a_recorded_key_first().await;
     cancel_ends_a_prompt_waiting_for_service_work().await;
     awaited_background_job_holds_the_turn_until_cancel_stops_it().await;
     awaited_turn_waits_only_for_its_own_child_sessions().await;
