@@ -310,6 +310,8 @@ describe("Steering from the TUI", () => {
     { state: "own shell", want: "cannot accept a steer" },
     { state: "other shell", want: "cannot accept a steer" },
     { state: "manual compaction", want: "cannot accept a steer" },
+    // CreateTurn has not answered, so the TUI does not know its prompt's id.
+    { state: "own prompt being sent", want: "your prompt is still being sent" },
   ]
   for (const row of steerRows) {
     test(`/steer during ${row.state}${row.reply ? ` · ${row.reply}` : ""}`, async () => {
@@ -318,7 +320,7 @@ describe("Steering from the TUI", () => {
       const note: MessageInfo = { id: "N1", role: "ROLE_USER", parts: [{ id: "n1p", text: { text: shellMarker } }] }
       const app = await renderApp({
         seed: {
-          sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", busy: row.state !== "idle" && row.state !== "own shell", lastSeq: "5" }],
+          sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", busy: !["idle", "own shell", "own prompt being sent"].includes(row.state), lastSeq: "5" }],
           messages: { s1: row.state === "other shell" ? [first, note, { id: "M1", role: "ROLE_ASSISTANT", parts: [] }] : row.state === "idle" ? [] : [first] },
           onRequest: async (method, path) => {
             if (path === "/v2/health") return jsonResponse({ ok: true, capabilities: ["steering"] })
@@ -337,6 +339,10 @@ describe("Steering from the TUI", () => {
           void app.controller.submit("!sleep 30", "message")
           await app.waitFor(() => app.store.state.pendingShell !== undefined)
           app.backend.emitSession("s1", { messageStarted: { message: "N1", role: "ROLE_USER" } })
+        }
+        if (row.state === "own prompt being sent") {
+          void app.controller.submit("second prompt", "message")
+          await app.waitFor(() => app.store.state.queued.some((i) => i.state === "sending"))
         }
         await app.controller.submit("/steer use a shorter timeout", "command")
         if (row.reply !== "injected") await app.waitFor(() => app.controller.ui.composerInput?.text === "use a shorter timeout")

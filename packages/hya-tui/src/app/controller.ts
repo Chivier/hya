@@ -1105,6 +1105,7 @@ export const fileSuggestionLimit = 8
 export class NoProjectError extends Error { constructor() { super(noProjectStatus); this.name = "NoProjectError" } }
 export const secretEntryHint = "paste or type the relay link (hidden) · Enter connects · Esc cancels", relayLinkRefusedStatus = "Not sent · the input holds a relay link, which is a secret · /connect-remote takes it", bridgeDownPromptStatus = "Not sent · the relay bridge exited · /connect-remote <link> connects again", stoppedPromptStatus = "Not sent · the backend is stopped (hya server stop) · /reconnect starts it again"
 export const steerUnavailableStatus = "Steer unavailable: this server does not support native steering · message not sent · press Enter to queue"
+export const steerWhileSendingStatus = "Cannot steer: your prompt is still being sent · message not sent · press Enter to queue"
 export const steerOutcomeStatus = (outcome: string | undefined, turnId: string) => outcome === "noActiveTurn" ? "No active turn to steer · message not sent · press Enter to queue"
   : outcome === "turnMismatch" ? `Turn ${turnId || "unknown"} is no longer active · steer not applied to another turn · press Enter to queue`
   : outcome === "notSteerable" ? "The active turn cannot accept a steer right now · message not applied · press Enter to queue"
@@ -1313,6 +1314,8 @@ export function createController({ client, store, directory, remote: startedRemo
     const report = (message: string, restored = false) => status(restored ? `${message} · draft restored` : message)
     const local = localSteerOutcome()
     if (local) { report(steerOutcomeStatus(local, ""), restore()); return }
+    // Our prompt's turn id is known once CreateTurn answers; the last user row is an earlier turn.
+    if (!store.state.turnId && store.state.queued.some((i) => i.session === sel.id && i.state === "sending")) { report(steerWhileSendingStatus, restore()); return }
     if (typeof client.steerTurn !== "function") { report(steerUnavailableStatus, restore()); return }
     // A queued prompt may take over this session while the health check runs.
     const turn = currentSteerTurnId()
