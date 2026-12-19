@@ -45,9 +45,9 @@ workspace roots too: a call waits for another session's call to end when their t
 overlap and either one writes. A call that cannot start, because its tool is unknown,
 its input is rejected before the tool starts, a hook blocks it or permission is refused,
 returns its error without waiting for other calls; it waits only for a free slot when its
-batch already runs as many calls as `admission.session_tools` allows (or `admission.tools`
-for its depth, when lower). Nested calls from one Code Mode
-program or native tool call follow the same dependency rules.
+batch already runs as many calls at once as the configured
+[concurrency limits](../advanced/tuning.md#default-admission-pools-by-session-depth) allow.
+Nested calls from one Code Mode program or native tool call follow the same dependency rules.
 
 A background job can continue after its shell call returns. If a post-write
 normalizer rewrites an existing file while a job is running in that session,
