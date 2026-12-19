@@ -42,8 +42,10 @@ steps, for example finishing an edit before building the edited file. Exclusive 
 unresolved effects and session-control calls run alone in their batch, and only their
 own session waits for them. Conflicting declared targets are ordered across sessions and
 workspace roots too: a call waits for another session's call to end when their targets
-overlap and either one writes. Nested calls from one Code Mode program or native tool
-call follow the same dependency rules.
+overlap and either one writes. A call that cannot start, because its tool is unknown,
+its input is rejected before the tool starts, a hook blocks it or permission is refused,
+returns its error without waiting for other calls. Nested calls from one Code Mode
+program or native tool call follow the same dependency rules.
 
 A background job can continue after its shell call returns. If a post-write
 normalizer rewrites an existing file while a job is running in that session,

@@ -4,6 +4,7 @@ use super::super::SessionEngine;
 use super::super::steering::{BUNDLE, SteerOutcome};
 use super::super::{AdmittedTurn, AgentSpec, fixture};
 use crate::core_kernel::CoreError;
+use crate::engine::hooks::{NativeToolBeforeInput, NativeToolBeforeOutcome};
 use crate::engine::{
     EventBus,
     test_support::{runtime, stand_in_registry},
@@ -12,6 +13,7 @@ use crate::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
 use crate::provider_test_support::{FakeProvider, FakeStep};
+use crate::tool::host_runtime::{HookPoint, HostError, NativeHook};
 use crate::tool::{
     PermissionPlane, PermissionPolicy, Tool, ToolCtx, ToolError, ToolPermission,
     host_runtime::TurnStart,
@@ -94,6 +96,23 @@ impl Provider for HeldModel {
             ]),
             Some(text) if text.starts_with("[Execution updates]\n") => {
                 Some(FakeStep::text_round("complete"))
+            }
+            // `call [[name, input], …]` makes these calls once, then answers.
+            Some(text) if text.starts_with("call ") => Some(match req.messages.last() {
+                Some(Message::User { .. }) => {
+                    let calls: Vec<(String, Value)> = serde_json::from_str(&text[5..]).unwrap();
+                    let mut steps: Vec<_> = calls
+                        .into_iter()
+                        .map(|(name, input)| FakeStep::tool(name, input))
+                        .collect();
+                    steps.push(FakeStep::Finish(FinishReason::ToolCalls));
+                    steps
+                }
+                _ => FakeStep::text_round("answer"),
+            }),
+            // Feedback on the calls' errors gets an answer too.
+            _ if user_texts(&req).iter().any(|t| t.starts_with("call ")) => {
+                Some(FakeStep::text_round("answer"))
             }
             _ => None,
         };
@@ -676,6 +695,210 @@ async fn a_detached_call_records_the_approval_it_ran_under_once() {
             })
             .collect();
         assert_eq!((allowed, receipts), (1, vec![true]));
+    })
+    .await
+    .unwrap();
+}
+
+/// A tool that returns at once.
+struct Quick(&'static str);
+
+impl Tool for Quick {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn schema(&self) -> hya_domain::domain::ToolSchema {
+        hya_domain::domain::ToolSchema {
+            name: self.0.into(),
+            description: "quick tool".into(),
+            input_schema: json!({"type":"object"}),
+            output_schema: None,
+        }
+    }
+    fn execute<'a>(
+        &'a self,
+        _: &'a ToolCtx,
+        _: Value,
+    ) -> futures::future::BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async { Ok(json!({})) })
+    }
+}
+
+/// Vetoes every call whose input has a `veto` field.
+struct Veto;
+
+impl NativeHook for Veto {
+    fn id(&self) -> &str {
+        "veto"
+    }
+    fn hook_points(&self) -> &[HookPoint] {
+        &[HookPoint::ToolExecuteBefore]
+    }
+    fn tool_execute_before<'a>(
+        &'a self,
+        i: NativeToolBeforeInput,
+    ) -> futures::future::BoxFuture<'a, Result<NativeToolBeforeOutcome, HostError>> {
+        Box::pin(async move {
+            Ok(if i.input.get("veto").is_some() {
+                NativeToolBeforeOutcome::Veto {
+                    reason: "vetoed".into(),
+                }
+            } else {
+                NativeToolBeforeOutcome::Continue { input: i.input }
+            })
+        })
+    }
+}
+
+/// Calls that end without running their tool, with a word of their error.
+const CANNOT_RUN: [(&str, &str, &str); 4] = [
+    ("unknown tool", r#"["no_such_tool",{}]"#, "no_such_tool"),
+    (
+        "input rejected on resolution",
+        r#"["bash",{}]"#,
+        "command must be a string",
+    ),
+    (
+        "vetoed by a hook",
+        r#"["hold_unknown",{"veto":true}]"#,
+        "vetoed",
+    ),
+    (
+        "refused permission",
+        r#"["ask_tool",{}]"#,
+        "permission denied",
+    ),
+];
+
+/// Makes `call` while `hold_unknown` runs: in the same batch, or after a
+/// steer detached `hold_unknown`. Returns the call's error if it arrived
+/// within two seconds, while `hold_unknown` still ran.
+async fn error_while_held(call: &str, steered: bool) -> Option<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let held = Arc::new(UnknownTool::default());
+    let registry = stand_in_registry();
+    registry
+        .register_with_permission(held.clone(), ToolPermission::ReadOnly)
+        .unwrap();
+    registry
+        .register_with_permission(Arc::new(Quick("ask_tool")), ToolPermission::Tool)
+        .unwrap();
+    let (tx, mut requests) = mpsc::unbounded_channel();
+    let (plane, mut asks) = PermissionPlane::new(PermissionPolicy::default());
+    let engine = SessionEngine::new(
+        crate::store::SessionStore::connect_memory().await.unwrap(),
+        Arc::new(ProviderRouter::new().with(Arc::new(HeldModel(tx)))),
+        runtime(registry),
+        plane,
+        EventBus::default(),
+    )
+    .with_pure_context(true)
+    .with_hooks(Arc::new(Veto));
+    let agent = fixture::agent("resident", "fake", dir.path().to_path_buf());
+    let s = engine
+        .create(fixture::project(
+            None,
+            agent.name.clone(),
+            agent.model.clone(),
+            agent.workdir.to_string_lossy().into_owned(),
+        ))
+        .await
+        .unwrap();
+    let first = if steered {
+        "run".to_owned()
+    } else {
+        format!(r#"call [["hold_unknown",{{}}],{call}]"#)
+    };
+    let admitted = engine
+        .admit_turn::<CoreError>(s, TurnStart::IfIdle, &CancellationToken::new(), async {
+            engine.admit_user_prompt(s, first).await.map(Some)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    admitted.enable_steering();
+    let turn = admitted.prompt();
+    let run = engine.run_admitted_turn(admitted, &agent, CancellationToken::new(), &[], None, None);
+    let control = async {
+        held.entered.notified().await;
+        if steered {
+            let steer = format!("call [{call}]");
+            assert!(matches!(
+                engine
+                    .steer_turn(s, turn, steer, vec![], None)
+                    .await
+                    .unwrap(),
+                SteerOutcome::Injected { .. }
+            ));
+        }
+        let failed = async {
+            loop {
+                let projected = engine.read_projection_shared(s).await.unwrap();
+                let error = projected
+                    .session
+                    .messages
+                    .iter()
+                    .flat_map(|m| &m.parts)
+                    .find_map(|p| match p {
+                        hya_domain::domain::PartProjection::Tool {
+                            state: hya_domain::domain::ToolPartState::Error { message, .. },
+                            ..
+                        } => Some(message.clone()),
+                        _ => None,
+                    });
+                if let Some(error) = error {
+                    break error;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let refuse = async {
+            while let Some(ask) = asks.recv().await {
+                let reject = crate::tool::Decision::Reject { feedback: None };
+                ask.reply.send(reject).unwrap();
+            }
+        };
+        let error = tokio::select! {
+            e = failed => Some(e),
+            () = refuse => None,
+            () = tokio::time::sleep(Duration::from_secs(2)) => None,
+        };
+        // After a steer the model also gets the error before the release: its
+        // third request follows `run` and the steer.
+        let answered = !steered
+            || tokio::time::timeout(Duration::from_secs(2), async {
+                for _ in 0..3 {
+                    requests.recv().await.unwrap();
+                }
+            })
+            .await
+            .is_ok();
+        held.release.notify_one();
+        error.filter(|_| answered)
+    };
+    let (result, error) = tokio::join!(run, control);
+    assert_eq!(result.unwrap(), FinishReason::Stop);
+    error
+}
+
+/// A call that will not run does not wait for another call: not for a call
+/// of its batch, nor for an execution a steer detached.
+#[tokio::test]
+async fn a_call_that_cannot_run_returns_its_error_at_once() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut failed = Vec::new();
+        for (row, call, word) in CANNOT_RUN {
+            for steered in [true, false] {
+                let error = error_while_held(call, steered).await;
+                if !error
+                    .as_deref()
+                    .is_some_and(|e| e.to_lowercase().contains(word))
+                {
+                    failed.push(format!("{row} (steered: {steered}): {error:?}"));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "failing rows:\n{}", failed.join("\n"));
     })
     .await
     .unwrap();

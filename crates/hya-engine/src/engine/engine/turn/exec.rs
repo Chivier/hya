@@ -1360,16 +1360,20 @@ impl OwnedGate {
                     }
                     let Some(slot) = &slots[idx] else { continue };
                     let ef = slot.effects();
-                    let approved = slot.consent.as_ref().is_some_and(Result::is_ok);
-                    let local_conflict = dependencies
-                        .iter()
-                        .any(|p| ToolCallEffects::waits_for_earlier(p.as_ref(), ef));
+                    // Only a call that will run its tool waits for other calls. An
+                    // unknown tool, rejected input, a hook veto or a refusal ends at once.
+                    let runs = slot.consent.as_ref().is_some_and(Result::is_ok)
+                        && slot.prepared.as_ref().is_ok_and(|p| p.tool.is_ok());
+                    let local_conflict = runs
+                        && dependencies
+                            .iter()
+                            .any(|p| ToolCallEffects::waits_for_earlier(p.as_ref(), ef));
                     let controller = slot.prepared.as_ref().is_ok_and(|p| {
                         p.tool
                             .as_ref()
                             .is_ok_and(|(r, _)| r.controls_executions(&p.input))
                     });
-                    let external_conflict = approved
+                    let external_conflict = runs
                         && !controller
                         && ctx.engine.executions().conflicts(
                             &exec_ids[idx],
