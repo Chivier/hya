@@ -1,0 +1,25 @@
+[package]
+name = "hya-multi-agent-core"
+version = "0.2.7"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+futures = { workspace = true }
+hya-bus = { workspace = true }
+hya-bus-transport = { workspace = true }
+libc = { workspace = true }
+hya-bundle-native-v3 = { workspace = true }
+hya-bundle-team-contract = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }

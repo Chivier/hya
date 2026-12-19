@@ -1,0 +1,14 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya/core-commands
+  version: "0.1.0"
+  publisher: hya
+namespace: core-commands
+assets:
+  - id: commands
+    path: commands.yaml
+  - id: init
+    path: commands/initialize.txt
+  - id: review
+    path: commands/review.txt

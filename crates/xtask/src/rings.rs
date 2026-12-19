@@ -64,6 +64,7 @@ enum Place {
     Entry,
     Client,
     BundleSdk,
+    BusFacade,
     Domain,
     Protocol,
     NativeWire,
@@ -74,6 +75,7 @@ enum Place {
 impl Place {
     fn may_depend_on(self, dep: Place) -> bool {
         match (self, dep) {
+            (Place::BusFacade, dep) => dep == Place::BundleSdk,
             (Place::Domain | Place::Protocol, _) => false,
             (Place::NativeWire, Place::Domain | Place::Protocol) => true,
             (Place::BundleSdk, Place::NativeWire) | (Place::RepoTooling, _) => true,
@@ -96,7 +98,8 @@ impl Place {
             (Place::Host(Host::Relay | Host::Transport), Place::Ring(2)) => true,
             (Place::Host(Host::Application), Place::NativeWire | Place::Ring(2)) => true,
             (Place::Host(_), _) => false,
-            (Place::BundleSdk | Place::NativeWire, _) | (_, Place::BundleSdk) => false,
+            (Place::BundleSdk | Place::NativeWire, _)
+            | (_, Place::BundleSdk | Place::BusFacade) => false,
             (_, Place::NativeWire | Place::Protocol) => true,
             (Place::Ring(own), Place::Ring(other)) => other <= own,
             (Place::Ring(_), _) => false,
@@ -131,7 +134,9 @@ impl Rings {
                 dirs.iter().map(move |d| {
                     (
                         d.as_str(),
-                        if d == "crates/hya-domain" {
+                        if d == "crates/hya-bus" {
+                            Place::BusFacade
+                        } else if d == "crates/hya-domain" {
                             Place::Domain
                         } else if matches!(
                             d.as_str(),
@@ -316,6 +321,24 @@ pub fn violations(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn facade_only_imports_the_sdk_and_stays_outside_host_code() {
+        assert!(Place::BusFacade.may_depend_on(Place::BundleSdk));
+        for place in [
+            Place::Entry,
+            Place::Host(Host::Application),
+            Place::Host(Host::Transport),
+            Place::NativeWire,
+            Place::Domain,
+            Place::Protocol,
+            Place::Ring(1),
+        ] {
+            assert!(!Place::BusFacade.may_depend_on(place));
+            assert!(!place.may_depend_on(Place::BusFacade));
+        }
+        assert!(!Place::BundleSdk.may_depend_on(Place::BusFacade));
+    }
 
     #[test]
     fn host_rejects_peers_and_inherited_or_target_specific_back_edges() {

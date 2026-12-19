@@ -1,0 +1,23 @@
+{
+  "namespace": "goal/evaluation",
+  "operation": "evaluate",
+  "major": 1,
+  "revision": 1,
+  "encoding": "UTF-8 JSON",
+  "request": {
+    "type": "object",
+    "required": ["condition", "transcript"],
+    "properties": {
+      "condition": { "type": "string" },
+      "transcript": { "type": "string" }
+    }
+  },
+  "response": {
+    "type": "object",
+    "required": ["met"],
+    "properties": {
+      "met": { "type": "boolean" },
+      "reason": { "type": "string", "default": "" }
+    }
+  }
+}

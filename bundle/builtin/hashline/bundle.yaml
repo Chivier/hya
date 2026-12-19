@@ -1,0 +1,30 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya/hashline
+  version: "0.2.7"
+  publisher: hya
+namespace: hashline
+overrides: hya/bare
+runtime:
+  kind: native
+  abi_version: 3
+  required_interfaces:
+    - { interface_id: 13, min_revision: 1 }
+  crate_dir: native
+  capabilities:
+    - tools
+resources:
+  tools:
+    - id: read
+      path: tools/read.json
+      overrides: hya/bare
+    - id: write
+      path: tools/write.json
+      overrides: hya/bare
+    - id: edit
+      path: tools/edit.json
+      overrides: hya/bare
+    - id: grep
+      path: tools/grep.json
+      overrides: hya/bare

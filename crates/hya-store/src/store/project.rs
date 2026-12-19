@@ -391,18 +391,27 @@ async fn load_project(
     conn: &mut sqlx::SqliteConnection,
     id: ProjectId,
 ) -> Result<Option<Project>, StoreError> {
-    let key = id.to_string();
-    let Some(row) =
-        sqlx::query("SELECT id, name, created_at, updated_at, archived FROM project WHERE id = ?")
-            .bind(&key)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(sqlite)?
-    else {
+    // Scope binding needs the current roots on every admission. Read metadata
+    // and roots in a single SQLite snapshot, including projects with no rows.
+    let rows = sqlx::query(
+        "SELECT p.id, p.name, p.created_at, p.updated_at, p.archived, r.path \
+         FROM project p LEFT JOIN project_root r ON r.project_id = p.id \
+         WHERE p.id = ? ORDER BY r.ord",
+    )
+    .bind(id.to_string())
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(sqlite)?;
+    let Some(row) = rows.first() else {
         return Ok(None);
     };
-    let roots = read_roots(conn, &key).await?;
-    project_from_row(&row, roots).map(Some)
+    let mut roots = Vec::with_capacity(rows.len());
+    for entry in &rows {
+        if let Some(path) = entry.try_get::<Option<String>, _>("path").map_err(sqlite)? {
+            roots.push(path);
+        }
+    }
+    project_from_row(row, roots).map(Some)
 }
 
 async fn read_roots(
@@ -430,4 +439,35 @@ fn project_from_row(
         updated_at_ms: row.try_get("updated_at").map_err(sqlite)?,
         archived: archived != 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn project_lookup_tracks_current_root_order_and_removal() -> Result<(), StoreError> {
+        let store = SessionStore::connect_memory().await?;
+        let missing = ProjectId::new();
+        assert!(store.get_project(missing).await?.is_none());
+        let p = store
+            .create_project("one", &["/z".into(), "/a".into()])
+            .await?;
+        assert_eq!(store.get_project(p.id).await?, Some(p.clone()));
+        let next = store
+            .update_project(p.id, Some("two"), Some(&["/b".into(), "/a".into()]))
+            .await?;
+        assert_eq!(next.roots, ["/b", "/a"]);
+        assert_eq!(store.get_project(p.id).await?, Some(next));
+        sqlx::query("DELETE FROM project_root WHERE project_id = ?")
+            .bind(p.id.to_string())
+            .execute(&store.writer_pool)
+            .await
+            .map_err(sqlite)?;
+        assert_eq!(
+            store.get_project(p.id).await?.map(|p| p.roots),
+            Some(Vec::new())
+        );
+        Ok(())
+    }
 }

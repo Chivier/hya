@@ -5,7 +5,7 @@ import { join, resolve } from "node:path"
 import { reloadFileEnv, supervisorEnv } from "../src/reload"
 import { discoverTuiBundles, FakeBackend, tuiCatalogEntry, type FakeBackendSeed } from "../test/support/mockBackend"
 
-const root = resolve(import.meta.dir, ".."), defaultBundles = resolve(root, "../../../hya-bundles/bundles")
+const root = resolve(import.meta.dir, ".."), defaultBundles = resolve(root, "../../bundle")
 const sessionStreamRe = /^\/v2\/sessions\/([^/]+)\/events\/stream$/
 
 export function withSession(args: readonly string[], session: string | undefined): string[] {

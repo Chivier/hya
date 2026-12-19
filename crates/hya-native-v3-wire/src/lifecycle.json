@@ -208,7 +208,7 @@
     {
       "name": "hya.native.v3.handshake.Handshake",
       "id": 100,
-      "revision": 1,
+      "revision": 2,
       "introduced_in": "0.55.0",
       "methods": [
         {"name": "Describe", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
@@ -365,6 +365,40 @@
       "methods": [
         {"name": "Post", "id": 1, "revision": 1, "introduced_in": "0.55.0"},
         {"name": "SaveCredential", "id": 2, "revision": 1, "introduced_in": "0.55.0"}
+      ]
+    },
+    {
+      "name": "hya.native.v3.host.CapabilityDirectory",
+      "id": 16,
+      "revision": 1,
+      "introduced_in": "0.68.0",
+      "methods": [
+        {
+          "name": "Discover",
+          "id": 1,
+          "revision": 1,
+          "introduced_in": "0.68.0"
+        },
+        {
+          "name": "Invoke",
+          "id": 2,
+          "revision": 1,
+          "introduced_in": "0.68.0"
+        }
+      ]
+    },
+    {
+      "name": "hya.native.v3.bundle.CapabilityProvider",
+      "id": 112,
+      "revision": 1,
+      "introduced_in": "0.68.0",
+      "methods": [
+        {
+          "name": "Execute",
+          "id": 1,
+          "revision": 1,
+          "introduced_in": "0.68.0"
+        }
       ]
     }
   ]

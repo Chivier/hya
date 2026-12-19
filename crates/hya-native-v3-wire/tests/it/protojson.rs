@@ -64,7 +64,7 @@ fn protojson_and_protobuf_round_trip_64_bit_fields() {
             );)+
         };
     }
-    messages!(bundle: ExportRef, ServiceSession, StopRequest, HookRegistration, CompactionInput, ToolAfterInput, TurnAdmitOutcome, InterceptRequest, InvokeDeclaredRequest, AwaitReadinessRequest, RunRequest, HandleRequest, UriReadRequest, WriteRequest, AdmitRequest, CommitNotice, StateHandle, InitRequest, ApplyRequest, ReducerReadRequest, ReleaseRequest, ToolBatchItem, SubmitBatchRequest, CancelledCall, CancelBatchRequest, EffectsRequest, CancelOperationRequest, RewriteContext, BeforeRoundRequest, RewriteNowRequest, NormalizeRequest, ProviderAttemptError, ProviderAttemptObservation);
+    messages!(bundle: ExecuteCapabilityRequest, ExportRef, ServiceSession, StopRequest, HookRegistration, CompactionInput, ToolAfterInput, TurnAdmitOutcome, InterceptRequest, InvokeDeclaredRequest, AwaitReadinessRequest, RunRequest, HandleRequest, UriReadRequest, WriteRequest, AdmitRequest, CommitNotice, StateHandle, InitRequest, ApplyRequest, ReducerReadRequest, ReleaseRequest, ToolBatchItem, SubmitBatchRequest, CancelledCall, CancelBatchRequest, EffectsRequest, CancelOperationRequest, RewriteContext, BeforeRoundRequest, RewriteNowRequest, NormalizeRequest, ProviderAttemptError, ProviderAttemptObservation);
     messages!(
         SequenceRange,
         TokenUsage,
@@ -83,7 +83,7 @@ fn protojson_and_protobuf_round_trip_64_bit_fields() {
         EventToolResult,
         ContextCompacted
     );
-    messages!(handshake: Export, Registration, ConduitDeclaration);
+    messages!(handshake: Export, Registration, ConduitDeclaration, CapabilityOffer);
     messages!(host: SessionSummary, ExpectedSequence, ClaimRequest, ClaimLease, ProjectFileChange, ProjectSessionChange, ProjectionView, TodoView, UsageTotals, ProjectedMessage, ReadEventsResponse, ReadExtensionStateResponse, StageExtensionEventRequest, ProjectChangesRequest, StateEntry, PutStateRequest, RenewClaimRequest, ResolvedModelRoute, RunTurnWithAdmissionRequest, SubscribeRequest, GetWatermarksResponse, AdmitResponse, CancelRequest, DrainResponse, JobRef, RegisterJobResponse, AcquireRequest, AcquireResponse, ReleaseRequest, ReadTranscriptResponse, BeforeCompactionRequest, AfterCompactionRequest, AppendRewriteRequest, CompactRewriteRequest, CompleteRewriteRequest, MeasureRequest, MeasureResponse, RewriteMessageSize, RewritePartSize, SpillRequest, SpillResponse, FileReservation, PostWriteEffect, ToolEffect, EffectCompletion, RunAgentRequest, ProbeAccountResponse);
     messages!(provider: HeaderBinding, RequestAuthority, EncodeInput, EncodeSegment, SegmentInvalidation, EncodeRequest, EncodeResponse, BodySlice, OpenDecoderRequest, OpenDecoderResponse, DecodeReadRequest, DecodeReadResponse, ReleaseDecoderRequest, ReleaseEncoderRequest, CatalogPageRequest, CatalogParseRequest, CompactReplyRequest, OAuthRegistration, OAuthPrompt, OAuthCredentialReceipt, OAuthStepResponse, StartRequest, RevokeRequest, AdvanceRequest, ReleaseRequest, FormField, PostRequest, PostResponse, SaveCredentialRequest);
     messages!(stream: SessionLifecycle, TransientState, CommitReceipt, HookObservation);

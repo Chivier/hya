@@ -1,0 +1,17 @@
+[package]
+name = "hya-bus"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Hya plug-in capability discovery, invocation and native bundle authoring"
+
+[package.metadata.hya]
+version-reference = "bundle-sdk"
+
+[lints]
+workspace = true
+
+[dependencies]
+hya-bundle-sdk = { path = "../hya-bundle-sdk" }

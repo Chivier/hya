@@ -1,0 +1,21 @@
+{
+  "driver": "hya/goal:goal",
+  "args": { "prompt": "Return the release marker", "max_iterations": 1 },
+  "runs": [
+    {
+      "grant": true,
+      "replies": ["verified-42"],
+      "expected_stdout": "Achieved { iterations: 1, reason: \"independent binary verdict\" }"
+    },
+    {
+      "grant": false,
+      "replies": ["verified-42", "{\"met\":true,\"reason\":\"fallback model\"}"],
+      "expected_stdout": "Achieved { iterations: 1, reason: \"fallback model\" }"
+    },
+    {
+      "grant": true,
+      "replies": ["verified-42"],
+      "expected_stdout": "Achieved { iterations: 1, reason: \"independent binary verdict\" }"
+    }
+  ]
+}

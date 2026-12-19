@@ -882,10 +882,10 @@ export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms),
       status(`Running shell · ${item.text}`); store.set("pendingShell", { session: item.session, text: item.text })
       try {
         // A visitor's allowed Bash turn runs with the host's sandbox and
-        // cannot select an agent or override the model.
+        // cannot override the model.
         const turn = store.state.remoteVisitor
           ? await client.createShellTurn(item.session, item.text)
-          : await client.createShellTurn(item.session, item.text, sel.agent, sel.model)
+          : await client.createShellTurn(item.session, item.text, sel.model)
         if (store.state.selected?.id !== item.session) return true
         store.dequeue(item.id)
         batch(() => { store.rememberShell(turn.id, item.text); store.set("pendingShell", undefined) })

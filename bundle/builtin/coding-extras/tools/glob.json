@@ -1,0 +1,25 @@
+{
+  "schema_version": 2,
+  "name": "glob",
+  "description": "List files under a directory matching a glob pattern.",
+  "permission": "read_only",
+  "prompt_hint": "list files matching a glob pattern",
+  "file_operations_rule": "Use the file tools, not shell commands, to list, find, and search files",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "pattern": {
+        "type": "string"
+      },
+      "path": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "pattern"
+    ]
+  },
+  "entrypoint": {
+    "native": "glob"
+  }
+}

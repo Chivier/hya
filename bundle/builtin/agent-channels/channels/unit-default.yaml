@@ -1,0 +1,8 @@
+id: unit-default
+kind: unit
+participants:
+  - { kind: role, role: unit_leader }
+  - { kind: role, role: direct_reports }
+capabilities: [send, steer, follow_up, resident_mail]
+scope: unit
+retention: team_session

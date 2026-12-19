@@ -1,0 +1,30 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya/basic-tui-components
+  version: "0.1.1"
+  publisher: hya
+assets:
+  - { id: main, path: tui/main.ts }
+  - { id: sessions, path: tui/sessions.ts }
+  - { id: todos, path: tui/todos.ts }
+  - { id: projects, path: tui/projects.ts }
+  - { id: project-view, path: tui/projectView.ts }
+  - { id: context, path: tui/context.ts }
+  - { id: jobs, path: tui/jobs.ts }
+  - { id: text, path: tui/text.ts }
+tui:
+  api_version: 2
+  entry: tui/main.ts
+  sdk: "2.0.0"
+  permissions:
+    - tui.panel
+    - tui.action
+    - tui.keys
+    - tui.session.read
+    - tui.sessions.read
+    - tui.projects.read
+    - tui.todos.read
+    - tui.status.read
+    - tui.session.control
+    - tui.project.control

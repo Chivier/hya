@@ -1,0 +1,8 @@
+kind: Bundle
+schema_version: 2
+identity: { id: test/goal-evaluator, version: "1.0.0", publisher: test }
+runtime:
+  kind: native
+  abi_version: 3
+  crate_dir: native
+  capabilities: [apis]

@@ -196,6 +196,8 @@ fn handshake_negotiates_encodings_tables_and_revisions() {
             finish: None,
             invoke: None,
             cancel_call: None,
+            binary_driver: None,
+            json_driver: None,
         },
         tail: 42,
     };
@@ -377,5 +379,7 @@ mod rpc;
 
 #[path = "tests/conduit.rs"]
 mod conduit;
+#[path = "tests/drivers.rs"]
+mod drivers;
 #[path = "tests/sdk.rs"]
 mod sdk;

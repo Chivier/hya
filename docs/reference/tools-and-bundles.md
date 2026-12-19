@@ -12,7 +12,7 @@ These tools live in the core runtime and are available even under `hya --bare` (
 | --- | --- | --- |
 | `read` | Allow *(inside Project)* | Paged UTF-8 file and directory reader (`path`, optional `offset` >= `1`, `limit`, 50 KiB page cap), image reader (`png`, `jpeg`, `gif`, `webp`), and URI scheme reader (`artifact://`, `skill://`, `local://`, `channel://`). |
 | `write` | Ask | Create or overwrite a file on disk, `local://<name>`, or a writable custom URI scheme. |
-| `edit` | Ask | Exact text replacement on an existing file (the optional `hya/hashline` bundle upgrades this to `LINE#HASH` anchor edits in full mode). |
+| `edit` | Ask | Exact text replacement on an existing file using `old` and `new`. |
 | `bash` | Ask *(alias `shell`)* | Run a shell command (`command`, optional `cwd`, `timeout`, `background`, `service`, `tty`, `notify`), enforcing output caps and `--time-budget` supervision. With `background: true` it starts a background job and returns at once. Use `service: true` to keep it running after headless exit. |
 | `job` | Allow; Ask for `input` | List, wait for, stop, or type into the session's background jobs, and list, wait for, or stop its [detached tool executions](#detached-tool-executions) (`op`: `list`, `wait`, `stop`, `input`; optional `ids`, `timeout`, `text`). `list` identifies services. |
 | `grep` | Allow | Bounded regex or literal search across permitted files (`pattern`, optional `path`, `glob`, `literal`, `ignoreCase`, `context` `0..=5`, `limit` `1..=200`). |
@@ -314,9 +314,9 @@ stops tools only on timeout, cancellation,
 
 With the `default` profile installed and `bundles.builtin.profile = "full"`, Native ABI v3 bundles extend and override the core toolset. Disable any bundle in `config.toml` under `bundles.builtin.disable` to remove its tools cleanly.
 
-### `hya/hashline` (`overrides: hya/bare`, optional)
+### `hya/hashline` (temporarily deprecated and disabled)
 
-No profile installs `hya/hashline`. Install it on its own with `hya bundle install hya/hashline -y`. It replaces core `read`, `write`, `edit`, and `grep` with content-hashed `LINE#HASH` anchors so edits never silently corrupt shifted lines. Disable `hya/hashline` to fall back to standard exact-string file tools:
+Large stale-anchor batches can exceed the turn deadline. This host does not load the override, even if an older copy is installed. Use the built-in file tools. On older hosts, disable the override explicitly:
 
 ```toml
 #:schema https://hya.ed-aisys.com/schema/v3/config.json
@@ -327,23 +327,15 @@ profile = "full"
 disable = ["hya/hashline"]
 ```
 
-| Tool | Default permission | What it does |
-| --- | --- | --- |
-| `read` | Allow | Read UTF-8 text with `LINE#HASH` anchors (or `raw: true`), directories, images/PDFs, and custom URI schemes. |
-| `write` | Ask | Atomic file write (strips copied `LINE#HASH` prefixes when requested) and `local://` / custom URI writes. |
-| `edit` | Ask | Hashline-verified `replace`, `append`, `prepend`, or `replace_text` with stale-anchor recovery. |
-| `grep` | Allow | Regex or literal content search returning `LINE#HASH`-anchored matches. |
-
 ### `hya/coding-extras` (Search, Patching, Questions, LSP & Formatters)
 
-Provides 7 workspace tools plus the `lsp-formatter` background service (runs configured formatters and collects LSP error diagnostics automatically after every `write` or `edit`).
+Provides 6 workspace tools plus the `lsp-formatter` background service (runs configured formatters and collects LSP error diagnostics automatically after every `write` or `edit`).
 
 | Tool | Default permission | What it does |
 | --- | --- | --- |
 | `ls` | Allow | Compact directory tree listing (respects ignore files). |
 | `glob` | Allow | Fast breadth-first filename glob search (up to 100 matches). |
 | `find` | Allow | Structured file and directory search. |
-| `apply_patch` | Ask *(alias `patch`)* | Multi-file unified patch application (advertised automatically to `gpt*` / `*codex*` models). |
 | `ask_user` | Interactive *(alias `question`)* | Structured multiple-choice or free-text prompt (auto-hidden in headless runs). |
 | `lsp` | Allow | Query language servers (`goToDefinition`, `findReferences`, `hover`, `documentSymbol`, `workspaceSymbol`, `goToImplementation`, `prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`). |
 | `project_activity` | Allow | Summarize recent work across sessions in the active Project. |
@@ -367,7 +359,8 @@ See [Subagents & Workflows](../guide/subagents-and-workflows.md) for usage patte
 
 | Tool | Bundle | Default permission | What it does |
 | --- | --- | --- | --- |
-| `plan_exit` | `hya/plan` | Interactive *(alias `plan`)* | Submit a completed plan from `hya-plan` for user approval before editing files (auto-hidden in headless runs). |
+| `plan_exit` | `hya/plan` | Interactive *(alias `plan`)* | Show the user the full text of the required `plan` argument and ask for approval (auto-hidden in headless runs). In a `/plan` run, approval starts the implementation by the session's own agent. In a session that runs `hya-plan` itself, the tool cannot switch agents: switch with `/agent` after approving. In any other session, approval tells the agent to implement the plan. |
+| `goal_complete` | `hya/goal` | Allow | Submit a completion report for the active goal. The tool acknowledges receipt. After the worker ends its turn, the reviewer checks the workspace against the goal and the latest report. Fails if the session has no active goal. |
 | `webfetch` | `hya/network` | Ask *(alias `fetch`)* | Fetch an HTTP(S) URL as `markdown`, `text`, or `html` (5 MiB cap; blocks loopback and private IPs by default). |
 | `websearch` | `hya/network` | Ask *(alias `search`)* | Search the web via Exa (default) or Parallel. |
 | `workflow` | `hya/workflow` | Allow / Ask | Inspect or run multi-stage `*.hya.md` Workflow DAGs (`list`, `info`, `select`, `run`, `state`). |
@@ -382,12 +375,14 @@ See [Subagents & Workflows](../guide/subagents-and-workflows.md) for usage patte
 | --- | --- | --- | --- | --- |
 | `hya-main` | `hya/core-agents` | Main *(default)* | Full toolset (`can_spawn: ["*"]`) | Everyday coding, debugging, refactoring, and delegating subtasks. |
 | `hya-bare` | Core runtime | Main *(`--bare` default)* | Core `hya-bare` tools only | Minimal single-agent kernel mode with zero bundles. |
-| `hya-plan` | `hya/plan` | Main | Read-only (denies `write`, `edit`, `apply_patch`, `bash`) + `plan_exit` | Explore code and draft an implementation plan for approval. |
+| `hya-plan` | `hya/plan` | Main | Read, search, web and `ask_user` tools + `plan_exit`; spawns only `hya-scout` | Explore code and draft an implementation plan for approval. |
 | `hya-task` | `hya/multi-agent` | Subagent *(default)* | Full toolset | Focused implementation, testing, or multi-step subtasks via `task`. |
-| `hya-scout` | `hya/multi-agent` | Subagent | Read-only (denies file edits, `bash`, `task`, `archive`) | Fast parallel codebase search and inspection. |
-| `hya-reviewer` | `hya/multi-agent` | Subagent | Read-only + `bash` (denies `write`, `edit`, `apply_patch`) | Code review and running test/lint commands without editing files. |
+| `hya-scout` | `hya/multi-agent` | Subagent | Read, search and web tools only | Fast parallel codebase search and inspection. |
+| `hya-reviewer` | `hya/multi-agent` | Subagent | Read, search and web tools + `bash` and `job`; spawns only `hya-scout` | Code review and running test/lint commands without editing files. |
 
-*(Internal private agents — `hya-title` in `hya/core-agents`, `hya-goal-guide` and `hya-goal-verifier` in `hya/goal`, and `hya-pir-*` in `hya/workflow` — run automatically behind session titling, `hya goal`, and `plan-impl-review`.)*
+*(Internal private agents — `hya-title` in `hya/core-agents`, `hya-goal-guide` and `hya-goal-verifier` in `hya/goal`, `hya-loop-verifier` in `hya/loop`, and `hya-pir-*` in `hya/workflow` — run automatically behind session titling, `hya goal`, `hya loop`, and `plan-impl-review`.)*
+
+The restricted roles list the tools they may use, so a bundle installed later adds nothing to them. A subagent is also refused what its spawning session was refused, and, unless the spawning agent names it in `can_spawn`, every tool that agent was not given: `hya-plan` names only `hya-scout`, so a `hya-task` started from `hya-plan` cannot write, and neither can anything it starts. See [Agent tool views](../developers/bundles.md#agent-tool-views).
 
 ---
 
@@ -408,13 +403,13 @@ Install any profile with `hya bundle install --profile <name> -y` (see [Profiles
 
 | Bundle ID | Runtime | What it provides |
 | --- | --- | --- |
-| `hya/coding-extras` | Native ABI v3 | `ls`, `glob`, `find`, `apply_patch`, `ask_user`, `lsp`, `project_activity`, plus post-edit formatter/LSP hooks. |
+| `hya/coding-extras` | Native ABI v3 | `ls`, `glob`, `find`, `ask_user`, `lsp`, `project_activity`, plus post-edit formatter/LSP hooks. The `apply_patch` tool is switched off for now. |
 | `hya/multi-agent` | Native ABI v3 + TUI v2 | Subagent supervisor, `task`/`wait`/`report`/`archive`/`list_agents`/`search_agent`, `hya-task`/`hya-scout`/`hya-reviewer`, and `/subagents` UI panes. |
 | `hya/agent-channels` | Native ABI v3 + static + TUI v2 | Team mailbox (`send`, `list_channel`), `channel://` URI handler, unread-mail steering hook, and mail status badge. |
 | `hya/network` | Native ABI v3 | `webfetch` and `websearch` tools with SSRF protection and Exa/Parallel search. |
-| `hya/plan` | Native ABI v3 + TUI v2 | Read-only `hya-plan` agent, `plan_exit` approval tool, and plan card renderer. |
-| `hya/goal` | Native ABI v3 | Autonomous `hya goal` driver, evaluator loop, and goal skills. |
-| `hya/loop` | Native ABI v3 | Autonomous `hya loop` (`--until` / `--while`) verifier/planner driver. |
+| `hya/plan` | Native ABI v3 + TUI v2 | Read-only `hya-plan` agent, `plan_exit` approval tool, `/plan` command, and plan card renderer. |
+| `hya/goal` | Native ABI v3 + TUI v2 | Autonomous `hya goal` driver, `goal_complete` tool, `hya-goal-verifier` reviewer agent, `/goal` command, and goal skills. |
+| `hya/loop` | Native ABI v3 + TUI v2 | Autonomous `hya loop` (`--until` / `--while`) driver, `hya-loop-verifier` agent, planner, and `/loop` command. |
 | `hya/workflow` | Native ABI v3 + TUI v2 | Durable `*.hya.md` Workflow DAG engine, `workflow` tool, `hya workflow` CLI, `/workflow` TUI pane, and `plan-impl-review`. |
 | `hya/compaction` | Native ABI v3 | Automatic 80% context window `Rewriter` (`shake` + `remote` summarization) before kernel `Rewrite`. |
 | `hya/workspace-files` | Native ABI v3 | Workspace file search, Git diff/worktree APIs, and `references` directory mounts. |
@@ -430,7 +425,7 @@ Install any profile with `hya bundle install --profile <name> -y` (see [Profiles
 | `hya/provider-grok` | Native ABI v3 | xAI Grok provider codec (`grok`). |
 | `hya/openai-oauth` | Native ABI v3 | ChatGPT subscription OAuth provider and loopback sign-in flow (`chatgpt-plan`). |
 
-The first-party `hya/hashline` bundle is in the registry but in no profile. See [`hya/hashline`](#full-mode-tools-from-official-bundles) above.
+Historical `hya/hashline` releases remain in the registry, but the bundle is temporarily disabled.
 
 ---
 

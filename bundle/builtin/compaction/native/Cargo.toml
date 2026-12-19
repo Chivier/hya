@@ -1,0 +1,21 @@
+[package]
+name = "hya-compaction"
+version = "0.2.7"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+hya-bus = { workspace = true }
+hya-bundle-native-v3 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

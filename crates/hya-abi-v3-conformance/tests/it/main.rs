@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use hya_abi_v3_conformance::conformance::{RUN_TIMEOUT, supervise_with_env};
 
+mod binary_driver;
+
 fn runner() -> PathBuf {
     // Nextest remaps the path when it runs the prebuilt CI archive.
     std::env::var_os("CARGO_BIN_EXE_hya-abi-v3-conformance")
@@ -35,7 +37,15 @@ fn c_fixture() -> &'static Path {
                 .join(format!("conformance{}", std::env::consts::DLL_SUFFIX));
             let output = Command::new("cc")
                 .args([
-                    "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-pthread",
+                    "-DHYA_TEST_BINARY_DRIVER",
+                    "-DHYA_TEST_JSON_DRIVER",
+                    "-std=c11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-shared",
+                    "-fPIC",
+                    "-pthread",
                 ])
                 .arg(&source)
                 .arg("-o")
@@ -75,6 +85,11 @@ fn c_fixture_conforms() {
 fn detects_protocol_faults() {
     let lib = c_fixture();
     let cases = [
+        (
+            "PARTIAL_BINARY",
+            "entry wrote an incomplete binary_driver slot",
+        ),
+        ("PARTIAL_JSON", "entry wrote an incomplete json_driver slot"),
         ("DOUBLE_COMPLETE", "double completion"),
         ("LATE_FRAME", "frame after terminal completion"),
         ("OVER_CREDIT", "frame exceeds granted credits"),

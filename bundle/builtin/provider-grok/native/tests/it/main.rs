@@ -1,0 +1,229 @@
+//! Integration tests for `hya-provider-grok`, built as one binary: kind
+//! registration, catalog headers and rows, session headers, encrypted
+//! reasoning, stream terminals, and compaction.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+#[path = "../../../../provider-openai/native/core/tests/support/fixtures.rs"]
+mod fixtures;
+#[path = "../../../../provider-openai/native/core/tests/support/registration.rs"]
+mod registration;
+
+use std::sync::Arc;
+
+use crate::fixtures::{CatalogDiscoveryRequest, HttpProvider, discover_models};
+use crate::fixtures::{
+    catalog_headers, credential, request as req, sse_ok, start_scripted_server, start_sse_server,
+};
+use futures::StreamExt as _;
+use hya_bus::{Event, FinishReason, MessageId, ModelRef, SessionId};
+use hya_provider_grok::GrokBuildProtocol;
+use hya_provider_openai_core::codec::{ProviderError, ReasoningEffort};
+use serde_json::{Value, json};
+
+const CLIENT_VERSION: &str = "1.2.3";
+
+fn grok(base_url: &str, token: Option<&str>, model: &str) -> HttpProvider {
+    HttpProvider::new(
+        "grok",
+        Arc::new(GrokBuildProtocol::new(CLIENT_VERSION)),
+        base_url,
+        token.and_then(|token| credential(token, None)),
+        [model.to_string()],
+    )
+    .unwrap()
+}
+
+#[test]
+fn registers_kind_grok_build() {
+    let protocols = registration::protocols::<hya_provider_grok::Bundle>();
+    assert_eq!(protocols.len(), 1);
+    assert_eq!(protocols[0].kind, "grok-build");
+    assert!(
+        protocols
+            .iter()
+            .all(|codec| codec.compact && codec.min_output_tokens == 16)
+    );
+    let flows = registration::oauth::<hya_provider_grok::Bundle>();
+    assert_eq!(flows.len(), 1);
+    assert_eq!(flows[0].protocol_handle, 1);
+    assert_eq!(flows[0].oauth_type, "grok-build");
+    assert!(!flows[0].supports_loopback);
+    assert_eq!(
+        flows[0].default_base_url,
+        "https://cli-chat-proxy.grok.com/v1"
+    );
+}
+
+#[tokio::test]
+async fn catalog_requests_send_the_grok_client_headers() {
+    let version = format!("x-grok-client-version: {}", CLIENT_VERSION);
+    let cases = [
+        (
+            credential("GrokToken", None),
+            vec![
+                "authorization: Bearer GrokToken",
+                "x-xai-token-auth: xai-grok-cli",
+                version.as_str(),
+                "x-grok-client-identifier: grok-cli",
+            ],
+        ),
+        (
+            None,
+            vec![version.as_str(), "x-grok-client-identifier: grok-cli"],
+        ),
+    ];
+    let response = "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+    let (base_url, _, requests) = start_scripted_server(vec![response.into(); cases.len()]).await;
+    for (auth, expected) in cases {
+        discover_models(CatalogDiscoveryRequest::new(
+            "test",
+            Arc::new(GrokBuildProtocol::new(CLIENT_VERSION)),
+            &base_url,
+            auth,
+        ))
+        .await;
+        let requests = requests.lock().unwrap();
+        assert_eq!(catalog_headers(requests.last().unwrap()), expected);
+    }
+}
+
+#[test]
+fn catalog_rows_deduplicate_keep_reasoning_and_skip_media() {
+    let payload = serde_json::json!({
+        "object": "list",
+        "data": [
+            {"id": " grok-4.5 ", "reasoning_effort": "high", "reasoning_efforts": [
+                {"id": "high", "value": "high"},
+                {"id": "medium", "value": "medium"}
+            ]},
+            {"id": "grok-4.5"},
+            {"id": "grok-imagine-image"},
+            {"id": "grok-build-0.1"},
+            " grok-string ",
+            {"model": "grok-model"},
+            {"name": "grok-name"},
+        ]
+    });
+    let models = hya_provider_openai_core::codec::catalog_discovery::parse_catalog_payload(
+        &GrokBuildProtocol::new(CLIENT_VERSION),
+        &payload,
+    )
+    .unwrap();
+    let ids: Vec<_> = models.iter().map(|model| model.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "grok-4.5",
+            "grok-build-0.1",
+            "grok-string",
+            "grok-model",
+            "grok-name"
+        ],
+    );
+    assert_eq!(models[0].reasoning_default.as_deref(), Some("high"));
+    assert_eq!(models[0].reasoning_variants, vec!["high", "medium"]);
+}
+
+#[tokio::test]
+async fn completions_send_encrypted_reasoning_include_and_session_headers() {
+    let completed = sse_ok(&[
+        r#"data: {"type":"response.completed","response":{"status":"completed"}}"#,
+        "data: [DONE]",
+    ]);
+    let efforts = [
+        None,
+        Some(ReasoningEffort::Off),
+        Some(ReasoningEffort::High),
+    ];
+    let (url, _, reqs) = start_scripted_server(vec![completed; efforts.len()]).await;
+    let provider = grok(&url, Some("tok"), "model");
+    for effort in efforts {
+        let mut r = req("grok/model");
+        r.reasoning = effort;
+        let _ = provider
+            .stream(r, SessionId::new(), MessageId::new())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        let cap = reqs.lock().unwrap();
+        let last = cap.last().unwrap();
+        let lc = last.headers.to_ascii_lowercase();
+        let body: Value = serde_json::from_str(&last.body).unwrap();
+        assert_eq!(
+            body["include"],
+            json!(["reasoning.encrypted_content"]),
+            "{effort:?}"
+        );
+        assert!(lc.contains("authorization: bearer tok"));
+        assert!(lc.contains("x-xai-token-auth: xai-grok-cli"));
+        assert!(lc.contains(&format!("x-grok-client-version: {}", CLIENT_VERSION)));
+        assert!(lc.contains("x-grok-client-identifier: grok-cli"));
+        assert!(lc.contains("x-grok-model-override: model"));
+    }
+}
+
+async fn events(response: &str) -> Vec<Result<Event, ProviderError>> {
+    let (url, _rx) = start_sse_server(response.to_string()).await;
+    grok(&url, Some("t"), "model")
+        .stream(req("grok/model"), SessionId::new(), MessageId::new())
+        .await
+        .unwrap()
+        .collect()
+        .await
+}
+
+#[tokio::test]
+async fn streams_decode_reasoning_text_and_require_a_typed_terminal() {
+    let evs = events("data: {\"type\":\"response.reasoning_text.delta\",\"output_index\":0,\"delta\":\"Need a file.\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(evs.len(), 4);
+    assert!(matches!(&evs[1], Event::ReasoningDelta { delta, .. } if delta == "Need a file."));
+    assert!(matches!(
+        &evs[3],
+        Event::MessageFinished {
+            finish: FinishReason::Stop,
+            ..
+        }
+    ));
+    for empty_or_done in ["data: [DONE]\n\n", ""] {
+        assert!(matches!(
+            events(empty_or_done).await.as_slice(),
+            [Err(ProviderError::Decode(m))] if m == "Responses stream ended without response.completed or response.incomplete"
+        ));
+    }
+}
+
+#[tokio::test]
+async fn compaction_keeps_proxy_headers_and_body() {
+    let ok_json = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 13\r\nconnection: close\r\n\r\n{\"output\":[]}";
+    let (url, _, reqs) = start_scripted_server(vec![ok_json.into()]).await;
+    grok(&format!("{url}/v1/"), Some("GrokToken"), "grok-4.5")
+        .compact_responses(&ModelRef::new("grok/grok-4.5"), &[], Some("summary"))
+        .await
+        .unwrap();
+    let cap = reqs.lock().unwrap();
+    assert!(
+        cap[0]
+            .raw
+            .starts_with("POST /v1/responses/compact HTTP/1.1\r\n")
+    );
+    let version = format!("x-grok-client-version: {}", CLIENT_VERSION);
+    for h in [
+        "authorization: Bearer GrokToken",
+        "x-xai-token-auth: xai-grok-cli",
+        &version,
+        "x-grok-client-identifier: grok-cli",
+        "x-grok-model-override: grok-4.5",
+    ] {
+        assert!(cap[0].headers.lines().any(|l| l == h), "missing {h}");
+    }
+    assert_eq!(
+        cap[0].body,
+        r#"{"model":"grok-4.5","input":[{"role":"system","content":"summary"}]}"#
+    );
+}

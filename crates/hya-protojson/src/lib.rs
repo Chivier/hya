@@ -9,6 +9,7 @@ use std::str::FromStr;
 
 use base64::Engine as _;
 use base64::alphabet::{STANDARD as STANDARD_ALPHABET, URL_SAFE as URL_SAFE_ALPHABET};
+use base64::display::Base64Display;
 use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
 use serde::de::{self, Visitor};
@@ -89,20 +90,36 @@ impl<T: Display> Serialize for StrInt<T> {
     }
 }
 
-pub struct B64(pub Vec<u8>);
-impl Serialize for B64 {
+// The generated oneof and repeated-field serializers can use the same
+// borrowed byte slice as plain fields. serde_json streams Base64Display
+// directly into its writer, without staging a full base64 String.
+pub struct B64Ref<'a>(pub &'a [u8]);
+impl Serialize for B64Ref<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&STANDARD.encode(&self.0))
+        ser_bytes(self.0, s)
     }
 }
+
+pub struct B64(pub Vec<u8>);
 impl<'de> Deserialize<'de> for B64 {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(d)?;
-        B64_STANDARD_DECODE
-            .decode(&s)
-            .or_else(|_| B64_URL_SAFE_DECODE.decode(&s))
-            .map(B64)
-            .map_err(de::Error::custom)
+        struct Decode;
+        impl Visitor<'_> for Decode {
+            type Value = B64;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a base64 string")
+            }
+
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<B64, E> {
+                B64_STANDARD_DECODE
+                    .decode(s)
+                    .or_else(|_| B64_URL_SAFE_DECODE.decode(s))
+                    .map(B64)
+                    .map_err(E::custom)
+            }
+        }
+        d.deserialize_str(Decode)
     }
 }
 
@@ -170,16 +187,16 @@ pub fn ser_map_str<K: Serialize, T: Display + Copy, S: Serializer>(
     s.collect_map(v.iter().map(|(k, val)| (k, StrInt(*val))))
 }
 pub fn ser_bytes<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(&STANDARD.encode(v))
+    s.collect_str(&Base64Display::new(v, &STANDARD))
 }
 pub fn ser_opt_bytes<S: Serializer>(v: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
     match v {
-        Some(v) => s.serialize_str(&STANDARD.encode(v)),
+        Some(v) => ser_bytes(v, s),
         None => s.serialize_none(),
     }
 }
 pub fn ser_vec_bytes<S: Serializer>(v: &[Vec<u8>], s: S) -> Result<S::Ok, S::Error> {
-    s.collect_seq(v.iter().map(|b| STANDARD.encode(b)))
+    s.collect_seq(v.iter().map(|b| B64Ref(b)))
 }
 
 pub struct EnumField<E>(PhantomData<E>);
@@ -263,7 +280,7 @@ macro_rules! __ser_field {
     };
     ($val:expr, $key:literal, bytes, $map:ident) => {
         if !$val.is_empty() {
-            $map.serialize_entry($key, &$crate::B64($val.clone()))?;
+            $map.serialize_entry($key, &$crate::B64Ref($val))?;
         }
     };
     ($val:expr, $key:literal, enum($ety:path), $map:ident) => {
@@ -293,7 +310,7 @@ macro_rules! __ser_field {
     };
     ($val:expr, $key:literal, opt_bytes, $map:ident) => {
         if let Some(v) = $val.as_ref() {
-            $map.serialize_entry($key, &$crate::B64(v.clone()))?;
+            $map.serialize_entry($key, &$crate::B64Ref(v))?;
         }
     };
     ($val:expr, $key:literal, opt_enum($ety:path), $map:ident) => {
@@ -434,7 +451,7 @@ macro_rules! __ser_variant {
         $map.serialize_entry($key, &$crate::StrInt(*$val))?;
     };
     ($val:ident, $key:literal, bytes, $map:ident) => {
-        $map.serialize_entry($key, &$crate::B64($val.clone()))?;
+        $map.serialize_entry($key, &$crate::B64Ref($val))?;
     };
     ($val:ident, $key:literal, enum($ety:path), $map:ident) => {
         $map.serialize_entry($key, &$crate::EnumVal::<$ety>::new(*$val))?;

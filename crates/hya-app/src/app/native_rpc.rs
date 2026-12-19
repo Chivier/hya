@@ -64,7 +64,7 @@ fn format_rpc_target(interface_id: u32, method_id: u32, method_name: Option<&str
     }
 }
 
-fn envelope_overflow_error(
+pub(super) fn envelope_overflow_error(
     phase: &str,
     interface_id: u32,
     method_id: u32,
@@ -145,11 +145,15 @@ pub(super) fn load_raw(source: &RuntimeBundle, rpc: HostRpc) -> anyhow::Result<L
     Ok(loaded)
 }
 
+mod instance;
+
+type Activate = dyn Fn(&LazyLoaded) -> Result<LoadedV3, String> + Send + Sync;
+
 pub(crate) struct LazyLoaded {
     pub(crate) description: Arc<w::handshake::DescribeResponse>,
-    source: RuntimeBundle,
+    pub(crate) bus: instance::Instance,
     granted_interfaces: Vec<u32>,
-    rpc: HostRpc,
+    activate: Box<Activate>,
     loaded: OnceLock<Arc<LoadedV3>>,
     // Serialises loads; a failed load is not cached, so the next use retries it.
     load_gate: Mutex<()>,
@@ -158,11 +162,10 @@ pub(crate) struct LazyLoaded {
 
 impl LazyLoaded {
     pub(super) fn new(
-        source: &RuntimeBundle,
         description: Arc<w::handshake::DescribeResponse>,
         granted_interfaces: Vec<u32>,
         eager: Option<Arc<LoadedV3>>,
-        rpc: HostRpc,
+        activate: impl Fn(&Self) -> Result<LoadedV3, String> + Send + Sync + 'static,
     ) -> Self {
         let loaded = OnceLock::new();
         if let Some(raw) = eager {
@@ -170,9 +173,9 @@ impl LazyLoaded {
         }
         Self {
             description,
-            source: source.clone(),
+            bus: instance::Instance::default(),
             granted_interfaces,
-            rpc,
+            activate: Box::new(activate),
             loaded,
             load_gate: Mutex::new(()),
             services_ready: OnceLock::new(),
@@ -191,6 +194,11 @@ impl LazyLoaded {
         while !*rx.borrow_and_update() && rx.changed().await.is_ok() {}
     }
 
+    #[cfg(test)]
+    pub(super) fn loaded_for_test(&mut self) -> Option<&mut LoadedV3> {
+        Arc::get_mut(self.loaded.get_mut()?)
+    }
+
     pub(crate) fn get_if_loaded(&self) -> Option<&Arc<LoadedV3>> {
         self.loaded.get()
     }
@@ -200,8 +208,23 @@ impl LazyLoaded {
         if let Some(l) = self.loaded.get() {
             return Ok(Arc::clone(l));
         }
-        let raw = load_raw(&self.source, self.rpc.clone()).map_err(|e| e.to_string())?;
+        let raw = (self.activate)(self)?;
         Ok(Arc::clone(self.loaded.get_or_init(|| Arc::new(raw))))
+    }
+
+    pub(super) async fn load_for_bus(
+        self: &Arc<Self>,
+    ) -> Result<Arc<LoadedV3>, crate::engine::hya_bus::Error> {
+        if self.bus.closed() {
+            return Err(crate::engine::hya_bus::Error::Unavailable);
+        }
+        if let Some(loaded) = self.get_if_loaded() {
+            return Ok(loaded.clone());
+        }
+        let this = self.clone();
+        self.bus
+            .load(async move { this.get_or_load_async().await })
+            .await
     }
 
     pub(crate) async fn get_or_load_async(self: &Arc<Self>) -> Result<Arc<LoadedV3>, String> {
@@ -394,7 +417,11 @@ impl Peer {
         Some(Self::start_raw(&c, e, method, req, session, ctx, None).map_err(rpc_error))
     }
 
-    async fn wait_with(client: &V3Client, call: Call, cancel: Option<&CancellationToken>) -> Reply {
+    pub(super) async fn wait_with(
+        client: &V3Client,
+        call: Call,
+        cancel: Option<&CancellationToken>,
+    ) -> Reply {
         struct CancelGuard<'a>(&'a V3Client, Option<u64>);
         impl Drop for CancelGuard<'_> {
             fn drop(&mut self) {

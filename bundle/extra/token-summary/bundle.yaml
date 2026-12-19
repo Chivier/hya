@@ -1,0 +1,31 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya-extra/token-summary
+  version: "0.1.1"
+  publisher: hya-extra
+check:
+  command: [bun, test, --pass-with-no-tests]
+  timeout_secs: 120
+# hya-bus uses the host process v1 transport for this Bun entry point.
+runtime:
+  kind: js
+  mode: process
+  entry: summary.ts
+  command: [bun, run, '${BUNDLE_ROOT}/summary.ts']
+assets:
+  - { id: hya-bus-process, path: hya-bus.ts }
+  - id: usage-schema
+    path: schemas/usage.json
+resources:
+  tools:
+    - id: token_summary
+      path: summary.ts
+# GET /v1/sessions/{session}/bundles/hya-extra%2Ftoken-summary/usage
+apis:
+  - id: usage
+    method: GET
+    scope: session
+    path: /usage
+    description: Per-model token usage of the session tree
+    response_schema: schemas/usage.json

@@ -8,7 +8,7 @@ use crate::engine::RuntimeRegistry;
 use crate::engine::agent_catalog::AgentCatalog;
 
 #[path = "../../../../tests/fixtures/engine_agents.rs"]
-mod agents;
+pub(super) mod agents;
 #[path = "../../../../tests/fixtures/stand_ins.rs"]
 mod stand_ins;
 pub(crate) use stand_ins::stand_in_registry;

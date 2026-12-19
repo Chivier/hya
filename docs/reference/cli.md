@@ -280,10 +280,10 @@ leaves the timeout and retry policy unchanged.
 ### `hya goal` (`[from: hya/goal]`)
 
 ```sh
-hya goal <GOAL> [--max-iterations <N>] [--evaluator-model <MODEL>]
+hya goal <GOAL> [--max-iterations <N>]
 ```
 
-Runs iterative worker turns until an independent evaluator confirms `<GOAL>` is satisfied or `--max-iterations` (default `6`) is reached. Requires `hya/goal` enabled.
+Runs iterative worker turns until the goal's reviewer agent confirms `<GOAL>` is satisfied or `--max-iterations` (default `6`) is reached. The worker reports completion with the `goal_complete` tool, and the reviewer then checks the workspace itself. Requires `hya/goal` enabled.
 
 ### `hya loop` (`[from: hya/loop]`)
 
@@ -469,7 +469,7 @@ Logout with `claude-plan` clears local credentials only. Hya warns if it cannot 
 
 ### `hya bundle`
 
-Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundles/registry.sqlite3`), and `project` (`<root>/.hya/bundles/`) scopes. See [Profiles & Bundles](../advanced/profiles-and-bundles.md) and [Authoring & Publishing Bundles](../developers/bundles.md).
+Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundles/registry.sqlite3`), and `project` (`<root>/.hya/bundles/`) scopes. See [Profiles & Bundles](../advanced/profiles-and-bundles.md) and [Authoring & Publishing Bundles](../developers/bundles.md). `--registry` also takes a URL; a URL whose path ends in `/registry.json` reads a [single-file catalog](../advanced/profiles-and-bundles.md#single-file-catalogs-registryjson).
 
 | Command | Description |
 | --- | --- |
@@ -488,6 +488,7 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 | `hya bundle verify [--scope user\|project] [--overwrite] [--strict] [--protocol-smoke] [--json] <PACKAGE_OR_DIR>` | Dry-run package verification, schema/secret checks (`--strict`), and JS JSON-RPC lifecycle checks (`--protocol-smoke`). Tool parameter arrays without `items` produce a warning, or an error with `--strict`. |
 | `hya bundle verify --conformance <CDYLIB>` | Run the [Native ABI v3](../developers/native-abi.md) conformance suite against a compiled shared library in a child process. |
 | `hya bundle mirror --profile <NAME> --target <TRIPLE> --out <DIR> [--registry <NAME>]` | Export a profile and its full artifact closure into `<DIR>` for [offline installation](../advanced/offline-and-source.md). |
+| `hya bundle mirror --bundle <ID[@VERSION]> ... --registry <NAME_OR_URL> --target <TRIPLE> --out <DIR>` | Repeat `--bundle` to export a pinned set and its dependencies as the `selected` offline profile. A `registry.json` URL reads one snapshot; the output remains a v2 mirror. |
 | `hya bundle registry list\|add\|remove\|refresh` | Manage static Registry v2 roots in `~/.config/hya/bundle-registries.json` (`list [--json]`, `add <NAME> <URL>`, `remove <NAME>`, `refresh [<NAME>]`). |
 
 ### `hya doctor`, `hya abi info`, `hya completions` & `hya update`

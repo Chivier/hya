@@ -5,6 +5,8 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+mod tool_view_model;
+
 use crate::engine::support;
 use crate::fixtures::TestTurn as _;
 #[cfg(target_os = "linux")]
@@ -61,6 +63,7 @@ use hya_backend::store::{OwnerRunId, SessionStore, StoreError};
 use hya_backend::tool::{
     AgentDef, PermissionPlane, PermissionPolicy, ResolvedTool, SkillCatalogEntry,
     SkillCatalogOrigin, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
+    ToolRegistrySnapshot,
 };
 use hya_native_v3_wire::domain::{
     AgentName, ConfigGeneration, Envelope, Event, FinishReason, MessageId, ModelRef, PartId,
@@ -1194,6 +1197,594 @@ async fn agent_resource_view_canonical_allow_deny_alias_and_mcp_dispatch() {
     .unwrap();
     assert!(req_tools(&mcp_prov.requests()[0]).contains(&"mcp__fixture__ping".into()));
     assert_eq!(mcp_calls.load(Ordering::SeqCst), 1);
+}
+
+async fn agent_resource_view_optional_allow_and_inherited_denials() {
+    let dir = TestDir::new("resource-view-inherited");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let tools = support::stand_in_registry();
+    for name in ["alpha", "beta", "gamma", "delta"] {
+        tools
+            .register(Arc::new(CountingTool(name, calls.clone())))
+            .unwrap();
+    }
+    // Offered to every agent that does not deny it, like a coordination tool.
+    tools.set_view_flags(
+        "delta",
+        hya_backend::tool::ToolViewFlags {
+            inject: Some(hya_backend::tool::ToolViewInject::Always),
+            ..Default::default()
+        },
+    );
+    let agent = |id: &str, allow: &[&str], deny: &[&str]| {
+        let mut a = prep_agent(id);
+        a.prompt = Some(id.into());
+        a.resource_view.allow = allow.iter().map(|r| (*r).into()).collect();
+        a.resource_view.deny = deny.iter().map(|r| (*r).into()).collect();
+        a
+    };
+    // No tool named `later` is installed here.
+    let listed = agent(
+        "listed",
+        &[
+            "harness:skill/*",
+            "harness:tool/alpha",
+            "harness:tool/later",
+        ],
+        &[],
+    );
+    let sb = "hya/test-fixture-listed";
+    let mut bundles = vec![make_bundle(
+        sb,
+        listed,
+        vec![bundle_skill(sb, "notes", "embedded", "notes body")],
+    )];
+    let mut renamed = agent("renamed", &[], &[]);
+    renamed
+        .resource_view
+        .aliases
+        .insert("renamed_beta".into(), "harness:tool/beta".into());
+    renamed.advertise.push("renamed_beta".into());
+    // Like hya-plan, `delegator` names only some agents in `can_spawn`.
+    let mut delegator = agent("delegator", &["harness:tool/alpha"], &[]);
+    delegator.can_spawn = vec![AgentName::new("worker")];
+    let mut refuser = agent("refuser", &[], &["harness:tool/beta"]);
+    refuser.can_spawn = vec![AgentName::new("worker")];
+    for a in [
+        renamed,
+        delegator,
+        agent("worker", &["harness:tool/beta"], &[]),
+        agent("open", &[], &[]),
+        refuser,
+        agent("delta-refuser", &[], &["harness:tool/delta"]),
+        agent("no-skills", &["harness:tool/alpha"], &[]),
+        agent(
+            "typo",
+            &["harness:tool/alpha"],
+            &["harness:tool/never_declared"],
+        ),
+    ] {
+        let id = format!("hya/test-fixture-{}", a.id.as_str());
+        bundles.push(make_bundle(&id, a, Vec::new()));
+    }
+    let runtime = Arc::new(local_runtime(tools, catalog_from_bundles(&bundles)));
+    let provider = RecordingProvider::new();
+    let engine = engine_with_router_and_runtime(
+        Arc::new(ProviderRouter::new().with(provider.clone())),
+        runtime.clone(),
+        allow_all(),
+    )
+    .await;
+
+    // An allow entry for a tool that is not installed selects nothing; a
+    // deny of a name no bundle declares still fails. `harness:skill/*`
+    // keeps skills.
+    let binding = runtime.bind_turn(dir.path()).unwrap();
+    let compiled = |id: &str| {
+        binding
+            .agent_resource_policy(id)
+            .and_then(|p| binding.compile_agent_resources(&p))
+    };
+    let view = compiled("listed").unwrap();
+    assert!(view.resolve_tool("alpha").is_some() && view.resolve_tool("beta").is_none());
+    assert!(view.skills().iter().any(|s| s.name == "notes"));
+    assert!(compiled("no-skills").unwrap().skills().is_empty());
+    assert!(matches!(
+        compiled("typo"),
+        Err(BundleError::UnknownResourceReference { ref reference, .. })
+            if reference == "harness:tool/never_declared"
+    ));
+
+    // A parent's refusal also removes valid aliases and advertised names.
+    // Reapplying restrictions must not undo the earlier ones.
+    let policy = binding.agent_resource_policy("renamed").unwrap();
+    assert!(
+        binding
+            .compile_agent_resources(&policy)
+            .unwrap()
+            .resolve_tool("renamed_beta")
+            .is_some()
+    );
+    let denied = binding
+        .withheld_tools(
+            &binding.agent_resource_policy("refuser").unwrap(),
+            "renamed",
+        )
+        .unwrap();
+    let narrowed = binding
+        .compile_agent_resources(
+            &policy
+                .with_inherited_denials(denied)
+                .with_inherited_denials(BTreeSet::from(["harness:tool/gamma".into()]))
+                .with_inherited_denials(BTreeSet::new()),
+        )
+        .unwrap();
+    for name in ["beta", "renamed_beta", "harness:tool/beta", "gamma"] {
+        assert!(narrowed.resolve_tool(name).is_none());
+        assert!(
+            !narrowed
+                .tool_schemas()
+                .iter()
+                .any(|schema| schema.name.as_str() == name)
+        );
+    }
+    assert!(narrowed.resolve_tool("alpha").is_some());
+    assert!(!narrowed.advertises("alpha"));
+
+    let child_of = |parent: SessionId, agent: &'static str| {
+        let (engine, workdir) = (&engine, dir.path().to_string_lossy().into_owned());
+        async move {
+            engine
+                .create(CreateSession {
+                    parent: Some(parent),
+                    agent: agent.into(),
+                    model: "fake".into(),
+                    workdir,
+                    project: None,
+                    kind: SessionKind::Project,
+                    additional_roots: Vec::new(),
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let offered = |agent: &'static str, sess: SessionId| {
+        let (engine, provider, dir) = (&engine, &provider, &dir);
+        async move {
+            prompt_turn(engine, sess, "go", &agent_spec(agent, "fake", dir.path()))
+                .await
+                .unwrap();
+            let names = req_tools(provider.requests().last().unwrap());
+            ["alpha", "beta", "gamma"].map(|n| names.iter().any(|x| x == n))
+        }
+    };
+
+    // A spawned session is refused what its spawners were refused, through
+    // every generation; an unrestricted spawner refuses nothing.
+    let listed_root = create_root_session(&engine, "listed", "fake", dir.path()).await;
+    assert_eq!(offered("listed", listed_root).await, [true, false, false]);
+    let child = child_of(listed_root, "open").await;
+    assert_eq!(offered("open", child).await, [true, false, false]);
+    let grandchild = child_of(child, "open").await;
+    assert_eq!(offered("open", grandchild).await, [true, false, false]);
+    let open_root = create_root_session(&engine, "open", "fake", dir.path()).await;
+    assert_eq!(offered("open", open_root).await, [true, true, true]);
+    let open_child = child_of(open_root, "open").await;
+    assert_eq!(offered("open", open_child).await, [true, true, true]);
+    let refuser_root = create_root_session(&engine, "refuser", "fake", dir.path()).await;
+    let refused_child = child_of(refuser_root, "open").await;
+    assert_eq!(offered("open", refused_child).await, [true, false, true]);
+    // An agent named in `can_spawn` gets what its own view grants, minus
+    // what its spawner denies. Any other agent is also refused what the
+    // spawner's `allow` leaves out.
+    let delegator_root = create_root_session(&engine, "delegator", "fake", dir.path()).await;
+    assert_eq!(
+        offered("delegator", delegator_root).await,
+        [true, false, false]
+    );
+    let named = child_of(delegator_root, "worker").await;
+    assert_eq!(offered("worker", named).await, [false, true, false]);
+    let unnamed = child_of(delegator_root, "open").await;
+    assert_eq!(offered("open", unnamed).await, [true, false, false]);
+    let named_refused = child_of(refuser_root, "worker").await;
+    assert_eq!(
+        offered("worker", named_refused).await,
+        [false, false, false]
+    );
+    // An injected tool is passed on only when a spawner denies it.
+    let offers_delta = |sess: SessionId| {
+        let (engine, provider, dir) = (&engine, &provider, &dir);
+        async move {
+            prompt_turn(engine, sess, "go", &agent_spec("open", "fake", dir.path()))
+                .await
+                .unwrap();
+            req_tools(provider.requests().last().unwrap()).contains(&"delta".to_string())
+        }
+    };
+    assert!(offers_delta(refused_child).await);
+    let delta_refuser = create_root_session(&engine, "delta-refuser", "fake", dir.path()).await;
+    assert!(!offers_delta(delta_refuser).await);
+    assert!(!offers_delta(child_of(delta_refuser, "open").await).await);
+    // A malformed parent policy must not silently become the default policy.
+    let invalid = create_root_session(&engine, "typo", "fake", dir.path()).await;
+    let invalid_child = child_of(invalid, "open").await;
+    let result = prompt_turn(
+        &engine,
+        invalid_child,
+        "go",
+        &agent_spec("open", "fake", dir.path()),
+    )
+    .await;
+    assert!(result.unwrap_err().to_string().contains("never_declared"));
+    // The refusal survives a narrower agent in between.
+    let mixed = child_of(refused_child, "listed").await;
+    assert_eq!(offered("listed", mixed).await, [true, false, false]);
+}
+
+async fn spawn(engine: &SessionEngine, parent: SessionId, agent: &str, dir: &Path) -> SessionId {
+    engine
+        .create(CreateSession {
+            parent: Some(parent),
+            agent: agent.into(),
+            model: "fake".into(),
+            workdir: dir.to_string_lossy().into_owned(),
+            project: None,
+            kind: SessionKind::Project,
+            additional_roots: Vec::new(),
+        })
+        .await
+        .unwrap()
+}
+
+/// The tools offered to `sess` on its next turn, with their descriptions.
+async fn offered_tools(
+    engine: &SessionEngine,
+    provider: &RecordingProvider,
+    sess: SessionId,
+    agent: &str,
+    dir: &Path,
+) -> BTreeMap<String, String> {
+    prompt_turn(engine, sess, "go", &agent_spec(agent, "fake", dir))
+        .await
+        .unwrap();
+    let req = provider.requests().pop().unwrap();
+    req.tools
+        .iter()
+        .map(|s| (s.name.as_str().into(), s.description.clone()))
+        .collect()
+}
+
+/// A spawner's `deny` refuses a full-plane child the tool its name means
+/// there: an installed tool outside the spawner's plane, known to the
+/// spawner only by the local id its bundle declares, and a tool that
+/// replaces the builtin the spawner denied. The refusal reaches every
+/// generation.
+async fn spawner_deny_outside_its_plane_reaches_a_full_plane_child() {
+    let dir = TestDir::new("deny-outside-plane");
+    let mut ro = prep_agent("ro");
+    ro.prompt = Some("ro".into());
+    ro.resource_view.deny = vec!["harness:tool/jsfetch".into(), "edit".into()];
+    let bundles = BundleCatalog::from_prepared(&[make_bundle("acme/ro", ro, vec![])]).unwrap();
+    let catalog = Arc::new(AgentCatalog::new(Arc::new(bundles)).unwrap());
+    let runtime = Arc::new(local_runtime(support::stand_in_registry(), catalog));
+    // On the full plane only: a qualified export like an agentless JS
+    // bundle's, and a plugin tool that takes over the name `edit`.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let source = |id: &str, local: &str, name: &'static str, aliases: Vec<String>| {
+        RuntimeSource::new(
+            RuntimeSourceId::plugin(id),
+            [7; 32],
+            Arc::new(()),
+            vec![RuntimeSourceExport::tool(
+                local,
+                name,
+                aliases,
+                Arc::new(CountingTool(name, calls.clone())),
+                ToolPermission::Tool,
+            )],
+        )
+    };
+    runtime
+        .refresh(|c| {
+            c.upsert_sources(vec![
+                source("net", "jsfetch", "net__jsfetch", vec![]),
+                source("alpha", "edit", "alpha__edit", vec!["edit".into()]),
+            ])
+        })
+        .unwrap();
+    runtime.set_known_bundle_tools(BTreeSet::from(["jsfetch".into()]));
+    let binding = runtime.bind_turn(dir.path()).unwrap();
+    let policy = binding.agent_resource_policy("ro").unwrap();
+    assert!(binding.compile_agent_resources(&policy).is_ok());
+    let provider = RecordingProvider::new();
+    let engine = engine_with_router_and_runtime(
+        Arc::new(ProviderRouter::new().with(provider.clone())),
+        runtime,
+        allow_all(),
+    )
+    .await;
+    let offered = |sess: SessionId, agent: &'static str| {
+        let (engine, provider, dir) = (&engine, &provider, &dir);
+        async move {
+            let tools = offered_tools(engine, provider, sess, agent, dir.path()).await;
+            [
+                tools.contains_key("net__jsfetch"),
+                tools.get("edit").map(String::as_str) == Some("alpha__edit tool"),
+                tools.contains_key("edit"),
+            ]
+        }
+    };
+    let bare = hya_backend::engine::BARE_AGENT_ID;
+    let bare_root = create_root_session(&engine, bare, "fake", dir.path()).await;
+    assert_eq!(offered(bare_root, bare).await, [true, true, true]);
+    let root = create_root_session(&engine, "ro", "fake", dir.path()).await;
+    assert_eq!(offered(root, "ro").await, [false, false, false]);
+    let child = spawn(&engine, root, bare, dir.path()).await;
+    assert_eq!(offered(child, bare).await, [false, false, false]);
+    let grandchild = spawn(&engine, child, bare, dir.path()).await;
+    assert_eq!(offered(grandchild, bare).await, [false, false, false]);
+}
+
+/// A bundle owner whose native `kshell` is installed as `harness:tool/kshell`.
+struct Native(ToolRegistrySnapshot);
+impl RuntimeSourceOwner for Native {
+    fn register_native_tools(&self, reg: &ToolRegistry) -> Result<(), String> {
+        let tool = self.0.resolve("kshell").unwrap().tool;
+        reg.register(tool).map_err(|e| e.to_string())
+    }
+    fn native_tools(&self) -> Option<&ToolRegistrySnapshot> {
+        Some(&self.0)
+    }
+}
+
+/// A tool refused under its harness id stays refused to a child of the
+/// bundle that ships it, which selects the same tool by its bundle id.
+async fn spawner_deny_follows_a_native_tool_to_its_bundle_id() {
+    let dir = TestDir::new("deny-native-bundle-id");
+    let mut worker = prep_agent("worker");
+    worker.prompt = Some("worker".into());
+    worker.resource_view.allow = vec!["bundle:acme/kit/tool/kshell".into()];
+    let mut kit = make_bundle("acme/kit", worker, vec![]);
+    kit.tools = vec![PreparedResource {
+        local_id: "kshell".into(),
+        stable_id: "bundle:acme/kit/tool/kshell".into(),
+        source_path: "resources/tools/kshell.json".into(),
+        digest: "test-only".into(),
+        content: String::new(),
+        binary_base64: None,
+        aliases: Vec::new(),
+        overrides: None,
+    }];
+    let mut orch = prep_agent("orch");
+    orch.prompt = Some("orch".into());
+    orch.resource_view.deny = vec!["harness:tool/kshell".into()];
+    orch.can_spawn = vec![AgentName::new("worker")];
+    let bundles =
+        BundleCatalog::from_prepared(&[kit, make_bundle("acme/orch", orch, vec![])]).unwrap();
+    let catalog = Arc::new(AgentCatalog::new(Arc::new(bundles)).unwrap());
+    let runtime = Arc::new(local_runtime(support::stand_in_registry(), catalog));
+    let exports = ToolRegistry::default();
+    exports
+        .register(Arc::new(CountingTool("kshell", Arc::default())))
+        .unwrap();
+    runtime
+        .refresh(|c| {
+            c.upsert_sources(vec![RuntimeSource::new(
+                RuntimeSourceId::bundle("acme/kit"),
+                [8; 32],
+                Arc::new(Native(exports.snapshot())),
+                vec![],
+            )])
+        })
+        .unwrap();
+    let provider = RecordingProvider::new();
+    let engine = engine_with_router_and_runtime(
+        Arc::new(ProviderRouter::new().with(provider.clone())),
+        runtime,
+        allow_all(),
+    )
+    .await;
+    let offered = |sess: SessionId, agent: &'static str| {
+        let (engine, provider, dir) = (&engine, &provider, &dir);
+        async move {
+            offered_tools(engine, provider, sess, agent, dir.path())
+                .await
+                .contains_key("kshell")
+        }
+    };
+    let worker_root = create_root_session(&engine, "worker", "fake", dir.path()).await;
+    assert!(offered(worker_root, "worker").await);
+    let root = create_root_session(&engine, "orch", "fake", dir.path()).await;
+    assert!(!offered(root, "orch").await);
+    let child = spawn(&engine, root, "worker", dir.path()).await;
+    assert!(!offered(child, "worker").await);
+}
+
+/// On the full plane `harness:skill/*` selects every skill only for an agent
+/// that keeps the skill tool; without it, only its own bundle's skills.
+fn all_skills_wildcard_follows_the_skill_tool() {
+    let dir = TestDir::new("all-skills-wildcard");
+    dir.write_skill("proj");
+    let view = |allow: &str, deny: &str| format!("{{ allow: [{allow}], deny: [{deny}] }}");
+    let (wild, read, skill) = (
+        "'harness:skill/*'",
+        "'harness:tool/read'",
+        "'harness:tool/skill'",
+    );
+    let yaml = format!(
+        "schema_version: 2\nkind: Bundle\nidentity: {{ id: acme/full, version: 1.0.0, publisher: acme }}\ntool_plane: full\nresources:\n  skills: [{{ id: own, path: resources/skills/own.md }}]\nagents:\n  - {{ id: wild-listed, role: main, resource_view: {} }}\n  - {{ id: wild-denied, role: main, resource_view: {} }}\n  - {{ id: wild-control, role: main, resource_view: {} }}\n  - {{ id: wild-named, role: main, resource_view: {} }}\n",
+        view(&format!("{wild}, {read}"), ""),
+        view(&format!("{wild}, {read}, {skill}"), skill),
+        view(&format!("{wild}, {read}, {skill}"), ""),
+        view("'harness:skill/proj'", ""),
+    );
+    let mut prepared = prepare_package(BundleSource::new(
+        "full",
+        vec![
+            SourceFile::new("bundle.yaml", yaml),
+            SourceFile::new(
+                "resources/skills/own.md",
+                "---\nname: own\ndescription: own skill\n---\nown body\n",
+            ),
+        ],
+    ))
+    .unwrap();
+    prepared.set_verified_trust(hya_backend::bundle::TrustTier::Official);
+    let rt = local_runtime(
+        support::stand_in_registry(),
+        catalog_from_verified(&[&prepared]),
+    );
+    let binding = rt.bind_turn(dir.path()).unwrap();
+    let skills = |id: &str| {
+        binding
+            .agent_resource_policy(id)
+            .and_then(|p| binding.compile_agent_resources(&p))
+            .map(|v| {
+                v.skills()
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .collect::<BTreeSet<_>>()
+            })
+    };
+    let own = ["bundle:acme/full/skill/own", "own"].map(String::from);
+    assert_eq!(skills("wild-listed").unwrap(), BTreeSet::from(own.clone()));
+    assert_eq!(skills("wild-denied").unwrap(), BTreeSet::from(own.clone()));
+    let all = [&own[..], &["harness:skill/proj".into(), "proj".into()]].concat();
+    assert_eq!(skills("wild-control").unwrap(), BTreeSet::from_iter(all));
+    // Naming a harness skill without the skill tool is a manifest mistake.
+    assert!(matches!(
+        skills("wild-named"),
+        Err(BundleError::InvalidManifest { ref detail, .. }) if detail.contains("skill tool facade")
+    ));
+}
+
+async fn fenced_turn_and_its_spawns_are_limited_by_the_sessions_agent() {
+    let dir = TestDir::new("fenced-inherited");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let tools = support::stand_in_registry();
+    for name in ["alpha", "beta", "gamma"] {
+        tools
+            .register(Arc::new(CountingTool(name, calls.clone())))
+            .unwrap();
+    }
+    let agent = |id: &str, allow: &[&str]| {
+        let mut a = prep_agent(id);
+        a.resource_view.allow = allow.iter().map(|r| (*r).into()).collect();
+        a
+    };
+    let mut delegator = agent("delegator", &["harness:tool/alpha"]);
+    delegator.can_spawn = vec![AgentName::new("worker")];
+    let bundles = [
+        delegator,
+        agent("worker", &["harness:tool/beta"]),
+        agent("open", &[]),
+    ]
+    .map(|a| {
+        let id = format!("hya/test-fixture-{}", a.id.as_str());
+        make_bundle(&id, a, Vec::new())
+    });
+    let runtime = Arc::new(local_runtime(tools, catalog_from_bundles(&bundles)));
+    let store = SessionStore::connect_memory().await.unwrap();
+    let provider = RecordingProvider::new();
+    let (permission, _rx) = PermissionPlane::new(allow_all());
+    let engine = SessionEngine::new(
+        store.clone(),
+        Arc::new(ProviderRouter::new().with(provider.clone())),
+        runtime,
+        permission,
+        EventBus::default(),
+    );
+    let root = create_root_session(&engine, "delegator", "fake", dir.path()).await;
+    // `delegator` names `worker` in `can_spawn` but not `open`, so a fenced
+    // turn of an `open` child is left only `alpha` and one of a `worker` child
+    // keeps `beta`. A session the child spawns is limited by the child's agent.
+    let offered = || {
+        let names = req_tools(provider.requests().last().unwrap());
+        ["alpha", "beta", "gamma"].map(|n| names.iter().any(|x| x == n))
+    };
+    for (own, expected) in [
+        ("open", [true, false, false]),
+        ("worker", [false, true, false]),
+    ] {
+        let child = engine
+            .create(CreateSession {
+                parent: Some(root),
+                agent: own.into(),
+                model: "fake".into(),
+                workdir: dir.path().to_string_lossy().into_owned(),
+                project: None,
+                kind: SessionKind::Project,
+                additional_roots: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let owner = OwnerRunId::new();
+        let fence = store
+            .acquire_bundle_claim(
+                hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
+                &child.to_string(),
+                &owner.as_uuid().to_string(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let claim = hya_native_v3_wire::domain::ActorClaim {
+            actor_id: child,
+            epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(fence.epoch),
+            owner_run_id: owner,
+        };
+        let binding = engine.bind_session_runtime(root, dir.path()).await.unwrap();
+        let agents = engine.agent_roster_for_binding(&binding, own).unwrap();
+        let resources = engine
+            .agent_resource_policy_for_binding(&binding, own)
+            .unwrap();
+        let admitted = engine
+            .admit_user_prompt_with_binding(Some(&claim), child, "go".into(), &binding, own)
+            .await
+            .unwrap();
+        engine
+            .run_driven_turn(
+                child,
+                hya_backend::engine::DrivenTurn {
+                    agent: agent_spec(own, "fake", dir.path()),
+                    binding,
+                    resolved: Some((agents, resources)),
+                    claim: Some(claim),
+                    guidance: None,
+                    route: None,
+                    lease: None,
+                    admitted_prompt: Some(admitted),
+                },
+                &hya_backend::engine::FencedSidecars::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(offered(), expected, "fenced turn of a {own} child");
+
+        let grandchild = engine
+            .create(CreateSession {
+                parent: Some(child),
+                agent: "open".into(),
+                model: "fake".into(),
+                workdir: dir.path().to_string_lossy().into_owned(),
+                project: None,
+                kind: SessionKind::Project,
+                additional_roots: Vec::new(),
+            })
+            .await
+            .unwrap();
+        prompt_turn(
+            &engine,
+            grandchild,
+            "go",
+            &agent_spec("open", "fake", dir.path()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(offered(), expected, "open grandchild of a {own} child");
+    }
 }
 
 // ===========================================================================
@@ -4748,6 +5339,12 @@ async fn catalog_and_agents_suite_3() {
 #[tokio::test]
 async fn catalog_and_agents_suite_4() {
     agent_resource_view_canonical_allow_deny_alias_and_mcp_dispatch().await;
+    agent_resource_view_optional_allow_and_inherited_denials().await;
+    spawner_deny_outside_its_plane_reaches_a_full_plane_child().await;
+    spawner_deny_follows_a_native_tool_to_its_bundle_id().await;
+    tool_view_model::inherited_refusals_follow_the_executable();
+    all_skills_wildcard_follows_the_skill_tool();
+    fenced_turn_and_its_spawns_are_limited_by_the_sessions_agent().await;
     agent_effort_precedence_between_round_updates_and_corrupt_propagation().await;
     #[cfg(target_os = "linux")]
     agent_effort_storage_fault_round_one_fail_vs_round_two_reuse().await;

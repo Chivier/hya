@@ -47,6 +47,7 @@ fn get<'a>(table: &'a toml::Table, dotted: &str) -> Option<&'a toml::Value> {
 fn foundation_crates_have_no_feature_splits() {
     for crate_name in [
         "hya-backend",
+        "hya-bus",
         "hya-daemon",
         "hya-domain",
         "hya-engine",
@@ -206,6 +207,7 @@ fn core_crates_do_not_build_the_native_transport() {
                             | "hya-native-v3-transport"
                             | "hya-abi-v3-conformance"
                             | "hya-bundle-sdk"
+                            | "hya-bus"
                             | "hya-backend"
                     ),
                 "{package} depends on {name} through its normal dependency graph"
@@ -694,17 +696,26 @@ fn native_transport_is_shared_without_building_the_other_consumer() {
 // Either feature makes enable_io retain a signal socketpair per resident cdylib.
 #[test]
 fn native_bundle_runtime_has_no_tokio_signal_driver() {
-    let tree = normal_tree("hya-bundle-sdk");
-    let mut tokio = tree
-        .lines()
-        .filter(|line| line.starts_with("tokio v"))
-        .peekable();
-    assert!(tokio.peek().is_some());
-    for line in tokio {
-        assert!(
-            !line.contains("signal") && !line.contains("process"),
-            "{line}"
-        );
+    let bus = toml_file("crates/hya-bus/Cargo.toml");
+    let deps = bus["dependencies"].as_table().unwrap();
+    assert_eq!(deps.len(), 1, "the hya-bus facade only re-exports the SDK");
+    assert_eq!(
+        deps["hya-bundle-sdk"]["path"].as_str(),
+        Some("../hya-bundle-sdk")
+    );
+    for name in ["hya-bus", "hya-bundle-sdk"] {
+        let tree = normal_tree(name);
+        let mut tokio = tree
+            .lines()
+            .filter(|line| line.starts_with("tokio v"))
+            .peekable();
+        assert!(tokio.peek().is_some());
+        for line in tokio {
+            assert!(
+                !line.contains("signal") && !line.contains("process"),
+                "{name}: {line}"
+            );
+        }
     }
 }
 

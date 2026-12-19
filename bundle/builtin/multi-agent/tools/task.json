@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "name": "task",
+  "description": "Launch one or more subagents concurrently on independent tasks.",
+  "permission": "task",
+  "prompt_hint": "start subagents on independent tasks. A result marked running acknowledges launch: keep working while the children run, mail a child at its returned handle, and expect results later as mail.",
+  "view": { "inject": "spawn_rights" },
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "context": {
+        "type": "string",
+        "description": "Shared goal, interfaces and constraints prepended to every task prompt"
+      },
+      "description": {
+        "type": "string",
+        "description": "Short 3-5 word description of the task"
+      },
+      "prompt": {
+        "type": "string",
+        "description": "Task instructions for the subagent"
+      },
+      "subagent_type": {
+        "type": "string",
+        "description": "Agent id to spawn (defaults to hya-task)"
+      },
+      "tasks": {
+        "type": "array",
+        "description": "Independent tasks to launch concurrently in one call",
+        "items": {
+          "type": "object",
+          "properties": {
+            "description": {
+              "type": "string"
+            },
+            "prompt": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Member-specific scope, non-goals and acceptance criteria"
+            },
+            "subagent_type": {
+              "type": "string"
+            },
+            "category": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "effort": {
+              "type": "string",
+              "description": "Thinking effort for this member (see top-level `effort`)"
+            },
+            "inline_agent": {
+              "type": "object",
+              "description": "Request-scoped agent overlay for this member spawn only. Supplies its own system prompt and name for the child and folds into the same model/category precedence chain; not retained for later reuse as an agent definition.",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "prompt": {
+                  "type": "string"
+                },
+                "category": {
+                  "type": "string"
+                },
+                "model": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "required": [
+            "prompt"
+          ]
+        }
+      }
+    },
+    "required": []
+  },
+  "entrypoint": {
+    "native": "task"
+  }
+}

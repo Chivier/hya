@@ -3,17 +3,21 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead as _, Cursor, IsTerminal as _, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 
 use crate::app::bundle_registry::cached_bundle_verifier;
 use crate::bundle::{BundleSource, NativeV3Metadata};
 use crate::bundle_trust::OfficialPolicy;
 use anyhow::{Context as _, bail, ensure};
 use reqwest::Url;
+use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
+mod command;
+use command::checked;
 mod paths;
+mod staging;
 use super::{
     ArtifactTarget, RegistryClient, RegistrySourceRecipe, check_source_abi, hya_cache_dir,
 };
@@ -38,7 +42,7 @@ struct Manifest {
 struct Runtime {
     kind: String,
     abi_version: u32,
-    library: String,
+    library: Option<String>,
     crate_dir: Option<String>,
     #[serde(default, flatten)]
     native_v3: NativeV3Metadata,
@@ -46,7 +50,12 @@ struct Runtime {
 enum SdkSrc<'a> {
     Dir(PathBuf),
     Archive(PathBuf),
-    Registry(&'a RegistryClient, Url),
+    Registry(&'a RegistryClient, Url, Option<SdkLock>),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SdkLock {
+    version: String,
+    tag: Option<String>,
 }
 struct Bounded<R> {
     inner: R,
@@ -91,18 +100,10 @@ pub(crate) fn git_recipe(spec: &str) -> anyhow::Result<RegistrySourceRecipe> {
         crate_dir: String::new(),
         abi_version: 0,
         compatible_abi_sdk: None,
+        sdk_version: None,
+        abi_sdk_url_template: None,
         native_v3: Default::default(),
     })
-}
-fn checked(cmd: &mut Command, what: &str) -> anyhow::Result<Output> {
-    let out = cmd.output().with_context(|| format!("run {what}"))?;
-    ensure!(
-        out.status.success(),
-        "{what} failed ({}): {}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    Ok(out)
 }
 fn tool_cmd(auto_tc: bool, tc: &str, name: &str) -> Command {
     if auto_tc {
@@ -112,6 +113,122 @@ fn tool_cmd(auto_tc: bool, tc: &str, name: &str) -> Command {
     } else {
         Command::new(name)
     }
+}
+const SDK_REPO: &str = "chrono-foundry/hya";
+const SDK_TARGETS: [&str; 3] = [
+    "aarch64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+];
+fn canonical_sdk_url(version: &str, target: &str) -> String {
+    format!(
+        "https://github.com/{SDK_REPO}/releases/download/sdk-v{version}/\
+         hya-abi-v3-sdk-{version}-{target}.tar.gz"
+    )
+}
+fn parse_canonical_sdk_url(url: &Url) -> Option<(Version, String)> {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.host_str()?.eq_ignore_ascii_case("github.com")
+    {
+        return None;
+    }
+    let segments: Vec<_> = url.path_segments()?.collect();
+    if segments.len() != 6
+        || segments[0] != "chrono-foundry"
+        || segments[1] != "hya"
+        || segments[2] != "releases"
+        || segments[3] != "download"
+    {
+        return None;
+    }
+    let tag = segments[4];
+    let version = Version::parse(tag.strip_prefix("sdk-v")?).ok()?;
+    if format!("sdk-v{version}") != tag {
+        return None;
+    }
+    let target = segments[5]
+        .strip_prefix(&format!("hya-abi-v3-sdk-{version}-"))?
+        .strip_suffix(".tar.gz")?;
+    if !SDK_TARGETS.contains(&target) {
+        return None;
+    }
+    Some((version, target.to_owned()))
+}
+fn sdk_url_from_template(template: &str, target: &str) -> anyhow::Result<(Url, Version)> {
+    ensure!(
+        template.matches("{target}").count() == 1,
+        "ABI SDK URL template must contain one {{target}}"
+    );
+    let raw = template.replace("{target}", target);
+    ensure!(
+        !raw.contains('{') && !raw.contains('}'),
+        "invalid ABI SDK URL template"
+    );
+    let url = Url::parse(&raw)?;
+    super::validate_url(&url)?;
+    let (version, parsed_target) = parse_canonical_sdk_url(&url)
+        .context("ABI SDK URL template must name an official Hya SDK release")?;
+    ensure!(
+        parsed_target == target,
+        "ABI SDK URL template target mismatch"
+    );
+    Ok((url, version))
+}
+fn registry_sdk(
+    rec: &RegistrySourceRecipe,
+    reg: &RegistryClient,
+    target: &str,
+) -> anyhow::Result<(Url, Option<SdkLock>)> {
+    if let Some(template) = rec.abi_sdk_url_template.as_deref() {
+        let (url, version) = sdk_url_from_template(template, target)?;
+        let version = version.to_string();
+        if let Some(locked) = rec.sdk_version.as_deref() {
+            ensure!(
+                locked == version,
+                "ABI SDK version {locked} differs from URL template {version}"
+            );
+        }
+        let tag = format!("refs/tags/sdk-v{version}");
+        return Ok((
+            url,
+            Some(SdkLock {
+                version,
+                tag: Some(tag),
+            }),
+        ));
+    }
+    let raw = rec
+        .compatible_abi_sdk
+        .as_deref()
+        .context("no ABI SDK available; set HYA_ABI_SDK_DIR or HYA_ABI_SDK_ARCHIVE")?;
+    let url = reg.url(raw)?;
+    if let Some((version, _)) = parse_canonical_sdk_url(&url) {
+        let version = version.to_string();
+        if let Some(locked) = rec.sdk_version.as_deref() {
+            ensure!(
+                locked == version,
+                "ABI SDK version {locked} differs from recipe {version}"
+            );
+        }
+        let url = Url::parse(&canonical_sdk_url(&version, target))?;
+        let tag = format!("refs/tags/sdk-v{version}");
+        return Ok((
+            url,
+            Some(SdkLock {
+                version,
+                tag: Some(tag),
+            }),
+        ));
+    }
+    let lock = rec
+        .sdk_version
+        .clone()
+        .map(|version| SdkLock { version, tag: None });
+    Ok((url, lock))
 }
 fn resolve_sdk<'a>(
     rec: &RegistrySourceRecipe,
@@ -136,11 +253,60 @@ fn resolve_sdk<'a>(
         .canonicalize()?;
         return Ok((p.display().to_string(), SdkSrc::Archive(p)));
     }
-    if let (Some(reg), Some(u)) = (regs.first(), rec.compatible_abi_sdk.as_deref()) {
-        let url = reg.url(u)?;
-        return Ok((url.to_string(), SdkSrc::Registry(reg, url)));
+    let reg = regs
+        .first()
+        .context("no ABI SDK available; set HYA_ABI_SDK_DIR or HYA_ABI_SDK_ARCHIVE")?;
+    let (url, lock) = registry_sdk(rec, reg, &opts.target.target)?;
+    Ok((url.to_string(), SdkSrc::Registry(reg, url, lock)))
+}
+fn read_sdk_pin(root: &Path) -> anyhow::Result<Option<Version>> {
+    // The checkout is untrusted and read before the build prompt: a link must not leave it.
+    let path = match inside(root, "abi-pin.json") {
+        Ok(path) => path,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).with_context(|| format!("decode {}", path.display()))?;
+    let object = value
+        .as_object()
+        .with_context(|| format!("{} must be an object", path.display()))?;
+    // Old source pins also name the host revision; only the SDK-only pin applies here.
+    if object.contains_key("hya_ref") {
+        return Ok(None);
     }
-    bail!("no ABI SDK available; set HYA_ABI_SDK_DIR or HYA_ABI_SDK_ARCHIVE")
+    let Some(sdk_version) = object.get("sdk_version") else {
+        return Ok(None);
+    };
+    let sdk_version = sdk_version
+        .as_str()
+        .context("abi-pin.json sdk_version must be a string")?;
+    Ok(Some(Version::parse(sdk_version).with_context(|| {
+        format!("invalid abi-pin.json sdk_version {sdk_version:?}")
+    })?))
+}
+fn check_override_sdk_version(candidate: &str, required: &Version) -> anyhow::Result<()> {
+    let candidate = Version::parse(candidate).context("invalid ABI SDK version")?;
+    ensure!(
+        candidate.major == required.major,
+        "ABI SDK {candidate} is incompatible with required SDK major {}",
+        required.major
+    );
+    Ok(())
+}
+fn check_sdk_signature_ref(actual: Option<&str>, expected: &str) -> anyhow::Result<()> {
+    ensure!(
+        actual == Some(expected),
+        "official ABI SDK signature is not bound to {expected}"
+    );
+    Ok(())
 }
 fn sdk_cache_dir(cache: &Path, reg: &RegistryClient, url: &Url) -> PathBuf {
     cache.join("abi-sdk/v3").join(
@@ -267,6 +433,11 @@ pub(crate) async fn build(
         "manifest ABI v3 mismatch"
     );
     let (origin, sdk_src) = resolve_sdk(rec, regs, opts)?;
+    let override_pin = if matches!(&sdk_src, SdkSrc::Dir(_) | SdkSrc::Archive(_)) {
+        read_sdk_pin(&root)?
+    } else {
+        None
+    };
     let sum = format!(
         "Build {}@{} for {}\n  rustc: {}\n  ABI SDK: {origin}\n",
         rec.git_url,
@@ -311,19 +482,6 @@ pub(crate) async fn build(
         "expected {}",
         opts.rustc
     );
-    let (sdk, layout) = acquire_sdk(sdk_src, opts, &cache, checkout.path()).await?;
-    let sdk_lock = fs::read(sdk.join("Cargo.lock.abi"))?;
-    let sdk = if fs::read(sdk.join("Cargo.lock")).ok().as_ref() == Some(&sdk_lock) {
-        sdk
-    } else {
-        let copy = checkout.path().join("sdk-copy");
-        checked(
-            Command::new("cp").arg("-R").arg(&sdk).arg(&copy),
-            "copy SDK",
-        )?;
-        fs::write(copy.join("Cargo.lock"), &sdk_lock)?;
-        copy.canonicalize()?
-    };
     let cdir = if rec.crate_dir.is_empty() {
         rt.crate_dir.as_deref().unwrap_or(".")
     } else {
@@ -333,6 +491,36 @@ pub(crate) async fn build(
         inside(&bundle, &format!("{cdir}/Cargo.toml"))?,
         BundleSource::read_directory(&bundle)?,
     );
+    let ws = PathBuf::from(
+        String::from_utf8(
+            checked(
+                tool_cmd(opts.auto_toolchain, tc, "cargo")
+                    .current_dir(&root)
+                    .args([
+                        "locate-project",
+                        "--workspace",
+                        "--message-format",
+                        "plain",
+                        "--manifest-path",
+                    ])
+                    .arg(&manifest),
+                "locate-project",
+            )?
+            .stdout,
+        )?
+        .trim(),
+    )
+    .canonicalize()?;
+    ensure!(ws.starts_with(&root), "Cargo workspace leaves checkout");
+    // The SDK path dependencies, lockfile and Cargo configuration all belong
+    // to the package's workspace, which may be nested below the Git root.
+    let root = ws.parent().context("missing workspace root")?.to_path_buf();
+    // Snapshot the bundle before adding any workspace-only files to the checkout.
+    let (sdk, layout, sdk_version) = acquire_sdk(sdk_src, opts, &cache, &root).await?;
+    if let Some(required) = &override_pin {
+        check_override_sdk_version(&sdk_version, required)?;
+    }
+    let sdk_lock = fs::read(sdk.join("Cargo.lock.abi"))?;
     let bcache = std::env::var_os("HYA_NATIVE_BUILD_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| cache.join("native-build-target/v3"));
@@ -360,7 +548,7 @@ pub(crate) async fn build(
     let mut patches = Vec::new();
     // The wire crate resolves its SDK siblings by relative path. Only the
     // public entry points replace dependencies from crates.io.
-    for n in sdk::PATCH_CRATES {
+    for n in layout.patch_crates() {
         let v = toml::Value::String(
             sdk.join("crates")
                 .join(n)
@@ -380,27 +568,7 @@ pub(crate) async fn build(
             .args(&patches);
         c
     };
-    let ws = PathBuf::from(
-        String::from_utf8(
-            checked(
-                cargo()
-                    .args([
-                        "locate-project",
-                        "--workspace",
-                        "--message-format",
-                        "plain",
-                        "--manifest-path",
-                    ])
-                    .arg(&manifest),
-                "locate-project",
-            )?
-            .stdout,
-        )?
-        .trim(),
-    )
-    .canonicalize()?;
-    ensure!(ws.starts_with(&root), "Cargo workspace leaves checkout");
-    fs::write(ws.with_file_name("Cargo.lock"), &sdk_lock)?;
+    staging::seed_lock(&root, &sdk_lock)?;
     checked(
         cargo()
             .args([
@@ -481,7 +649,7 @@ pub(crate) async fn build(
         "native Cargo build failed ({st}, cdylibs={})",
         libs.len()
     );
-    let src = source.with_file(rt.library, fs::read(libs.first().context("no cdylib")?)?);
+    let src = staging::attach_library(source, rt.library, libs.first().context("no cdylib")?)?;
     Ok(
         crate::bundle_tooling::package::write_public_package_for_target(
             &src,
@@ -495,24 +663,24 @@ async fn acquire_sdk(
     opts: &BuildOptions<'_>,
     cache: &Path,
     checkout: &Path,
-) -> anyhow::Result<(PathBuf, SdkLayout)> {
+) -> anyhow::Result<(PathBuf, SdkLayout, String)> {
     let (sdk, de, ex, en) = (
-        checkout.join("sdk"),
+        staging::workspace_sdk(checkout)?,
         512 * 1024 * 1024,
         256 * 1024 * 1024,
         10_000,
     );
-    let layout = match src {
+    let (layout, version) = match src {
         SdkSrc::Dir(p) => {
-            let layout = SdkLayout::read(&p, &opts.target.target)?;
-            return Ok((p, layout));
+            SdkLayout::read(&p, &opts.target.target)?;
+            staging::copy_local_sdk(&p, &sdk)?;
+            SdkLayout::read_version(&sdk, &opts.target.target)?
         }
         SdkSrc::Archive(p) => {
-            fs::create_dir(&sdk)?;
             extract_sdk(&fs::read(p)?, &sdk, de, ex, en)?;
-            SdkLayout::read(&sdk, &opts.target.target)?
+            SdkLayout::read_version(&sdk, &opts.target.target)?
         }
-        SdkSrc::Registry(reg, url) => {
+        SdkSrc::Registry(reg, url, lock) => {
             let par = sdk_cache_dir(cache, reg, &url);
             fs::create_dir_all(&par)?;
             let cached = par.join("archive.tar.gz");
@@ -526,28 +694,39 @@ async fn acquire_sdk(
                 ),
                 Err(e) => return Err(e.into()),
             };
-            verify_registry_sdk(reg, &url, &bytes, |pu| async move {
-                reg.bytes(&pu, 8 * 1024 * 1024).await
-            })
+            verify_registry_sdk(
+                reg,
+                &url,
+                &bytes,
+                lock.as_ref().and_then(|lock| lock.tag.as_deref()),
+                |pu| async move { reg.bytes(&pu, 8 * 1024 * 1024).await },
+            )
             .await?;
-            fs::create_dir(&sdk)?;
             extract_sdk(&bytes, &sdk, de, ex, en)?;
-            let layout = SdkLayout::read(&sdk, &opts.target.target)?;
+            let (layout, version) = SdkLayout::read_version(&sdk, &opts.target.target)?;
+            if let Some(lock) = &lock {
+                ensure!(
+                    version == lock.version,
+                    "ABI SDK archive version {version} does not match locked {}",
+                    lock.version
+                );
+            }
             if dl {
                 let mut f = tempfile::NamedTempFile::new_in(&par)?;
                 f.write_all(&bytes)?;
                 f.persist(&cached)?;
             }
-            layout
+            (layout, version)
         }
     };
-    fs::copy(sdk.join("Cargo.lock.abi"), sdk.join("Cargo.lock"))?;
-    Ok((sdk.canonicalize()?, layout))
+    staging::seed_lock(&sdk, &fs::read(sdk.join("Cargo.lock.abi"))?)?;
+    Ok((sdk.canonicalize()?, layout, version))
 }
 async fn verify_registry_sdk<F, Fut>(
     reg: &RegistryClient,
     url: &Url,
     bytes: &[u8],
+    expected_tag: Option<&str>,
     fetch: F,
 ) -> anyhow::Result<[u8; 32]>
 where
@@ -555,17 +734,25 @@ where
     Fut: std::future::Future<Output = anyhow::Result<Option<Vec<u8>>>>,
 {
     let sha: [u8; 32] = Sha256::digest(bytes).into();
-    if reg.is_official() && reg.is_https() {
+    if (reg.is_official() || reg.is_snapshot()) && reg.is_https() {
         let purl = super::sigstore_sidecar(url);
         let proof = fetch(purl.clone())
             .await?
             .with_context(|| format!("official ABI SDK requires Sigstore at {purl}"))?;
-        let policy = OfficialPolicy::new(
-            ["https://github.com/chrono-foundry/hya"],
-            "https://github.com/chrono-foundry/hya/.github/workflows/release.yml",
-        );
+        let policy = if reg.is_snapshot() {
+            OfficialPolicy::hya_bundle_release()
+        } else {
+            OfficialPolicy::new(
+                ["https://github.com/chrono-foundry/hya"],
+                "https://github.com/chrono-foundry/hya/.github/workflows/release.yml",
+            )
+        };
         let (verifier, _) = cached_bundle_verifier()?;
-        verifier.verify_artifact_bundle(sha, std::str::from_utf8(&proof)?, &policy)?;
+        let provenance =
+            verifier.verify_artifact_bundle(sha, std::str::from_utf8(&proof)?, &policy)?;
+        if let Some(tag) = expected_tag {
+            check_sdk_signature_ref(provenance.extensions.source_repository_ref.as_deref(), tag)?;
+        }
     }
     Ok(sha)
 }
@@ -575,6 +762,23 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::bundle_tooling::registry::RegistryEntry;
+    #[cfg(unix)]
+    #[test]
+    fn sdk_pin_is_read_only_inside_the_checkout() {
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(
+            outside.path().join("pin.json"),
+            br#"{"sdk_version":"9.9.9"}"#,
+        )
+        .unwrap();
+        for target in [outside.path().join("pin.json"), PathBuf::from("/dev/zero")] {
+            let checkout = tempfile::tempdir().unwrap();
+            let root = checkout.path().canonicalize().unwrap();
+            std::os::unix::fs::symlink(&target, root.join("abi-pin.json")).unwrap();
+            let error = read_sdk_pin(&root).unwrap_err();
+            assert!(error.to_string().contains("leaves checkout"), "{error:#}");
+        }
+    }
     #[tokio::test]
     async fn sdk_cache_sigstore_requirement_and_archive_limits() {
         let reg = |n: &str, u: &str| {
@@ -594,14 +798,14 @@ mod tests {
             sdk_cache_dir(Path::new("c"), &comm, &url)
         );
         assert!(
-            verify_registry_sdk(&off, &url, b"sdk", |_| async { Ok(None) })
+            verify_registry_sdk(&off, &url, b"sdk", None, |_| async { Ok(None) })
                 .await
                 .unwrap_err()
                 .to_string()
                 .contains("Sigstore")
         );
         assert!(
-            verify_registry_sdk(&comm, &url, b"sdk", |_| async { Ok(None) })
+            verify_registry_sdk(&comm, &url, b"sdk", None, |_| async { Ok(None) })
                 .await
                 .is_ok()
         );
@@ -622,5 +826,95 @@ mod tests {
                 && extract_sdk(&arch, dst.path(), 4096, 1024, 0).is_err()
         );
         extract_sdk(&arch, dst.path(), 4096, 1024, 10).unwrap();
+    }
+
+    #[test]
+    fn canonical_sdk_urls_pins_and_signature_refs() {
+        let official = "https://github.com/chrono-foundry/hya/releases/download/sdk-v1.0.0/\
+             hya-abi-v3-sdk-1.0.0-aarch64-apple-darwin.tar.gz";
+        let url = Url::parse(official).unwrap();
+        assert_eq!(
+            parse_canonical_sdk_url(&url),
+            Some((Version::new(1, 0, 0), "aarch64-apple-darwin".into()))
+        );
+        assert_eq!(canonical_sdk_url("1.0.0", "aarch64-apple-darwin"), official);
+        let mismatched = Url::parse(
+            "https://github.com/chrono-foundry/hya/releases/download/sdk-v1.0.0/\
+             hya-abi-v3-sdk-1.0.1-aarch64-apple-darwin.tar.gz",
+        )
+        .unwrap();
+        assert!(parse_canonical_sdk_url(&mismatched).is_none());
+        let reg = RegistryClient::new(RegistryEntry {
+            name: "community".into(),
+            url: "https://example.org/registry/".into(),
+        })
+        .unwrap();
+        let recipe = |template: Option<&str>,
+                      compatible: Option<&str>,
+                      sdk_version: Option<&str>| RegistrySourceRecipe {
+            native_v3: Default::default(),
+            git_url: String::new(),
+            commit: String::new(),
+            subdir: None,
+            crate_dir: String::new(),
+            abi_version: 3,
+            compatible_abi_sdk: compatible.map(str::to_owned),
+            sdk_version: sdk_version.map(str::to_owned),
+            abi_sdk_url_template: template.map(str::to_owned),
+        };
+        let template = "https://github.com/chrono-foundry/hya/releases/download/\
+                        sdk-v1.0.0/hya-abi-v3-sdk-1.0.0-{target}.tar.gz";
+        let (selected, lock) = registry_sdk(
+            &recipe(Some(template), None, Some("1.0.0")),
+            &reg,
+            "x86_64-unknown-linux-gnu",
+        )
+        .unwrap();
+        assert_eq!(
+            selected.as_str(),
+            canonical_sdk_url("1.0.0", "x86_64-unknown-linux-gnu")
+        );
+        let lock = lock.unwrap();
+        assert_eq!(lock.version, "1.0.0");
+        assert_eq!(lock.tag.as_deref(), Some("refs/tags/sdk-v1.0.0"));
+        let (rewritten, lock) = registry_sdk(
+            &recipe(None, Some(official), Some("1.0.0")),
+            &reg,
+            "x86_64-unknown-linux-gnu",
+        )
+        .unwrap();
+        assert_eq!(
+            rewritten.as_str(),
+            canonical_sdk_url("1.0.0", "x86_64-unknown-linux-gnu")
+        );
+        assert!(lock.is_some());
+        let (legacy, lock) = registry_sdk(
+            &recipe(None, Some("https://example.org/sdk.tar.gz"), None),
+            &reg,
+            "x86_64-unknown-linux-gnu",
+        )
+        .unwrap();
+        assert_eq!(legacy.as_str(), "https://example.org/sdk.tar.gz");
+        assert!(lock.is_none());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let pin = root.join("abi-pin.json");
+        fs::write(&pin, br#"{"sdk_version":"1.2.0"}"#).unwrap();
+        assert_eq!(read_sdk_pin(&root).unwrap(), Some(Version::new(1, 2, 0)));
+        fs::write(&pin, br#"{"sdk_version":"0.1.0","hya_ref":"abc"}"#).unwrap();
+        assert_eq!(read_sdk_pin(&root).unwrap(), None);
+        fs::remove_file(&pin).unwrap();
+        assert_eq!(read_sdk_pin(&root).unwrap(), None);
+        let required = Version::parse("1.2.0").unwrap();
+        assert!(check_override_sdk_version("1.2.0", &required).is_ok());
+        assert!(check_override_sdk_version("1.9.9", &required).is_ok());
+        // A reproducibility pin is not a minimum capability declaration.
+        assert!(check_override_sdk_version("1.1.9", &required).is_ok());
+        assert!(check_override_sdk_version("2.0.0", &required).is_err());
+        assert!(
+            check_sdk_signature_ref(Some("refs/tags/sdk-v1.0.0"), "refs/tags/sdk-v1.0.0").is_ok()
+        );
+        assert!(check_sdk_signature_ref(Some("refs/tags/v0.5.6"), "refs/tags/sdk-v1.0.0").is_err());
     }
 }

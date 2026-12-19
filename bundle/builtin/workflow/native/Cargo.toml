@@ -1,0 +1,15 @@
+[package]
+name = "hya-workflow"
+version = "0.2.7"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+hya-bus = { workspace = true }
+hya-workflow-core = { workspace = true }

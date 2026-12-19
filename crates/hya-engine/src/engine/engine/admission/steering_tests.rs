@@ -1258,7 +1258,6 @@ async fn user_call_while_written(tool: &str, perm: Perm) -> (Option<String>, Str
                     b,
                     MessageId::new(),
                     &agent,
-                    None,
                     claimed,
                     CancellationToken::new(),
                     None,

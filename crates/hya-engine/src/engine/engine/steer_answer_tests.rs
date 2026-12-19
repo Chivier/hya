@@ -322,8 +322,7 @@ async fn a_steer_is_answered_by_the_running_turn_and_its_target() {
             tool: hya_domain::domain::ToolName::new("hold_unknown"),
             input: json!({}),
         };
-        let shell =
-            engine.run_claimed_shell(s, m, &agent, None, claimed, CancellationToken::new(), None);
+        let shell = engine.run_claimed_shell(s, m, &agent, claimed, CancellationToken::new(), None);
         let control = async {
             held.entered.notified().await;
             let note = last_user_row(&engine, s).await;

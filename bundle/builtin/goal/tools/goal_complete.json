@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "name": "goal_complete",
+  "description": "Report that the active goal is complete and have an independent reviewer verify it. The reviewer inspects the workspace itself and returns whether the goal is met and why.",
+  "permission": "tool",
+  "prompt_hint": "when a goal is active and you believe it is fully met, report it for independent review instead of only saying so",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "summary": {
+        "type": "string",
+        "description": "What you did and where the reviewer can check it: files, commands and their results."
+      }
+    },
+    "required": ["summary"]
+  },
+  "entrypoint": {
+    "native": "goal_complete"
+  }
+}

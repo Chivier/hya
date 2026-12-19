@@ -22,7 +22,7 @@ A distribution profile is a curated list of first-party bundles fetched from the
 | `providers` | Model providers only (`hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`, `hya/openai-oauth`) |
 | `tui` | Core agents, skills, commands, and `hya/basic-tui-components` |
 
-No profile includes `hya/hashline`, which replaces the core file tools with `LINE#HASH` anchor tools. Install it on its own with `hya bundle install hya/hashline -y`.
+`hya/hashline` is temporarily deprecated and disabled, including for existing installations. The built-in file tools remain available without a bundle.
 
 Switch or populate a distribution profile anytime without reinstalling the `hya` binary:
 
@@ -208,6 +208,31 @@ Hya imports `agents/*.md`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`, an
 Tool hook `matcher` values follow Claude Code: `""` or `*` matches every tool, a list of names separated by `|` or `,` matches those names exactly, and any other value is an unanchored JavaScript regular expression (`mcp__.*`, `^Notebook`). A plugin whose matcher is not a valid regular expression is rejected.
 
 As in Claude Code, all commands that match one hook event start at once, so a command must not depend on another running first. For `PreToolUse`, any command that fails or vetoes blocks the tool call.
+
+### Single-file catalogs (`registry.json`)
+
+A catalog is one `registry.json` file that holds a registry's index, every bundle manifest, and its distribution profiles. When the path of a `--registry` URL, of a registry saved with `hya bundle registry add`, or of `HYA_REGISTRY_URL` ends in `/registry.json`, `install`, `upgrade`, `search`, `info`, and `mirror` read that one file instead of a Registry v2 directory. Package downloads and their checks are the same as for Registry v2.
+
+```sh
+# Install a distribution profile from a catalog
+hya bundle install --registry "file://$PWD/dist/registry.json" --profile default -y
+
+# Export pinned versions from a catalog as an offline v2 mirror
+hya bundle mirror --registry "file://$PWD/dist/registry.json" \
+  --bundle hya/goal@0.2.7 --target x86_64-unknown-linux-gnu --out ./bundle-mirror
+```
+
+Hya requires a signed catalog when its URL is HTTPS, when it is the official catalog, when it is the `official` registry, when it names a `release`, or when it lists an `official` bundle. `HYA_REGISTRY_URL` replaces the `official` registry, so a catalog set through it always needs this signature. The proof is `registry.json.sigstore.json` beside the catalog. It must be signed by `release-bundle.yml` in chrono-foundry/hya at the catalog's own `release.tag`. A signed catalog lists only `official` bundles and declares `"advisories_url": "advisories.json"`, with `advisories.json.sigstore.json` beside it, signed by `bundle-advisories.yml` in chrono-foundry/hya at an `advisories-v*` tag (see [Sigstore provenance](../developers/bundles.md#sigstore-provenance-advisories--testing-your-registry)). Any other catalog may be unsigned, for local previews: a `file://` or loopback `http://` catalog that is neither the official catalog nor the `official` registry, without a release or official entries, whether it is passed as a `--registry` URL or saved with `hya bundle registry add`.
+
+Hya records the revision and SHA-256 digest of each signed catalog in its cache, under the registry's name. A catalog that is the official catalog or the `official` registry keeps this state under `official@catalog` instead, at any URL, apart from the Registry v2 `official` and from any registry name. Commands still name it by its registry name. These errors stop the command:
+
+| Error | Cause |
+| --- | --- |
+| `bundle catalog signature missing` | A catalog that must be signed has no `registry.json.sigstore.json`. |
+| `catalog signer tag mismatch` | The proof was signed at another tag than the catalog's `release.tag`. |
+| `bundle catalog rollback` | The catalog's `revision` is lower than one this cache already accepted. |
+| `bundle catalog revision changed` | The catalog's content differs from an accepted catalog with the same `revision`. |
+| `inconsistent catalog entry <ID>` | An index entry disagrees with its manifest, or a signed catalog lists a bundle that is not `official`. |
 
 ---
 

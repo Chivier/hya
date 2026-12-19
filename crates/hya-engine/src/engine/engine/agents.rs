@@ -8,6 +8,7 @@ use crate::engine::{
 use crate::provider::ReasoningEffort;
 use crate::tool::{AgentDef, ResolvedTool};
 use hya_domain::domain::{AgentName, ModelRef};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub(super) fn effective_agent_for_binding_with_sidecar_tools(
@@ -16,10 +17,13 @@ pub(super) fn effective_agent_for_binding_with_sidecar_tools(
     b: &TurnBinding,
     guidance: Option<&str>,
     sidecar: &[ResolvedTool],
+    inherited_denials: &BTreeSet<String>,
 ) -> Result<(AgentSpec, Arc<CompiledResourceView>), CoreError> {
     let (eff, policy) = (
         agent_with_guidance_layer(agent_from_definition(agent, id, b)?, guidance),
-        b.agent_resource_policy(id).map_err(CoreError::bundle)?,
+        b.agent_resource_policy(id)
+            .map_err(CoreError::bundle)?
+            .with_inherited_denials(inherited_denials.clone()),
     );
     let res = if sidecar.is_empty() {
         b.compile_agent_resources(&policy)

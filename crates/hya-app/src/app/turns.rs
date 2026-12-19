@@ -21,7 +21,7 @@ use crate::{
 use futures::future::BoxFuture;
 use hya_api::v2::{self as pb, create_turn_request::Kind};
 use hya_domain::domain::{
-    AgentName, FinishReason, MessageId, MessageProjection, ModelRef, Projection, Role, SessionId,
+    FinishReason, MessageId, MessageProjection, ModelRef, Projection, Role, SessionId,
 };
 use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 
@@ -1389,12 +1389,7 @@ async fn run_shell_turn(
     message: MessageId,
     shell: pb::ShellTurn,
 ) -> Result<pb::TurnInfo, ApiError> {
-    let mut agent = session_agent(st, session, None).await?;
-    let agent_override = (!shell.agent.trim().is_empty()).then(|| {
-        let n = AgentName::new(shell.agent.trim());
-        agent.name = n.clone();
-        n
-    });
+    let agent = session_agent(st, session, None).await?;
     let run = st
         .session_runs()
         .start_run(session)
@@ -1421,15 +1416,7 @@ async fn run_shell_turn(
             task.engine.unarchive_session(session).await?;
             Ok::<_, ApiError>(
                 task.engine
-                    .run_claimed_shell(
-                        session,
-                        message,
-                        &agent,
-                        agent_override,
-                        claimed,
-                        run.token(),
-                        Some(lease),
-                    )
+                    .run_claimed_shell(session, message, &agent, claimed, run.token(), Some(lease))
                     .await?,
             )
         }

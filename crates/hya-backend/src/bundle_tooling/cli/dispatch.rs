@@ -100,6 +100,7 @@ async fn run_inner(
         }
         BundleCommand::Mirror {
             profile,
+            packages,
             target,
             out,
             registry,
@@ -108,7 +109,8 @@ async fn run_inner(
             st.target = target;
             reg::mirror_profile(
                 &reg::RegistryConfig::load()?.clients(registry.as_deref())?,
-                &profile,
+                profile.as_deref(),
+                packages,
                 &st,
                 &out,
             )

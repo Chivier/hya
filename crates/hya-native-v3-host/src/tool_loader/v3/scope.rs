@@ -46,7 +46,7 @@ pub(super) fn nanos(d: Duration) -> u64 {
     d.as_nanos().try_into().unwrap_or(u64::MAX)
 }
 
-fn monotonic_ns() -> u64 {
+pub(super) fn monotonic_ns() -> u64 {
     let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
     assert_eq!(
         unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, ts.as_mut_ptr()) },
@@ -79,9 +79,20 @@ pub(super) struct Scope {
     pub deadline_mono_ns: u64,
     pub stage: Option<Arc<EventStager>>,
     pub tool: Option<Arc<ToolScope>>,
+    pub bus_lifetime: Option<CancellationToken>,
 }
 
 impl Scope {
+    pub(super) fn for_tool(tool: Arc<ToolScope>) -> Self {
+        // Cancellation propagates from a finished tool to its bus requests,
+        // but cancelling only those requests must not expire tool cleanup.
+        Self {
+            bus_lifetime: Some(tool.expired.child_token()),
+            tool: Some(tool),
+            ..Self::default()
+        }
+    }
+
     pub fn deadline(&self) -> Option<&RunDeadline> {
         self.run.as_ref().and_then(deadline::RunContext::deadline)
     }

@@ -1,0 +1,69 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya/multi-agent
+  version: "0.2.8"
+  publisher: hya
+tool_plane: full
+namespace: multi-agent
+runtime:
+  kind: native
+  abi_version: 3
+  required_interfaces:
+    - { interface_id: 1, min_revision: 1 }
+    - { interface_id: 2, min_revision: 1 }
+    - { interface_id: 3, min_revision: 1 }
+    - { interface_id: 4, min_revision: 1 }
+    - { interface_id: 5, min_revision: 1 }
+    - { interface_id: 6, min_revision: 1 }
+    - { interface_id: 7, min_revision: 1 }
+    - { interface_id: 8, min_revision: 1 }
+    - { interface_id: 11, min_revision: 1 }
+    - { interface_id: 13, min_revision: 2 }
+  crate_dir: native
+  capabilities:
+    - tools
+    - hooks
+    - services
+    - apis
+resources:
+  tools:
+    - id: list_agents
+      path: tools/list_agents.json
+    - id: task
+      path: tools/task.json
+    - id: search_agent
+      path: tools/search_agent.json
+    - id: archive
+      path: tools/archive.json
+    - id: wait
+      path: tools/wait.json
+    - id: report
+      path: tools/report.json
+agents:
+  - path: agents/hya-task.md
+  - path: agents/hya-scout.md
+  - path: agents/hya-reviewer.md
+assets:
+  - { id: tui-main, path: tui/main.ts }
+  - { id: tui-state, path: tui/state.ts }
+  - { id: tui-subagents, path: tui/subagents.ts }
+  - { id: tui-viewer, path: tui/viewer.ts }
+  - { id: tui-commands, path: tui/commands.ts }
+  - { id: tui-tools, path: tui/tools.ts }
+tui:
+  api_version: 2
+  entry: tui/main.ts
+  sdk: "2.1.0"
+  permissions:
+    - tui.session.control
+    - tui.render
+    - tui.transcript.read
+    - tui.panel
+    - tui.action
+    - tui.keys
+    - tui.session.read
+    - tui.sessions.read
+    - tui.bundle_api
+    - tui.extension_state.read
+    - tui.transcript.embed

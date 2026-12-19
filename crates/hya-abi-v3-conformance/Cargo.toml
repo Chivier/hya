@@ -22,6 +22,21 @@ name = "conformance_v3"
 path = "tests/fixtures/conformance.rs"
 crate-type = ["cdylib"]
 
+[[example]]
+name = "test_bus_client"
+path = "tests/fixtures/bus/client.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "test_bus_a"
+path = "tests/fixtures/bus/a.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "test_bus_b"
+path = "tests/fixtures/bus/b.rs"
+crate-type = ["cdylib"]
+
 [lints]
 workspace = true
 
@@ -34,3 +49,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true }
+
+[dev-dependencies]
+hya-bus = { path = "../hya-bus" }
+sha2 = { workspace = true }

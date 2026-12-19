@@ -1,0 +1,77 @@
+//! First provider also implements a legacy declared Hook.
+use hya_bus::bus::{self, ExecuteCapabilityRequest, ExecuteCapabilityResponse, provider};
+use hya_bus::dispatch::bundle::hook;
+use hya_bus::status::*;
+use hya_bus::wire::{
+    bundle as b,
+    handshake::{DescribeResponse, Registration, registration},
+};
+use hya_bus::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
+#[path = "../../../../../tests/fixtures/bus_contract.rs"]
+mod contract;
+
+struct Basic;
+impl BundleAuthor for Basic {
+    fn new() -> Self {
+        Self
+    }
+    fn describe(&self) -> DescribeResponse {
+        let mut d = DescribeResponse {
+            registrations: vec![Registration {
+                handle: 1,
+                interface_id: hook::ID,
+                descriptor: Some(registration::Descriptor::Hook(b::HookRegistration {
+                    declared_points: vec!["test/bus-a:legacy".into()],
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
+        };
+        bus::offer(&mut d, 42, "normalize", false, [contract::spec(1)]);
+        d
+    }
+    fn route(router: &mut Router<Self>) {
+        hya_bus::register_interface!(router, provider);
+        hya_bus::register_interface!(router, hook);
+    }
+}
+
+impl hook::Handler<CallContext<'_>, AttachmentData> for Basic {
+    async fn invoke_declared(
+        &self,
+        _: &CallContext<'_>,
+        _: Packet<b::InvokeDeclaredRequest, AttachmentData>,
+    ) -> Result<Packet<b::InvokeDeclaredResponse, AttachmentData>, CallError> {
+        let mut reply = Packet::new(b::InvokeDeclaredResponse::default());
+        let out = hya_bus::conversion::json(&mut reply, &serde_json::json!("legacy"))?;
+        reply.message.output = Some(out);
+        Ok(reply)
+    }
+}
+
+impl provider::Handler<CallContext<'_>, AttachmentData> for Basic {
+    async fn execute(
+        &self,
+        _: &CallContext<'_>,
+        req: Packet<ExecuteCapabilityRequest, AttachmentData>,
+    ) -> Result<Packet<ExecuteCapabilityResponse, AttachmentData>, CallError> {
+        let msg = req.message;
+        if msg.handle != 42 || msg.exact != Some(contract::spec(1)) || !req.attachments.is_empty() {
+            return Err(STATUS_INVALID_ARGUMENT.into());
+        }
+        let text = std::str::from_utf8(&msg.payload).map_err(|_| STATUS_INVALID_ARGUMENT)?;
+        if let Some(marker) = text.strip_prefix("slow:") {
+            let path = std::path::Path::new(marker);
+            // Publish each transition in one filesystem operation. A waiter
+            // must never observe a partially written marker.
+            std::fs::create_dir(path).map_err(|_| STATUS_INTERNAL)?;
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            std::fs::create_dir(path.join("drained")).map_err(|_| STATUS_INTERNAL)?;
+        }
+        Ok(Packet::new(ExecuteCapabilityResponse {
+            exact: msg.exact,
+            payload: text.trim().as_bytes().to_vec(),
+        }))
+    }
+}
+hya_bus::export_native_bundle_v3!(Basic, id = "test/bus-a", version = "1.0.0");

@@ -44,7 +44,7 @@ pub use lifecycle::BuiltSessionEngine;
 use lifecycle::{RuntimeOwnerGuard, RuntimeTaskOwner};
 pub use selection::{
     OfflineNotice, RuntimeConfig, agent_for_runtime, installed_agent_catalog, offline_router,
-    offline_runtime, resolve_runtime, resolve_runtime_at,
+    offline_runtime, resolve_for_process, resolve_runtime, resolve_runtime_at, resolve_with_bus,
 };
 // Preserve the app::runtime path for callers of the server adapter.
 use super::host_info;
@@ -117,7 +117,7 @@ pub async fn build_session_engine<S: ApplicationStorage>(
     tool_config: (PermissionModel, config::EngineSettings),
     options: EngineBuild,
 ) -> anyhow::Result<BuiltSessionEngine<S>> {
-    build_session_engine_inner(
+    build_session_engine_with_driver_policy(
         store,
         router,
         agent,
@@ -131,7 +131,8 @@ pub async fn build_session_engine<S: ApplicationStorage>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn build_session_engine_inner<S: ApplicationStorage>(
+/// Only an explicitly configured CLI driver may request the bus.
+pub async fn build_session_engine_with_driver_policy<S: ApplicationStorage>(
     store: S,
     router: ProviderRouter,
     agent: &AgentSpec,
@@ -139,7 +140,7 @@ async fn build_session_engine_inner<S: ApplicationStorage>(
     plugins: Vec<PluginSpec>,
     tool_config: (PermissionModel, config::EngineSettings),
     options: EngineBuild,
-    preloaded_bundles: Option<PreloadedRegistry>,
+    driver_policy: Option<std::path::PathBuf>,
 ) -> anyhow::Result<BuiltSessionEngine<S>> {
     build_session_engine_inner_excluding(
         store,
@@ -149,8 +150,9 @@ async fn build_session_engine_inner<S: ApplicationStorage>(
         plugins,
         tool_config,
         options,
-        preloaded_bundles,
+        None,
         &HashSet::new(),
+        driver_policy,
     )
     .await
 }
@@ -166,6 +168,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
     options: EngineBuild,
     preloaded_bundles: Option<PreloadedRegistry>,
     exclude_recovery: &HashSet<SessionId>,
+    driver_policy: Option<std::path::PathBuf>,
 ) -> anyhow::Result<BuiltSessionEngine<S>> {
     let (process_model, mut settings) = tool_config;
     let code_mode = settings.code_mode();
@@ -204,6 +207,15 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
             options.process_kind,
         )?);
     }
+    #[cfg(all(unix, feature = "native-v3"))]
+    if !options.pure
+        && matches!(options.process_kind, HostProcessKind::Cli)
+        && let Some(path) = driver_policy
+    {
+        app_host_runtime = app_host_runtime.with_bus_policy(Some(path));
+    }
+    #[cfg(not(all(unix, feature = "native-v3")))]
+    let _ = driver_policy;
     let app_host_runtime = Arc::new(app_host_runtime);
     let host_runtime: Arc<dyn HostRuntime> = Arc::new(app_host_runtime.ports());
     let project_plugins = if options.pure || !options.project_plugins {
@@ -542,6 +554,7 @@ impl<S: ApplicationStorage> PreparedServer<S> {
             options,
             preloaded,
             exclude_recovery,
+            None,
         )
         .await?;
         Ok(Self {

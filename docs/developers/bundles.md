@@ -117,6 +117,26 @@ my-bundle/
 | `cli` | Custom `hya` CLI subcommands (`name`, optional `parent: [...]`, `driver:` or `api:`, `database: false \| true \| read`, `args`). Displayed in `--help` with `[from: <publisher/name>]`. |
 | `tui` | `{ api_version: 2, entry: "tui/main.ts", sdk: "2.1.0", permissions: [...] }` ([guide](tui-extensions.md)). |
 
+### Agent tool views
+
+An agent's `resource_view` decides which tools, skills and MCP servers it is offered.
+
+- With no `allow` list the agent gets everything in its tool plane, including the tools of every bundle installed later. `deny` then removes entries.
+- With an `allow` list the agent gets only what the list names. Skills and MCP servers are left out unless listed. `harness:skill/*` selects every skill when the agent keeps `harness:tool/skill`; without that tool, or when its `deny` removes it, the wildcard selects only the skills of the agent's own bundle.
+- `harness:tool/<name>` names the tool that answers to `<name>` in the agent's plane, also a plugin tool that takes over a builtin's name or has it as an alias.
+- An `allow` entry `harness:tool/<name>` for a tool that is not installed selects nothing, so an agent can list tools from optional bundles. A `deny` entry is skipped only when a known bundle declares the tool; a name that no known bundle declares is an error, because a mistyped `deny` would remove nothing.
+- Each name in a view means one tool. A view whose aliases, tools or MCP servers give one name to two of them does not compile, also when the name is one a bundle's MCP server expands to (`<server>__<tool>`).
+- A view left without the file `read`, by its own lists or by the refusals below, gets a `read` that serves only the registered URI schemes (such as `channel://`), when any are registered.
+- The harness adds its coordination tools on its own: `report` for subagents, `wait`, `send` and `list_channel`, plus `task` and `archive` for an agent with `can_spawn`. Do not list them.
+
+A spawned session is also limited by the sessions above it, through every generation. Each session above counts as its own agent, because every turn of a session, fenced or not, runs as that agent. A child is refused:
+
+- every tool the session that spawned it was refused;
+- every tool the spawning agent's `deny` names, and every tool the child knows by a name of a denied tool, such as a plugin tool that replaces a denied builtin. An MCP server is refused as a whole and only by its id, whatever names the child gives its tools;
+- every other tool the spawning agent's view leaves out, unless the spawning agent names the child's agent in `can_spawn`. Naming an agent there hands it the view its own `resource_view` grants. `can_spawn: ["*"]` names no agent.
+
+`hya-plan` names only `hya-scout`, so a `hya-task` started from it cannot write, and neither can anything that `hya-task` starts. An orchestrator that names its workers gives each one the tools its own `allow` list grants. Two things are outside the last rule: the coordination tools above, and tools the spawning agent could never have been offered, such as a tool private to the child's own bundle. Name in `can_spawn` only agents you trust with their full view.
+
 ### Standardized Descriptor Examples
 
 Both JS and Native bundles declare tools, hooks, and MCP servers with the same static JSON/YAML descriptors so Hya can validate schemas and permissions before starting any code:
@@ -228,6 +248,8 @@ Hya resolves bundles in order from highest to lowest priority:
 2. **User registry (`~/.local/share/hya/bundles/`)** — Installed from registries or local `.hyabundle` archives (`hya bundle enable` / `disable` / `upgrade` / `remove`).
 
 Installing, upgrading, or removing a `.hyabundle` publishes a new immutable runtime generation into the running daemon automatically (and editing project bundles or TOML configs on disk can be picked up immediately via `hya bundle refresh`, `hya server reload`, or `/reload` in the TUI). Active sessions and subagents they spawn stay pinned to their old generation — including native ABI v3 `cdylib` instances, `ProjectionReducer`s, tools, commands, skills, and TUI extensions — while newly created sessions, interrupted-and-restarted sessions, and explicitly `/reload`ed sessions pick up the new generation cleanly. Use `hya --bundles <spec>` for per-run selection or `hya --bare` to disable all bundles (see [Bundle Profiles & Code Mode](../advanced/profiles-and-bundles.md)).
+
+For native plugin-to-plugin calls, use [hya-bus](hya-bus.md). The directory follows the same session reload boundary. A policy refresh can withdraw an authorized route without waiting for a new session.
 
 ## Publishing to a Static Registry v2 Catalog
 
@@ -346,7 +368,7 @@ Use `"target": "any"` for portable `static` and `js` bundles. For `native` ABI v
 
 Installed trust is decided by cryptographic verification—never by the `trust_tier` label in JSON:
 
-- **`official`:** Verified offline against Hya's pinned Sigstore root, Rekor transparency log, and GitHub Actions OIDC X.509 certificate policy (`sigstore_bundle_url` + signed `/v2/advisories.json.sigstore.json`), as published by [chrono-foundry/hya-bundles](https://github.com/chrono-foundry/hya-bundles) and [chrono-foundry/hya-registry](https://github.com/chrono-foundry/hya-registry). Eligible for `tool_plane: full` and required by `--require-official`.
+- **`official`:** Verified offline against Hya's pinned Sigstore root, Rekor transparency log, and GitHub Actions OIDC X.509 certificate policy (`sigstore_bundle_url` + signed advisories), as published by [chrono-foundry/hya-bundles](https://github.com/chrono-foundry/hya-bundles) and [chrono-foundry/hya-registry](https://github.com/chrono-foundry/hya-registry), or by [chrono-foundry/hya](https://github.com/chrono-foundry/hya) on a GitHub-hosted runner. From chrono-foundry/hya, packages must be signed by `release-bundle.yml` at a `bundle-v*` tag. Each advisory feed accepts one signer: a Registry v2 root's feed must be signed by `release-advisories.yml` in chrono-foundry/hya-registry, with its proof at `/v2/advisories.json.sigstore.json`; a [single-file catalog](../advanced/profiles-and-bundles.md#single-file-catalogs-registryjson)'s feed must be signed by `bundle-advisories.yml` in chrono-foundry/hya at an `advisories-v*` tag, with `advisories.json.sigstore.json` beside `registry.json`. A `hya bundle mirror` export of a catalog keeps the catalog's feed and declares `"catalog_advisories": true` in its discovery; Hya accepts that declaration only from a `file://` or loopback root that is not the `official` registry. The advisory rollback state of each registry name records which signer set it, so a registry first used with one feed signer refuses a feed of the other. Eligible for `tool_plane: full` and required by `--require-official`.
 - **`local`:** Community registries, local `.hyabundle` files, `--from-source` builds, and `--scope project` bundles. Runs in `tool_plane: internal_public`. Community HTTPS registries may serve an unsigned `v2/advisories.json` (`{ "schema_version": 1, "generated_at": "...", "advisories": [{ "bundle_id", "version", "sha256", "severity", "reason" }] }`) or omit `advisories_url`. HTTPS registries can never downgrade resolved URLs to plain HTTP.
 
 Test your static directory locally via `file://` before uploading, then register it (or export air-gapped mirrors—see [Offline Mirrors & Source Builds](../advanced/offline-and-source.md)):

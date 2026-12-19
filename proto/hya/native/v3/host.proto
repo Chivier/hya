@@ -1554,3 +1554,46 @@ message InteractionQuestionAnswers {
 message InteractionQuestionAnswer {
   repeated string labels = 1;
 }
+
+// Session-scoped, single-target. Authority comes from the live context.
+service CapabilityDirectory {
+  option (hya.native.v3.interface_id) = 16;
+
+  rpc Discover(DiscoverCapabilitiesRequest) returns (DiscoverCapabilitiesResponse) {
+    option (hya.native.v3.method_id) = 1;
+  }
+
+  rpc Invoke(InvokeCapabilityRequest) returns (InvokeCapabilityResponse) {
+    option (hya.native.v3.method_id) = 2;
+  }
+}
+
+message DiscoverCapabilitiesRequest {
+  // Nonempty, same namespace/operation/major, distinct revisions.
+  repeated CapabilitySpec accept = 1;
+  optional string preferred_provider = 2;
+}
+
+message CapabilityMatch {
+  string provider = 1;
+  CapabilitySpec spec = 2;
+}
+
+message DiscoverCapabilitiesResponse {
+  repeated CapabilityMatch matches = 1;
+  // Index zero is valid. Absent on a tie. Never an invocation token.
+  optional uint32 selected_index = 2;
+}
+
+// Invoke and its response carry small payloads inline. For larger payloads
+// leave payload empty and supply exactly one record-local OPAQUE attachment.
+message InvokeCapabilityRequest {
+  CapabilitySpec exact = 1;
+  optional string preferred_provider = 2;
+  bytes payload = 3;
+}
+
+message InvokeCapabilityResponse {
+  CapabilityMatch served_by = 1;
+  bytes payload = 2;
+}

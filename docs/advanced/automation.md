@@ -144,30 +144,18 @@ See [Projects & Permissions](../guide/projects-and-permissions.md) for rule synt
 
 ## 2. Judge-verified autopilot (`hya goal`)
 
-In a single turn, a model may stop early after fixing the first error it sees while leaving compilation or edge cases unfinished. **`hya goal`** solves premature completion by separating the **worker** from an independent **judge**.
+The official `hya/goal` bundle gives the worker a `goal_complete` tool. When the worker believes it has met the goal, it submits a summary of up to 2,048 characters. The private `hya-goal-verifier` agent receives the goal and that report in a new session. It can read the actual files and run checks under the host's permissions. It has no direct file editing tools, and its instructions limit shell use to inspection and verification.
 
-Provided by the official `hya/goal` bundle, `hya goal` runs iterative worker turns and hands the resulting transcript to a separate, tool-free evaluator (`hya-goal-verifier` or a registered `hya/goal:evaluate` hook) after each round. The worker does not grade its own homework: if the judge sees unmet requirements or unverified claims, it sends structured feedback back to the worker for another iteration until the goal is genuinely satisfied or `--max-iterations` (default `6`) is reached.
+The tool confirms receipt and asks the worker to end its turn. If the worker submits several reports in one turn, the reviewer receives only the last one. Review starts after the turn ends, so it covers any changes the worker made after submitting the report.
+
+Only an affirmative review completes the goal. When the worker ends a round without reporting, it gets a reminder. A rejection, failed review or missing verdict also leaves the goal open. None of these paths reads the worker's transcript to decide completion. The run can stop on repeated activity, cancellation, the time limit or the iteration cap (six by default).
 
 ```sh
 hya goal "Add unit tests for src/billing.rs and ensure cargo test passes" \
   --max-iterations 6
 ```
 
-You can assign a dedicated model to act as the judge—either per run with `--evaluator-model` or persistently in `~/.config/hya/config.toml`:
-
-```sh
-hya goal "Eliminate all compiler warnings across the workspace" \
-  --evaluator-model anthropic/claude-sonnet-4-6 \
-  --max-iterations 5
-```
-
-```toml
-#:schema https://hya.ed-aisys.com/schema/v3/config.json
-schema_version = 3
-
-[bundles."hya/goal".goal]
-evaluator_model = "anthropic/claude-sonnet-4-6"
-```
+Inside the TUI, `/goal <condition>` starts the same run in the open session, `/goal` shows its state, and `/goal stop` stops it.
 
 ### Structuring complex goals
 
@@ -195,9 +183,9 @@ EOF
 
 ## 3. Command-verified autopilot (`hya loop`)
 
-When a deterministic shell command—a test suite, typechecker, linter, or migration check—can tell you whether the job is done via its exit code, **`hya loop`** (from the `hya/loop` bundle) pairs that shell gate with an independent verifier.
+**`hya loop`** (from the `hya/loop` bundle) can use a shell command's exit code to decide when to stop. A passing command ends the run immediately. For rounds that need further evaluation, the default `hya-loop-verifier` agent inspects the workspace in its own child session. It has no direct file editing tools and is instructed to use the shell only for inspection and verification. Each round's worker starts in a fresh session and receives the target again together with the planner's step. Inside the TUI, `/loop <target> [--until <cmd>]` starts the same run from the open session.
 
-- **`--until "<cmd>"`** keeps iterating while `<cmd>` exits `1`, and stops once `<cmd>` exits `0` and the verifier confirms the `--target` is met.
+- **`--until "<cmd>"`** keeps iterating while `<cmd>` exits `1`, and stops once `<cmd>` exits `0`.
 - **`--while "<cmd>"`** inverts the check—continuing while `<cmd>` exits `0` and stopping when it exits `1`.
 - **`--max-iterations <N>`** (alias for `--budget <N>`, clamped to `1..=100`) bounds total iterations.
 

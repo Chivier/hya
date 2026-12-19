@@ -81,7 +81,7 @@ Loaded only for registered Project roots whose checkout trust is set to `all` (s
 | --- | --- | --- |
 | `HYA_DISABLE_MODELS_FETCH` | `0` | Set `1` to disable the remote `models.dev` and LiteLLM catalogs: Hya fetches neither and ignores their cached copies, including cached LiteLLM prices. |
 | `HYA_DISABLE_LOCAL_DISCOVERY` | `0` | Set `1` to skip automatic local Ollama / LM Studio discovery. |
-| `HYA_REGISTRY_URL` | Official GitHub registry | Override default `official` Registry v2 URL. |
+| `HYA_REGISTRY_URL` | Official GitHub registry | Override default `official` Registry v2 URL, or point it at a [single-file catalog](../advanced/profiles-and-bundles.md#single-file-catalogs-registryjson) `registry.json`. The catalog replaces the `official` registry, so it must carry the chrono-foundry/hya release signature. |
 | `HYA_REGISTRY_NO_CACHE` | `0` | Set `1` to bypass the bundle artifact download cache. |
 | `HYA_TOKEN_ACCOUNTING` | `auto` | Override `context.token_accounting` (`auto`, `provider`, `estimate`). |
 | `HYA_COMPACT_MAX_CONTEXT` | `400000` | Override `context.compact_max_context` (`0` disables the compaction window cap). |

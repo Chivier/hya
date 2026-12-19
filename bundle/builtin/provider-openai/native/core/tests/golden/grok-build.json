@@ -1,0 +1,152 @@
+{
+  "commit": "2274c51",
+  "steps": [
+    {
+      "unchanged": 0,
+      "body": "{\"model\":\"grok-4.5\",\"input\":[{\"role\":\"user\",\"content\":\"First question\"},{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"sealed\"},{\"role\":\"assistant\",\"content\":\"assistant text\"},{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"example.png\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":[{\"type\":\"input_text\",\"text\":\"read complete\"},{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,aGVsbG8=\"}]}],\"tools\":[{\"type\":\"function\",\"name\":\"read\",\"description\":\"Read a file\",\"parameters\":{\"type\":\"object\"}}],\"stream\":true,\"store\":false,\"instructions\":\"instructions\",\"reasoning\":{\"effort\":\"high\",\"summary\":\"auto\"},\"include\":[\"reasoning.encrypted_content\"],\"temperature\":0.20000000298023224,\"max_output_tokens\":2048}",
+      "headers": {
+        "authorization": "Bearer fixture-key",
+        "x-grok-client-identifier": "grok-cli",
+        "x-grok-client-version": "1.2.3",
+        "x-grok-model-override": "grok-4.5",
+        "x-xai-token-auth": "xai-grok-cli"
+      }
+    },
+    {
+      "unchanged": 2,
+      "body": "{\"model\":\"grok-4.5\",\"input\":[{\"role\":\"user\",\"content\":\"First question\"},{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"sealed\"},{\"role\":\"assistant\",\"content\":\"assistant text\"},{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"example.png\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":\"read complete\\n\\n[An image is sent to you only in the request right after the call that produced it; later requests, like this one, carry this note instead. This is the normal course, not a failure. To look at the image of this result (image/png), make the call again (for a file: read it again).]\"},{\"role\":\"user\",\"content\":\"Second question\"},{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"sealed\"},{\"role\":\"assistant\",\"content\":\"assistant text\"}],\"tools\":[{\"type\":\"function\",\"name\":\"read\",\"description\":\"Read a file\",\"parameters\":{\"type\":\"object\"}}],\"stream\":true,\"store\":false,\"instructions\":\"instructions\",\"reasoning\":{\"effort\":\"high\",\"summary\":\"auto\"},\"include\":[\"reasoning.encrypted_content\"],\"temperature\":0.20000000298023224,\"max_output_tokens\":2048}",
+      "headers": {
+        "authorization": "Bearer fixture-key",
+        "x-grok-client-identifier": "grok-cli",
+        "x-grok-client-version": "1.2.3",
+        "x-grok-model-override": "grok-4.5",
+        "x-xai-token-auth": "xai-grok-cli"
+      }
+    },
+    {
+      "unchanged": 3,
+      "body": "{\"model\":\"grok-4.5\",\"input\":[{\"role\":\"user\",\"content\":\"First question\"},{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"sealed\"},{\"role\":\"assistant\",\"content\":\"assistant text\"},{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"example.png\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":\"read complete\\n\\n[An image is sent to you only in the request right after the call that produced it; later requests, like this one, carry this note instead. This is the normal course, not a failure. To look at the image of this result (image/png), make the call again (for a file: read it again).]\"},{\"role\":\"user\",\"content\":\"Second question\"},{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"sealed\"},{\"role\":\"assistant\",\"content\":\"assistant text\"},{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"example.png\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":[{\"type\":\"input_text\",\"text\":\"read complete\"},{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,aGVsbG8=\"}]}],\"tools\":[{\"type\":\"function\",\"name\":\"read\",\"description\":\"Read a file\",\"parameters\":{\"type\":\"object\"}}],\"stream\":true,\"store\":false,\"instructions\":\"instructions\",\"reasoning\":{\"effort\":\"high\",\"summary\":\"auto\"},\"include\":[\"reasoning.encrypted_content\"],\"temperature\":0.20000000298023224,\"max_output_tokens\":2048}",
+      "headers": {
+        "authorization": "Bearer fixture-key",
+        "x-grok-client-identifier": "grok-cli",
+        "x-grok-client-version": "1.2.3",
+        "x-grok-model-override": "grok-4.5",
+        "x-xai-token-auth": "xai-grok-cli"
+      }
+    },
+    {
+      "unchanged": 0,
+      "body": "{\"model\":\"grok-4.5\",\"input\":[{\"type\":\"compaction\",\"encrypted_content\":\"compact-proof\"},{\"role\":\"user\",\"content\":\"Continue\"}],\"tools\":[{\"type\":\"function\",\"name\":\"read\",\"description\":\"Read a file\",\"parameters\":{\"type\":\"object\"}}],\"stream\":true,\"store\":false,\"instructions\":\"instructions\",\"reasoning\":{\"effort\":\"high\",\"summary\":\"auto\"},\"include\":[\"reasoning.encrypted_content\"],\"temperature\":0.20000000298023224,\"max_output_tokens\":2048}",
+      "headers": {
+        "authorization": "Bearer fixture-key",
+        "x-grok-client-identifier": "grok-cli",
+        "x-grok-client-version": "1.2.3",
+        "x-grok-model-override": "grok-4.5",
+        "x-xai-token-auth": "xai-grok-cli"
+      }
+    }
+  ],
+  "reads": [
+    [
+      {
+        "type": "reasoning_start",
+        "session": "hysec_00000000000000000000",
+        "message": "01920000-0000-7000-8000-000000000000",
+        "part": "part-0",
+        "reason": "high"
+      },
+      {
+        "type": "reasoning_delta",
+        "session": "hysec_00000000000000000000",
+        "message": "01920000-0000-7000-8000-000000000000",
+        "part": "part-0",
+        "delta": "consider"
+      }
+    ],
+    [
+      {
+        "type": "tool_input_start",
+        "session": "hysec_00000000000000000000",
+        "message": "01920000-0000-7000-8000-000000000000",
+        "part": "part-1",
+        "call": "call-2",
+        "name": "read"
+      },
+      {
+        "type": "tool_input_delta",
+        "session": "hysec_00000000000000000000",
+        "message": "01920000-0000-7000-8000-000000000000",
+        "part": "part-1",
+        "call": "call-2",
+        "name": "read",
+        "delta": "{\"path\":\"example.png\"}"
+      },
+      {
+        "type": "tool_call_requested",
+        "session": "hysec_00000000000000000000",
+        "message": "01920000-0000-7000-8000-000000000000",
+        "part": "part-1",
+        "call": "call-2",
+        "name": "read",
+        "input": {
+          "path": "example.png"
+        },
+        "provider_data": {
+          "call_id": "call_1"
+        }
+      }
+    ],
+    [
+      {
+        "type": "reasoning_end",
+        "session": "hysec_00000000000000000000",
+        "message": "01920000-0000-7000-8000-000000000000",
+        "part": "part-0",
+        "provider_data": {
+          "type": "reasoning",
+          "id": "rs_1",
+          "encrypted_content": "sealed"
+        }
+      },
+      {
+        "type": "message_finished",
+        "session": "hysec_00000000000000000000",
+        "message": "01920000-0000-7000-8000-000000000000",
+        "role": "assistant",
+        "finish": "tool_calls",
+        "tokens": {
+          "input": 30,
+          "output": 8,
+          "reasoning": 0,
+          "cache_read": 0,
+          "cache_write": 0,
+          "reasoning_unknown": true
+        }
+      }
+    ]
+  ],
+  "eof": [],
+  "gateway": {
+    "authorization": "Bearer fixture-key"
+  },
+  "compact": {
+    "url": "https://example.test/v1/responses/compact",
+    "body": "{\"model\":\"grok-4.5\",\"input\":[{\"role\":\"system\",\"content\":\"instructions\"},{\"role\":\"user\",\"content\":\"First question\"},{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"sealed\"},{\"role\":\"assistant\",\"content\":\"assistant text\"},{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"example.png\\\"}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":[{\"type\":\"input_text\",\"text\":\"read complete\"},{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,aGVsbG8=\"}]}]}",
+    "headers": {
+      "authorization": "Bearer fixture-key",
+      "x-grok-client-identifier": "grok-cli",
+      "x-grok-client-version": "1.2.3",
+      "x-grok-model-override": "grok-4.5",
+      "x-xai-token-auth": "xai-grok-cli"
+    },
+    "response": {
+      "output": [
+        {
+          "type": "compaction",
+          "encrypted_content": "compact-proof"
+        }
+      ]
+    },
+    "marker": "[{\"type\":\"compaction\",\"encrypted_content\":\"compact-proof\"}]"
+  }
+}

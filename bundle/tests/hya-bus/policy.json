@@ -1,0 +1,22 @@
+{
+  "rules": [
+    {
+      "caller": "hya/goal",
+      "provider": "test/goal-evaluator",
+      "namespace": "goal/evaluation",
+      "operation": "evaluate",
+      "major": 1,
+      "revision": 1,
+      "schema_sha256": "2a5f2f2b9773dd468e391e46adb1dc4df3266e9fa251df2dc77e9e1c04ac7d30"
+    },
+    {
+      "caller": "hya/goal",
+      "provider": "test/goal-evaluator",
+      "namespace": "goal/evaluation",
+      "operation": "evaluate",
+      "major": 1,
+      "revision": 2,
+      "schema_sha256": "48ee62aba0cabe01c9c5de8e2abbb825122942c403db3a8b05c326fbd6bfbab2"
+    }
+  ]
+}

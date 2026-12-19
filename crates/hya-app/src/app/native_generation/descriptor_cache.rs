@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::lock_unpoison as lock;
 
-const CACHE_FILE: &str = "native-v3-descriptors-v1.bin";
+const CACHE_FILE: &str = "native-v3-descriptors-v2.bin";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -85,7 +85,7 @@ fn bundle_key(bundle: &Bundle, official: bool) -> Option<CacheKey> {
 
 fn encode_file(entries: &CacheMap) -> Option<Vec<u8>> {
     let f = DiskFile {
-        version: 2,
+        version: 3,
         abi: ABI_VERSION_V3,
         hya_version: crate::version::VERSION.into(),
         entries: entries
@@ -98,7 +98,7 @@ fn encode_file(entries: &CacheMap) -> Option<Vec<u8>> {
 
 fn decode_file(bytes: &[u8]) -> Option<CacheMap> {
     let f: DiskFile = serde_json::from_slice(bytes).ok()?;
-    (f.version == 2 && f.abi == ABI_VERSION_V3 && f.hya_version == crate::version::VERSION)
+    (f.version == 3 && f.abi == ABI_VERSION_V3 && f.hya_version == crate::version::VERSION)
         .then(|| f.entries.into_iter().collect())
 }
 

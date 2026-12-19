@@ -1,0 +1,7 @@
+[install]
+# Prevent `bun test` and `bun run` from silently auto-installing missing
+# dependencies (such as @anthropic-ai/claude-agent-sdk's ~394 MiB optional
+# native binaries) into ~/.bun/install/cache.
+# Install packages explicitly with their frozen lockfile, e.g.:
+#   bun install --cwd builtin/provider-anthropic --frozen-lockfile --ignore-scripts --omit=optional
+auto = "disable"

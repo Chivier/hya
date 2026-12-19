@@ -1,0 +1,31 @@
+[package]
+autotests = false
+name = "hya-hashline"
+version = "0.2.7"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+hya-bundle-file-diff = { workspace = true }
+hya-bundle-native-v3 = { workspace = true }
+hya-bus = { workspace = true }
+hya-bus-transport = { workspace = true }
+base64 = { workspace = true }
+image = { workspace = true }
+libc = { workspace = true }
+regex = { workspace = true }
+memchr = "2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+similar = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+xxhash-rust = { workspace = true }

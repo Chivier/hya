@@ -1,0 +1,226 @@
+mod apply;
+mod parse;
+
+use std::path::{Component, Path, PathBuf};
+
+use hya_bundle_native_v3::obj_schema;
+use hya_bundle_native_v3::path::{display_path, normalize};
+use hya_bus::ToolSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use std::sync::Arc;
+
+use crate::lsp_post_edit;
+use crate::service::CodingExtrasState;
+use hya_bundle_native_v3::ProjectScope;
+use hya_bundle_native_v3::ToolContext;
+use hya_bus::ToolError;
+use hya_bus::{Action, Resource};
+
+pub(crate) struct ApplyPatchTool {
+    state: Arc<CodingExtrasState>,
+}
+
+impl ApplyPatchTool {
+    pub(crate) fn new(state: Arc<CodingExtrasState>) -> Self {
+        Self { state }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplyPatchInput {
+    #[serde(alias = "patch")]
+    patch_text: String,
+}
+
+impl ApplyPatchTool {
+    pub(crate) fn schema(&self) -> ToolSchema {
+        obj_schema(
+            "apply_patch",
+            "Apply an Compat-style patch envelope to files.",
+            json!({
+                "patchText": {
+                    "type": "string",
+                    "description": "The full patch text that describes all changes to be made"
+                }
+            }),
+            &["patchText"],
+        )
+    }
+
+    pub(crate) fn targets(workdir: &Path, input: Value) -> Result<Vec<String>, ToolError> {
+        let input: ApplyPatchInput =
+            serde_json::from_value(input).map_err(|err| ToolError::Input(err.to_string()))?;
+        let hunks = parse::parse_patch(&input.patch_text).map_err(ToolError::Input)?;
+        hunks
+            .iter()
+            .flat_map(|hunk| std::iter::once(hunk.path()).chain(hunk.move_path()))
+            .map(|path| resolve_workdir_path(workdir, path).map(|path| display_path(&path)))
+            .collect()
+    }
+
+    pub(crate) async fn execute(
+        &self,
+        ctx: &ToolContext<'_, '_>,
+        input: Value,
+    ) -> Result<Value, ToolError> {
+        let input: ApplyPatchInput =
+            serde_json::from_value(input).map_err(|e| ToolError::Input(e.to_string()))?;
+        let hunks = parse::parse_patch(&input.patch_text).map_err(ToolError::Input)?;
+        if hunks.is_empty() {
+            return Err(ToolError::Other("patch rejected: empty patch".to_string()));
+        }
+
+        // Every target must lie inside a Project root (ADR-0026), judged after
+        // symlink resolution, before any permission ask or file I/O.
+        let scope = ProjectScope::new(&ctx.workdir, &ctx.workspace_roots);
+        for hunk in &hunks {
+            ensure_in_project(&scope, &ctx.workdir, hunk.path())?;
+            if let Some(move_path) = hunk.move_path() {
+                ensure_in_project(&scope, &ctx.workdir, move_path)?;
+            }
+        }
+        for hunk in &hunks {
+            let path = resolve_workdir_path(&ctx.workdir, hunk.path())?;
+            ctx.permission(Action::Edit, Resource::Path(display_path(&path)))
+                .await?;
+            if let Some(move_path) = hunk.move_path() {
+                let move_path = resolve_workdir_path(&ctx.workdir, move_path)?;
+                ctx.permission(Action::Edit, Resource::Path(display_path(&move_path)))
+                    .await?;
+            }
+        }
+
+        let mut summaries = Vec::with_capacity(hunks.len());
+        for hunk in hunks {
+            if ctx.cancel.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+            summaries.push(apply::apply_hunk(&ctx.workdir, hunk).await?);
+        }
+        // Format and diagnose the files as the whole patch left them: a later
+        // hunk may move or delete a file an earlier one wrote.
+        let mut lsp_paths: Vec<PathBuf> = Vec::new();
+        for summary in &summaries {
+            let path = resolve_workdir_path(&ctx.workdir, &summary.path)?;
+            if !lsp_paths.contains(&path) && tokio::fs::metadata(&path).await.is_ok() {
+                lsp_paths.push(path);
+            }
+        }
+        let post_edit =
+            lsp_post_edit::format_and_diagnose(&self.state, &ctx.workdir, &lsp_paths).await;
+        let mut warnings = Vec::new();
+        for error in post_edit.formatter_failures {
+            tracing::warn!(%error, "apply_patch post-write formatter failed");
+            warnings.push(format!("Formatter failed: {error}"));
+        }
+        let diagnostics = post_edit
+            .diagnostics
+            .transpose()?
+            .unwrap_or_else(|| json!({}));
+
+        let mut output = format!(
+            "Success. Updated the following files:\n{}",
+            summaries
+                .iter()
+                .map(apply::FileSummary::line)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        for warning in &warnings {
+            output.push_str("\n\nWarning: ");
+            output.push_str(warning);
+        }
+        for path in &lsp_paths {
+            let relative = path.strip_prefix(&ctx.workdir).unwrap_or(path);
+            lsp_post_edit::append_patch_diagnostics(
+                &mut output,
+                path,
+                &display_path(relative),
+                &diagnostics,
+            );
+        }
+        let diff = summaries.iter().fold(String::new(), |mut out, summary| {
+            out.push_str(&summary.patch);
+            if !summary.patch.ends_with('\n') {
+                out.push('\n');
+            }
+            out
+        });
+        let mut files = Vec::with_capacity(summaries.len());
+        let mut metadata_files = Vec::with_capacity(summaries.len());
+        for summary in &summaries {
+            let source = resolve_workdir_path(&ctx.workdir, &summary.source_path)?;
+            let target = resolve_workdir_path(&ctx.workdir, &summary.path)?;
+            let relative = target.strip_prefix(&ctx.workdir).unwrap_or(&target);
+            files.push(json!({
+                "path": summary.path.clone(),
+                "action": summary.action.as_str(),
+                "additions": summary.additions,
+                "deletions": summary.deletions,
+            }));
+            let mut metadata_file = json!({
+                "filePath": display_path(&source),
+                "relativePath": display_path(relative),
+                "type": summary.action.compat_type(),
+                "patch": summary.patch.clone(),
+                "additions": summary.additions,
+                "deletions": summary.deletions,
+            });
+            if matches!(summary.action, apply::FileAction::Move) {
+                metadata_file["movePath"] = json!(display_path(&target));
+            }
+            metadata_files.push(metadata_file);
+        }
+        Ok(json!({
+            "ok": true,
+            "title": output,
+            "output": output,
+            "files": files,
+            "metadata": {
+                "diff": diff,
+                "files": metadata_files,
+                "warnings": warnings,
+                "diagnostics": diagnostics,
+            },
+        }))
+    }
+}
+
+/// Resolve a patch path against the workdir.
+///
+/// Relative paths resolve against the workdir; absolute paths are kept. A
+/// `..` component is rejected so the checked and the written path agree.
+fn resolve_workdir_path(workdir: &Path, raw: &str) -> Result<PathBuf, ToolError> {
+    let path = Path::new(raw);
+    let mut named = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => named = true,
+            Component::ParentDir => {
+                return Err(ToolError::Input(
+                    "apply_patch paths must not contain `..`".to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    if !named {
+        return Err(ToolError::Input("apply_patch path is empty".to_string()));
+    }
+    Ok(workdir.join(normalize(path)))
+}
+
+/// Reject a patch path that lies outside every Project root.
+fn ensure_in_project(scope: &ProjectScope, workdir: &Path, raw: &str) -> Result<(), ToolError> {
+    let path = resolve_workdir_path(workdir, raw)?;
+    if scope.contains(&path) {
+        Ok(())
+    } else {
+        Err(ToolError::Input(format!(
+            "apply_patch path is outside the Project roots: {raw}"
+        )))
+    }
+}

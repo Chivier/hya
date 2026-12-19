@@ -440,7 +440,72 @@ pub struct BundleTable {
     pub invoke: Option<InvokeFn>,
     /// Request advisory cancellation by call ID.
     pub cancel_call: Option<CancelCallFn>,
+    /// Optional synchronous, bounded driver transforms. Check struct_size first.
+    pub binary_driver: Option<BinaryDriverFn>,
+    /// Optional synchronous JSON Driver transforms. Check struct_size first.
+    pub json_driver: Option<JsonDriverFn>,
 }
+
+/// Request the driver's exact route and transform input bytes.
+pub const BINARY_BEGIN: u32 = 1;
+/// Transform the selected provider's reply.
+pub const BINARY_FINISH: u32 = 2;
+/// Maximum encoded routing header, excluding the payload.
+pub const BINARY_MAX_ROUTE: usize = 4096;
+/// Inline payload threshold for bus RPC, retained under its original ABI name.
+pub const BINARY_MAX_PAYLOAD: usize = 24 * 1024;
+/// Resource ceiling per hya-bus request or reply, including direct slots.
+pub const BUS_MAX_PAYLOAD: usize = 16 * 1024 * 1024;
+
+/// C function pointer `hya_v3_binary_emit_fn`. Both slices expire on return.
+pub type BinaryEmitFn = unsafe extern "C" fn(user: *mut c_void, route: Bytes, payload: Bytes);
+
+/// C function pointer `hya_v3_binary_driver_fn`. A successful step emits once
+/// before returning. The host owns the session and performs the invocation.
+pub type BinaryDriverFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    handle: Handle,
+    phase: u32,
+    schema: Bytes,
+    provider: Bytes,
+    payload: Bytes,
+    emit: BinaryEmitFn,
+    user: *mut c_void,
+) -> StatusCode;
+
+/// Select one exact route from the Driver's JSON arguments.
+pub const JSON_BEGIN: u32 = 1;
+/// Format a directory result as Driver stdout.
+pub const JSON_FINISH: u32 = 2;
+/// The object has no such key.
+pub const JSON_MISSING: u32 = 0;
+/// The member is a borrowed UTF-8 string.
+pub const JSON_TEXT: u32 = 1;
+/// The member is the boolean true.
+pub const JSON_TRUE: u32 = 2;
+/// The member is the boolean false.
+pub const JSON_FALSE: u32 = 3;
+/// Any other member, including explicit null.
+pub const JSON_OTHER: u32 = 4;
+/// Maximum UTF-8 output size for a JSON Driver.
+pub const JSON_MAX_STDOUT: usize = 256 * 1024;
+
+/// Read a top-level member synchronously. Text borrows expire on BEGIN return.
+pub type JsonGetFn = unsafe extern "C" fn(user: *mut c_void, key: Bytes, out: *mut Bytes) -> u32;
+
+/// Optional JSON Driver using synchronous, side-effect-free transforms.
+/// Only a declined BEGIN permits fallback to ordinary Run.
+pub type JsonDriverFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    handle: Handle,
+    phase: u32,
+    status: StatusCode,
+    provider: Bytes,
+    payload: Bytes,
+    get: Option<JsonGetFn>,
+    emit: BinaryEmitFn,
+    user: *mut c_void,
+) -> StatusCode;
 
 /// C function pointer `hya_v3_frame_fn`.
 pub type FrameFn = unsafe extern "C" fn(

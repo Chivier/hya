@@ -281,6 +281,59 @@ typedef struct hya_v3_host_table {
     hya_v3_conduit_drain_batch_fn conduit_drain_batch;
 } hya_v3_host_table_t;
 
+/* Optional unary binary Driver. Check struct_size and the pointer first.
+ * Called on the host task with an exported Driver handle and a 32-byte
+ * schema digest. Both steps are synchronous, pure and bounded. No I/O,
+ * waits, retaining inputs, calling other host functions or scheduling work.
+ * The host keeps the generation live until the step returns. Steps may run
+ * concurrently. The host may omit FINISH on failure or cancellation.
+ *
+ * BEGIN receives an empty provider. Emit a protobuf InvokeCapabilityRequest
+ * containing exact (matching schema) and optional preferred_provider, with
+ * an empty payload field. Pass the business bytes separately. The host
+ * validates and executes the request with the current session and grants.
+ * FINISH receives the selected UTF-8 provider and the service reply. Emit
+ * an empty route and the transformed reply. All payloads use the same schema.
+ * Routes and provider names are bounded by HYA_V3_BINARY_MAX_ROUTE.
+ * Both steps borrow up to HYA_V3_BUS_MAX_PAYLOAD business bytes directly.
+ * HYA_V3_BINARY_MAX_PAYLOAD is the legacy inline RPC threshold. Earlier
+ * peers may reject larger inputs. Never replay a dispatched invocation.
+ *
+ * On success call emit exactly once before returning OK. On error return a
+ * non-OK code without emitting. Inputs expire on step return. The two emit
+ * slices are borrowed only until emit returns. Never retain user or emit. */
+enum {
+    HYA_V3_BINARY_BEGIN = 1,
+    HYA_V3_BINARY_FINISH = 2,
+    HYA_V3_BINARY_MAX_ROUTE = 4096,
+    HYA_V3_BINARY_MAX_PAYLOAD = 24576,
+    HYA_V3_BUS_MAX_PAYLOAD = 16777216
+};
+
+typedef void (*hya_v3_binary_emit_fn)(void *user, hya_v3_bytes_t route,
+    hya_v3_bytes_t payload);
+typedef hya_v3_status_code_t (*hya_v3_binary_driver_fn)(void *ctx,
+    hya_v3_handle_t handle, uint32_t phase, hya_v3_bytes_t schema,
+    hya_v3_bytes_t provider, hya_v3_bytes_t payload, hya_v3_binary_emit_fn emit,
+    void *user);
+
+enum {
+    HYA_V3_JSON_BEGIN = 1,
+    HYA_V3_JSON_FINISH = 2,
+    HYA_V3_JSON_MISSING = 0,
+    HYA_V3_JSON_TEXT = 1,
+    HYA_V3_JSON_TRUE = 2,
+    HYA_V3_JSON_FALSE = 3,
+    HYA_V3_JSON_OTHER = 4,
+    HYA_V3_JSON_MAX_STDOUT = 262144
+};
+
+typedef uint32_t (*hya_v3_json_get_fn)(void *user, hya_v3_bytes_t key, hya_v3_bytes_t *out);
+typedef hya_v3_status_code_t (*hya_v3_json_driver_fn)(void *ctx,
+    hya_v3_handle_t handle, uint32_t phase, hya_v3_status_code_t status,
+    hya_v3_bytes_t provider, hya_v3_bytes_t payload, hya_v3_json_get_fn get,
+    hya_v3_binary_emit_fn emit, void *user);
+
 typedef struct hya_v3_bundle_table {
     uint32_t abi_major;
     uint32_t struct_size;
@@ -294,6 +347,8 @@ typedef struct hya_v3_bundle_table {
     hya_v3_finish_fn finish;
     hya_v3_invoke_fn invoke;
     hya_v3_cancel_call_fn cancel_call;
+    hya_v3_binary_driver_fn binary_driver;
+    hya_v3_json_driver_fn json_driver;
 } hya_v3_bundle_table_t;
 
 #define HYA_V3_HOST_TABLE_V3_0_SIZE \

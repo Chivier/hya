@@ -41,6 +41,15 @@ impl CatalogScope {
             Self::Project { id, .. } => ScopeKey::Project(*id),
         }
     }
+    /// A caller-supplied pin must never select a different scope's overlay.
+    pub(crate) fn matches_key(&self, key: &ScopeKey) -> bool {
+        match (self, key) {
+            (Self::Global, ScopeKey::Global) => true,
+            (Self::Directory(dir), ScopeKey::Directory(path)) => dir == path,
+            (Self::Project { id, .. }, ScopeKey::Project(project)) => id == project,
+            _ => false,
+        }
+    }
     pub fn project_id(&self) -> Option<ProjectId> {
         match self {
             Self::Project { id, .. } => Some(*id),
@@ -89,7 +98,10 @@ impl Drop for ScopeLease {
         *n -= 1;
         if *n == 0 {
             t.0.remove(&self.1);
-            t.1.insert(self.1.clone(), Instant::now());
+            // An equivalent map key can use a different spelling of a directory.
+            // Preserve the last lease's original path in the idle queue.
+            let key = std::mem::replace(&mut self.1, ScopeKey::Global);
+            t.1.insert(key, Instant::now());
         }
     }
 }
@@ -111,10 +123,12 @@ impl ScopeCache {
         let idx = tier_idx(&k)?;
         let mut s = mlock(&self.state);
         let t = &mut s.1[idx];
-        *t.0.entry(k.clone()).or_insert_with(|| {
+        if let Some(count) = t.0.get_mut(&k) {
+            *count += 1;
+        } else {
             t.1.remove(&k);
-            0
-        }) += 1;
+            t.0.insert(k.clone(), 1);
+        }
         Some(ScopePin(Arc::new(ScopeLease(Arc::clone(self), k))))
     }
     pub fn evict<T>(&self, f: impl FnOnce(Vec<ScopeKey>, &RwLockWriteGuard<'_, ()>) -> T) -> T {
@@ -223,6 +237,49 @@ mod tests {
         drop(pb);
         assert!(c.evict(|v, _| v).is_empty());
     }
+    #[test]
+    fn repeated_pins_keep_a_scope_live_until_its_last_lease_drops() {
+        let cache = Arc::new(ScopeCache::default());
+        cache.set_config(CatalogScopeCacheConfig {
+            max_directory_scopes: 0,
+            ..Default::default()
+        });
+        let key = ScopeKey::Directory("/work".into());
+        let pin = || cache.pin(key.clone(), &cache.admit()).unwrap();
+        let (first, second) = (pin(), pin());
+        let retained = second.clone();
+        drop((first, second));
+        assert!(cache.evict(|keys, _| keys).is_empty());
+        drop(retained);
+        let again = pin();
+        assert!(cache.evict(|keys, _| keys).is_empty());
+        drop(again);
+        assert_eq!(cache.evict(|keys, _| keys), [key]);
+    }
+
+    #[test]
+    fn equivalent_directories_keep_the_last_released_path_spelling() {
+        let cache = Arc::new(ScopeCache::default());
+        cache.set_config(CatalogScopeCacheConfig {
+            max_directory_scopes: 0,
+            ..Default::default()
+        });
+        let pin = |dir: &str| {
+            cache
+                .pin(ScopeKey::Directory(dir.into()), &cache.admit())
+                .unwrap()
+        };
+        let (first, last) = (pin("/work"), pin("/work/"));
+        drop(first);
+        assert!(cache.evict(|keys, _| keys).is_empty());
+        drop(last);
+        let keys = cache.evict(|keys, _| keys);
+        let [ScopeKey::Directory(dir)] = keys.as_slice() else {
+            panic!("expected one directory")
+        };
+        assert_eq!(dir.as_os_str(), "/work/");
+    }
+
     #[test]
     fn trusted_workdir_prefers_most_specific_root() {
         let tmp = tempfile::tempdir().unwrap();

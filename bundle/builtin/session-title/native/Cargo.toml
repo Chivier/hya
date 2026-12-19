@@ -1,0 +1,22 @@
+[package]
+name = "hya-session-title"
+version = "0.2.7"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+futures = { workspace = true }
+hya-bus = { workspace = true }
+hya-bundle-native-v3 = { workspace = true }
+hya-bus-transport = { workspace = true, features = ["model-stream"] }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }

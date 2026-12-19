@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 #[path = "../../../../tests/fixtures/native_library.rs"]
 pub(super) mod native_library;
 
-fn peer_library(name: &str) -> Vec<u8> {
+pub(super) fn peer_library(name: &str) -> Vec<u8> {
     let file = format!(
         "{}{name}{}",
         std::env::consts::DLL_PREFIX,

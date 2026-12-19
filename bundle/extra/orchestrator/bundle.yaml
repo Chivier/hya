@@ -1,0 +1,58 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya-extra/orchestrator
+  version: "0.1.1"
+  publisher: hya-extra
+runtime:
+  kind: js
+  mode: process
+  entry: runtime.ts
+  command: [bun, run, '${BUNDLE_ROOT}/runtime.ts', workflow]
+  timeout_ms: 3600000
+assets:
+  - { id: hya-bus-process, path: hya-bus.ts }
+resources:
+  tools:
+    - id: workflow
+      path: runtime.ts
+agents:
+  - id: orchestrator
+    description: Coordinates specialised workers through reusable traced workflows.
+    role: main
+    prompt: prompts/orchestrator.md
+    advertise: [workflow]
+    can_spawn: [orchestrator-scout, orchestrator-runner, orchestrator-editor]
+    resource_view:
+      allow: [workflow]
+  - id: orchestrator-scout
+    description: Finds facts by reading and searching files.
+    role: subagent
+    handoff: deterministic
+    prompt: prompts/scout.md
+    resource_view:
+      allow:
+        - harness:tool/read
+        - harness:tool/grep
+        - harness:tool/glob
+  - id: orchestrator-runner
+    description: Runs commands and reads files to report what happened.
+    role: subagent
+    handoff: deterministic
+    prompt: prompts/runner.md
+    resource_view:
+      allow:
+        - harness:tool/bash
+        - harness:tool/read
+  - id: orchestrator-editor
+    description: Reads, searches and changes files without running commands.
+    role: subagent
+    handoff: deterministic
+    prompt: prompts/editor.md
+    resource_view:
+      allow:
+        - harness:tool/read
+        - harness:tool/grep
+        - harness:tool/glob
+        - harness:tool/write
+        - harness:tool/edit
