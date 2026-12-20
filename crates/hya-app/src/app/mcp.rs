@@ -10,10 +10,12 @@ use crate::{
         runtime_registry::SessionSourceLease,
     },
     plugin::mcp::{
-        McpClient, McpServerConfig, McpStatus, PreparedMcpServer, manager, valid_server_name,
+        McpClient, McpError, McpServerConfig, McpStatus, PreparedMcpServer, manager,
+        valid_server_name,
     },
     tool::ToolPermission,
 };
+use hya_api::error::Code;
 use hya_api::v2 as pb;
 use hya_domain::domain::SessionId;
 use std::{
@@ -186,6 +188,15 @@ async fn connect_mcp_peer(peer: &pb::SessionMcpPeer) -> Result<McpClient, ApiErr
 fn mcp_startup_failed(name: &str, phase: &str, e: &dyn std::fmt::Display) -> ApiError {
     ApiError::unavailable(format!("MCP server `{name}` failed during {phase}: {e}"))
 }
+
+fn is_transient_discovery_failure(error: &manager::McpStartupError) -> bool {
+    match &error.error {
+        McpError::Rpc { code, .. } => *code == -32010,
+        McpError::Http { status: 429, .. } => true,
+        _ => false,
+    }
+}
+
 /// Keeping this value live owns the registered peer connections. Dropping
 /// it unregisters only this lease, even when the session is shared.
 #[must_use = "dropping the lease closes the session's MCP peers"]
@@ -223,10 +234,31 @@ pub async fn open_session(
                 "MCP names must be distinct namespace segments",
             ));
         }
-        let client = connect_mcp_peer(&peer).await?;
-        let prep = manager::prepare_peer(peer.name.clone(), client)
-            .await
-            .map_err(|e| mcp_startup_failed(&peer.name, e.phase, &e.error))?;
+        let client = match connect_mcp_peer(&peer).await {
+            Ok(client) => client,
+            Err(error) if error.code() == Code::Unavailable => {
+                tracing::warn!(
+                    server = %peer.name,
+                    error = %error.message,
+                    "MCP server unavailable during session startup; continuing without it"
+                );
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let prep = match manager::prepare_peer(peer.name.clone(), client).await {
+            Ok(prep) => prep,
+            Err(error) if is_transient_discovery_failure(&error) => {
+                tracing::warn!(
+                    server = %peer.name,
+                    phase = error.phase,
+                    error = %error.error,
+                    "MCP server unavailable during session startup; continuing without it"
+                );
+                continue;
+            }
+            Err(error) => return Err(mcp_startup_failed(&peer.name, error.phase, &error.error)),
+        };
         let exports = prep
             .tools_with_effects()
             .iter()
@@ -266,4 +298,35 @@ pub async fn open_session(
         _lease: sessions.engine.lease_session_mcp_sources(session, sources),
         _peers: peers,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_rate_limit_discovery_failures_are_degraded() {
+        let rate_limited = manager::McpStartupError {
+            phase: "tools/list",
+            error: McpError::Rpc {
+                code: -32010,
+                message: "Rate limit exceeded".into(),
+            },
+        };
+        let malformed = manager::McpStartupError {
+            phase: "tools/list",
+            error: McpError::Json("invalid page".into()),
+        };
+        let http_rate_limited = manager::McpStartupError {
+            phase: "tools/list",
+            error: McpError::Http {
+                status: 429,
+                detail: "too many requests".into(),
+            },
+        };
+
+        assert!(is_transient_discovery_failure(&rate_limited));
+        assert!(is_transient_discovery_failure(&http_rate_limited));
+        assert!(!is_transient_discovery_failure(&malformed));
+    }
 }
