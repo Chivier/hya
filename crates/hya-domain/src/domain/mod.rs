@@ -82,7 +82,7 @@ pub use ids::{
     OwnerRunId, PartId, PermissionRequestId, ProjectId, QuestionRequestId, SESSION_FENCE_CLAIMS,
     SessionId, ToolCallId, TurnId,
 };
-pub use job::{JobEndReason, JobProjection};
+pub use job::{JobEndReason, JobProjection, ResidualProcess};
 pub use message::{
     FinishCause, FinishReason, Message, Part, Role, TokenUsage, ToolPartState, UsagePurpose,
 };

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
-use hya_domain::domain::{Event, JobEndReason, SessionId, ToolCallId, now_millis};
+use hya_domain::domain::{Event, JobEndReason, ResidualProcess, SessionId, ToolCallId, now_millis};
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -85,6 +85,9 @@ pub struct JobInfo {
     pub elapsed: Duration,
     pub exit_code: Option<i32>,
     pub reason: Option<JobEndReason>,
+    pub signal: Option<i32>,
+    pub oom_killed: bool,
+    pub residual_processes: Vec<ResidualProcess>,
     pub tty: bool,
     pub service: bool,
     pub notify: Option<String>,
@@ -97,10 +100,15 @@ impl JobInfo {
     }
     #[must_use]
     pub fn status(&self) -> String {
-        match (self.reason, self.exit_code) {
-            (None, _) => "running".into(),
-            (Some(JobEndReason::Exited), Some(c)) => format!("exited {c}"),
-            (Some(r), _) => r.as_str().into(),
+        match (self.reason, self.exit_code, self.oom_killed) {
+            (None, _, _) => "running".into(),
+            (Some(JobEndReason::Exited), Some(c), true) => {
+                format!("exited {c} (killed: out of memory)")
+            }
+            (Some(JobEndReason::Exited), None, true) => "killed: out of memory".into(),
+            (Some(JobEndReason::Exited), Some(c), false) => format!("exited {c}"),
+            (Some(r), _, true) => format!("{} (killed: out of memory)", r.as_str()),
+            (Some(r), _, false) => r.as_str().into(),
         }
     }
 }
@@ -135,8 +143,15 @@ impl Job {
             pgid: self.pgid,
             output_path: self.output_path.clone(),
             elapsed: self.ended.unwrap_or_else(Instant::now) - self.started,
-            exit_code: self.end.and_then(|e| e.0),
-            reason: self.end.map(|e| e.1),
+            exit_code: self.end.as_ref().and_then(|e| e.exit_code),
+            reason: self.end.as_ref().map(|e| e.reason),
+            signal: self.end.as_ref().and_then(|e| e.signal),
+            oom_killed: self.end.as_ref().is_some_and(|e| e.oom_killed),
+            residual_processes: self
+                .end
+                .as_ref()
+                .map(|e| e.residual_processes.clone())
+                .unwrap_or_default(),
             tty: self.tty,
             service: self.service,
             notify: self.notify.clone(),
@@ -201,8 +216,31 @@ pub struct JobHub {
 }
 
 /// How a job ended: the shell's exit code (`128 + signal` for a signal), if
-/// known, and the reason.
-pub type JobEnd = (Option<i32>, JobEndReason);
+/// known, the end reason, raw signal if terminated by signal, whether the OS
+/// killed it for memory exhaustion (OOM), and any live residual processes still
+/// running after the main shell exited.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JobEnd {
+    pub exit_code: Option<i32>,
+    pub reason: JobEndReason,
+    pub signal: Option<i32>,
+    pub oom_killed: bool,
+    pub residual_processes: Vec<ResidualProcess>,
+}
+
+impl JobEnd {
+    /// Construct a `JobEnd` with default metadata (no signal, no OOM, no residual processes).
+    #[must_use]
+    pub fn simple(exit_code: Option<i32>, reason: JobEndReason) -> Self {
+        Self {
+            exit_code,
+            reason,
+            signal: None,
+            oom_killed: false,
+            residual_processes: Vec::new(),
+        }
+    }
+}
 
 /// Parameters of a newly spawned job.
 pub struct NewJob {
@@ -355,25 +393,28 @@ impl JobHub {
         }
         let hub = self.clone();
         tokio::spawn(async move {
-            let end = done.await.unwrap_or((None, JobEndReason::Lost));
+            let end = done
+                .await
+                .unwrap_or_else(|_| JobEnd::simple(None, JobEndReason::Lost));
             hub.finish(session, &id, end).await;
         });
         self.changed.send_modify(|g| *g += 1);
         info
     }
 
-    async fn finish(self: Arc<Self>, session: SessionId, id: &str, (code, reason): JobEnd) {
-        let (reason, wake) = {
+    async fn finish(self: Arc<Self>, session: SessionId, id: &str, mut end: JobEnd) {
+        end.residual_processes.sort_by_key(|p| p.pid);
+        let (end, wake) = {
             let mut map = self.lock();
             let Some(s) = map.get_mut(&session) else {
                 return;
             };
             let Some(j) = s.jobs.get_mut(id) else { return };
-            let reason = match (reason, j.stop_reason) {
+            end.reason = match (end.reason, j.stop_reason) {
                 (JobEndReason::Stopped, Some(r)) => r,
                 (r, _) => r,
             };
-            j.end = Some((code, reason));
+            j.end = Some(end.clone());
             j.ended = Some(Instant::now());
             j.input = None;
             // A job stopped on request (by the model, an archive, a
@@ -383,7 +424,7 @@ impl JobHub {
                 j.matches.clear();
                 j.dropped_matches = 0;
             }
-            (reason, Self::claim_wake(s))
+            (end, Self::claim_wake(s))
         };
         if let Some(sink) = self.sink(session) {
             sink.record(
@@ -391,8 +432,11 @@ impl JobHub {
                 Event::JobFinished {
                     session,
                     id: id.to_owned(),
-                    exit_code: code,
-                    reason,
+                    exit_code: end.exit_code,
+                    reason: end.reason,
+                    signal: end.signal,
+                    oom_killed: end.oom_killed,
+                    residual_processes: end.residual_processes,
                 },
             )
             .await;
@@ -984,11 +1028,24 @@ pub fn finished_notice(i: &JobInfo) -> String {
         one_line(&i.command),
         i.output_path.display()
     );
-    if let Some(tail) = output_tail(&i.output_path) {
-        if tail.trim().is_empty() {
-            out.push_str(" (no output)");
-        } else {
-            let _ = write!(out, "\nLast lines:\n{}", tail.trim_end());
+    let tail = output_tail(&i.output_path);
+    if let Some(ref t) = tail
+        && t.trim().is_empty()
+    {
+        out.push_str(" (no output)");
+    }
+    if i.oom_killed {
+        out.push_str("\nCause: terminated by OS out-of-memory (OOM) killer");
+    }
+    if let Some(t) = tail
+        && !t.trim().is_empty()
+    {
+        let _ = write!(out, "\nLast lines:\n{}", t.trim_end());
+    }
+    if !i.residual_processes.is_empty() {
+        out.push_str("\nResidual processes still running:");
+        for p in &i.residual_processes {
+            let _ = write!(out, "\n  - pid {}: {}", p.pid, one_line(&p.command));
         }
     }
     out
@@ -1079,14 +1136,22 @@ mod tests {
         assert!(futures::poll!(&mut changed).is_pending());
         let stop_left = async {
             first.cancelled().await;
-            assert!(left_done.send((None, JobEndReason::Stopped)).is_ok());
+            assert!(
+                left_done
+                    .send(JobEnd::simple(None, JobEndReason::Stopped))
+                    .is_ok()
+            );
         };
         tokio::join!(left.shutdown(), stop_left);
         assert!(futures::poll!(&mut changed).is_pending());
         assert!(!second.is_cancelled());
         assert_eq!(left.running(session), 0);
         assert_eq!(right.running(session), 1);
-        assert!(right_done.send((Some(0), JobEndReason::Exited)).is_ok());
+        assert!(
+            right_done
+                .send(JobEnd::simple(Some(0), JobEndReason::Exited))
+                .is_ok()
+        );
         changed.await;
         assert!(left.take_notices(session).await.is_none());
         assert!(right.take_notices(session).await.is_some());
@@ -1137,7 +1202,11 @@ mod tests {
             .unwrap()
             .write_all(b"ial READY 3")
             .unwrap();
-        assert!(finish.send((Some(0), JobEndReason::Exited)).is_ok());
+        assert!(
+            finish
+                .send(JobEnd::simple(Some(0), JobEndReason::Exited))
+                .is_ok()
+        );
         wait_for(3).await;
         assert_eq!(matches(), ["READY 1", "READY 2", "partial READY 3"]);
     }
@@ -1165,7 +1234,11 @@ mod tests {
             notify: None,
         })
         .await;
-        assert!(finish.send((Some(0), JobEndReason::Exited)).is_ok());
+        assert!(
+            finish
+                .send(JobEnd::simple(Some(0), JobEndReason::Exited))
+                .is_ok()
+        );
         sink.finishing.notified().await;
         assert_eq!(hub.running(session), 0);
         let mut drain = std::pin::pin!(hub.drain_for_delete(session));
@@ -1176,5 +1249,181 @@ mod tests {
         sink.notify.cancel();
         drain.await;
         assert!(!hub.lock().contains_key(&session));
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[test]
+    fn finished_notice_renders_oom_and_residual_processes_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("out.log");
+        std::fs::write(&log, "step 1\nstep 2\n").unwrap();
+        let info = JobInfo {
+            id: "j000001".into(),
+            command: "python heavy.py".into(),
+            cwd: dir.path().display().to_string(),
+            pgid: 100,
+            output_path: log.clone(),
+            elapsed: Duration::from_secs(12),
+            exit_code: Some(137),
+            reason: Some(JobEndReason::Exited),
+            signal: Some(9),
+            oom_killed: true,
+            residual_processes: vec![
+                ResidualProcess {
+                    pid: 101,
+                    command: "sleep 30".into(),
+                },
+                ResidualProcess {
+                    pid: 202,
+                    command: "worker --daemon\nsecond-line".into(),
+                },
+            ],
+            tty: false,
+            service: false,
+            notify: None,
+        };
+        assert_eq!(info.status(), "exited 137 (killed: out of memory)");
+        let notice = finished_notice(&info);
+        assert!(
+            notice.contains("[BACKGROUND JOB j000001 FINISHED · exited 137 (killed: out of memory) · after 12s · `python heavy.py`]"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("Cause: terminated by OS out-of-memory (OOM) killer"),
+            "{notice}"
+        );
+        let last_idx = notice
+            .find("Last lines:\nstep 1\nstep 2")
+            .expect("Last lines");
+        let res_idx = notice
+            .find("Residual processes still running:\n  - pid 101: sleep 30\n  - pid 202: worker --daemon …")
+            .expect("Residual processes section");
+        assert!(res_idx > last_idx, "{notice}");
+
+        // Empty output + OOM still attaches "(no output)" to the Full output line.
+        let empty = dir.path().join("empty.log");
+        std::fs::write(&empty, "").unwrap();
+        let mut empty_info = info;
+        empty_info.output_path = empty.clone();
+        empty_info.residual_processes.clear();
+        let empty_notice = finished_notice(&empty_info);
+        assert!(
+            empty_notice.contains(&format!(
+                "Full output: {} (no output)\nCause: terminated by OS out-of-memory (OOM) killer",
+                empty.display()
+            )),
+            "{empty_notice}"
+        );
+        assert!(!empty_notice.contains("Last lines:"), "{empty_notice}");
+        assert!(
+            !empty_notice.contains("Residual processes still running:"),
+            "{empty_notice}"
+        );
+    }
+
+    #[derive(Default)]
+    struct RecordingSink {
+        events: Mutex<Vec<Event>>,
+    }
+
+    impl JobSink for RecordingSink {
+        #[allow(clippy::unwrap_used)]
+        fn record(&self, _: SessionId, event: Event) -> BoxFuture<'static, ()> {
+            self.events.lock().unwrap().push(event);
+            Box::pin(async {})
+        }
+        fn busy(&self, _: SessionId) -> BoxFuture<'static, bool> {
+            Box::pin(async { true })
+        }
+        fn wake(&self, _: SessionId, _: String) -> BoxFuture<'static, WakeOutcome> {
+            Box::pin(async { WakeOutcome::Ran })
+        }
+    }
+
+    #[allow(clippy::unwrap_used)]
+    #[tokio::test]
+    async fn stop_race_preserves_real_exit_and_sorts_residual_processes() {
+        let hub = Arc::new(JobHub::default());
+        let session = SessionId::new();
+        let sink = Arc::new(RecordingSink::default());
+        let (finish, done) = oneshot::channel();
+        let stop = CancellationToken::new();
+        hub.register(NewJob {
+            session,
+            root: true,
+            service: false,
+            id: "jrace".into(),
+            call: None,
+            command: "exit 7".into(),
+            cwd: String::new(),
+            pgid: 42,
+            output_path: PathBuf::new(),
+            stop: stop.clone(),
+            done,
+            sink: Some(sink.clone()),
+            input: None,
+            notify: None,
+        })
+        .await;
+
+        let responder = async {
+            stop.cancelled().await;
+            // Simulate main shell having already exited with code 7 right as stop arrived.
+            finish
+                .send(JobEnd {
+                    exit_code: Some(7),
+                    reason: JobEndReason::Exited,
+                    signal: None,
+                    oom_killed: false,
+                    residual_processes: vec![
+                        ResidualProcess {
+                            pid: 300,
+                            command: "late".into(),
+                        },
+                        ResidualProcess {
+                            pid: 100,
+                            command: "early".into(),
+                        },
+                    ],
+                })
+                .unwrap();
+        };
+        let ids = ["jrace".to_owned()];
+        let (stopped, ()) = tokio::join!(
+            hub.stop(session, Some(&ids), JobEndReason::Stopped),
+            responder
+        );
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].reason, Some(JobEndReason::Exited));
+        assert_eq!(stopped[0].exit_code, Some(7));
+        assert_eq!(stopped[0].status(), "exited 7");
+        assert_eq!(
+            stopped[0].residual_processes,
+            vec![
+                ResidualProcess {
+                    pid: 100,
+                    command: "early".into(),
+                },
+                ResidualProcess {
+                    pid: 300,
+                    command: "late".into(),
+                },
+            ]
+        );
+        // Wait briefly for sink.record to finish after finish_recorded.
+        hub.changed(Duration::from_millis(50)).await;
+        let events = sink.events.lock().unwrap().clone();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::JobFinished {
+                id,
+                exit_code: Some(7),
+                reason: JobEndReason::Exited,
+                signal: None,
+                oom_killed: false,
+                residual_processes,
+                ..
+            } if id == "jrace" && residual_processes.len() == 2 && residual_processes[0].pid == 100
+        )));
     }
 }

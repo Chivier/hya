@@ -6,7 +6,7 @@ use crate::domain::file_state::{FileChange, FileRestore};
 use crate::domain::ids::{
     ConfigGeneration, EventSeq, MessageId, PartId, ProjectId, SessionId, ToolCallId,
 };
-use crate::domain::job::JobEndReason;
+use crate::domain::job::{JobEndReason, ResidualProcess};
 use crate::domain::message::{
     FinishCause, FinishReason, Role, TokenUsage, ToolPartState, UsagePurpose,
 };
@@ -170,6 +170,9 @@ event_enum! {
             id: String,
             #[serde(default, skip_serializing_if = "Option::is_none")] exit_code: Option<i32>,
             reason: JobEndReason,
+            #[serde(default, skip_serializing_if = "Option::is_none")] signal: Option<i32>,
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")] oom_killed: bool,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")] residual_processes: Vec<ResidualProcess>,
         },
         JobNotified { id: String },
         SessionReverted {

@@ -1,3 +1,34 @@
+# 3.0.0 (major)
+
+Adds background job OOM-kill reporting, raw terminating signal preservation, and
+separate residual process listings to `hya-domain` and the `hya.v2` protocol.
+The release is major only because public Rust structs and an event variant gain
+fields. Native ABI v3, `hya-bus`, `hya-bundle-sdk`, the TUI SDK, and existing
+`hya.v2` wire clients remain wire-compatible with 2.0.0, and nothing is
+deprecated or removed.
+
+Impact: Rust code that constructs or exhaustively destructures
+`hya_domain::domain::JobProjection`, `hya_domain::domain::Event::JobFinished`,
+or `hya_api::pb::BackgroundJob` without `..` or `..Default::default()` no longer
+compiles. Existing ABI v3 bundles, TUI extensions, stored event journals, and
+`hya.v2` wire clients built against 2.0.0 keep working unchanged.
+
+Migration: change the Cargo requirement of `hya-bus` or `hya-bundle-sdk` from
+`2` to `3`. In Rust struct literals or matches on `JobProjection`,
+`Event::JobFinished`, or `hya_api::pb::BackgroundJob`, supply `signal`,
+`oom_killed`, and `residual_processes` (or end struct literals with
+`..Default::default()` and patterns with `..`).
+
+New in this release:
+
+- `hya_domain::domain::ResidualProcess` (`{ pid: u32, command: String }`) and
+  `hya.v2.ResidualProcess` represent live residual processes remaining after a
+  background job's main shell exits.
+- `hya_domain::domain::Event::JobFinished`, `hya_domain::domain::JobProjection`,
+  and `hya.v2.BackgroundJob` add `oom_killed`, `signal`, and
+  `residual_processes` (all additive and skipped/defaulted when empty on the
+  wire and in event journals).
+
 # 2.0.0 (major)
 
 Adds turn steering to the `hya.v2` protocol and the Rust client. The release is

@@ -3681,7 +3681,7 @@
       },
       "JobUpdated": {
         "type": "object",
-        "description": "A background job changed. A start carries every field of the job; an end carries `id`, `status`, `exit_code`, and `finished_at`; a delivered notice carries `id` and `notified`. Fields left unset did not change.",
+        "description": "A background job changed. A start carries every field of the job; an end carries `id`, `status`, `exit_code`, `finished_at`, and when applicable `oom_killed`, `signal`, and `residual_processes`; a delivered notice carries `id` and `notified`. Fields left unset did not change.",
         "properties": {
           "job": {
             "$ref": "#/components/schemas/BackgroundJob"
@@ -5208,6 +5208,32 @@
           },
           "service": {
             "type": "boolean"
+          },
+          "oomKilled": {
+            "type": "boolean"
+          },
+          "signal": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "residualProcesses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResidualProcess"
+            }
+          }
+        }
+      },
+      "ResidualProcess": {
+        "type": "object",
+        "description": "A live process still belonging to a background job when its main shell exited.",
+        "properties": {
+          "pid": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "command": {
+            "type": "string"
           }
         }
       },

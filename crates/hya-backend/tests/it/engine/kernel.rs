@@ -3292,6 +3292,171 @@ async fn bash_background_job_wait_returns_on_match() {
     tool_ok!(job, &ctx, json!({"op": "stop", "ids": [id]}));
 }
 
+async fn bash_background_job_finishes_on_shell_exit_lists_residual_and_avoids_false_oom() {
+    let dir = super::support::TestDir::new("bash-bg-residual-exit");
+    let store = SessionStore::connect_memory().await.unwrap();
+    let session = SessionId::new();
+    let mut ctx = tool_ctx(dir.path(), &CancellationToken::new());
+    ctx.session = Some(session);
+    ctx.jobs = Some(Arc::new(StoreJobSink {
+        store: store.clone(),
+        busy: true,
+        wakes: Arc::default(),
+    }));
+    let bash = builtin_tool("bash");
+    let job = builtin_tool("job");
+
+    // 1. Main shell exits with code 7 while a background child keeps running:
+    // the job must finish immediately with exit code 7, log tail, and the child
+    // listed separately under residual processes.
+    let _residual = PidFile(dir.path().join("residual.pid"));
+    let t0 = std::time::Instant::now();
+    let out = tool_ok!(
+        bash,
+        &ctx,
+        json!({
+            "command": "sleep 30 >/dev/null 2>&1 & echo $! > residual.pid; echo done-main; exit 7",
+            "background": true
+        })
+    );
+    let id = out["job_id"].as_str().unwrap().to_owned();
+    let waited = tool_ok!(job, &ctx, json!({"op": "wait", "ids": [id], "timeout": 15}));
+    assert!(
+        t0.elapsed() < Duration::from_secs(10),
+        "job waited for residual child instead of finishing when main shell exited"
+    );
+    let text = tool_result_text(&waited);
+    let residual_file = dir.path().join("residual.pid");
+    wait_for_bash_test_file(&residual_file).await;
+    let residual_pid: u32 = std::fs::read_to_string(&residual_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        text.contains(&format!("[BACKGROUND JOB {id} FINISHED · exited 7")),
+        "{text}"
+    );
+    assert!(!text.contains("out of memory"), "{text}");
+    let tail_pos = text.find("Last lines:\ndone-main").expect("log tail");
+    let residual_pos = text
+        .find("Residual processes still running:")
+        .expect("residual section");
+    assert!(residual_pos > tail_pos, "{text}");
+    let residual_section = &text[residual_pos..];
+    assert!(
+        residual_section.contains(&format!("pid {residual_pid}:"))
+            && residual_section.contains("sleep"),
+        "{text}"
+    );
+    // Normal shell exit does not kill the lingering process.
+    assert_eq!(unsafe { libc::kill(residual_pid as libc::pid_t, 0) }, 0);
+
+    let mut proj = Projection::default();
+    for env in store.replay(session).await.unwrap() {
+        proj.apply(&env);
+    }
+    let pj = &proj.session.jobs[&id];
+    assert_eq!(pj.exit_code, Some(7));
+    assert_eq!(
+        pj.reason,
+        Some(hya_native_v3_wire::domain::JobEndReason::Exited)
+    );
+    assert!(!pj.oom_killed);
+    assert!(
+        pj.residual_processes
+            .iter()
+            .any(|p| p.pid == residual_pid && p.command.contains("sleep")),
+        "{:?}",
+        pj.residual_processes
+    );
+
+    // 2. A setsid descendant of a finite background job is still attributed via
+    // the job capture scope and listed as a residual process.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let _setsid = PidFile(dir.path().join("setsid.pid"));
+        let t1 = std::time::Instant::now();
+        let out = tool_ok!(
+            bash,
+            &ctx,
+            json!({
+                "command": "python3 -c 'import os, time; os.setsid(); open(\"setsid.pid\", \"w\").write(str(os.getpid())); time.sleep(30)' </dev/null >/dev/null 2>&1 & while [ ! -s setsid.pid ]; do sleep 0.02; done; echo setsid-main; exit 3",
+                "background": true
+            })
+        );
+        let sid = out["job_id"].as_str().unwrap().to_owned();
+        let waited = tool_ok!(
+            job,
+            &ctx,
+            json!({"op": "wait", "ids": [sid], "timeout": 15})
+        );
+        assert!(t1.elapsed() < Duration::from_secs(10));
+        let setsid_file = dir.path().join("setsid.pid");
+        wait_for_bash_test_file(&setsid_file).await;
+        let setsid_pid: u32 = std::fs::read_to_string(&setsid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let text = tool_result_text(&waited);
+        assert!(
+            text.contains(&format!("[BACKGROUND JOB {sid} FINISHED · exited 3")),
+            "{text}"
+        );
+        assert!(
+            text.contains("Residual processes still running:")
+                && text.contains(&format!("pid {setsid_pid}:")),
+            "{text}"
+        );
+        let mut proj = Projection::default();
+        for env in store.replay(session).await.unwrap() {
+            proj.apply(&env);
+        }
+        assert!(
+            proj.session.jobs[&sid]
+                .residual_processes
+                .iter()
+                .any(|p| p.pid == setsid_pid),
+            "{:?}",
+            proj.session.jobs[&sid].residual_processes
+        );
+    }
+
+    // 3. Explicit `exit 137` without OS OOM must NOT be misclassified as OOM.
+    let out = tool_ok!(
+        bash,
+        &ctx,
+        json!({"command": "echo manual-137; exit 137", "background": true})
+    );
+    let oom_false_id = out["job_id"].as_str().unwrap().to_owned();
+    let waited = tool_ok!(
+        job,
+        &ctx,
+        json!({"op": "wait", "ids": [oom_false_id], "timeout": 15})
+    );
+    let text = tool_result_text(&waited);
+    assert!(
+        text.contains(&format!(
+            "[BACKGROUND JOB {oom_false_id} FINISHED · exited 137 ·"
+        )),
+        "{text}"
+    );
+    assert!(
+        !text.contains("out of memory") && !text.contains("OOM"),
+        "{text}"
+    );
+    let mut proj = Projection::default();
+    for env in store.replay(session).await.unwrap() {
+        proj.apply(&env);
+    }
+    let pj = &proj.session.jobs[&oom_false_id];
+    assert_eq!(pj.exit_code, Some(137));
+    assert_eq!(pj.signal, None);
+    assert!(!pj.oom_killed);
+    assert!(pj.residual_processes.is_empty());
+}
+
 async fn bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown() {
     let fx = scripted(
         "bash-bg-daemon",
@@ -5832,6 +5997,7 @@ async fn bash_tool_and_background_job_suite() {
     bash_background_job_stop_wake_and_subagent_turn_end().await;
     bash_background_job_tty_input_and_notify().await;
     bash_background_job_wait_returns_on_match().await;
+    bash_background_job_finishes_on_shell_exit_lists_residual_and_avoids_false_oom().await;
 }
 
 #[tokio::test]
