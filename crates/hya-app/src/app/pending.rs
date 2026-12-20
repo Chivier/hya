@@ -1536,6 +1536,27 @@ fn mentions(v: &Value, r: &str) -> bool {
 
 // --- User Questions ---
 
+#[derive(Default)]
+struct QuestionClosed(tokio::sync::Notify);
+
+impl futures::task::ArcWake for QuestionClosed {
+    fn wake_by_ref(arc_self: &Arc<Self>) {
+        arc_self.0.notify_one();
+    }
+}
+
+impl QuestionClosed {
+    fn watch(self: &Arc<Self>, reply: &mut QuestionReply) -> bool {
+        let waker = futures::task::waker_ref(self);
+        let mut cx = std::task::Context::from_waker(&waker);
+        match reply {
+            QuestionReply::Single(tx) => tx.poll_closed(&mut cx),
+            QuestionReply::Many(tx) => tx.poll_closed(&mut cx),
+        }
+        .is_pending()
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct QuestionRequests {
     bound: bool,
@@ -1583,7 +1604,23 @@ impl QuestionRequests {
         self.bound = true;
         let (inner, events) = (self.inner.clone(), self.events.clone());
         handlers.spawn(async move {
-            while let Some(req) = rx.recv().await {
+            let closed = Arc::new(QuestionClosed::default());
+            loop {
+                let mut req = tokio::select! {
+                    req = rx.recv() => match req {
+                        Some(req) => req,
+                        None => break,
+                    },
+                    () = closed.0.notified() => {
+                        prune_questions(&mut *inner.lock().await, &events);
+                        continue;
+                    }
+                };
+                let mut map = inner.lock().await;
+                prune_questions(&mut map, &events);
+                if !closed.watch(&mut req.reply) {
+                    continue;
+                }
                 let id = req.id.to_string();
                 let e = PendingQuestion {
                     session: req.session,
@@ -1591,10 +1628,7 @@ impl QuestionRequests {
                     reply: req.reply,
                 };
                 let view = q_view(&id, &e);
-                let mut map = inner.lock().await;
-                prune_questions(&mut map, &events);
                 map.insert(id, e);
-                drop(map);
                 if let Some(v) = view {
                     events.publish(PendingEvent::QuestionRequested(v));
                 }
@@ -1776,6 +1810,34 @@ fn q_view(id: &str, e: &PendingQuestion) -> Option<QuestionRequestView> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_question_resolves_without_another_queue_operation() {
+        let handlers = TaskGroup::default();
+        let (plane, rx) = crate::tool::InteractionPlane::new();
+        let session = SessionId::new();
+        let plane = plane.for_session(session);
+        let mut questions = QuestionRequests::default();
+        questions.bind(rx, &handlers);
+        let mut events = questions.subscribe();
+        let mut ask =
+            Box::pin(plane.ask("Continue?".into(), QuestionKind::FreeText { default: None }));
+        let requested = tokio::select! {
+            event = events.recv() => event.unwrap(),
+            result = &mut ask => panic!("unexpected answer: {result:?}"),
+        };
+        let PendingEvent::QuestionRequested(view) = requested.as_ref() else {
+            panic!("expected a question");
+        };
+        drop(ask);
+        let resolved = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("cancelled question remained pending"))
+            .unwrap();
+        assert!(matches!(resolved.as_ref(), PendingEvent::Resolved { id, .. } if id == &view.id));
+        assert!(questions.inner.lock().await.is_empty());
+        handlers.shutdown().await;
+    }
 
     #[tokio::test]
     async fn only_the_first_listener_reuses_the_initial_queues() {
