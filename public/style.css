@@ -297,11 +297,15 @@ button {
   display: grid;
   grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
   gap: 48px;
-  align-items: center;
+  align-items: end;
 }
 
 .hero-copy {
   min-width: 0;
+}
+
+.hero-copy:has(.install-wrap:not(.has-choices)) {
+  align-self: start;
 }
 
 .hero-title {
@@ -460,51 +464,35 @@ button {
 }
 
 /* Hero benchmark panel */
+.hero-bench-col {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.hero-bench-title {
+  font-size: 17px;
+  line-height: 24px;
+  font-weight: 500;
+  letter-spacing: -0.4px;
+  color: var(--ink);
+  padding-left: 2px;
+  opacity: 0;
+  transform: translateY(6px);
+  animation: riseBox 500ms cubic-bezier(0.16, 1, 0.3, 1) 460ms forwards;
+}
+
 .panel.hero-bench {
   min-height: 0;
-  padding: 22px 24px 18px;
+  padding: 21px 24px 17px;
   gap: 13px;
   justify-content: flex-start;
   position: relative;
+  scroll-margin-top: 56px;
   opacity: 0;
   transform: translateY(8px);
   animation: riseBox 550ms cubic-bezier(0.16, 1, 0.3, 1) 520ms forwards;
-}
-
-.bench-top {
-  gap: 10px;
-}
-
-.bench-legend {
-  display: inline-flex;
-  align-items: center;
-  gap: 12px;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  line-height: 16px;
-  color: var(--muted-mono);
-}
-
-.bench-leg {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.b-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  display: inline-block;
-}
-
-.b-dot.is-hya {
-  background-color: var(--bench-hya);
-  box-shadow: 0 0 0 3px var(--bench-hya-halo);
-}
-
-.b-dot.is-peer {
-  background-color: var(--bench-peer);
 }
 
 .b-pareto {
@@ -2261,6 +2249,11 @@ a.bench-title:hover {
     font-size: 13px;
   }
 
+  .hero-bench-title {
+    font-size: 15.5px;
+    line-height: 22px;
+  }
+
   .panel.hero-bench {
     padding: 18px 16px;
   }
@@ -2344,6 +2337,7 @@ a.bench-title:hover {
   .hero-tagline,
   .hero-desc,
   .install-wrap,
+  .hero-bench-title,
   .hero-bench,
   .hero-rule,
   .runtime-flow,
@@ -2385,6 +2379,7 @@ a.bench-title:hover {
   display: none !important;
 }
 
+[data-lang="zh"] .hero-bench-title,
 [data-lang="zh"] .chapter-heading,
 [data-lang="zh"] .runtime-heading,
 [data-lang="zh"] .closing-headline {
