@@ -537,3 +537,165 @@
   } else { visible = true; run(); }
   paint();
 })();
+
+// Hero · Benchmarks: cost-vs-success-rate scatter plots (FrontierHarness Arena & Internal Workflow Benchmark)
+(() => {
+  const panel = document.getElementById('benchmarks');
+  const svgArena = document.getElementById('bench-arena');
+  const svgWorkflow = document.getElementById('bench-workflow');
+  const tip = document.getElementById('bench-tip');
+  if (!panel || !svgArena || !svgWorkflow || !tip) return;
+
+  const ARENA = [
+    { id: 'hya', name: 'Hya', ver: 'v0.67.1', cost: 0.144686, rate: 85.0, trials: '425 / 500', costFmt: '$0.1447', passCostFmt: '$0.1702', isHya: true, label: 'Hya · 85.0% ($0.145)', dx: 15, dy: -13, anchor: 'start' },
+    { id: 'pi', name: 'Pi', ver: 'v1.4.0', cost: 0.177633, rate: 78.2, trials: '391 / 500', costFmt: '$0.1776', passCostFmt: '$0.2272', isHya: false, label: 'Pi 78.2%', dx: -14, dy: 4, anchor: 'end' },
+    { id: 'opencode', name: 'OpenCode', ver: 'v2.2.7', cost: 0.188206, rate: 79.6, trials: '398 / 500', costFmt: '$0.1882', passCostFmt: '$0.2364', isHya: false, label: 'OpenCode 79.6%', dx: -11, dy: -12, anchor: 'end' },
+    { id: 'codex', name: 'Codex', ver: 'v0.164.0', cost: 0.198192, rate: 79.6, trials: '398 / 500', costFmt: '$0.1982', passCostFmt: '$0.2490', isHya: false, label: 'Codex 79.6%', dx: 11, dy: -12, anchor: 'start' },
+    { id: 'omp', name: 'OMP', ver: 'v18.12.6', cost: 0.200062, rate: 76.4, trials: '382 / 500', costFmt: '$0.2001', passCostFmt: '$0.2619', isHya: false, label: 'OMP 76.4%', dx: 14, dy: 4, anchor: 'start' },
+    { id: 'claude-code', name: 'Claude Code', ver: 'v2.1.308', cost: 0.285552, rate: 78.4, trials: '392 / 500', costFmt: '$0.2856', passCostFmt: '$0.3642', isHya: false, label: 'Claude Code 78.4%', dx: -12, dy: -12, anchor: 'end' },
+  ];
+
+  const WORKFLOW = [
+    { id: 'hya', name: 'Hya', ver: 'actions', cost: 57.104, rate: 92.857, rateDisp: '92.9%', trials: '78 / 84', costFmt: '57.1k tok', passCostFmt: '61.5k tok', isHya: true, label: 'Hya · 92.9% (57.1k)', dx: 15, dy: -14, anchor: 'start' },
+    { id: 'pi', name: 'Pi', ver: 'CLI', cost: 82.785, rate: 90.476, rateDisp: '90.5%', trials: '76 / 84', costFmt: '82.8k tok', passCostFmt: '91.5k tok', isHya: false, label: 'Pi · 90.5% (82.8k)', dx: 15, dy: 4, anchor: 'start' },
+    { id: 'opencode', name: 'OpenCode', ver: 'CLI', cost: 128.203, rate: 92.857, rateDisp: '92.9%', trials: '78 / 84', costFmt: '128.2k tok', passCostFmt: '138.1k tok', isHya: false, label: 'OpenCode · 92.9% (128.2k)', dx: -12, dy: -13, anchor: 'end' },
+  ];
+
+  const isZh = () => document.documentElement.dataset.lang === 'zh';
+
+  function showTip(pt, anchorEl) {
+    const zh = isZh();
+    const rateStr = pt.rateDisp || (pt.rate.toFixed(1) + '%');
+    tip.innerHTML =
+      `<div class="bench-tip-head"><span class="bench-tip-brand"><svg class="bench-tip-ico" aria-hidden="true"><use href="#ico-${pt.id}"/></svg><span class="bench-tip-name${pt.isHya ? ' is-hya' : ''}">${pt.name}</span></span><span class="bench-tip-ver">${pt.ver}</span></div>` +
+      `<div class="bench-tip-row"><span>${zh ? '成功率' : 'Pass rate'}</span><b>${rateStr} (${pt.trials})</b></div>` +
+      `<div class="bench-tip-row"><span>${zh ? '每题成本' : 'Cost / task'}</span><b>${pt.costFmt}</b></div>` +
+      `<div class="bench-tip-row"><span>${zh ? '单次通过' : 'Cost / pass'}</span><b>${pt.passCostFmt}</b></div>`;
+    tip.classList.add('is-visible');
+    tip.setAttribute('aria-hidden', 'false');
+
+    const pRect = panel.getBoundingClientRect();
+    const cRect = anchorEl.getBoundingClientRect();
+    const tWidth = tip.offsetWidth || 215;
+    const tHeight = tip.offsetHeight || 88;
+    let left = (cRect.left + cRect.width / 2) - pRect.left + 14;
+    let top = (cRect.top + cRect.height / 2) - pRect.top - tHeight - 10;
+    if (left + tWidth > pRect.width - 10) left = Math.max(10, (cRect.left + cRect.width / 2) - pRect.left - tWidth - 14);
+    if (top < 10) top = (cRect.top + cRect.height / 2) - pRect.top + 16;
+    tip.style.left = `${left.toFixed(1)}px`;
+    tip.style.top = `${top.toFixed(1)}px`;
+  }
+
+  function hideTip() {
+    tip.classList.remove('is-visible');
+    tip.setAttribute('aria-hidden', 'true');
+  }
+
+  function drawChart(svg, cfg) {
+    const W = 584, H = cfg.height;
+    const L = 44, R = W - 14, T = 14, B = H - 34;
+    const [x0, x1] = cfg.xDomain;
+    const [y0, y1] = cfg.yDomain;
+    const X = (v) => L + (v - x0) / (x1 - x0) * (R - L);
+    const Y = (v) => B - (v - y0) / (y1 - y0) * (B - T);
+    const zh = isZh();
+
+    let s = '';
+    for (const yt of cfg.yTicks) {
+      const y = Y(yt).toFixed(1);
+      s += `<line class="b-grid" x1="${L}" y1="${y}" x2="${R}" y2="${y}"/>`;
+      s += `<text class="b-tick" x="${L - 7}" y="${(Number(y) + 3.5).toFixed(1)}" text-anchor="end">${yt}%</text>`;
+    }
+    for (const xt of cfg.xTicks) {
+      const x = X(xt).toFixed(1);
+      s += `<line class="b-grid" x1="${x}" y1="${T}" x2="${x}" y2="${B}"/>`;
+      s += `<text class="b-tick" x="${x}" y="${B + 14}" text-anchor="middle">${cfg.fmtX(xt)}</text>`;
+    }
+    s += `<line class="b-axis" x1="${L}" y1="${B}" x2="${R}" y2="${B}"/>`;
+    s += `<line class="b-axis" x1="${L}" y1="${T}" x2="${L}" y2="${B}"/>`;
+    s += `<text class="b-ax-title" x="${((L + R) / 2).toFixed(1)}" y="${H - 4}" text-anchor="middle">${zh ? cfg.xTitleZh : cfg.xTitleEn}</text>`;
+    s += `<text class="b-ax-title" transform="translate(10 ${((T + B) / 2).toFixed(1)}) rotate(-90)" text-anchor="middle">${zh ? '成功率' : 'Pass rate'}</text>`;
+
+    const hyaPt = cfg.points.find((p) => p.isHya);
+    if (hyaPt) {
+      const hx = X(hyaPt.cost).toFixed(1), hy = Y(hyaPt.rate).toFixed(1);
+      s += `<path class="b-frontier" d="M ${hx} ${B} L ${hx} ${hy} L ${R} ${hy}"/>`;
+    }
+
+    if (cfg.annotation) {
+      const a = cfg.annotation;
+      const ax1 = X(a.xFrom), ax2 = X(a.xTo), ay = Y(a.y) + a.dy;
+      s += `<line class="b-ann-line" x1="${(ax1 + 6).toFixed(1)}" y1="${ay.toFixed(1)}" x2="${(ax2 - 6).toFixed(1)}" y2="${ay.toFixed(1)}"/>`;
+      s += `<path class="b-ann-line" d="M ${(ax1 + 10.5).toFixed(1)} ${(ay - 3.2).toFixed(1)} L ${(ax1 + 5.5).toFixed(1)} ${ay.toFixed(1)} L ${(ax1 + 10.5).toFixed(1)} ${(ay + 3.2).toFixed(1)}"/>`;
+      s += `<text class="b-ann-text" x="${((ax1 + ax2) / 2).toFixed(1)}" y="${(ay + 13).toFixed(1)}" text-anchor="middle">${zh ? a.textZh : a.textEn}</text>`;
+    }
+
+    for (const p of cfg.points) {
+      const cx = X(p.cost), cy = Y(p.rate);
+      const sz = p.isHya ? 22 : 17.5;
+      const ix = (cx - sz / 2).toFixed(1), iy = (cy - sz / 2).toFixed(1);
+      const tx = (cx + p.dx).toFixed(1), ty = (cy + p.dy).toFixed(1);
+
+      s += `<g class="b-node" data-id="${p.id}">`;
+      if (p.isHya) {
+        s += `<circle class="b-halo" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="15.5"/>`;
+        s += `<circle class="b-ko" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="12"/>`;
+      } else {
+        s += `<rect class="b-ko" x="${(cx - sz / 2 - 1.5).toFixed(1)}" y="${(cy - sz / 2 - 1.5).toFixed(1)}" width="${(sz + 3).toFixed(1)}" height="${(sz + 3).toFixed(1)}" rx="5.2"/>`;
+      }
+      s += `<g class="b-ico-wrap"><use href="#ico-${p.id}" x="${ix}" y="${iy}" width="${sz}" height="${sz}"/></g>`;
+      s += `<text class="b-lbl ${p.isHya ? 'is-hya' : ''}" x="${tx}" y="${ty}" text-anchor="${p.anchor}">${p.label}</text>`;
+      s += `<circle class="b-hit" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="15"/>`;
+      s += `</g>`;
+    }
+
+    svg.innerHTML = s;
+    const byId = Object.fromEntries(cfg.points.map((p) => [p.id, p]));
+    svg.querySelectorAll('.b-node').forEach((node) => {
+      const pt = byId[node.getAttribute('data-id')];
+      if (!pt) return;
+      const hit = node.querySelector('.b-hit') || node;
+      node.addEventListener('mouseenter', () => showTip(pt, hit));
+      node.addEventListener('mouseleave', hideTip);
+    });
+  }
+
+  function renderAll() {
+    drawChart(svgArena, {
+      height: 194,
+      xDomain: [0.125, 0.305],
+      yDomain: [74.5, 88.5],
+      xTicks: [0.14, 0.18, 0.22, 0.26, 0.30],
+      yTicks: [76, 79, 82, 85],
+      fmtX: (v) => '$' + v.toFixed(2),
+      xTitleEn: 'Average cost per task (USD)',
+      xTitleZh: '每题平均成本（美元）',
+      points: ARENA,
+    });
+    drawChart(svgWorkflow, {
+      height: 176,
+      xDomain: [40, 145],
+      yDomain: [88.5, 95.0],
+      xTicks: [50, 75, 100, 125],
+      yTicks: [89, 91, 93],
+      fmtX: (v) => v + 'k',
+      xTitleEn: 'Average tokens per task (thousands)',
+      xTitleZh: '每题平均消耗 Token（千）',
+      points: WORKFLOW,
+      annotation: {
+        xFrom: 57.104,
+        xTo: 128.203,
+        y: 92.857,
+        dy: 22,
+        textEn: '−55% tokens at equal 92.9% pass rate',
+        textZh: '同等 92.9% 成功率下节省 55% Token',
+      },
+    });
+  }
+
+  renderAll();
+  new MutationObserver(renderAll).observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['data-lang'],
+  });
+})();
