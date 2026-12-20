@@ -189,37 +189,44 @@
           </div>
         </div>
 
-        <aside class="panel hero-bench" id="benchmarks" aria-label="FrontierHarness Arena and Internal Workflow Benchmark">
-          <div class="bench-block">
-            <div class="bench-head">
-              <div class="bench-title-group">
-                <a class="bench-title" href="https://arena.frontierharness.org" target="_blank" rel="noopener">FrontierHarness Arena <span aria-hidden="true">↗</span></a>
-                <span class="bench-meta"><span data-en>5 models · 500 trials</span><span data-zh>5 模型 · 500 次评测</span></span>
+        <aside class="hero-bench-col" aria-labelledby="bench-heading">
+          <h2 class="hero-bench-title" id="bench-heading">
+            <span data-en>A leaner harness. Higher pass rate, lower cost.</span>
+            <span data-zh>更精炼的 Harness，成功率更高，成本更低。</span>
+          </h2>
+
+          <div class="panel hero-bench" id="benchmarks">
+            <div class="bench-block">
+              <div class="bench-head">
+                <div class="bench-title-group">
+                  <a class="bench-title" href="https://arena.frontierharness.org" target="_blank" rel="noopener">FrontierHarness Arena <span aria-hidden="true">↗</span></a>
+                  <span class="bench-meta"><span data-en>5 models · 500 trials</span><span data-zh>5 模型 · 500 次评测</span></span>
+                </div>
+                <span class="bench-kpi"><b>85.0%</b> · $0.145/<span data-en>task</span><span data-zh>题</span></span>
               </div>
-              <span class="bench-kpi"><b>85.0%</b> · $0.145/<span data-en>task</span><span data-zh>题</span></span>
+              <svg class="bench-svg" id="bench-arena" viewBox="0 0 584 194" role="img" aria-label="FrontierHarness Arena cost vs pass rate comparing Hya against Pi, Claude Code, Codex, OMP, and OpenCode"></svg>
             </div>
-            <svg class="bench-svg" id="bench-arena" viewBox="0 0 584 194" role="img" aria-label="FrontierHarness Arena cost vs pass rate comparing Hya against Pi, Claude Code, Codex, OMP, and OpenCode"></svg>
-          </div>
 
-          <div class="bench-divider" aria-hidden="true"></div>
+            <div class="bench-divider" aria-hidden="true"></div>
 
-          <div class="bench-block">
-            <div class="bench-head">
-              <div class="bench-title-group">
-                <span class="bench-title">Internal Workflow Benchmark</span>
-                <span class="bench-meta"><span data-en>42 workflows · 84 runs · DeepSeek V4.1 Flash</span><span data-zh>42 工作流 · 84 次运行 · DeepSeek V4.1 Flash</span></span>
+            <div class="bench-block">
+              <div class="bench-head">
+                <div class="bench-title-group">
+                  <span class="bench-title">Internal Workflow Benchmark</span>
+                  <span class="bench-meta"><span data-en>42 workflows · 84 runs · DeepSeek V4.1 Flash</span><span data-zh>42 工作流 · 84 次运行 · DeepSeek V4.1 Flash</span></span>
+                </div>
+                <span class="bench-kpi"><b>92.9%</b> · 57.1k tok/<span data-en>task</span><span data-zh>题</span></span>
               </div>
-              <span class="bench-kpi"><b>92.9%</b> · 57.1k tok/<span data-en>task</span><span data-zh>题</span></span>
+              <svg class="bench-svg" id="bench-workflow" viewBox="0 0 584 176" role="img" aria-label="Internal Workflow Benchmark token cost vs pass rate comparing Hya against Pi and OpenCode"></svg>
             </div>
-            <svg class="bench-svg" id="bench-workflow" viewBox="0 0 584 176" role="img" aria-label="Internal Workflow Benchmark token cost vs pass rate comparing Hya against Pi and OpenCode"></svg>
-          </div>
 
-          <div class="bench-tip" id="bench-tip" role="tooltip" aria-hidden="true"></div>
+            <div class="bench-tip" id="bench-tip" role="tooltip" aria-hidden="true"></div>
 
-          <div class="figure-caption bench-caption">
-            <span class="bench-pareto-key" aria-hidden="true"><i class="b-pareto"></i>Pareto</span>
-            <span data-en>· Lower cost is left; higher pass rate is up. Hover icons for details.</span>
-            <span data-zh>· 越靠左成本越低，越靠上成功率越高。悬停图标查看详情。</span>
+            <div class="figure-caption bench-caption">
+              <span class="bench-pareto-key" aria-hidden="true"><i class="b-pareto"></i>Pareto</span>
+              <span data-en>· Lower cost is left; higher pass rate is up. Hover icons for details.</span>
+              <span data-zh>· 越靠左成本越低，越靠上成功率越高。悬停图标查看详情。</span>
+            </div>
           </div>
         </aside>
       </div>
