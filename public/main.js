@@ -593,7 +593,7 @@
 
   function drawChart(svg, cfg) {
     const W = 584, H = cfg.height;
-    const L = 44, R = W - 14, T = 14, B = H - 34;
+    const L = 44, R = W - 14, T = 12, B = H - 33;
     const [x0, x1] = cfg.xDomain;
     const [y0, y1] = cfg.yDomain;
     const X = (v) => L + (v - x0) / (x1 - x0) * (R - L);
@@ -627,7 +627,7 @@
       const ax1 = X(a.xFrom), ax2 = X(a.xTo), ay = Y(a.y) + a.dy;
       s += `<line class="b-ann-line" x1="${(ax1 + 6).toFixed(1)}" y1="${ay.toFixed(1)}" x2="${(ax2 - 6).toFixed(1)}" y2="${ay.toFixed(1)}"/>`;
       s += `<path class="b-ann-line" d="M ${(ax1 + 10.5).toFixed(1)} ${(ay - 3.2).toFixed(1)} L ${(ax1 + 5.5).toFixed(1)} ${ay.toFixed(1)} L ${(ax1 + 10.5).toFixed(1)} ${(ay + 3.2).toFixed(1)}"/>`;
-      s += `<text class="b-ann-text" x="${((ax1 + ax2) / 2).toFixed(1)}" y="${(ay + 13).toFixed(1)}" text-anchor="middle">${zh ? a.textZh : a.textEn}</text>`;
+      s += `<text class="b-ann-text" x="${((ax1 + ax2) / 2).toFixed(1)}" y="${(ay + 11.5).toFixed(1)}" text-anchor="middle">${zh ? a.textZh : a.textEn}</text>`;
     }
 
     for (const p of cfg.points) {
@@ -662,7 +662,7 @@
 
   function renderAll() {
     drawChart(svgArena, {
-      height: 194,
+      height: 176,
       xDomain: [0.125, 0.305],
       yDomain: [74.5, 88.5],
       xTicks: [0.14, 0.18, 0.22, 0.26, 0.30],
@@ -673,9 +673,9 @@
       points: ARENA,
     });
     drawChart(svgWorkflow, {
-      height: 176,
+      height: 163,
       xDomain: [40, 145],
-      yDomain: [88.5, 95.0],
+      yDomain: [88.3, 94.5],
       xTicks: [50, 75, 100, 125],
       yTicks: [89, 91, 93],
       fmtX: (v) => v + 'k',
@@ -686,7 +686,7 @@
         xFrom: 57.104,
         xTo: 128.203,
         y: 92.857,
-        dy: 22,
+        dy: 14,
         textEn: '−55% tokens at equal 92.9% pass rate',
         textZh: '同等 92.9% 成功率下节省 55% Token',
       },
