@@ -2,7 +2,7 @@ import { describe, expect, mock, test } from "bun:test"
 import { createRevertController, createTurnRunner } from "../src/app/controller"
 import { HttpError, type HyaClient, type MessageInfo, type ToolCallPart } from "../src/client"
 import { defaultSegments } from "../src/config/tuiConfig"
-import { activityText, atBottom, bandRule, borderInfoText, childDockRows, clipLines, compactedMarker, contextBar, contextUsage, createAppStore, diffLines, dividerView, dockRowCount, effortFallbackOf, endsRoundRetry, errorLine, finishNotice, fitStatusLine, formatDuration, formatElapsed, formatTokens, lastReplyText, mainTitle, messageView, modelEffortLabel, modelReference, parseSkillBlock, partialField, promptTokens, queuedView, reasoningExpanded, reasoningLabel, reasoningPreview, roundRetryOf, sameRun, relativeTime, ScrollFollow, secretMask, sessionTokens, shownServer, skillBlockLabel, startupLines, statusLine, statusLineShown, statusLineText, statusPart, stripTerminalControls, todoDockRows, toolCard, toolExpanded, toolStatus, TranscriptOverlay, transcriptViews, truncate, truncateStart, turnActive, workingLineText } from "../src/state/store"
+import { activityText, atBottom, bandRule, borderInfoText, childDockRows, clipLines, compactedMarker, contextBar, contextUsage, createAppStore, diffLines, dividerView, dockRowCount, effortFallbackOf, endsRoundRetry, errorLine, finishNotice, fitStatusLine, formatDuration, formatElapsed, formatTokens, isKnownEffort, lastReplyText, mainTitle, messageView, modelEffortLabel, modelReference, parseSkillBlock, partialField, promptTokens, queuedView, reasoningExpanded, reasoningLabel, reasoningPreview, roundRetryOf, sameRun, relativeTime, ScrollFollow, secretMask, sessionTokens, shownServer, skillBlockLabel, startupLines, statusLine, statusLineShown, statusLineText, statusPart, stripTerminalControls, todoDockRows, toolCard, toolExpanded, toolStatus, TranscriptOverlay, transcriptViews, truncate, truncateStart, turnActive, workingLineText } from "../src/state/store"
 
 describe("TranscriptOverlay and streaming projection merge", () => {
   test("merges live deltas over persisted messages and prunes once projection finishes", () => {
@@ -254,6 +254,21 @@ describe("ScrollFollow, formatting, statusline, dock, and startup lines", () => 
     expect(statusPart(store.state, "model")?.text).toBe("deepseek-reasoner · high")
     expect(store.state.status).toContain('⚠ Thinking effort "max" is not supported by openai/deepseek-reasoner; downgraded to "high"')
     expect(store.state.dividers.some((d) => d.text.includes('downgraded to "high"'))).toBe(true)
+
+    // A fallback model's limit says nothing about the session's own model.
+    const notice = (seq: string, model: string, requested_effort: string, effective_effort: string) => ({ ...fbEv, seq, extensionEvent: { ...fbEv.extensionEvent, payload: { model, requested_effort, effective_effort } } })
+    store.applyEvent(notice("12", "other/model", "high", "low"))
+    expect(store.state.status).toContain("not supported by other/model")
+    expect(store.state.selected?.effectiveEffort).toBe("high")
+    // Nor does a late notice replace an effort picked since.
+    store.applyEvent(notice("13", "openai/deepseek-reasoner", "max", "low"))
+    expect(store.state.selected?.effectiveEffort).toBe("high")
+    // Same wording as the backend: the effort is omitted, thinking is not disabled.
+    store.applyEvent(notice("14", "openai/deepseek-reasoner", "high", "none"))
+    expect(store.state.status).toBe('⚠ Thinking effort "high" is not supported by openai/deepseek-reasoner; omitted thinking effort')
+    expect(store.state.selected?.effectiveEffort).toBe("")
+    expect(statusPart(store.state, "model")?.text).toBe("deepseek-reasoner")
+    expect(isKnownEffort({ id: "a/m", reasoning: true, reasoningVariants: ["low", "high"] }, "minimal")).toBe(true)
 
     const lines = startupLines(
       {

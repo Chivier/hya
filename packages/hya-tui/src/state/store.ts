@@ -331,14 +331,15 @@ export const mainContent = (s: AppState, view: View = s.view) => !s.ready ? "" :
 export const secretMask = (len: number) => len ? `${"•".repeat(Math.min(len, 32))}${len > 32 ? "…" : ""}  ${len} character${len === 1 ? "" : "s"}` : " "
 
 export const modelRows = (models: readonly ModelSummary[], current: string): PickerRow[] => { const base = current.split("#", 1)[0]; return models.map((m) => ({ id: m.id, label: m.displayName || m.modelId || m.id, tag: m.providerId || m.id.split("/")[0] || "", detail: m.contextLimit && m.contextLimit !== "0" ? `${Math.round(Number(m.contextLimit) / 1000)}k ctx` : "", current: m.id === base })) }
-export const fallbackChainEfforts = ["max", "xhigh", "high", "medium", "low"] as const
+/** Efforts the backend accepts for any reasoning model: it steps down one the model lacks. */
+export const fallbackChainEfforts = ["max", "xhigh", "high", "medium", "low", "minimal"] as const
 export const canonicalEffort = (e: string) => { const low = e.trim().toLowerCase(); return low === "off" ? "none" : low === "med" ? "medium" : low }
 export const effortChoices = (m: ModelSummary | undefined) => m?.reasoning === false ? ["none"] : ["none", ...(m?.reasoningVariants ?? []).filter((v) => v !== "none")]
 export const isKnownEffort = (m: ModelSummary | undefined, e: string) => { const c = canonicalEffort(e); return Boolean(c) && (c === "default" || !m || effortChoices(m).includes(c) || (m.reasoning !== false && (fallbackChainEfforts as readonly string[]).includes(c))) }
+/** Mirrors `EffortFallback::summary` in hya-engine. `none` means no effort is sent, so the provider's default applies. */
 export const effortFallbackSummary = (model: string, requestedEffort: string, effectiveEffort: string) => {
-  const eff = effectiveEffort.trim() || "none"
-  const target = eff === "none" ? "none (thinking disabled)" : `"${eff}"`
-  return `Thinking effort "${requestedEffort}" is not supported by ${model}; downgraded to ${target}`
+  const eff = effectiveEffort.trim()
+  return `Thinking effort "${requestedEffort}" is not supported by ${model}; ${!eff || eff === "none" ? "omitted thinking effort" : `downgraded to "${eff}"`}`
 }
 export function effortFallbackOf(e: StreamEvent): { session: string; model: string; requestedEffort: string; effectiveEffort: string; summary: string } | undefined {
   const x = e.extensionEvent
@@ -1117,14 +1118,15 @@ export function createAppStore() {
         if (applied) set("steers", mergeSteerRecord(state.steers, applied))
         const fb = effortFallbackOf(e)
         if (fb) {
-          const effVal = fb.effectiveEffort === "none" ? "none" : fb.effectiveEffort
+          const effectiveEffort = fb.effectiveEffort === "none" ? "" : fb.effectiveEffort
           batch(() => {
             addNotice(`⚠ ${fb.summary}`, `effort-fallback-${e.seq || ++noticeIds}`)
             set("status", `⚠ ${fb.summary}`)
-            if (state.selected) {
-              const nextSel: SessionInfo = { ...state.selected, effectiveEffort: effVal }
-              set("selected", nextSel)
-              mapRow(state.selected.id, (r) => ({ ...r, effectiveEffort: effVal }))
+            // The notice may name a fallback model, or arrive after the user picked another effort.
+            const cur = state.selected
+            if (cur && modelBaseReference(cur) === fb.model && cur.effectiveEffort === fb.requestedEffort) {
+              set("selected", { ...cur, effectiveEffort })
+              mapRow(cur.id, (r) => ({ ...r, effectiveEffort }))
             }
           })
         }
