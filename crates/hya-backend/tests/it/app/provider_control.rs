@@ -871,6 +871,11 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
                 ],
                 ..cached_row("rich-model")
             },
+            // A row listing only `none` marks a model without reasoning levels.
+            hya_backend::app::model_cache::CachedModel {
+                reasoning_variants: vec!["none".into()],
+                ..cached_row("plain-model")
+            },
             cached_row("other-model"),
         ],
     )
@@ -899,6 +904,14 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
         vec!["none", "low", "medium", "high"]
     );
     assert_eq!(rich.reasoning_default, None);
+    let plain = loaded
+        .catalog
+        .models()
+        .iter()
+        .find(|m| m.model_id == "plain-model")
+        .unwrap();
+    assert_eq!(plain.reasoning, Some(false));
+    assert!(plain.reasoning_variants.is_empty());
     assert_eq!(loaded.pending_discovery.len(), 1);
     assert!(
         env_hit

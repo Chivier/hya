@@ -858,12 +858,17 @@ fn eff_model(
     let kind = cfg.map_or_else(|| pr.kind(), |m| &m.kind);
     let [synced, offline] = p.reg_models(id, kind);
     let reg = || synced.into_iter().chain(offline);
+    // A row that lists only `none` says the model has no reasoning levels.
     let row_rd = row.and_then(|r| {
-        (r.reasoning_variants
+        let mut levels = r
+            .reasoning_variants
             .iter()
-            .any(|v| ReasoningEffort::parse(v).is_some())
-            || r.reasoning_default.is_some())
-        .then_some(true)
+            .filter_map(|v| ReasoningEffort::parse(v))
+            .peekable();
+        let listed = levels.peek().is_some();
+        (listed || r.reasoning_default.is_some()).then(|| {
+            r.reasoning_default.is_some() || levels.any(|level| level != ReasoningEffort::Off)
+        })
     });
     let rd = cfg
         .and_then(|m| m.reasoning_declared)
