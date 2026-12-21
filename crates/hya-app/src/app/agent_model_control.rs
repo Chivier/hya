@@ -186,6 +186,17 @@ impl PersistentAgentModelControl {
     }
 
     pub async fn set_model_effort_preference(&self, pid: &str, mid: &str, eff: &str) -> Res {
+        self.set_model_effort_preference_with_fallback(pid, mid, eff)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn set_model_effort_preference_with_fallback(
+        &self,
+        pid: &str,
+        mid: &str,
+        eff: &str,
+    ) -> Res<Option<crate::core_kernel::kernel::effort_fallback::EffortFallback>> {
         if pid.trim().is_empty() || mid.trim().is_empty() {
             return Err(AgentModelControlError::InvalidRequest(
                 "provider_id and model_id must not be empty".into(),
@@ -195,13 +206,86 @@ impl PersistentAgentModelControl {
             self.store
                 .clear_model_effort_preference(self.owner, pid, mid)
                 .await?;
-        } else {
-            check_effort(eff)?;
-            self.store
-                .upsert_model_effort_preference(self.owner, pid, mid, eff, now_millis())
-                .await?;
+            return Ok(None);
         }
-        Ok(())
+        let parsed = check_effort(eff)?;
+        let snap = self.engine.provider_catalog_snapshot();
+        let router = self.engine.provider_router();
+        let router_models;
+        let found_row = if let Some(r) = snap
+            .models()
+            .iter()
+            .find(|r| r.provider_id == pid && r.model_id == mid)
+        {
+            Some(r)
+        } else {
+            router_models = router.catalog();
+            router_models
+                .iter()
+                .find(|r| r.provider_id == pid && r.model_id == mid)
+        };
+        if let Some(row) = found_row {
+            let base_str = format!("{pid}/{mid}");
+            if parsed != crate::provider::ReasoningEffort::Off
+                && row.source != crate::provider::ModelCatalogSource::Offline
+            {
+                if row.reasoning == Some(false) {
+                    self.store
+                        .clear_model_effort_preference(self.owner, pid, mid)
+                        .await?;
+                    return Ok(Some(
+                        crate::core_kernel::kernel::effort_fallback::EffortFallback::new(
+                            base_str,
+                            parsed.as_str(),
+                            "none",
+                            "model does not support thinking effort",
+                        ),
+                    ));
+                }
+                if !row.reasoning_variants.is_empty()
+                    && !row
+                        .reasoning_variants
+                        .iter()
+                        .any(|v| crate::provider::ReasoningEffort::parse(v) == Some(parsed))
+                {
+                    let downgraded = parsed.fallback_for(|cand| {
+                        row.reasoning_variants
+                            .iter()
+                            .any(|v| crate::provider::ReasoningEffort::parse(v) == Some(cand))
+                    });
+                    match downgraded {
+                        Some(e) => {
+                            self.store
+                                .upsert_model_effort_preference(
+                                    self.owner,
+                                    pid,
+                                    mid,
+                                    e.as_str(),
+                                    now_millis(),
+                                )
+                                .await?;
+                        }
+                        None => {
+                            self.store
+                                .clear_model_effort_preference(self.owner, pid, mid)
+                                .await?;
+                        }
+                    }
+                    return Ok(Some(
+                        crate::core_kernel::kernel::effort_fallback::EffortFallback::new(
+                            base_str,
+                            parsed.as_str(),
+                            downgraded.map_or("none", crate::provider::ReasoningEffort::as_str),
+                            "unsupported by model capabilities",
+                        ),
+                    ));
+                }
+            }
+        }
+        self.store
+            .upsert_model_effort_preference(self.owner, pid, mid, parsed.as_str(), now_millis())
+            .await?;
+        Ok(None)
     }
 
     pub async fn set_agent_effort(&self, id: &str, eff: Option<&str>) -> Res {
@@ -212,9 +296,9 @@ impl PersistentAgentModelControl {
                     .await?;
             }
             Some(e) => {
-                check_effort(e)?;
+                let parsed = check_effort(e)?;
                 self.store
-                    .upsert_agent_effort_preference(self.owner, id, e, now_millis())
+                    .upsert_agent_effort_preference(self.owner, id, parsed.as_str(), now_millis())
                     .await?;
             }
         }
@@ -370,9 +454,8 @@ fn def_of<'a>(b: &'a TurnBinding, id: &str) -> Res<AgentDefinition<'a>> {
         })
 }
 
-fn check_effort(e: &str) -> Res {
+fn check_effort(e: &str) -> Res<crate::provider::ReasoningEffort> {
     crate::provider::ReasoningEffort::parse(e)
-        .map(|_| ())
         .ok_or_else(|| AgentModelControlError::InvalidRequest(format!("invalid effort `{e}`")))
 }
 

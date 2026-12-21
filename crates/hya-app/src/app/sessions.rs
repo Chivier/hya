@@ -104,6 +104,88 @@ impl Sessions<'_> {
     async fn proj_core(&self, id: SessionId) -> Result<Arc<Projection>, ApiError> {
         Ok(self.storage.sessions().read_projection_core(id).await?)
     }
+    fn resolve_model_effort_ref(
+        &self,
+        model: ModelRef,
+    ) -> Result<
+        (
+            ModelRef,
+            Option<crate::core_kernel::kernel::effort_fallback::EffortFallback>,
+        ),
+        ApiError,
+    > {
+        let Some((base, suffix)) = model.as_str().split_once('#') else {
+            return Ok((model, None));
+        };
+        if suffix.trim().is_empty() {
+            return Err(ApiError::invalid_argument(format!(
+                "model reference `{model}` ends with an empty `#effort` suffix"
+            )));
+        }
+        let snap = self.engine.provider_catalog_snapshot();
+        let router = self.engine.provider_router();
+        let router_models;
+        let row = if let Some(r) = snap
+            .models()
+            .iter()
+            .find(|r| base == format!("{}/{}", r.provider_id, r.model_id) || base == r.model_id)
+        {
+            Some(r)
+        } else {
+            router_models = router.catalog();
+            router_models
+                .iter()
+                .find(|r| base == format!("{}/{}", r.provider_id, r.model_id) || base == r.model_id)
+        };
+        let Some(parsed) = crate::provider::ReasoningEffort::parse(suffix) else {
+            if row.is_some() {
+                return Err(ApiError::invalid_argument(format!(
+                    "unknown thinking effort `{suffix}` for `{base}`"
+                )));
+            }
+            return Ok((model, None));
+        };
+        if let Some(r) = row {
+            let base_ref = ModelRef::new(base);
+            if parsed != crate::provider::ReasoningEffort::Off
+                && r.source != crate::provider::ModelCatalogSource::Offline
+            {
+                if r.reasoning == Some(false) {
+                    let fb = crate::core_kernel::kernel::effort_fallback::EffortFallback::new(
+                        base,
+                        parsed.as_str(),
+                        "none",
+                        "model does not support thinking effort",
+                    );
+                    return Ok((base_ref, Some(fb)));
+                }
+                if !r.reasoning_variants.is_empty()
+                    && !r
+                        .reasoning_variants
+                        .iter()
+                        .any(|v| crate::provider::ReasoningEffort::parse(v) == Some(parsed))
+                {
+                    let downgraded = parsed.fallback_for(|cand| {
+                        r.reasoning_variants
+                            .iter()
+                            .any(|v| crate::provider::ReasoningEffort::parse(v) == Some(cand))
+                    });
+                    let next_model = match downgraded {
+                        Some(e) => ModelRef::new(format!("{base}#{}", e.as_str())),
+                        None => base_ref,
+                    };
+                    let fb = crate::core_kernel::kernel::effort_fallback::EffortFallback::new(
+                        base,
+                        parsed.as_str(),
+                        downgraded.map_or("none", crate::provider::ReasoningEffort::as_str),
+                        "unsupported by model capabilities",
+                    );
+                    return Ok((next_model, Some(fb)));
+                }
+            }
+        }
+        Ok((ModelRef::new(format!("{base}#{}", parsed.as_str())), None))
+    }
     pub async fn require(&self, s: SessionId) -> Result<(), ApiError> {
         require_session(self.engine, s).await
     }
@@ -365,7 +447,15 @@ impl Sessions<'_> {
         if let Some(t) = req.title.filter(|t| !t.is_empty()) {
             self.engine.set_title(s, t).await?;
         }
-        let model = req.model.filter(|m| !m.is_empty()).map(ModelRef::new);
+        let resolved = req
+            .model
+            .filter(|m| !m.is_empty())
+            .map(|m| self.resolve_model_effort_ref(ModelRef::new(m)))
+            .transpose()?;
+        let (model, effort_fallback) = match resolved {
+            Some((m, fb)) => (Some(m), fb),
+            None => (None, None),
+        };
         if let Some(m) = &model {
             self.engine.switch_model(s, m.clone()).await?;
         }
@@ -376,6 +466,9 @@ impl Sessions<'_> {
             && let Some(a) = self.proj_core(s).await?.session.agent.clone()
         {
             self.engine.set_agent_model_override(s, a, Some(m)).await?;
+        }
+        if let Some(fb) = effort_fallback {
+            self.engine.emit_effort_fallback(s, fb).await?;
         }
         if let Some(mode) = req.permission_mode {
             let root = self.engine.set_permission_mode(s, &mode).await?;

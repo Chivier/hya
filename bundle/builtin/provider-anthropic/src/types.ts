@@ -17,7 +17,7 @@ export type FinishCause =
   | "archived"
   | "other";
 
-export type ReasoningEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ReasoningEffort = "off" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export type ReasoningReplayWire =
   | "none"

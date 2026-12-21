@@ -314,7 +314,7 @@ fn reasoning_sets_the_thinking_budget_and_invalid_arguments_replay_as_objects() 
     );
     assert_eq!(
         GoogleProtocol.reasoning_variant_labels(),
-        ["minimal", "low", "medium", "high", "max"]
+        ["minimal", "low", "medium", "high", "xhigh", "max"]
     );
 
     let input = json!({"invalid_json_arguments": {"text": "{\"path\":", "error": "EOF"}});

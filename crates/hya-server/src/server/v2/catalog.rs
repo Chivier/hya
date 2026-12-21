@@ -886,7 +886,20 @@ pub(super) async fn set_model_effort_preference(
             ));
         }
     };
-    ctrl.set_model_effort_preference(&pid, &mid, effort).await?;
+    let fb = ctrl
+        .set_model_effort_preference_with_fallback(&pid, &mid, effort)
+        .await?;
+    if let Some(fb) = fb
+        && let Some(sid_str) = body
+            .as_ref()
+            .and_then(|Json(v)| v.get("session"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && let Ok(sid) = parse_session(sid_str)
+    {
+        let _ = st.engine.emit_effort_fallback(sid, fb).await;
+    }
     st.notify_catalog_updated();
     let row = ctrl
         .list_model_effort_preferences()

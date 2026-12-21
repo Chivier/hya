@@ -331,8 +331,25 @@ export const mainContent = (s: AppState, view: View = s.view) => !s.ready ? "" :
 export const secretMask = (len: number) => len ? `${"•".repeat(Math.min(len, 32))}${len > 32 ? "…" : ""}  ${len} character${len === 1 ? "" : "s"}` : " "
 
 export const modelRows = (models: readonly ModelSummary[], current: string): PickerRow[] => { const base = current.split("#", 1)[0]; return models.map((m) => ({ id: m.id, label: m.displayName || m.modelId || m.id, tag: m.providerId || m.id.split("/")[0] || "", detail: m.contextLimit && m.contextLimit !== "0" ? `${Math.round(Number(m.contextLimit) / 1000)}k ctx` : "", current: m.id === base })) }
+export const fallbackChainEfforts = ["max", "xhigh", "high", "medium", "low"] as const
+export const canonicalEffort = (e: string) => { const low = e.trim().toLowerCase(); return low === "off" ? "none" : low === "med" ? "medium" : low }
 export const effortChoices = (m: ModelSummary | undefined) => m?.reasoning === false ? ["none"] : ["none", ...(m?.reasoningVariants ?? []).filter((v) => v !== "none")]
-export const isKnownEffort = (m: ModelSummary | undefined, e: string) => e === "default" || !m || effortChoices(m).includes(e)
+export const isKnownEffort = (m: ModelSummary | undefined, e: string) => { const c = canonicalEffort(e); return Boolean(c) && (c === "default" || !m || effortChoices(m).includes(c) || (m.reasoning !== false && (fallbackChainEfforts as readonly string[]).includes(c))) }
+export const effortFallbackSummary = (model: string, requestedEffort: string, effectiveEffort: string) => {
+  const eff = effectiveEffort.trim() || "none"
+  const target = eff === "none" ? "none (thinking disabled)" : `"${eff}"`
+  return `Thinking effort "${requestedEffort}" is not supported by ${model}; downgraded to ${target}`
+}
+export function effortFallbackOf(e: StreamEvent): { session: string; model: string; requestedEffort: string; effectiveEffort: string; summary: string } | undefined {
+  const x = e.extensionEvent
+  if (x?.bundle !== "hya/engine" || x.kind !== "effort_fallback" || !x.payload || typeof x.payload !== "object") return undefined
+  const p = x.payload as Record<string, unknown>
+  const model = typeof p.model === "string" ? p.model : ""
+  const requestedEffort = typeof p.requested_effort === "string" ? p.requested_effort : ""
+  const effectiveEffort = typeof p.effective_effort === "string" ? p.effective_effort : ""
+  if (!model || !requestedEffort || !effectiveEffort) return undefined
+  return { session: x.sessionId || e.session || "", model, requestedEffort, effectiveEffort, summary: effortFallbackSummary(model, requestedEffort, effectiveEffort) }
+}
 export const effortRows = (m: ModelSummary | undefined, explicit: string | undefined, eff: string): PickerRow[] => [{ id: "default", label: "default", tag: "default", detail: explicit || eff === "default" ? "no explicit effort" : `effective ${eff}`, current: explicit === undefined }, ...effortChoices(m).map((e) => ({ id: e, label: e, tag: e === "none" ? "off" : "thinking", detail: e === "none" ? "explicitly disable reasoning" : "model effort", current: explicit === e }))]
 export const relativeTime = (time: string | undefined, now = Date.now()) => { const then = time ? Date.parse(time) : NaN; if (Number.isNaN(then)) return ""; const sec = Math.max(0, Math.floor((now - then) / 1000)); return sec < 60 ? `${sec}s` : sec < 3600 ? `${Math.floor(sec / 60)}m` : sec < 86400 ? `${Math.floor(sec / 3600)}h` : `${Math.floor(sec / 86400)}d` }
 const sessionDetail = (s: SessionInfo, now: number) => [s.agent, modelReference(s) || "default", relativeTime(s.timeUpdated, now) || undefined, s.busy ? "● running" : undefined].filter(Boolean).join(" · ")
@@ -989,7 +1006,16 @@ export function createAppStore() {
   })
   const addNotice = (text: string, id: string, beforeMessageId?: string) => { if (!state.dividers.some((d) => d.id === id)) set("dividers", [...state.dividers, { id, text, afterMessageId: fold.lastMessageId(state.messages), ...(beforeMessageId ? { beforeMessageId } : {}) }]) }
   const applyPermissionMode = (mode: string) => { const sel = state.selected; if (sel && mode) batch(() => { if (sel.permissionMode !== mode) set("selected", { ...sel, permissionMode: mode }); if (mode !== noticedMode) { noticedMode = mode; addNotice(modeNotice(mode, state.permissionModes), `mode-${++noticeIds}`) } }) }
-  const metaChanges = (p: SessionMetaPatch): Partial<SessionInfo> => ({ ...(p.title !== undefined ? { title: p.title } : {}), ...(p.agent !== undefined ? { agent: p.agent } : {}), ...(p.model !== undefined && parseModelRef(p.model) ? { model: parseModelRef(p.model) } : {}), ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}), ...(p.busy !== undefined ? { busy: p.busy } : {}) })
+  const metaChanges = (p: SessionMetaPatch): Partial<SessionInfo> => {
+    const parsedModel = p.model !== undefined ? parseModelRef(p.model) : undefined
+    return {
+      ...(p.title !== undefined ? { title: p.title } : {}),
+      ...(p.agent !== undefined ? { agent: p.agent } : {}),
+      ...(parsedModel ? { model: parsedModel, ...(parsedModel.variant ? { effectiveEffort: parsedModel.variant } : {}) } : {}),
+      ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}),
+      ...(p.busy !== undefined ? { busy: p.busy } : {}),
+    }
+  }
   const applyArchived = (sid: string, archived: boolean) => batch(() => { const open = state.selected?.id === sid; if (archived && !open) set("sessions", state.sessions.filter((r) => r.id !== sid)); else mapRow(sid, (r) => ({ ...r, archived })); if (open) set("selected", { ...state.selected!, archived }) })
   const patchSessionRows = (patches: ReadonlyMap<string, SessionMetaPatch>) => {
     if (!patches.size) return { unknown: false }
@@ -1086,7 +1112,23 @@ export function createAppStore() {
     applyEvent: (e: StreamEvent, opts?: { readonly deferCursor?: boolean }): OverlayEffect => {
       const eff = fold.apply(e); if (eff.durable && !opts?.deferCursor) set("cursor", fold.lastSeq); applyAsk(e)
       const x = e.extensionEvent, xsid = e.session ?? x?.sessionId ?? state.selected?.id
-      if (x && xsid && state.selected?.id === xsid) { const applied = parseSteerAppliedEvent(xsid, x.bundle, x.kind, x.payload); if (applied) set("steers", mergeSteerRecord(state.steers, applied)) }
+      if (x && xsid && state.selected?.id === xsid) {
+        const applied = parseSteerAppliedEvent(xsid, x.bundle, x.kind, x.payload)
+        if (applied) set("steers", mergeSteerRecord(state.steers, applied))
+        const fb = effortFallbackOf(e)
+        if (fb) {
+          const effVal = fb.effectiveEffort === "none" ? "none" : fb.effectiveEffort
+          batch(() => {
+            addNotice(`⚠ ${fb.summary}`, `effort-fallback-${e.seq || ++noticeIds}`)
+            set("status", `⚠ ${fb.summary}`)
+            if (state.selected) {
+              const nextSel: SessionInfo = { ...state.selected, effectiveEffort: effVal }
+              set("selected", nextSel)
+              mapRow(state.selected.id, (r) => ({ ...r, effectiveEffort: effVal }))
+            }
+          })
+        }
+      }
       if (e.sessionReverted && eff.durable) { fold.reset(fold.lastSeq); flushOverlay() }
       const sel = state.selected
       if (e.messageStarted && eff.durable && sel?.revert && (!e.session || e.session === sel.id)) { const { revert: _r, ...rest } = sel; set("selected", rest) }

@@ -689,9 +689,9 @@ fn openai_chat_reasoning_content_decoding_replay_and_deepseek_empty_padding() {
 
     for (model, effort, expected) in [
         ("moonshotai/Kimi-K3", ReasoningEffort::Max, "max"),
-        ("kimi-k3", ReasoningEffort::XHigh, "max"),
+        ("kimi-k3", ReasoningEffort::XHigh, "xhigh"),
         ("moonshotai/Kimi-K3", ReasoningEffort::High, "high"),
-        ("gpt-5.5", ReasoningEffort::Max, "xhigh"),
+        ("gpt-5.5", ReasoningEffort::Max, "max"),
     ] {
         let mut request = req(model);
         request.reasoning = Some(effort);

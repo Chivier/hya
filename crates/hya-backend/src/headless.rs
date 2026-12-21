@@ -18,7 +18,10 @@ use crate::signals::{Signals, StopSignal, exit_if_stopped, exit_stopped};
 use crate::store::{SessionStore, StoreError};
 use crate::tool::deadline::shutdown_background_jobs;
 use crate::{bundle_cli, daemon, jobj};
-use hya_engine::core_kernel::kernel::round_retry::{self as retry, RoundRetry};
+use hya_engine::core_kernel::kernel::{
+    effort_fallback::{self as effort_fb, EffortFallback},
+    round_retry::{self as retry, RoundRetry},
+};
 
 const POLL: Duration = Duration::from_millis(250);
 struct HeadlessRt {
@@ -559,20 +562,28 @@ fn retry_line(env: &Envelope, session: SessionId) -> Option<String> {
     else {
         return None;
     };
-    RoundRetry::parse(bundle, kind, payload)
-        .filter(|_| *s == session)
-        .map(retry_text)
+    if *s != session {
+        return None;
+    }
+    if let Some(r) = RoundRetry::parse(bundle, kind, payload) {
+        return Some(retry_text(r));
+    }
+    EffortFallback::parse(bundle, kind, payload).map(|fb| format!("hya: {}", fb.summary()))
 }
 
 fn remote_retry_line(ev: &pb::StreamEvent) -> Option<String> {
     let Some(pb::stream_event::Payload::ExtensionEvent(x)) = &ev.payload else {
         return None;
     };
-    if x.bundle != retry::BUNDLE || x.kind != retry::KIND {
-        return None;
-    }
     let payload = serde_json::to_value(x.payload.as_ref()?).ok()?;
-    RoundRetry::parse(&x.bundle, &x.kind, &payload).map(retry_text)
+    if x.bundle == retry::BUNDLE && x.kind == retry::KIND {
+        return RoundRetry::parse(&x.bundle, &x.kind, &payload).map(retry_text);
+    }
+    if x.bundle == effort_fb::BUNDLE && x.kind == effort_fb::KIND {
+        return EffortFallback::parse(&x.bundle, &x.kind, &payload)
+            .map(|fb| format!("hya: {}", fb.summary()));
+    }
+    None
 }
 
 /// Prints retry lines for `session` from the live bus until aborted.

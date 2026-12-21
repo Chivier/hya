@@ -52,11 +52,21 @@ pub(crate) fn resolve_effort(
         .find_map(|(e, s)| Some((e?, s))),
     };
     let ok = |e: E| e == E::Off || vs.is_none_or(|vs| vs.iter().any(|v| E::parse(v) == Some(e)));
-    if let Some((e, source)) = pick.filter(|(e, _)| ok(*e)) {
-        return EffectiveEffort {
-            effort: Some(e),
-            source,
-        };
+    if let Some((e, source)) = pick {
+        if let Some(resolved) = e.fallback_for(ok) {
+            if resolved != e {
+                tracing::warn!(
+                    model = %m,
+                    requested = e.as_str(),
+                    effective = resolved.as_str(),
+                    "unsupported reasoning effort for model; downgraded along fallback chain"
+                );
+            }
+            return EffectiveEffort {
+                effort: Some(resolved),
+                source,
+            };
+        }
     }
     if pick.is_some() || m.as_str().contains('#') {
         tracing::warn!(model = %m, "invalid reasoning effort for model; omitting effort");
@@ -101,6 +111,10 @@ mod tests {
         let none = mk(None, EffortSource::None);
         assert_eq!(r("m", None, None, None, None), none);
         assert_eq!(r("m#bad", Some(E::High), None, None, None), none);
-        assert_eq!(r("m", Some(E::Max), None, None, None), none);
+        assert_eq!(
+            r("m", Some(E::Max), None, None, None),
+            mk(Some(E::High), EffortSource::Agent)
+        );
+        assert_eq!(r("m", Some(E::Minimal), None, None, None), none);
     }
 }

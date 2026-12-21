@@ -62,6 +62,15 @@ impl SessionEngine {
         pub async fn set_metadata(&self, session: SessionId, metadata: serde_json::Value) => Event::SessionMetadataSet { session, metadata };
         pub async fn delete_part(&self, session: SessionId, message: MessageId, part: PartId) => Event::PartDeleted { session, message, part };
     }
+    /// Record an effort fallback warning event on `session`.
+    pub async fn emit_effort_fallback(
+        &self,
+        session: SessionId,
+        fallback: crate::core_kernel::kernel::effort_fallback::EffortFallback,
+    ) -> Result<(), CoreError> {
+        self.emit_interactive(session, fallback.event(session))
+            .await
+    }
     /// Validate optional session instructions before making any session changes.
     pub fn validate_session_instructions(text: Option<&str>) -> Result<(), CoreError> {
         match text {

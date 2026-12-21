@@ -125,7 +125,7 @@ export function createHyaMcpServer(
             respond({
               protocolVersion,
               capabilities: { tools: {} },
-              serverInfo: { name: MCP_SERVER_NAME, version: "0.4.3" },
+              serverInfo: { name: MCP_SERVER_NAME, version: "0.4.4" },
             });
             return;
           }
@@ -507,7 +507,7 @@ function buildSdkThinkingOptions(
   effort: ReasoningEffort | null | undefined,
 ): { thinking?: SdkOptions["thinking"]; effort?: SdkOptions["effort"] } {
   if (!effort) return {};
-  if (effort === "off") {
+  if (effort === "off" || effort === "none") {
     return { thinking: { type: "disabled" } };
   }
   if (usesAnthropicAdaptiveThinking(model)) {
@@ -515,7 +515,7 @@ function buildSdkThinkingOptions(
     if (!level) return { thinking: { type: "disabled" } };
     return {
       thinking: { type: "adaptive", display: "summarized" },
-      effort: level,
+      effort: level as SdkOptions["effort"],
     };
   }
   const budgetTokens = anthropicBudget(effort);

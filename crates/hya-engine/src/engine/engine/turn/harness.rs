@@ -478,6 +478,9 @@ struct HarnessState {
     last_finish: Option<FinishReason>,
     total_tokens: Option<TokenUsage>,
     active_account_attempt: Option<ActiveAccountAttempt>,
+    runtime_effort_override: Option<Option<ReasoningEffort>>,
+    last_attempted_effort: Option<(ModelRef, ReasoningEffort)>,
+    pending_effort_downgrade: Option<(ModelRef, ReasoningEffort, String)>,
 }
 
 type RebindState<'a> = (
@@ -594,7 +597,158 @@ impl EngineHarness<'_> {
             .await
     }
 
+    fn bare_model_ref(m: &ModelRef) -> &str {
+        m.as_str().rsplit_once('#').map_or(m.as_str(), |(b, _)| b)
+    }
+
+    fn candidate_reasoning(
+        &self,
+        cand: &ModelRef,
+        req: &CompletionRequest,
+    ) -> Option<ReasoningEffort> {
+        if let Some(ov) = self.s.runtime_effort_override
+            && Self::bare_model_ref(cand) == Self::bare_model_ref(&req.model)
+        {
+            return ov;
+        }
+        messages::reasoning_for_model(cand, req.reasoning)
+    }
+
+    fn next_supported_effort(
+        &self,
+        model: &ModelRef,
+        current: ReasoningEffort,
+    ) -> Option<ReasoningEffort> {
+        let router = self.routes.router();
+        let mut cand = current.fallback_next();
+        while let Some(e) = cand {
+            if router.supports_reasoning_effort(model, e) != Some(false) {
+                return Some(e);
+            }
+            cand = e.fallback_next();
+        }
+        None
+    }
+
+    async fn record_effort_downgrade(
+        &mut self,
+        served_model: &ModelRef,
+        requested: ReasoningEffort,
+        effective: Option<ReasoningEffort>,
+        reason: &str,
+    ) -> Result<(), CoreError> {
+        let session_base = Self::bare_model_ref(&self.model);
+        let served_base = Self::bare_model_ref(served_model);
+        let switched = match effective {
+            Some(e) => ModelRef::new(format!("{session_base}#{}", e.as_str())),
+            None => ModelRef::new(session_base),
+        };
+        let eff_label = effective.map_or("none", ReasoningEffort::as_str);
+        let notice = kernel::effort_fallback::EffortFallback::new(
+            served_base,
+            requested.as_str(),
+            eff_label,
+            reason,
+        );
+        let mut events = Vec::with_capacity(3);
+        if self.projected_model.as_ref() != Some(&switched) {
+            events.push(Event::ModelSwitched {
+                session: self.session,
+                model: switched.clone(),
+            });
+        }
+        if self.s.parent_session.is_none()
+            && self
+                .tc
+                .binding
+                .session_agent_model(&self.stable_id)
+                .is_some()
+        {
+            events.push(Event::SessionAgentModelOverrideSet {
+                session: self.session,
+                agent: AgentName::new(self.stable_id.as_str()),
+                model: Some(switched.clone()),
+            });
+            self.tc.engine.scope_invalidations.advance();
+        }
+        events.push(notice.event(self.session));
+        self.model = switched.clone();
+        self.projected_model = Some(switched);
+        self.s.runtime_effort_override = Some(effective);
+        tracing::warn!(
+            session = %self.session,
+            model = served_base,
+            requested = requested.as_str(),
+            effective = eff_label,
+            "reasoning effort unsupported; downgraded along fallback chain"
+        );
+        self.emit_batch(events).await
+    }
+
     async fn stream_model(
+        &mut self,
+        req: &mut CompletionRequest,
+        model: &ModelRef,
+        reasoning: Option<ReasoningEffort>,
+    ) -> Result<BatchEventStream, ProviderError> {
+        let mut cur_reasoning = reasoning;
+        let mut pre_stream_downgrade: Option<(ReasoningEffort, String)> = None;
+        loop {
+            self.s.last_attempted_effort = cur_reasoning.map(|e| (model.clone(), e));
+            match self.stream_model_once(req, model, cur_reasoning).await {
+                Ok(st) => {
+                    if let Some((orig, reason)) = pre_stream_downgrade {
+                        let effective_orig = self
+                            .s
+                            .pending_effort_downgrade
+                            .take()
+                            .filter(|(pm, _, _)| {
+                                Self::bare_model_ref(pm) == Self::bare_model_ref(model)
+                            })
+                            .map_or(orig, |(_, o, _)| o);
+                        if Self::bare_model_ref(model) == Self::bare_model_ref(&req.model) {
+                            req.reasoning = cur_reasoning;
+                            req.model = match cur_reasoning {
+                                Some(e) => ModelRef::new(format!(
+                                    "{}#{}",
+                                    Self::bare_model_ref(&req.model),
+                                    e.as_str()
+                                )),
+                                None => ModelRef::new(Self::bare_model_ref(&req.model)),
+                            };
+                        }
+                        if let Err(err) = self
+                            .record_effort_downgrade(model, effective_orig, cur_reasoning, &reason)
+                            .await
+                        {
+                            tracing::warn!(
+                                session = %self.session,
+                                %err,
+                                "failed to record reasoning effort fallback event"
+                            );
+                        }
+                    }
+                    return Ok(st);
+                }
+                Err(e) => {
+                    if !self.cancel.is_cancelled()
+                        && let Some(eff) = cur_reasoning
+                        && eff != ReasoningEffort::Off
+                        && kernel::effort_fallback::is_unsupported_effort_error(&e, eff)
+                        && let Some(next_eff) = self.next_supported_effort(model, eff)
+                    {
+                        let orig = pre_stream_downgrade.map_or(eff, |(o, _)| o);
+                        pre_stream_downgrade = Some((orig, e.to_string()));
+                        cur_reasoning = Some(next_eff);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    async fn stream_model_once(
         &mut self,
         req: &mut CompletionRequest,
         model: &ModelRef,
@@ -965,10 +1119,14 @@ impl EngineHarness<'_> {
         {
             let cand = &cands[idx];
             route.begin_attempt(idx);
-            match self
-                .stream_model(req, &cand.model, Some(cand.reasoning))
-                .await
+            let r = if let Some(ov) = self.s.runtime_effort_override
+                && Self::bare_model_ref(&cand.model) == Self::bare_model_ref(&req.model)
             {
+                ov
+            } else {
+                Some(cand.reasoning)
+            };
+            match self.stream_model(req, &cand.model, r).await {
                 Ok(st) => {
                     if self.s.route_candidate.is_none() {
                         route.set_selected(idx, pending);
@@ -1005,7 +1163,7 @@ impl EngineHarness<'_> {
         req: &mut CompletionRequest,
     ) -> Result<(BatchEventStream, ModelRef), CoreError> {
         if let Some(cm) = self.s.serving_model.clone() {
-            let r = messages::reasoning_for_model(&cm, req.reasoning);
+            let r = self.candidate_reasoning(&cm, req);
             return Ok((self.stream_model(req, &cm, r).await?, cm));
         }
         let pref = req.model.clone();
@@ -1019,7 +1177,7 @@ impl EngineHarness<'_> {
         let (mut tried, mut last_fail) = (Vec::new(), None);
         for (i, cand) in cands.iter().enumerate() {
             tried.push(cand.clone());
-            let r = messages::reasoning_for_model(cand, req.reasoning);
+            let r = self.candidate_reasoning(cand, req);
             match self.stream_model(req, cand, r).await {
                 Ok(st) => return Ok((st, cand.clone())),
                 Err(e) => {
@@ -1061,7 +1219,7 @@ impl EngineHarness<'_> {
             }
             tracing::warn!(from = %failed, to = %next, %error, "pre-stream provider failure; model.fallback hook chose the next model");
             tried.push(next.clone());
-            let r = messages::reasoning_for_model(&next, req.reasoning);
+            let r = self.candidate_reasoning(&next, req);
             match self.stream_model(req, &next, r).await {
                 Ok(st) => return Ok((st, next)),
                 Err(e) => (failed, error) = (next, e),
@@ -1233,21 +1391,54 @@ impl Harness for EngineHarness<'_> {
         view: &'a View<'b>,
     ) -> BoxFuture<'a, Result<CompletionRequest, CoreError>> {
         Box::pin(async move {
-            let effort = self
-                .tc
-                .engine
-                .effective_effort_with(
-                    self.routes
-                        .resolve(&self.model)
-                        .and_then(|r| r.reasoning_default()),
-                    &self.model,
-                    Some(&self.stable_id),
-                    self.tc.agent.reasoning,
-                    Some(&self.tc.binding),
-                    Some((self.tc.session, &mut self.effort_fb)),
-                )
-                .await?
-                .effort;
+            let effort = match self.s.runtime_effort_override {
+                Some(ov) => ov,
+                None => {
+                    let raw = self
+                        .tc
+                        .engine
+                        .effective_effort_with(
+                            self.routes
+                                .resolve(&self.model)
+                                .and_then(|r| r.reasoning_default()),
+                            &self.model,
+                            Some(&self.stable_id),
+                            self.tc.agent.reasoning,
+                            Some(&self.tc.binding),
+                            Some((self.tc.session, &mut self.effort_fb)),
+                        )
+                        .await?
+                        .effort;
+                    if let Some(req_eff) = raw
+                        && req_eff != ReasoningEffort::Off
+                        && let Some(route) = self.routes.resolve(&self.model)
+                        && route.capabilities().reasoning_request
+                        && self
+                            .routes
+                            .router()
+                            .supports_reasoning_effort(&self.model, req_eff)
+                            == Some(false)
+                    {
+                        let downgraded = req_eff.fallback_for(|e| {
+                            self.routes
+                                .router()
+                                .supports_reasoning_effort(&self.model, e)
+                                != Some(false)
+                        });
+                        let target_model = self.model.clone();
+                        self.record_effort_downgrade(
+                            &target_model,
+                            req_eff,
+                            downgraded,
+                            "unsupported by model capabilities",
+                        )
+                        .await?;
+                        downgraded
+                    } else {
+                        raw
+                    }
+                }
+            };
             self.prepare_prompt(view.projection).await?;
             if self.prompt.digests != self.recorded_digests {
                 let ev = binding_recorded(
@@ -1446,6 +1637,50 @@ impl Harness for EngineHarness<'_> {
             if self.cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
+            if !failure.saw_text
+                && !failure.saw_tool_call
+                && let CoreError::Provider(pe) = &failure.error
+                && let Some((attempted_model, eff)) = self.s.last_attempted_effort.clone()
+                && eff != ReasoningEffort::Off
+                && kernel::effort_fallback::is_unsupported_effort_error(pe, eff)
+                && let Some(next_eff) = self.next_supported_effort(&attempted_model, eff)
+            {
+                if failure.step_started {
+                    let (s, m) = (self.session, self.message);
+                    let disc: Vec<_> = self
+                        .engine
+                        .store
+                        .read_projection_shared(s)
+                        .await?
+                        .session
+                        .messages
+                        .iter()
+                        .find(|r| r.id == m)
+                        .and_then(|r| r.parts.get(r.last_step_start?..))
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|pt| Event::PartDeleted {
+                            session: s,
+                            message: m,
+                            part: pt.id(),
+                        })
+                        .collect();
+                    if !disc.is_empty() {
+                        self.emit_batch(disc).await?;
+                    }
+                }
+                let orig = self
+                    .s
+                    .pending_effort_downgrade
+                    .take()
+                    .filter(|(pm, _, _)| {
+                        Self::bare_model_ref(pm) == Self::bare_model_ref(&attempted_model)
+                    })
+                    .map_or(eff, |(_, o, _)| o);
+                self.s.pending_effort_downgrade = Some((attempted_model, orig, pe.to_string()));
+                self.s.runtime_effort_override = Some(Some(next_eff));
+                return Ok(true);
+            }
             let dl = deadline::current();
             let retryable = matches!(
                 &failure.error,
@@ -1532,6 +1767,16 @@ impl Harness for EngineHarness<'_> {
     fn collected<'a>(&'a mut self, round: &'a Round) -> BoxFuture<'a, Result<(), CoreError>> {
         Box::pin(async move {
             self.s.stream_permit = None;
+            if let Some((served, orig, reason)) = self.s.pending_effort_downgrade.take() {
+                let effective = self
+                    .s
+                    .last_attempted_effort
+                    .as_ref()
+                    .map(|(_, e)| *e)
+                    .or_else(|| self.s.runtime_effort_override.flatten());
+                self.record_effort_downgrade(&served, orig, effective, &reason)
+                    .await?;
+            }
             if let Some(att) = self.s.active_account_attempt.take()
                 && let Some(hooks) = self.engine.active_hook_dispatcher(self.session)
             {
