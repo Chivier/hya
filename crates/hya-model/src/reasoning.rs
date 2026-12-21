@@ -45,34 +45,32 @@ impl ReasoningEffort {
         }
     }
 
-    /// Next step in the downward reasoning effort fallback chain
-    /// (`max -> xhigh -> high -> medium -> low`).
+    /// Next step in the reasoning effort fallback chain
+    /// (`max -> xhigh -> high -> medium -> low`). `minimal` steps to `low`, the
+    /// cheapest level every effort-capable model names. The chain is finite.
     #[must_use]
     pub const fn fallback_next(self) -> Option<Self> {
         match self {
             Self::Max => Some(Self::XHigh),
             Self::XHigh => Some(Self::High),
             Self::High => Some(Self::Medium),
-            Self::Medium => Some(Self::Low),
-            Self::Low | Self::Minimal | Self::Off => None,
+            Self::Medium | Self::Minimal => Some(Self::Low),
+            Self::Low | Self::Off => None,
         }
     }
 
-    /// Resolve `self` against `supports`, walking `max -> xhigh -> high -> medium -> low`
-    /// when `self` is unsupported.
+    /// The first effort `supports` accepts, from `self` along the fallback chain.
     #[must_use]
     pub fn fallback_for(self, mut supports: impl FnMut(Self) -> bool) -> Option<Self> {
         if self == Self::Off {
             return Some(Self::Off);
         }
-        let mut cur = Some(self);
-        while let Some(e) = cur {
-            if supports(e) {
-                return Some(e);
-            }
-            cur = e.fallback_next();
-        }
-        None
+        self.fallback_chain().find(|e| supports(*e))
+    }
+
+    /// `self` and every step after it in the fallback chain.
+    pub fn fallback_chain(self) -> impl Iterator<Item = Self> {
+        std::iter::successors(Some(self), |e| e.fallback_next())
     }
 }
 
@@ -94,14 +92,9 @@ mod tests {
 
     #[test]
     fn fallback_chain_steps_strictly_down_from_max_to_low() {
-        let mut chain = Vec::new();
-        let mut cur = Some(E::Max);
-        while let Some(e) = cur {
-            chain.push(e);
-            cur = e.fallback_next();
-        }
+        let chain: Vec<_> = E::Max.fallback_chain().collect();
         assert_eq!(chain, vec![E::Max, E::XHigh, E::High, E::Medium, E::Low]);
-        assert_eq!(E::Minimal.fallback_next(), None);
+        assert_eq!(E::Minimal.fallback_next(), Some(E::Low));
         assert_eq!(E::Off.fallback_next(), None);
 
         assert_eq!(
@@ -113,7 +106,8 @@ mod tests {
             Some(E::Low)
         );
         assert_eq!(E::Max.fallback_for(|_| false), None);
-        assert_eq!(E::Minimal.fallback_for(|e| e == E::Low), None);
+        assert_eq!(E::Minimal.fallback_for(|e| e == E::Low), Some(E::Low));
+        assert_eq!(E::Minimal.fallback_for(|_| true), Some(E::Minimal));
         assert_eq!(E::Off.fallback_for(|_| false), Some(E::Off));
     }
 }
