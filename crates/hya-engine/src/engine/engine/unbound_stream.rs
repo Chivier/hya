@@ -1,8 +1,6 @@
 //! Model requests that belong to no turn, such as a bundle's host model call.
 use super::{SessionEngine, turn_gate::held_session};
-use crate::core_kernel::kernel::effort_fallback::{
-    EffortFallback, EffortLimits, NOT_ADVERTISED, split_effort,
-};
+use crate::core_kernel::kernel::effort_fallback::EffortLimits;
 use crate::provider::{
     CompletionRequest, EventStream, ProviderError, ReasoningEffort, router::CompletionRequestView,
 };
@@ -28,7 +26,6 @@ impl SessionEngine {
                 Err(error) => tracing::warn!(%session, %error, "cannot read known effort limits"),
             }
         }
-        let known = limits.clone();
         let (model, requested) = (req.model.clone(), req.reasoning);
         let mut rejection = None;
         let (sent, events) = loop {
@@ -53,14 +50,10 @@ impl SessionEngine {
             };
             rejection = Some(rejected.to_string());
         };
-        let base = split_effort(&model).0;
-        if let Some(requested) = requested
-            && sent != Some(requested)
-            && known.resolve(base, requested) != sent
+        if let Some(notice) =
+            requested.and_then(|r| limits.downgrade(&model, r, sent, rejection.as_deref()))
         {
-            let reason = rejection.as_deref().unwrap_or(NOT_ADVERTISED);
-            let notice = EffortFallback::new(base, requested, sent, reason);
-            tracing::warn!(session = ?caller, reason, "{}", notice.summary());
+            tracing::warn!(session = ?caller, reason = notice.reason, "{}", notice.summary());
             if let Some(session) = caller
                 && let Err(error) = self.emit_effort_fallback(session, notice).await
             {

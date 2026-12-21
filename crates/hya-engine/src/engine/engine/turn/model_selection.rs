@@ -10,7 +10,7 @@ use hya_domain::domain::{ModelRef, Projection, SessionId};
 pub(super) enum ModelSource {
     /// The session's override for the agent, stored on the root session.
     SessionAgent,
-    /// The session's own model.
+    /// The session's own model, also when the request names the same one.
     Session,
     /// The request, configuration or a category. Not the session's to change.
     Fixed,
@@ -65,7 +65,13 @@ impl SessionEngine {
     ) -> (ModelRef, ModelSource) {
         let router = gen_.provider_router();
         if let Some(m) = explicit {
-            return (m.clone(), ModelSource::Fixed);
+            // A command turn first stores its model in the session.
+            let source = if proj.session.model.as_ref() == Some(m) {
+                ModelSource::Session
+            } else {
+                ModelSource::Fixed
+            };
+            return (m.clone(), source);
         }
         if let Some(m) = overlays.and_then(|b| b.session_agent_model(sid)) {
             return (m.clone(), ModelSource::SessionAgent);

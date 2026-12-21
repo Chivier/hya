@@ -15,8 +15,8 @@ use hya_backend::engine::{
     ExplicitModelRouteCandidate, ExplicitTurnRoute, FencedSidecars, SessionEngine,
 };
 use hya_backend::provider::{
-    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
-    ReasoningEffort as E,
+    Capabilities, CompletionRequest, EventStream, Provider, ProviderCatalogSnapshot, ProviderError,
+    ProviderRouter, ReasoningEffort as E,
 };
 use hya_native_v3_wire::domain::{AgentName, Event, FinishReason, MessageId, ModelRef, SessionId};
 use serde_json::json;
@@ -530,6 +530,109 @@ async fn minimal_steps_to_low_and_warns_once() {
             assert_eq!(fx.warnings().await, ["pa/a minimal->low"]);
             assert_eq!(fx.model().await, stored);
         }
+    }
+}
+
+/// The user picked the lowest level, and the model only lists higher ones.
+#[tokio::test]
+async fn a_pick_below_every_level_is_not_replaced_by_a_default() {
+    const TOP: &[E] = &[E::Medium, E::High, E::XHigh];
+    let fx = Rig::default()
+        .model("pa/a", TOP, TOP, Refusal::Status, &[Reply::Tool])
+        .global(E::XHigh)
+        .start("build", "pa/a#low")
+        .await;
+    assert_eq!(fx.calls().await, ["pa/a@-", "pa/a@-"]);
+    assert_eq!(fx.calls().await, ["pa/a@-"]);
+    assert_eq!(fx.model().await, "pa/a#low");
+    assert_eq!(fx.warnings().await, ["pa/a low->none"]);
+}
+
+#[tokio::test]
+async fn an_explicit_turn_model_owned_by_the_session_is_rewritten() {
+    for by_agent in [false, true] {
+        let fx = Rig::default()
+            .model("pa/a", ALL, UP_TO_HIGH, Refusal::Status, &[Reply::Tool])
+            .start("build", "pa/a")
+            .await;
+        let pick = ModelRef::new("pa/a#max");
+        let explicit = || async {
+            // As a command turn with a `model` does.
+            fx.engine
+                .switch_model(fx.session, pick.clone())
+                .await
+                .unwrap();
+            fx.calls.lock().unwrap().clear();
+            fx.engine.admit_ok(fx.session, "go".into()).await;
+            let turn = fx.engine.run_turn_with_external_dirs_and_guidance(
+                fx.session,
+                &fx.agent,
+                CancellationToken::new(),
+                &[],
+                None,
+                Some(pick.clone()),
+            );
+            tokio::time::timeout(Duration::from_secs(20), turn)
+                .await
+                .expect("the turn never ended")
+                .unwrap();
+            std::mem::take(&mut *fx.calls.lock().unwrap())
+        };
+        if by_agent {
+            // A session update stores its model for the agent too.
+            fx.engine
+                .set_agent_model_override(fx.session, AgentName::new("build"), Some(pick.clone()))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            explicit().await,
+            ["pa/a@max", "pa/a@xhigh", "pa/a@high", "pa/a@high"]
+        );
+        assert_eq!(fx.model().await, "pa/a#high");
+        assert_eq!(fx.calls().await, ["pa/a@high"], "by_agent={by_agent}");
+        assert_eq!(fx.warnings().await, ["pa/a max->high"]);
+        // Naming the effort again tries it again.
+        assert_eq!(explicit().await, ["pa/a@max", "pa/a@high"]);
+        assert_eq!(fx.model().await, "pa/a#high");
+        assert_eq!(fx.calls().await, ["pa/a@high"]);
+    }
+}
+
+#[tokio::test]
+async fn a_catalog_limit_ends_when_the_catalog_changes() {
+    // With the newer catalog the model takes every level, or still refuses some.
+    for (accepts, expected, warnings) in [
+        (ALL, vec!["pa/a@max"], 1),
+        (UP_TO_HIGH, vec!["pa/a@max", "pa/a@xhigh", "pa/a@high"], 2),
+    ] {
+        let rig = Rig::default();
+        let (calls, engine) = (rig.calls.clone(), rig.engine.clone());
+        let fx = rig
+            .model("pa/a", UP_TO_HIGH, accepts, Refusal::Status, &[])
+            .global(E::Max)
+            .start("build", "pa/a")
+            .await;
+        for _ in 0..2 {
+            assert_eq!(fx.calls().await, ["pa/a@high"]);
+            assert_eq!(fx.warnings().await, ["pa/a max->high"]);
+        }
+        let newer = Rig {
+            calls,
+            engine,
+            ..Rig::default()
+        }
+        .model("pa/a", ALL, accepts, Refusal::Status, &[]);
+        fx.engine.publish_provider_catalog(
+            Arc::new(newer.router),
+            Arc::new(ProviderCatalogSnapshot::build([], [], None)),
+        );
+        fx.engine.rebind_session_generation(fx.session).unwrap();
+        assert_eq!(fx.calls().await, expected);
+        assert_eq!(fx.warnings().await.len(), warnings);
+        // What the provider itself refused is remembered.
+        assert_eq!(fx.calls().await, [*expected.last().unwrap()]);
+        assert_eq!(fx.warnings().await.len(), warnings);
     }
 }
 

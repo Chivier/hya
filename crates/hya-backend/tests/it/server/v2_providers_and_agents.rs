@@ -757,7 +757,8 @@ async fn reasoning_effort_variants_and_session_info_effort_sources() {
 }
 
 /// Lists low to high for `effort/listed`. `effort/open` lists every level but
-/// only takes the same three.
+/// only takes the same three. `effort/top` lists high alone, and
+/// `effort/plain` does not reason.
 struct UpToHigh;
 #[async_trait]
 impl Provider for UpToHigh {
@@ -772,7 +773,20 @@ impl Provider for UpToHigh {
         vec![
             row("listed", &["low", "medium", "high"]),
             row("open", &["low", "medium", "high", "xhigh", "max"]),
+            row("top", &["high"]),
+            ProviderModel {
+                reasoning: Some(false),
+                ..row("plain", &[])
+            },
         ]
+    }
+    fn supports_reasoning_effort(&self, model: &ModelRef, effort: ReasoningEffort) -> Option<bool> {
+        let base = model.as_str().split('#').next();
+        Some(match effort {
+            ReasoningEffort::Off => true,
+            ReasoningEffort::High => base != Some("effort/plain"),
+            _ => !matches!(base, Some("effort/top" | "effort/plain")),
+        })
     }
     async fn stream(
         &self,
@@ -864,6 +878,23 @@ async fn unsupported_session_efforts_are_lowered_with_a_warning_and_unknown_ones
         assert_bad(post(&app, "/v2/sessions", create(model)).await);
     }
     assert_eq!(ok_get(&app, "/v2/sessions").await["sessions"], sessions);
+
+    // With no level to lower it to, the pick stays and none is sent, rather
+    // than the higher default.
+    for model in ["top", "plain"] {
+        let reference = format!("effort/{model}#low");
+        let made = ok_post(&app, "/v2/sessions", create(&reference)).await;
+        let session = id_str(&made["session"]["id"]);
+        let uri = format!("/v2/sessions/{session}");
+        let omitted = json!([format!("effort/{model}"), "low", "none"]);
+        assert_eq!(effort_warnings(&engine, &session).await, [omitted]);
+        let _ = ok_patch(&app, &uri, json!({"model": reference})).await;
+        let info = ok_get(&app, &uri).await;
+        assert_eq!(info["model"]["variant"], "low");
+        assert_eq!(info["effectiveEffort"].as_str().unwrap_or_default(), "");
+        run_prompt(&app, &session, "go").await;
+        assert_eq!(effort_warnings(&engine, &session).await.len(), 2);
+    }
 
     // A saved preference is lowered too, and names the session if it has one.
     let saved = ok_put(

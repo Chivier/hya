@@ -15,6 +15,8 @@ pub const BUNDLE: &str = "hya/engine";
 pub const KIND: &str = "effort_fallback";
 /// Reason recorded when the model's advertised efforts exclude the request.
 pub const NOT_ADVERTISED: &str = "unsupported by model capabilities";
+/// Reason recorded when the model's catalog row says it does not reason.
+const NO_REASONING: &str = "model does not support thinking effort";
 const MAX_REASON_CHARS: usize = 300;
 
 /// Split a model reference into its base and the effort its `#suffix` names.
@@ -26,17 +28,10 @@ pub fn split_effort(model: &ModelRef) -> (&str, Option<ReasoningEffort>) {
     }
 }
 
-/// `base` with `effort` as its `#suffix`, or alone when no effort is sent.
+/// `base` with `effort` as its `#suffix`.
 #[must_use]
-pub fn with_effort(base: &str, effort: Option<ReasoningEffort>) -> ModelRef {
-    match effort {
-        Some(e) => ModelRef::new(format!("{base}#{}", e.as_str())),
-        None => ModelRef::new(base),
-    }
-}
-
-fn accepts(router: &dyn ModelRouting, model: &ModelRef, effort: ReasoningEffort) -> bool {
-    router.supports_reasoning_effort(model, effort) != Some(false)
+pub fn with_effort(base: &str, effort: ReasoningEffort) -> ModelRef {
+    ModelRef::new(format!("{base}#{}", effort.as_str()))
 }
 
 /// Payload of a `hya/engine` `effort_fallback` extension event.
@@ -84,8 +79,7 @@ impl EffortFallback {
             return None;
         }
         if row.reasoning == Some(false) {
-            let reason = "model does not support thinking effort";
-            return Some(Self::new(model, requested, None, reason));
+            return Some(Self::new(model, requested, None, NO_REASONING));
         }
         if row.reasoning_variants.is_empty() {
             return None;
@@ -150,33 +144,13 @@ impl EffortFallback {
     }
 }
 
-/// Efforts each model is known not to accept, with the effort sent instead.
-///
-/// A session's limits are folded from its own `effort_fallback` events, so an
-/// effort that no selector can be rewritten for (a configured agent model, a
-/// preference, a fallback model) is still rejected and announced only once.
+/// Efforts of each model with the effort sent instead, one chain step or more
+/// down.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct EffortLimits(BTreeMap<String, BTreeMap<ReasoningEffort, Option<ReasoningEffort>>>);
+struct Steps(BTreeMap<String, BTreeMap<ReasoningEffort, Option<ReasoningEffort>>>);
 
-impl EffortLimits {
-    /// The limits recorded in a session's log.
-    #[must_use]
-    pub fn of(projection: &Projection) -> Self {
-        let mut limits = Self::default();
-        let entries = projection.extensions.get(BUNDLE).and_then(Value::as_array);
-        for entry in entries.into_iter().flatten() {
-            let kind = entry["kind"].as_str().unwrap_or_default();
-            if let Some(fb) = EffortFallback::parse(BUNDLE, kind, &entry["payload"])
-                && let Some(requested) = ReasoningEffort::parse(&fb.requested_effort)
-            {
-                limits.record(&fb.model, requested, fb.effective());
-            }
-        }
-        limits
-    }
-
-    /// Note that `model` got `effective` in place of `requested`.
-    pub fn record(
+impl Steps {
+    fn record(
         &mut self,
         model: &str,
         requested: ReasoningEffort,
@@ -197,9 +171,7 @@ impl EffortLimits {
         }
     }
 
-    /// The effort to send to `model` when `requested` is asked for.
-    #[must_use]
-    pub fn resolve(&self, model: &str, requested: ReasoningEffort) -> Option<ReasoningEffort> {
+    fn resolve(&self, model: &str, requested: ReasoningEffort) -> Option<ReasoningEffort> {
         let mut effort = requested;
         while let Some(next) = self.0.get(model).and_then(|steps| steps.get(&effort)) {
             effort = (*next)?;
@@ -207,7 +179,60 @@ impl EffortLimits {
         Some(effort)
     }
 
-    /// The effort to send to `model`: the one these limits and its advertised
+    fn forget(&mut self, model: &str, effort: ReasoningEffort) {
+        if let Some(steps) = self.0.get_mut(model) {
+            steps.remove(&effort);
+        }
+    }
+}
+
+/// What a session has learned about the efforts of its models, folded from its
+/// own `effort_fallback` events.
+///
+/// An effort that no selector can be rewritten for (a configured agent model, a
+/// preference, a fallback model) is rejected and announced only once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EffortLimits {
+    /// Efforts a provider or codec refused. Only these limit what is sent: the
+    /// catalog can change, so its current efforts are read for every request.
+    refused: Steps,
+    /// Every downgrade the session was warned about, whatever its reason.
+    announced: Steps,
+}
+
+impl EffortLimits {
+    /// The limits recorded in a session's log.
+    #[must_use]
+    pub fn of(projection: &Projection) -> Self {
+        let mut limits = Self::default();
+        let entries = projection.extensions.get(BUNDLE).and_then(Value::as_array);
+        for entry in entries.into_iter().flatten() {
+            let kind = entry["kind"].as_str().unwrap_or_default();
+            if let Some(fb) = EffortFallback::parse(BUNDLE, kind, &entry["payload"]) {
+                limits.announce(&fb);
+            }
+        }
+        limits
+    }
+
+    /// Note that the session was warned about `fallback`.
+    pub fn announce(&mut self, fallback: &EffortFallback) {
+        let Some(requested) = ReasoningEffort::parse(&fallback.requested_effort) else {
+            return;
+        };
+        let (model, effective) = (&fallback.model, fallback.effective());
+        self.announced.record(model, requested, effective);
+        if ![NOT_ADVERTISED, NO_REASONING].contains(&fallback.reason.as_str()) {
+            self.refused.record(model, requested, effective);
+        }
+    }
+
+    fn allows(&self, router: &dyn ModelRouting, model: &ModelRef, effort: ReasoningEffort) -> bool {
+        router.supports_reasoning_effort(model, effort) != Some(false)
+            && self.refused.resolve(split_effort(model).0, effort) == Some(effort)
+    }
+
+    /// The effort to send to `model`: the one its rejections and its advertised
     /// efforts allow for `requested`, or `None` to omit it.
     #[must_use]
     pub fn to_send(
@@ -216,13 +241,13 @@ impl EffortLimits {
         model: &ModelRef,
         requested: Option<ReasoningEffort>,
     ) -> Option<ReasoningEffort> {
-        let effort = self.resolve(split_effort(model).0, requested?)?;
+        let effort = self.refused.resolve(split_effort(model).0, requested?)?;
         // Providers drop the effort themselves for a model without reasoning.
         let reasons = router
             .capabilities(model)
             .is_some_and(|c| c.reasoning_request);
         if reasons {
-            effort.fallback_for(|e| accepts(router, model, e))
+            effort.fallback_for(|e| self.allows(router, model, e))
         } else {
             Some(effort)
         }
@@ -242,35 +267,56 @@ impl EffortLimits {
         let Some(sent) = sent.filter(|e| is_unsupported_effort_error(err, *e)) else {
             return false;
         };
-        let Some(next) = sent
+        let next = sent
             .fallback_next()
-            .and_then(|e| e.fallback_for(|e| accepts(router, model, e)))
-        else {
-            return false;
-        };
-        let base = split_effort(model).0;
-        self.record(base, sent, self.resolve(base, next));
-        true
+            .and_then(|e| e.fallback_for(|e| self.allows(router, model, e)));
+        if next.is_some() {
+            self.refused.record(split_effort(model).0, sent, next);
+        }
+        next.is_some()
     }
 
-    /// Try `effort` on `model` again.
-    pub fn forget(&mut self, model: &str, effort: ReasoningEffort) {
-        if let Some(steps) = self.0.get_mut(model) {
-            steps.remove(&effort);
+    /// The warning due when `model` got `sent` in place of `requested`, or
+    /// `None` when there is nothing new to tell. `rejection` is the error that
+    /// refused a higher effort for this request, if any.
+    #[must_use]
+    pub fn downgrade(
+        &self,
+        model: &ModelRef,
+        requested: ReasoningEffort,
+        sent: Option<ReasoningEffort>,
+        rejection: Option<&str>,
+    ) -> Option<EffortFallback> {
+        let base = split_effort(model).0;
+        // A rejection is always news: a known one would not have been sent.
+        let known = rejection.is_none() && self.announced.resolve(base, requested) == sent;
+        (sent != Some(requested) && !known).then(|| {
+            EffortFallback::new(base, requested, sent, rejection.unwrap_or(NOT_ADVERTISED))
+        })
+    }
+
+    /// The user picked `effort` for `model`: try it again, and warn again if it
+    /// still steps down. A pick with no lower level stays in the selector, so
+    /// it is met on every request and its one warning is kept.
+    pub fn pick(&mut self, model: &str, effort: ReasoningEffort) {
+        self.refused.forget(model, effort);
+        if self.announced.resolve(model, effort).is_some() {
+            self.announced.forget(model, effort);
         }
     }
 
-    /// Efforts that end up as `effective` on `model`, highest first.
+    /// Efforts announced to end up as `effective` on `model`, highest first.
     pub fn replaced_by(
         &self,
         model: &str,
         effective: Option<ReasoningEffort>,
     ) -> impl Iterator<Item = ReasoningEffort> {
-        self.0
+        self.announced
+            .0
             .get(model)
             .into_iter()
             .flat_map(|steps| steps.keys().rev().copied())
-            .filter(move |e| self.resolve(model, *e) == effective)
+            .filter(move |e| self.announced.resolve(model, *e) == effective)
     }
 }
 
@@ -608,15 +654,19 @@ mod tests {
     #[test]
     fn limits_resolve_per_model_and_always_descend() {
         use ReasoningEffort::{High, Low, Max, Medium, Minimal, Off, XHigh};
-        let mut limits = EffortLimits::default();
+        let mut limits = Steps::default();
         limits.record("a", Max, Some(XHigh));
         limits.record("a", XHigh, Some(High));
         assert_eq!(limits.resolve("a", Max), Some(High));
         assert_eq!(limits.resolve("a", Medium), Some(Medium));
         assert_eq!(limits.resolve("a", Off), Some(Off));
         assert_eq!(limits.resolve("b", Max), Some(Max));
+        let session = EffortLimits {
+            announced: limits.clone(),
+            ..EffortLimits::default()
+        };
         assert_eq!(
-            limits.replaced_by("a", Some(High)).collect::<Vec<_>>(),
+            session.replaced_by("a", Some(High)).collect::<Vec<_>>(),
             [Max, XHigh]
         );
 

@@ -20,9 +20,7 @@ use super::{
     },
 };
 use crate::core_kernel::CoreError;
-use crate::core_kernel::kernel::effort_fallback::{
-    EffortFallback, EffortLimits, NOT_ADVERTISED, split_effort, with_effort,
-};
+use crate::core_kernel::kernel::effort_fallback::{EffortLimits, split_effort, with_effort};
 use crate::core_kernel::kernel::request::{RenderedTranscriptCache, RequestTokenEstimate};
 use crate::core_kernel::kernel::{self, Failure, Harness, Round, ToolCall, ToolGate, View};
 use crate::engine::RuntimeGeneration;
@@ -484,13 +482,11 @@ struct HarnessState {
     last_finish: Option<FinishReason>,
     total_tokens: Option<TokenUsage>,
     active_account_attempt: Option<ActiveAccountAttempt>,
-    /// Effort limits this session has already announced.
-    known_efforts: EffortLimits,
-    /// `known_efforts` plus what this round's rejections have taught.
+    /// The session's effort limits plus what this round's rejections have taught.
     efforts: EffortLimits,
     /// The attempt that opened the current stream.
     opened: Option<EffortAttempt>,
-    /// The last effort rejection of this round: the model and its error.
+    /// The last unannounced effort rejection of this round: the model and its error.
     effort_rejection: Option<(ModelRef, String)>,
     /// An accepted stream of this round rejected the effort later.
     rejected_in_stream: bool,
@@ -658,23 +654,25 @@ impl EngineHarness<'_> {
             return Ok(());
         };
         let base = split_effort(&model).0;
-        if sent == Some(requested) || self.s.known_efforts.resolve(base, requested) == sent {
-            return Ok(());
-        }
-        let reason = match &self.s.effort_rejection {
-            Some((m, reason)) if split_effort(m).0 == base => reason.as_str(),
-            _ => NOT_ADVERTISED,
+        let rejection = match &self.s.effort_rejection {
+            Some((m, reason)) if split_effort(m).0 == base => Some(reason.as_str()),
+            _ => None,
         };
-        let notice = EffortFallback::new(base, requested, sent, reason).event(self.session);
+        let efforts = &self.s.efforts;
+        let Some(fallback) = efforts.downgrade(&model, requested, sent, rejection) else {
+            return Ok(());
+        };
+        let notice = fallback.event(self.session);
         // Only rewrite a selector the session owns and that asked for this
         // effort. The notice is enough to remember every other downgrade.
-        if self.picked_effort() == Some((base, requested)) {
-            self.replace_selector(with_effort(base, sent), notice)
-                .await?;
-        } else {
-            self.emit_batch(vec![notice]).await?;
+        // Without its suffix a selector would fall back to a default effort,
+        // so one that no level fits stays as it is.
+        match sent.filter(|_| self.picked_effort() == Some((base, requested))) {
+            Some(e) => self.replace_selector(with_effort(base, e), notice).await?,
+            None => self.emit_batch(vec![notice]).await?,
         }
-        self.s.known_efforts.record(base, requested, sent);
+        self.s.efforts.announce(&fallback);
+        self.s.effort_rejection = None;
         tracing::warn!(
             session = %self.session,
             model = base,
@@ -699,8 +697,7 @@ impl EngineHarness<'_> {
                     model: model.clone(),
                 });
             }
-            let overridden = self.model_source == ModelSource::SessionAgent
-                && s.agent_model_overrides.get(&self.stable_id) == Some(&self.model);
+            let overridden = s.agent_model_overrides.get(&self.stable_id) == Some(&self.model);
             if overridden {
                 events.push(Event::SessionAgentModelOverrideSet {
                     session,
@@ -769,9 +766,9 @@ impl EngineHarness<'_> {
         let configured = chains.get(model).or_else(|| {
             let (base, effort) = split_effort(model);
             self.s
-                .known_efforts
+                .efforts
                 .replaced_by(base, effort)
-                .find_map(|e| chains.get(&with_effort(base, Some(e))))
+                .find_map(|e| chains.get(&with_effort(base, e)))
         });
         let rest = configured.into_iter().flatten().skip(1).cloned();
         std::iter::once(model.clone()).chain(rest).collect()
@@ -1439,12 +1436,11 @@ impl Harness for EngineHarness<'_> {
         view: &'a View<'b>,
     ) -> BoxFuture<'a, Result<CompletionRequest, CoreError>> {
         Box::pin(async move {
-            let mut known = EffortLimits::of(view.projection);
+            let mut efforts = EffortLimits::of(view.projection);
             if let Some((base, effort)) = self.picked_effort() {
-                known.forget(base, effort);
+                efforts.pick(base, effort);
             }
-            self.s.efforts = known.clone();
-            self.s.known_efforts = known;
+            self.s.efforts = efforts;
             self.s.effort_rejection = None;
             self.s.rejected_in_stream = false;
             let effort = self

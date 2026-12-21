@@ -172,10 +172,13 @@ is refused. A provider that refuses the effort parameter itself, whatever its
 level, ends the turn with its error.
 
 - An effort in the session's own model, such as `openai/gpt-5#max`, is rewritten
-  to the level that worked.
+  to the level that worked. If no level fits, it stays as you picked it, so a
+  default effort never replaces it.
 - An effort from a preference, an agent, `config.toml` or a failover model stays
-  as you set it. The session remembers the result, so the level is not sent or
-  announced again. To retry it, pick the model with that `#effort`.
+  as you set it. The session remembers a level the provider rejected and does
+  not send or announce it again. To retry it, pick the model with that `#effort`.
+- A level the model only did not list is used as soon as the model lists it, for
+  example after a catalog refresh.
 - A model or effort you pick during the turn always wins, and the failover
   models configured for the original reference still apply.
 

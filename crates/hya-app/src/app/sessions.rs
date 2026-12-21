@@ -109,7 +109,9 @@ impl Sessions<'_> {
         Ok(self.storage.sessions().read_projection_core(id).await?)
     }
     /// Check a requested model reference and lower an effort its catalog row
-    /// does not list. An unknown effort is refused for a catalogued model.
+    /// does not list. When no lower level fits, the reference stays as it is:
+    /// without its suffix a default effort would apply. An unknown effort is
+    /// refused for a catalogued model.
     fn resolve_model_effort_ref(
         &self,
         model: ModelRef,
@@ -145,11 +147,8 @@ impl Sessions<'_> {
             return Ok((model, None));
         };
         let fallback = row.and_then(|r| EffortFallback::for_row(r, base, requested));
-        let effort = match &fallback {
-            Some(fb) => fb.effective(),
-            None => Some(requested),
-        };
-        Ok((with_effort(base, effort), fallback))
+        let lowered = fallback.as_ref().and_then(EffortFallback::effective);
+        Ok((with_effort(base, lowered.unwrap_or(requested)), fallback))
     }
     pub async fn require(&self, s: SessionId) -> Result<(), ApiError> {
         require_session(self.engine, s).await

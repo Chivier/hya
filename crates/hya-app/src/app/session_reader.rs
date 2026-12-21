@@ -536,14 +536,14 @@ impl SessionBatch<'_> {
                 &self.prefs.model,
             );
             perm_binding = Some(binding);
-            // The user picked a suffix. Any other effort may be one the model
-            // has already rejected in this session.
-            let effort = match res.source {
-                EffortSource::Suffix => res.effort,
-                _ => res
-                    .effort
-                    .and_then(|e| EffortLimits::of(proj).resolve(split_effort(model).0, e)),
-            };
+            // Show what the next request sends, given what the model has
+            // already rejected in this session. A picked suffix is tried again.
+            let mut limits = EffortLimits::of(proj);
+            if let (EffortSource::Suffix, Some(e)) = (res.source, res.effort) {
+                limits.pick(split_effort(model).0, e);
+            }
+            let router = reader.engine.provider_router();
+            let effort = limits.to_send(router.as_ref(), model, res.effort);
             info.effective_effort = effort.map(|e| e.as_str().to_owned()).unwrap_or_default();
             use {EffortSource as E, pb::EffortSource as P};
             info.effort_source = match res.source {
