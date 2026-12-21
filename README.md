@@ -55,12 +55,12 @@ Bring any model provider you choose — Anthropic, OpenAI (including ChatGPT/Cod
 
 Cost vs. pass rate comparing **Hya** against **Pi**, **Claude Code**, **Codex**, **OMP** (`oh-my-pi`), and **OpenCode**:
 
-- **[FrontierHarness Arena](https://arena.frontierharness.org)** *(5 pooled models · 25 tasks × 4 trials × 5 = 500 trials per harness)*: **Hya** reaches **85.0%** (`425/500`) at **$0.145/task** (`$0.170/pass`) — leading all five compared coding agents by **+5.4 to +8.6 pp** while cutting average cost per task by **19%–49%**.
+- **[FrontierHarness Arena](https://arena.frontierharness.org)** *(5 pooled models · 25 tasks × 4 trials × 5 = 500 trials per harness)*: **Hya** (`v0.67.3-rc.2`) reaches **91.0%** (`453/498`) at **$0.193/task** (`$0.212/pass`) — leading all five compared coding agents by **+11.4 to +14.6 pp** while cutting cost per solved task by **7%–42%**.
 - **Internal Workflow Benchmark** *(42 stateful multi-step workflows × 2 runs = 84 paired trials on DeepSeek V4.1 Flash)*: **Hya** reaches **92.9%** (`78/84`) at **57.1k tokens/task** — matching OpenCode's **92.9%** pass rate with **55% fewer tokens** (`128.2k/task`) and outperforming Pi (**90.5%**, `82.8k/task`) in both reliability and token efficiency.
 
 | Benchmark | Hya | OpenCode | Codex | Claude Code | Pi | OMP |
 | --- | --- | --- | --- | --- | --- | --- |
-| **FrontierHarness Arena** *(pass rate · USD/task)* | **85.0% · $0.145** | 79.6% · $0.188 | 79.6% · $0.198 | 78.4% · $0.286 | 78.2% · $0.178 | 76.4% · $0.200 |
+| **FrontierHarness Arena** *(pass rate · USD/task)* | **91.0% · $0.193** | 79.6% · $0.188 | 79.6% · $0.198 | 78.4% · $0.286 | 78.2% · $0.178 | 76.4% · $0.200 |
 | **Internal Workflow Benchmark** *(pass rate · tokens/task)* | **92.9% · 57.1k** | 92.9% · 128.2k | — | — | 90.5% · 82.8k | — |
 
 ---
