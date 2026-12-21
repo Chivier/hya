@@ -187,6 +187,17 @@ describe("Command registry, catalog, completion, and help", () => {
   })
 })
 
+test("/model warns when the picked effort stays in the selector but none is sent", async () => {
+  const store = createAppStore()
+  const session: SessionInfo = { id: "a", agent: "hya-main", workdir: "/workspace", lastSeq: "1" }
+  store.openSession(session)
+  const client = new HyaClient("http://127.0.0.1:9999", "", async (_url, request) => Response.json(
+    request?.method === "PATCH" ? { ...session, model: { providerId: "fake", modelId: "top", variant: "low" }, lastSeq: "2" } : {},
+  ))
+  await createCommandRegistry().dispatch("/model fake/top#low", { store, client, actions: { refresh: async () => {} } as AppActions })
+  expect(store.state.status).toBe('⚠ Thinking effort "low" is not supported by fake/top; omitted thinking effort')
+})
+
 describe("Session commands answered after a switch", () => {
   const a: SessionInfo = { id: "a", agent: "hya-main", workdir: "/workspace", title: "Original", lastSeq: "1" }
   for (const command of ["/rename Renamed", "/model fake/model"]) {
