@@ -149,12 +149,42 @@ export function parseClaudeVersion(modelId: string): [number, number] | undefine
   return [major, minor];
 }
 
-export function supportsAnthropicThinking(modelId: string): boolean {
-  const bare = bareModelId(modelId).toLowerCase();
-  if (bare.startsWith("claude-instant")) return false;
+function supportsAnthropicThinking(modelId: string): boolean {
+  if (bareModelId(modelId).toLowerCase().startsWith("claude-instant")) return false;
   const version = parseClaudeVersion(modelId);
   if (!version) return true;
   return version[0] > 3 || (version[0] === 3 && version[1] >= 7);
+}
+
+/** Refuse an effort that needs a thinking parameter on a model without thinking. */
+export function assertAnthropicModelEffort(modelId: string, effort: ReasoningEffort): void {
+  // `off` and `minimal` have no budget: they send these models no thinking parameter.
+  if (supportsAnthropicThinking(modelId) || anthropicBudget(effort) === undefined) return;
+  throw new ProviderError(
+    "incompatible",
+    `Anthropic model \`${bareModelId(modelId)}\` does not support \`${effort}\` reasoning effort`,
+  );
+}
+
+/**
+ * Whether `thinking: {type: "disabled"}` is valid for the model. Others return a 400, so the
+ * field is left out and the model keeps its default thinking.
+ * https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration
+ */
+export function acceptsAnthropicDisabledThinking(modelId: string): boolean {
+  const version = parseClaudeVersion(modelId);
+  if (!version) return false;
+  const [major, minor] = version;
+  if (major < 5) return true;
+  if (major > 5) return false;
+  const family = /opus|sonnet|haiku/.exec(bareModelId(modelId).toLowerCase())?.[0];
+  return minor === 0 ? family === "opus" || family === "sonnet" : minor === 5 && family === "haiku";
+}
+
+/** Claude 4.7 and later return a 400 for any `temperature` other than the default, 1. */
+function acceptsAnthropicTemperature(modelId: string): boolean {
+  const version = parseClaudeVersion(modelId);
+  return !version || version[0] < 4 || (version[0] === 4 && version[1] < 7);
 }
 
 export function usesAnthropicAdaptiveThinking(modelId: string): boolean {
@@ -440,16 +470,9 @@ export function encodeAnthropicRequest(params: ProviderStreamStartParams): Encod
   }
   const normalizedEffort = assertSupportedAnthropicEffort(params.reasoning_effort);
   const bareModel = bareModelId(params.model);
-  if (
-    normalizedEffort !== undefined &&
-    normalizedEffort !== "off" &&
-    !supportsAnthropicThinking(params.model)
-  ) {
-    throw new ProviderError(
-      "incompatible",
-      `Anthropic model \`${bareModel}\` does not support \`${normalizedEffort}\` reasoning effort`,
-    );
-  }
+  if (normalizedEffort) assertAnthropicModelEffort(params.model, normalizedEffort);
+  const thinkingOff =
+    normalizedEffort === "off" && acceptsAnthropicDisabledThinking(params.model);
   const turnStart = currentTurnStart(params.messages);
   const images = new ToolImageReplay(params.messages, Boolean(params.images));
 
@@ -467,7 +490,7 @@ export function encodeAnthropicRequest(params: ProviderStreamStartParams): Encod
         i,
         msg.parts,
         isLast,
-        sameModelId(msg.model, params.model) && normalizedEffort !== "off",
+        sameModelId(msg.model, params.model) && !thinkingOff,
         images,
       );
       if (replayed) replayedThinking = true;
@@ -504,7 +527,7 @@ export function encodeAnthropicRequest(params: ProviderStreamStartParams): Encod
           : ADAPTIVE_DEFAULT_MAX_TOKENS);
       maxTokens = resolveMaxTokens(fallbackOrRequested, params.output_limit, undefined)[0];
     } else {
-      if (normalizedEffort === "off") {
+      if (thinkingOff) {
         body.thinking = { type: "disabled" };
       }
       maxTokens = resolveMaxTokens(params.max_output_tokens, params.output_limit, undefined)[0];
@@ -525,7 +548,11 @@ export function encodeAnthropicRequest(params: ProviderStreamStartParams): Encod
   body.max_tokens = maxTokens;
 
   const activeThinking = isRecord(body.thinking) && body.thinking.type !== "disabled";
-  if (params.temperature != null && !activeThinking) {
+  if (
+    params.temperature != null &&
+    !activeThinking &&
+    acceptsAnthropicTemperature(params.model)
+  ) {
     body.temperature = params.temperature;
   }
   if (params.system != null) {

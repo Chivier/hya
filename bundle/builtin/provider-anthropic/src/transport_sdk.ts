@@ -27,11 +27,12 @@ import {
   toolInput,
 } from "./media";
 import {
+  acceptsAnthropicDisabledThinking,
   anthropicBudget,
   anthropicEffort,
+  assertAnthropicModelEffort,
   assertSupportedAnthropicEffort,
   canonicalReasoningReason,
-  supportsAnthropicThinking,
   usesAnthropicAdaptiveThinking,
 } from "./transport_messages";
 import {
@@ -515,27 +516,19 @@ function buildSdkThinkingOptions(
 ): { thinking?: SdkOptions["thinking"]; effort?: SdkOptions["effort"] } {
   const normalized = assertSupportedAnthropicEffort(effort);
   if (!normalized) return {};
-  if (normalized === "off") {
-    return { thinking: { type: "disabled" } };
-  }
-  if (!supportsAnthropicThinking(model)) {
-    throw new ProviderError(
-      "incompatible",
-      `Anthropic model \`${bareModelId(model)}\` does not support \`${normalized}\` reasoning effort`,
-    );
-  }
+  const off: { thinking?: SdkOptions["thinking"] } = acceptsAnthropicDisabledThinking(model)
+    ? { thinking: { type: "disabled" } }
+    : {};
   if (usesAnthropicAdaptiveThinking(model)) {
     const level = anthropicEffort(normalized);
-    if (!level) return { thinking: { type: "disabled" } };
+    if (!level) return off;
     return {
       thinking: { type: "adaptive", display: "summarized" },
       effort: level,
     };
   }
   const budgetTokens = anthropicBudget(normalized);
-  if (budgetTokens === undefined) {
-    return { thinking: { type: "disabled" } };
-  }
+  if (budgetTokens === undefined) return off;
   return {
     thinking: { type: "enabled", budgetTokens, display: "summarized" },
   };
@@ -1081,17 +1074,17 @@ export class SdkSessionManager {
   ): Promise<void> {
     const normalizedEffort = assertSupportedAnthropicEffort(params.reasoning_effort);
     const bareModel = bareModelId(params.model);
-    if (normalizedEffort !== undefined && normalizedEffort !== "off") {
-      if (!supportsAnthropicThinking(params.model)) {
-        throw new ProviderError(
-          "incompatible",
-          `Anthropic model \`${bareModel}\` does not support \`${normalizedEffort}\` reasoning effort`,
-        );
-      }
+    if (normalizedEffort) assertAnthropicModelEffort(params.model, normalizedEffort);
+    // Published levels limit the `effort` that is sent. Older models get a token budget instead.
+    const level =
+      normalizedEffort && usesAnthropicAdaptiveThinking(params.model)
+        ? anthropicEffort(normalizedEffort)
+        : undefined;
+    if (level !== undefined) {
       const discovered = this.discoveredModelEfforts.get(
         `${params.provider_id}::${bareModel.toLowerCase()}`,
       );
-      if (discovered !== undefined && !discovered.includes(normalizedEffort)) {
+      if (discovered !== undefined && !discovered.includes(level)) {
         const suffix = discovered.length > 0 ? ` (supported: ${discovered.join(", ")})` : "";
         throw new ProviderError(
           "incompatible",
