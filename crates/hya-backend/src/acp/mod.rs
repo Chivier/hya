@@ -146,15 +146,9 @@ fn ev_of(f: pb::StreamFrame) -> Option<pb::StreamEvent> {
 }
 fn wants_of(c: &ClientCapabilities) -> u8 {
     let sc = c.session.as_ref();
-    // ACP v2+ removes v1's `session.notices` and `session.compaction` capability flags
-    // because v2 clients support both natively; `normalize_v1_initialize_request` stamps
-    // `session.configOptions.boolean = {}` when translating a v2+ peer onto v1.
-    let v2_baseline = sc
-        .and_then(|s| s.config_options.as_ref())
-        .is_some_and(|co| co.boolean.is_some());
     let e = u8::from(c.elicitation.as_ref().is_some_and(|x| x.form.is_some()));
-    let co = u8::from(v2_baseline || sc.is_some_and(|s| s.compaction.is_some()));
-    let n = u8::from(v2_baseline || sc.is_some_and(|s| s.notices.is_some()));
+    let co = u8::from(sc.is_some_and(|s| s.compaction.is_some()));
+    let n = u8::from(sc.is_some_and(|s| s.notices.is_some()));
     e | (co << 1) | (n << 2)
 }
 async fn paginate<T, R, Fut: std::future::Future<Output = SdkRes<R>>>(
@@ -444,18 +438,7 @@ impl Config {
             "effort"
                 if eff.iter().any(|e| e == v)
                     || (!eff.is_empty()
-                        && matches!(
-                            crate::provider::ReasoningEffort::parse(v),
-                            Some(
-                                crate::provider::ReasoningEffort::Off
-                                    | crate::provider::ReasoningEffort::Minimal
-                                    | crate::provider::ReasoningEffort::Low
-                                    | crate::provider::ReasoningEffort::Medium
-                                    | crate::provider::ReasoningEffort::High
-                                    | crate::provider::ReasoningEffort::XHigh
-                                    | crate::provider::ReasoningEffort::Max
-                            )
-                        )) =>
+                        && crate::provider::ReasoningEffort::parse(v).is_some()) =>
             {
                 req.model = Some(mr(&self.3, v));
             }
@@ -1080,19 +1063,9 @@ impl Agent {
         }
     }
     async fn initialize(&self, req: InitializeRequest) -> Result<InitializeResponse> {
-        let mut client_capabilities = req.client_capabilities;
-        if req.protocol_version != ProtocolVersion::V1 {
-            // ACP v2+ makes session notices and compaction updates baseline client features
-            // and removes their v1 capability flags during v2->v1 request translation.
-            let sc = client_capabilities
-                .session
-                .get_or_insert_with(Default::default);
-            sc.notices.get_or_insert_with(Default::default);
-            sc.compaction.get_or_insert_with(Default::default);
-        }
-        let terminal_auth = client_capabilities.auth.terminal;
+        let terminal_auth = req.client_capabilities.auth.terminal;
         self.client
-            .set(client_capabilities)
+            .set(req.client_capabilities)
             .map_err(|_| Error::invalid_request())?;
         let s = SessionCapabilities::new()
             .list(SessionListCapabilities::new())
@@ -4101,12 +4074,16 @@ mod tests {
         let wire = serde_json::to_value(response).unwrap();
         assert_eq!(wire["agentCapabilities"]["auth"]["status"], json!({}));
 
-        let v2_caps: ClientCapabilities = serde_json::from_value(json!({
-            "session": { "configOptions": { "boolean": {} } }
-        }))
-        .unwrap();
-        assert_eq!(wants_of(&v2_caps) & 6, 6);
-        assert_eq!(wants_of(&ClientCapabilities::default()) & 6, 0);
+        // Boolean options are a capability of their own. Agents must not send
+        // notices or compaction updates that the client did not advertise.
+        let wants = |session: serde_json::Value| {
+            let caps: ClientCapabilities =
+                serde_json::from_value(json!({ "session": session })).unwrap();
+            wants_of(&caps) & 6
+        };
+        assert_eq!(wants(json!({ "configOptions": { "boolean": {} } })), 0);
+        assert_eq!(wants(json!({ "notices": {} })), 4);
+        assert_eq!(wants(json!({ "compaction": {} })), 2);
     }
 
     #[tokio::test]
