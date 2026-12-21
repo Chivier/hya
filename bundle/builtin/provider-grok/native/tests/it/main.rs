@@ -227,3 +227,25 @@ async fn compaction_keeps_proxy_headers_and_body() {
         r#"{"model":"grok-4.5","input":[{"role":"system","content":"summary"}]}"#
     );
 }
+
+#[test]
+fn grok_rejects_ultra_and_persistent_reasoning_efforts() {
+    let provider = grok(
+        "https://cli-chat-proxy.grok.com/v1",
+        Some("tok"),
+        "grok-4.5",
+    );
+    for effort in [ReasoningEffort::Ultra, ReasoningEffort::Persistent] {
+        let mut r = req("grok/grok-4.5");
+        r.reasoning = Some(effort);
+        let err = provider.encoded_body(r).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                ProviderError::Incompatible(msg)
+                    if msg.contains("Grok does not support") && msg.contains(effort.as_str())
+            ),
+            "expected Incompatible error for {effort:?}, got {err:?}"
+        );
+    }
+}

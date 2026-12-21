@@ -86,6 +86,8 @@ enum ParsedEffort {
     High,
     XHigh,
     Max,
+    Ultra,
+    Persistent,
 }
 
 impl ParsedEffort {
@@ -98,6 +100,8 @@ impl ParsedEffort {
             "high" => Some(Self::High),
             "xhigh" => Some(Self::XHigh),
             "max" => Some(Self::Max),
+            "ultra" => Some(Self::Ultra),
+            "persistent" | "persist" | "presist" => Some(Self::Persistent),
             _ => None,
         }
     }
@@ -360,7 +364,13 @@ pub fn apply_spawn_effort(
             return Err(invalid());
         }
     }
-    Ok(ModelRef::new(format!("{base}#{label}")))
+    let canonical = match parsed {
+        ParsedEffort::Max => "max",
+        ParsedEffort::Ultra => "ultra",
+        ParsedEffort::Persistent => "persistent",
+        _ => label,
+    };
+    Ok(ModelRef::new(format!("{base}#{canonical}")))
 }
 
 /// Resolve a dispatch-time model request against the current catalog.
@@ -474,6 +484,20 @@ mod tests {
                     model_id: "offline".into(),
                     servable: true,
                     reasoning_variants: vec!["low".into(), "high".into()],
+                },
+                ModelCatalogEntry {
+                    provider_id: "openai".into(),
+                    model_id: "gpt-6.3-astra".into(),
+                    servable: true,
+                    reasoning_variants: vec![
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                        "xhigh".into(),
+                        "max".into(),
+                        "ultra".into(),
+                        "persistent".into(),
+                    ],
                 },
             ],
             categories,
@@ -649,6 +673,27 @@ mod tests {
             resolve(Some("offline"), Some("none")).unwrap(),
             "hya/offline#none"
         );
+        // `max`, `ultra`, and `persistent` (with `presist` alias) validate against advertised variants.
+        assert_eq!(
+            resolve(Some("gpt-6.3-astra"), Some("max")).unwrap(),
+            "openai/gpt-6.3-astra#max"
+        );
+        assert_eq!(
+            resolve(Some("gpt-6.3-astra"), Some("ultra")).unwrap(),
+            "openai/gpt-6.3-astra#ultra"
+        );
+        assert_eq!(
+            resolve(Some("gpt-6.3-astra"), Some("presist")).unwrap(),
+            "openai/gpt-6.3-astra#persistent"
+        );
+        assert!(matches!(
+            resolve(Some("offline"), Some("ultra")),
+            Err(SpawnModelError::InvalidEffort { effort, .. }) if effort == "ultra"
+        ));
+        assert!(matches!(
+            resolve(Some("offline"), Some("presist")),
+            Err(SpawnModelError::InvalidEffort { effort, .. }) if effort == "presist"
+        ));
     }
 
     #[test]

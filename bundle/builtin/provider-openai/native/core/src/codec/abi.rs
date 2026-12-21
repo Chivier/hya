@@ -224,6 +224,30 @@ fn codec_error(error: impl std::fmt::Display) -> CallError {
     }
 }
 
+fn provider_error(error: super::ProviderError) -> CallError {
+    match error {
+        super::ProviderError::Incompatible(message) => CallError {
+            code: STATUS_INVALID_ARGUMENT,
+            message,
+            detail: Vec::new(),
+        },
+        other => codec_error(other),
+    }
+}
+
+fn parse_wire_reasoning(raw: Option<&str>) -> Result<Option<ReasoningEffort>, CallError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(effort) => ReasoningEffort::parse(effort)
+            .map(Some)
+            .ok_or_else(|| CallError {
+                code: STATUS_INVALID_ARGUMENT,
+                message: format!("unsupported reasoning effort `{effort}`"),
+                detail: Vec::new(),
+            }),
+        None => Ok(None),
+    }
+}
+
 fn required<T>(value: Option<T>) -> Result<T, CallError> {
     value.ok_or_else(|| STATUS_INVALID_ARGUMENT.into())
 }
@@ -488,7 +512,7 @@ impl Encoder {
                             last: Some(index) == last,
                         },
                     )
-                    .map_err(codec_error)?;
+                    .map_err(provider_error)?;
                 entry.rows = encoded
                     .rows
                     .into_iter()
@@ -540,7 +564,7 @@ impl Encoder {
         let history = codec.history_field();
         let mut body = codec
             .encode_fields(fields, input.output_limit, replayed_thinking)
-            .map_err(codec_error)?;
+            .map_err(provider_error)?;
         let mut headers = fields.headers.clone();
         if codec.supports_prompt_cache()
             && input.prompt_cache
@@ -813,10 +837,7 @@ impl<P: Providers> protocol::Handler<CallContext<'_>, AttachmentData> for Provid
                 .unwrap_or_default(),
             temperature: input.temperature,
             max_output_tokens: input.max_output_tokens,
-            reasoning: input
-                .reasoning_effort
-                .as_deref()
-                .and_then(ReasoningEffort::parse),
+            reasoning: parse_wire_reasoning(input.reasoning_effort.as_deref())?,
             headers: input
                 .headers
                 .iter()
@@ -865,10 +886,7 @@ impl<P: Providers> protocol::Handler<CallContext<'_>, AttachmentData> for Provid
         let decoder = codec.decoder(
             session,
             input.message_id.parse::<MessageId>().map_err(codec_error)?,
-            input
-                .reasoning_effort
-                .as_deref()
-                .and_then(ReasoningEffort::parse),
+            parse_wire_reasoning(input.reasoning_effort.as_deref())?,
         );
         let conduit = context
             .open_conduit(ConduitConfig {
@@ -1059,7 +1077,7 @@ impl<P: Providers> protocol::Handler<CallContext<'_>, AttachmentData> for Provid
         let model = ModelRef::new(&input.model);
         let body = compact
             .encode(&window, system.as_deref(), bare_model(&model), input.images)
-            .map_err(codec_error)?;
+            .map_err(provider_error)?;
         let mut encoded = p::EncodedRequest {
             url: compact.endpoint(input.base_url.trim_end_matches('/')),
             ..Default::default()

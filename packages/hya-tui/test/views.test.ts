@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { HyaClient } from "../src/client"
+import { createCommandRegistry, type AppActions } from "../src/commands"
 import type { KeyLike } from "../src/keys"
-import { createAppStore } from "../src/state/store"
+import { canonicalEffort, createAppStore, effortChoices, isKnownEffort } from "../src/state/store"
 import { commonListKey, createViewsController, defaultModelRef, errorText, invalidEffortSuffix, offlineProviderId, parseDiff, serverStateText, settleId, stepId, viewKeyHelp } from "../src/views/views"
 import { FakeBackend } from "./support/mockBackend"
 
@@ -44,6 +45,28 @@ describe("Generic ListDetail primitives", () => {
     const models = [{ id: "openai/gpt-5", reasoning: true, reasoningVariants: ["low", "high"] }]
     expect(invalidEffortSuffix("openai/gpt-5#high", models)).toBeUndefined()
     expect(invalidEffortSuffix("openai/gpt-5#ultra", models)).toBeDefined()
+    expect(invalidEffortSuffix("openai/gpt-5#presist", models)).toBeDefined()
+    expect(invalidEffortSuffix("openai/gpt-5#", models)).toBe("")
+    expect(canonicalEffort("presist")).toBe("persistent")
+    expect(canonicalEffort("persist")).toBe("persistent")
+
+    const chatgptProviders = [{ id: "chatgpt", name: "ChatGPT", kind: "openai-chatgpt" }]
+    const chatgptModels = [
+      { id: "chatgpt/gpt-6.3-astra", providerId: "chatgpt", modelId: "gpt-6.3-astra", reasoning: true, reasoningVariants: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] },
+      { id: "chatgpt/gpt-5.2", providerId: "chatgpt", modelId: "gpt-5.2", reasoning: true, reasoningVariants: ["none", "low", "medium", "high", "xhigh"] },
+    ]
+    expect(effortChoices(chatgptModels[0], "openai-chatgpt")).toEqual(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"])
+    expect(isKnownEffort(chatgptModels[0], "max", "openai-chatgpt")).toBe(true)
+    expect(isKnownEffort(chatgptModels[0], "ultra", "openai-chatgpt")).toBe(true)
+    expect(isKnownEffort(chatgptModels[0], "presist", "openai-chatgpt")).toBe(true)
+    expect(isKnownEffort(chatgptModels[0], "none", "openai-chatgpt")).toBe(false)
+    expect(isKnownEffort(chatgptModels[1], "max", "openai-chatgpt")).toBe(false)
+    expect(isKnownEffort(chatgptModels[1], "ultra", "openai-chatgpt")).toBe(false)
+    expect(isKnownEffort(chatgptModels[1], "presist", "openai-chatgpt")).toBe(false)
+    expect(invalidEffortSuffix("chatgpt/gpt-6.3-astra#presist", chatgptModels, chatgptProviders)).toBeUndefined()
+    expect(invalidEffortSuffix("chatgpt/gpt-5.2#max", chatgptModels, chatgptProviders)).toBe("max")
+    expect(invalidEffortSuffix("chatgpt/gpt-5.2#ultra", chatgptModels, chatgptProviders)).toBe("ultra")
+    expect(invalidEffortSuffix("chatgpt/gpt-5.2#presist", chatgptModels, chatgptProviders)).toBe("presist")
     expect(errorText(new Error("oops"))).toBe("oops")
 
     const diff = parseDiff([
@@ -117,5 +140,40 @@ describe("Views controller across all 7 ListDetail views", () => {
       views.close()
       expect(store.state.activeView).toBeUndefined()
     }
+  })
+
+  test("/effort and /model validate openai-chatgpt max, ultra, persistent/presist and reject unsupported combinations", async () => {
+    const backend = new FakeBackend()
+    const store = createAppStore()
+    store.set("providers", [
+      { id: "chatgpt", name: "ChatGPT", kind: "openai-chatgpt", auth: "AUTH_STATUS_CREDENTIALED", modelCount: 2 },
+      { id: "openai", name: "OpenAI", kind: "openai", auth: "AUTH_STATUS_CREDENTIALED", modelCount: 1 },
+    ])
+    store.set("models", [
+      { id: "chatgpt/gpt-6.3-astra", providerId: "chatgpt", modelId: "gpt-6.3-astra", reasoning: true, reasoningVariants: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] },
+      { id: "chatgpt/gpt-5.2", providerId: "chatgpt", modelId: "gpt-5.2", reasoning: true, reasoningVariants: ["none", "low", "medium", "high", "xhigh"] },
+      { id: "openai/gpt-5", providerId: "openai", modelId: "gpt-5", reasoning: true, reasoningVariants: ["low", "medium", "high"] },
+    ])
+    store.set("pendingModel", "chatgpt/gpt-6.3-astra")
+    const client = new HyaClient("http://127.0.0.1:9999", backend.directory, backend.fetcher)
+    const actions = { refresh: async () => {} } as unknown as AppActions
+    const reg = createCommandRegistry()
+
+    await reg.dispatch("/effort max", { store, client, actions })
+    expect(store.state.status).toBe("Thinking effort → max")
+    await reg.dispatch("/effort ultra", { store, client, actions })
+    expect(store.state.status).toBe("Thinking effort → ultra")
+    await reg.dispatch("/effort presist", { store, client, actions })
+    expect(store.state.status).toBe("Thinking effort → persistent")
+
+    await reg.dispatch("/model chatgpt/gpt-6.3-astra#presist", { store, client, actions })
+    expect(store.state.pendingModel).toBe("chatgpt/gpt-6.3-astra#persistent")
+
+    store.set("pendingModel", "chatgpt/gpt-5.2")
+    await expect(reg.dispatch("/effort max", { store, client, actions })).rejects.toThrow("Unknown thinking effort max for chatgpt/gpt-5.2")
+    await expect(reg.dispatch("/effort ultra", { store, client, actions })).rejects.toThrow("Unknown thinking effort ultra for chatgpt/gpt-5.2")
+    await expect(reg.dispatch("/effort presist", { store, client, actions })).rejects.toThrow("Unknown thinking effort presist for chatgpt/gpt-5.2")
+    await expect(reg.dispatch("/model chatgpt/gpt-5.2#ultra", { store, client, actions })).rejects.toThrow("Unknown thinking effort ultra for chatgpt/gpt-5.2")
+    await expect(reg.dispatch("/model openai/gpt-5#ultra", { store, client, actions })).rejects.toThrow("Unknown thinking effort ultra for openai/gpt-5")
   })
 })

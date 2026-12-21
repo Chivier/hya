@@ -68,6 +68,10 @@ pub enum ReasoningEffort {
     XHigh,
     /// Maximum effort where the provider advertises it.
     Max,
+    /// Multi-agent task-delegation effort preset where supported.
+    Ultra,
+    /// Long-running persistent reasoning mode where supported (aliases `persist` / `presist`).
+    Persistent,
 }
 
 impl ReasoningEffort {
@@ -82,6 +86,8 @@ impl ReasoningEffort {
             "high" => Some(Self::High),
             "xhigh" => Some(Self::XHigh),
             "max" => Some(Self::Max),
+            "ultra" => Some(Self::Ultra),
+            "persistent" | "persist" | "presist" => Some(Self::Persistent),
             _ => None,
         }
     }
@@ -97,6 +103,8 @@ impl ReasoningEffort {
             Self::High => "high",
             Self::XHigh => "xhigh",
             Self::Max => "max",
+            Self::Ultra => "ultra",
+            Self::Persistent => "persistent",
         }
     }
 }

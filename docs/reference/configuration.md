@@ -57,7 +57,7 @@ reasoning = "medium"
 | `schema_version` | `u32` | **Required (`3`)** | Base configuration schema version. |
 | `default_model` | `string` | First live model, else `hya/offline` | Default `provider/model` (`#effort` suffix or `@role` allowed) when no agent pin or `--model` applies. |
 | `default_agent` | `string` | `hya-main` (or `hya-bare` under `--bare`) | Default root agent ID for new sessions. |
-| `reasoning` | `string` | — | Fallback reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). |
+| `reasoning` | `string` | — | Fallback reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, plus `ultra` and `persistent`/`presist` on supported `openai-chatgpt` models). |
 | `profile` | `string` | `"default"` | Default standalone profile when `--profile` and `$HYA_PROFILE` are unset. |
 | `models_file` | `string` | Sibling `models.toml` | Path override for model and provider declarations (`$HYA_MODELS_CONFIG` wins). |
 | `permissions_file` | `string` | Sibling `permissions.toml` | Path override for permission rules and Project trust (`$HYA_PERMISSIONS_CONFIG` wins). |

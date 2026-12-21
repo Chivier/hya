@@ -26,7 +26,12 @@ import {
   ToolImageReplay,
   toolInput,
 } from "./media";
-import { anthropicBudget, anthropicEffort, usesAnthropicAdaptiveThinking } from "./transport_messages";
+import {
+  anthropicBudget,
+  anthropicEffort,
+  assertSupportedAnthropicEffort,
+  usesAnthropicAdaptiveThinking,
+} from "./transport_messages";
 import {
   type DiscoveredModelWire,
   type Message,
@@ -506,19 +511,20 @@ function buildSdkThinkingOptions(
   model: string,
   effort: ReasoningEffort | null | undefined,
 ): { thinking?: SdkOptions["thinking"]; effort?: SdkOptions["effort"] } {
-  if (!effort) return {};
-  if (effort === "off") {
+  const normalized = assertSupportedAnthropicEffort(effort);
+  if (!normalized) return {};
+  if (normalized === "off") {
     return { thinking: { type: "disabled" } };
   }
   if (usesAnthropicAdaptiveThinking(model)) {
-    const level = anthropicEffort(effort);
+    const level = anthropicEffort(normalized);
     if (!level) return { thinking: { type: "disabled" } };
     return {
       thinking: { type: "adaptive", display: "summarized" },
       effort: level,
     };
   }
-  const budgetTokens = anthropicBudget(effort);
+  const budgetTokens = anthropicBudget(normalized);
   if (budgetTokens === undefined) {
     return { thinking: { type: "disabled" } };
   }
@@ -1064,6 +1070,7 @@ export class SdkSessionManager {
     emit: (events: ProviderEvent[]) => Promise<void> | void,
     signal: AbortSignal,
   ): Promise<void> {
+    assertSupportedAnthropicEffort(params.reasoning_effort);
     const releaseLock = await this.acquireSessionLock(params.session, signal);
     try {
       if (signal.aborted) {

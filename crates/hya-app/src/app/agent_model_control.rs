@@ -195,12 +195,75 @@ impl PersistentAgentModelControl {
             self.store
                 .clear_model_effort_preference(self.owner, pid, mid)
                 .await?;
-        } else {
-            check_effort(eff)?;
-            self.store
-                .upsert_model_effort_preference(self.owner, pid, mid, eff, now_millis())
-                .await?;
+            return Ok(());
         }
+        let parsed = check_effort(eff)?;
+        let snap = self.engine.provider_catalog_snapshot();
+        let router = self.engine.provider_router();
+        let is_chatgpt_oauth = snap
+            .providers()
+            .iter()
+            .any(|p| p.provider_id == pid && p.kind == "openai-chatgpt");
+        let is_ultra_or_persistent = matches!(
+            parsed,
+            crate::provider::ReasoningEffort::Ultra | crate::provider::ReasoningEffort::Persistent
+        );
+        let router_models;
+        let found_row = if let Some(r) = snap
+            .models()
+            .iter()
+            .find(|r| r.provider_id == pid && r.model_id == mid)
+        {
+            Some(r)
+        } else {
+            router_models = router.catalog();
+            router_models
+                .iter()
+                .find(|r| r.provider_id == pid && r.model_id == mid)
+        };
+        if let Some(row) = found_row {
+            let has_variant = row
+                .reasoning_variants
+                .iter()
+                .any(|v| crate::provider::ReasoningEffort::parse(v) == Some(parsed));
+            if is_chatgpt_oauth {
+                if row.reasoning == Some(false) || !row.capabilities.reasoning_request {
+                    return Err(AgentModelControlError::InvalidRequest(format!(
+                        "model `{pid}/{mid}` does not support `{}` reasoning effort",
+                        parsed.as_str()
+                    )));
+                }
+                if !row.reasoning_variants.is_empty() && !has_variant {
+                    return Err(AgentModelControlError::InvalidRequest(format!(
+                        "model `{pid}/{mid}` does not support `{}` reasoning effort (supported: {})",
+                        parsed.as_str(),
+                        row.reasoning_variants.join(", ")
+                    )));
+                }
+            } else if is_ultra_or_persistent
+                && (row.reasoning == Some(false)
+                    || !row.capabilities.reasoning_request
+                    || !has_variant)
+            {
+                return Err(AgentModelControlError::InvalidRequest(
+                    if row.reasoning_variants.is_empty() {
+                        format!(
+                            "model `{pid}/{mid}` does not support `{}` reasoning effort",
+                            parsed.as_str()
+                        )
+                    } else {
+                        format!(
+                            "model `{pid}/{mid}` does not support `{}` reasoning effort (supported: {})",
+                            parsed.as_str(),
+                            row.reasoning_variants.join(", ")
+                        )
+                    },
+                ));
+            }
+        }
+        self.store
+            .upsert_model_effort_preference(self.owner, pid, mid, parsed.as_str(), now_millis())
+            .await?;
         Ok(())
     }
 
@@ -212,9 +275,9 @@ impl PersistentAgentModelControl {
                     .await?;
             }
             Some(e) => {
-                check_effort(e)?;
+                let parsed = check_effort(e)?;
                 self.store
-                    .upsert_agent_effort_preference(self.owner, id, e, now_millis())
+                    .upsert_agent_effort_preference(self.owner, id, parsed.as_str(), now_millis())
                     .await?;
             }
         }
@@ -370,9 +433,8 @@ fn def_of<'a>(b: &'a TurnBinding, id: &str) -> Res<AgentDefinition<'a>> {
         })
 }
 
-fn check_effort(e: &str) -> Res {
+fn check_effort(e: &str) -> Res<crate::provider::ReasoningEffort> {
     crate::provider::ReasoningEffort::parse(e)
-        .map(|_| ())
         .ok_or_else(|| AgentModelControlError::InvalidRequest(format!("invalid effort `{e}`")))
 }
 

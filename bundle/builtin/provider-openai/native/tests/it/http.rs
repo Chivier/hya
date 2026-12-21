@@ -202,6 +202,21 @@ async fn responses_reasoning_efforts() {
             }
         }
     }
+
+    for unsupported in [ReasoningEffort::Ultra, ReasoningEffort::Persistent] {
+        let mut r = req("openai/gpt-5.6-sol");
+        r.reasoning = Some(unsupported);
+        let err = r_prov.encoded_body(r).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                ProviderError::Incompatible(msg)
+                    if msg.contains("OpenAI Responses (`openai-response`) does not support")
+                        && msg.contains(unsupported.as_str())
+            ),
+            "expected Incompatible for {unsupported:?}, got {err:?}"
+        );
+    }
 }
 
 #[tokio::test]

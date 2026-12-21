@@ -121,6 +121,18 @@ fn encode_err(e: impl std::fmt::Display) -> ProviderError {
     ProviderError::Encode(e.to_string())
 }
 
+fn peer_encode_err(e: crate::tool::host_runtime::HostError) -> ProviderError {
+    if let crate::tool::host_runtime::HostError::InvalidInput(msg) = &e
+        && let Some(detail) = msg.strip_prefix(&format!(
+            "native status {}: ",
+            hya_native_v3_wire::ffi::STATUS_INVALID_ARGUMENT
+        ))
+    {
+        return ProviderError::Incompatible(detail.to_owned());
+    }
+    encode_err(e)
+}
+
 struct Codec {
     peer: Peer,
     handle: u64,
@@ -382,7 +394,7 @@ impl HostEncoder for Encoder {
                 let m = encode_v3_message_with_budget(&mut pkt, msg, &mut inline_budget).map_err(encode_err)?;
                 pkt.message.segments.push(p::EncodeSegment { kind: p::SegmentKind::History as i32, revision: (unchanged + off) as u64, content: Some(p::encode_segment::Content::Messages(p::MessageSegment { messages: vec![m] })) });
             }
-            let mut reply = match self.peer.call_bounded(protocol::ENCODE, pkt, i.session, None, PROVIDER_PROTOCOL_MESSAGE_BYTES).await { Ok(r) => r, Err(e) => { self.release(); return Err(encode_err(e)); } };
+            let mut reply = match self.peer.call_bounded(protocol::ENCODE, pkt, i.session, None, PROVIDER_PROTOCOL_MESSAGE_BYTES).await { Ok(r) => r, Err(e) => { self.release(); return Err(peer_encode_err(e)); } };
             if reply.message.encoder == 0 || (self.cache.handle != 0 && self.cache.handle != reply.message.encoder) {
                 self.release(); return Err(encode_err("native codec returned an invalid encoder handle"));
             }

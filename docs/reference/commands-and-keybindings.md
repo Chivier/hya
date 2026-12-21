@@ -78,7 +78,7 @@ A command's result or error (for example `Error: Unknown command /x`) appears as
 | --- | --- |
 | `/key` | Open **Providers** (`a` add provider, `k` set API key, `x` remove key, `r` refresh catalog, `t` test model, `m`/`e`/`d` model overrides). |
 | `/model [<provider/model>]` (`/models`) | Open the model picker or switch model directly. |
-| `/effort [<level>]` (`/think`) | Pick or set reasoning effort (`default`, `none`, `low`, `medium`, `high`, `xhigh`, `max`). |
+| `/effort [<level>]` (`/think`) | Pick or set reasoning effort (`default`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`; `ultra` and `persistent`/`presist` require a supporting `openai-chatgpt` model). |
 | `/agent [<id>]` | Open **Agents** (`Enter` switch, `m` pin default model, `t` pin default effort) or switch agent directly. |
 | `/permissions [<mode>]` | Open the permission mode picker or switch directly (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`). |
 | `/rules` | Inspect saved rules and active session grants (`/` filter, `r` refresh, `d` revoke grant or delete rule). |

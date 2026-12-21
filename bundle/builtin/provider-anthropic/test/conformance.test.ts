@@ -7,7 +7,14 @@ import {
   anthropicEffort,
   encodeAnthropicRequest,
 } from "../src/transport_messages";
-import type { Message, Part, ProviderEvent, ProviderStreamStartParams, ReasoningEffort } from "../src/types";
+import {
+  type Message,
+  type Part,
+  ProviderError,
+  type ProviderEvent,
+  type ProviderStreamStartParams,
+  type ReasoningEffort,
+} from "../src/types";
 
 const SESSION = "hysec_0123456789abcdefghij";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -439,6 +446,29 @@ describe("Anthropic conformance (ported from Rust conformance.rs)", () => {
     expect(anthropicEffort("high")).toBe("high");
     expect(anthropicEffort("xhigh")).toBe("xhigh");
     expect(anthropicEffort("max")).toBe("max");
+
+    for (const unsupported of ["ultra", "persistent", "presist"] as const) {
+      expect(() => anthropicBudget(unsupported as ReasoningEffort)).toThrow(
+        /Anthropic does not support/,
+      );
+      expect(() => anthropicEffort(unsupported as ReasoningEffort)).toThrow(
+        /Anthropic does not support/,
+      );
+      for (const model of ["claude-opus-4-7", "claude-3-7-sonnet-20250219"]) {
+        try {
+          encodeAnthropicRequest(
+            baseReq(model, {
+              messages: [{ role: "user", id: randomUUID(), parts: [{ type: "text", id: randomUUID(), text: "hi" }] }],
+              reasoning_effort: unsupported as ReasoningEffort,
+            }),
+          );
+          throw new Error(`expected ${model} + ${unsupported} to fail`);
+        } catch (err) {
+          expect(err).toBeInstanceOf(ProviderError);
+          expect((err as ProviderError).kind).toBe("incompatible");
+        }
+      }
+    }
   });
 
   test("null tool inputs become {}, structured tool errors serialize as JSON, and image blocks encode", () => {

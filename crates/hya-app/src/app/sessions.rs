@@ -95,6 +95,88 @@ pub struct Sessions<'a> {
     pub runs: &'a RunRegistry,
 }
 impl Sessions<'_> {
+    fn validate_model_effort_ref(&self, model: ModelRef) -> Result<ModelRef, ApiError> {
+        let Some((base, suffix)) = model.as_str().rsplit_once('#') else {
+            return Ok(model);
+        };
+        if suffix.trim().is_empty() {
+            return Err(ApiError::invalid_argument(format!(
+                "model reference `{model}` ends with an empty `#effort` suffix"
+            )));
+        }
+        let snap = self.engine.provider_catalog_snapshot();
+        let router = self.engine.provider_router();
+        let router_models;
+        let row = if let Some(r) = snap
+            .models()
+            .iter()
+            .find(|r| base == format!("{}/{}", r.provider_id, r.model_id) || base == r.model_id)
+        {
+            Some(r)
+        } else {
+            router_models = router.catalog();
+            router_models
+                .iter()
+                .find(|r| base == format!("{}/{}", r.provider_id, r.model_id) || base == r.model_id)
+        };
+        let Some(parsed) = crate::provider::ReasoningEffort::parse(suffix) else {
+            if row.is_some() {
+                return Err(ApiError::invalid_argument(format!(
+                    "unknown thinking effort `{suffix}` for `{base}`"
+                )));
+            }
+            return Ok(model);
+        };
+        if let Some(r) = row {
+            let is_chatgpt_oauth = snap
+                .providers()
+                .iter()
+                .any(|p| p.provider_id == r.provider_id && p.kind == "openai-chatgpt");
+            let is_ultra_or_persistent = matches!(
+                parsed,
+                crate::provider::ReasoningEffort::Ultra
+                    | crate::provider::ReasoningEffort::Persistent
+            );
+            let has_variant = r
+                .reasoning_variants
+                .iter()
+                .any(|v| crate::provider::ReasoningEffort::parse(v) == Some(parsed));
+            if is_chatgpt_oauth {
+                if r.reasoning == Some(false) || !r.capabilities.reasoning_request {
+                    return Err(ApiError::invalid_argument(format!(
+                        "model `{base}` does not support `{}` reasoning effort",
+                        parsed.as_str()
+                    )));
+                }
+                if !r.reasoning_variants.is_empty() && !has_variant {
+                    return Err(ApiError::invalid_argument(format!(
+                        "model `{base}` does not support `{}` reasoning effort (supported: {})",
+                        parsed.as_str(),
+                        r.reasoning_variants.join(", ")
+                    )));
+                }
+            } else if is_ultra_or_persistent
+                && (r.reasoning == Some(false) || !r.capabilities.reasoning_request || !has_variant)
+            {
+                return Err(ApiError::invalid_argument(
+                    if r.reasoning_variants.is_empty() {
+                        format!(
+                            "model `{base}` does not support `{}` reasoning effort",
+                            parsed.as_str()
+                        )
+                    } else {
+                        format!(
+                            "model `{base}` does not support `{}` reasoning effort (supported: {})",
+                            parsed.as_str(),
+                            r.reasoning_variants.join(", ")
+                        )
+                    },
+                ));
+            }
+        }
+        Ok(ModelRef::new(format!("{base}#{}", parsed.as_str())))
+    }
+
     fn projects(&self) -> Projects<'_> {
         Projects::new(self.storage, self.controls, self.engine)
     }
@@ -119,7 +201,8 @@ impl Sessions<'_> {
         let requested = Some(req.agent.trim()).filter(|a| !a.is_empty());
         let explicit = Some(req.model.trim())
             .filter(|m| !m.is_empty())
-            .map(ModelRef::new);
+            .map(|m| self.validate_model_effort_ref(ModelRef::new(m)))
+            .transpose()?;
         let binding = self
             .engine
             .bind_scope_runtime(&scope, Path::new(&workdir))
@@ -365,7 +448,11 @@ impl Sessions<'_> {
         if let Some(t) = req.title.filter(|t| !t.is_empty()) {
             self.engine.set_title(s, t).await?;
         }
-        let model = req.model.filter(|m| !m.is_empty()).map(ModelRef::new);
+        let model = req
+            .model
+            .filter(|m| !m.is_empty())
+            .map(|m| self.validate_model_effort_ref(ModelRef::new(m)))
+            .transpose()?;
         if let Some(m) = &model {
             self.engine.switch_model(s, m.clone()).await?;
         }

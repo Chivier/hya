@@ -185,3 +185,31 @@ async fn http_provider_google_route_thought_policy_media_and_gemini3_thinking_le
         e, Event::ReasoningEnd { provider_data: Some(d), .. } if d["type"] == "google_thought" && d["thought_signature"] == "s1"
     )));
 }
+
+#[test]
+fn google_rejects_ultra_and_persistent_reasoning_efforts() {
+    let provider = route(
+        "google",
+        "google",
+        "https://generativelanguage.googleapis.com",
+        Some("g-token".into()),
+        ["gemini-2.5-pro".into(), "gemini-3-pro-preview".into()],
+    )
+    .unwrap();
+    for model in ["google/gemini-2.5-pro", "google/gemini-3-pro-preview"] {
+        for effort in [ReasoningEffort::Ultra, ReasoningEffort::Persistent] {
+            let mut r = req(model);
+            r.reasoning = Some(effort);
+            let err = provider.encoded_body(r).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    ProviderError::Incompatible(msg)
+                        if msg.contains("Google Gemini does not support")
+                            && msg.contains(effort.as_str())
+                ),
+                "expected Incompatible error for {model} + {effort:?}, got {err:?}"
+            );
+        }
+    }
+}

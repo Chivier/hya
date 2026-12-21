@@ -22,7 +22,7 @@ impl Providers for BundleProviders {
     type Auth = ChatGptAuthFlow;
 
     fn protocols(_: &str) -> Vec<Arc<dyn Protocol>> {
-        vec![Arc::new(ChatGptProtocol)]
+        vec![Arc::new(ChatGptProtocol::new())]
     }
 }
 

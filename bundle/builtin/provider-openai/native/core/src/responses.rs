@@ -170,6 +170,15 @@ impl Protocol for OpenAiResponsesProtocol {
             body["instructions"] = json!(instructions);
         }
         if let Some(reasoning) = req.reasoning {
+            if matches!(
+                reasoning,
+                ReasoningEffort::Ultra | ReasoningEffort::Persistent
+            ) {
+                return Err(ProviderError::Incompatible(format!(
+                    "OpenAI Responses (`openai-response`) does not support `{}` reasoning effort; use Sign in with ChatGPT (`openai-chatgpt`) with a compatible model",
+                    reasoning.as_str()
+                )));
+            }
             body["reasoning"] = json!({
                 "effort": reasoning.as_str(),
                 "summary": "auto",

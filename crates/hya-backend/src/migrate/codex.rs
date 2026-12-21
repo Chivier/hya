@@ -134,7 +134,10 @@ fn inspect_codex_toml(
                 path.to_path_buf(),
                 format!("model_reasoning_effort = \"{effort}\""),
                 "unrecognized reasoning effort value".into(),
-                Some("Hya supports: none, minimal, low, medium, high, xhigh, max.".into()),
+                Some(
+                    "Hya supports: none, minimal, low, medium, high, xhigh, max, ultra, persistent."
+                        .into(),
+                ),
             ),
         }
     }

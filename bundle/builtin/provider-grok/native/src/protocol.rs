@@ -122,6 +122,13 @@ impl Protocol for GrokBuildProtocol {
         limit: Option<u32>,
         replayed: bool,
     ) -> Result<Value, ProviderError> {
+        if let Some(effort @ (ReasoningEffort::Ultra | ReasoningEffort::Persistent)) = req.reasoning
+        {
+            return Err(ProviderError::Incompatible(format!(
+                "Grok does not support `{}` reasoning effort",
+                effort.as_str()
+            )));
+        }
         let mut body = OpenAiResponsesProtocol.encode_fields(req, limit, replayed)?;
 
         // Keep the Grok Build function tool payload free of OpenAI's strict field.

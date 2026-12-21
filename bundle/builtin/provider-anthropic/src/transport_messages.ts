@@ -35,8 +35,47 @@ const MAX_ERROR_BODY_BYTES = 8 * 1024;
 const MAX_SSE_EVENT_BYTES = 4 * 1024 * 1024;
 export const MAX_CATALOG_PAGE_BYTES = 4 * 1024 * 1024;
 
+export function assertSupportedAnthropicEffort(
+  effort: string | null | undefined,
+): Exclude<ReasoningEffort, "ultra" | "persistent"> | undefined {
+  if (effort == null || effort === "") return undefined;
+  const normalized = effort.trim().toLowerCase();
+  if (
+    normalized === "ultra" ||
+    normalized === "persistent" ||
+    normalized === "persist" ||
+    normalized === "presist"
+  ) {
+    const canonical = normalized === "ultra" ? "ultra" : "persistent";
+    throw new ProviderError(
+      "incompatible",
+      `Anthropic does not support \`${canonical}\` reasoning effort`,
+    );
+  }
+  switch (normalized) {
+    case "off":
+    case "none":
+      return "off";
+    case "minimal":
+    case "low":
+    case "medium":
+    case "high":
+    case "xhigh":
+    case "max":
+      return normalized;
+    case "med":
+      return "medium";
+    default:
+      throw new ProviderError(
+        "incompatible",
+        `Anthropic does not support \`${effort}\` reasoning effort`,
+      );
+  }
+}
+
 export function anthropicBudget(effort: ReasoningEffort): number | undefined {
-  switch (effort) {
+  switch (assertSupportedAnthropicEffort(effort)) {
+    case undefined:
     case "off":
     case "minimal":
       return undefined;
@@ -56,7 +95,8 @@ export function anthropicBudget(effort: ReasoningEffort): number | undefined {
 export function anthropicEffort(
   effort: ReasoningEffort,
 ): "low" | "medium" | "high" | "xhigh" | "max" | undefined {
-  switch (effort) {
+  switch (assertSupportedAnthropicEffort(effort)) {
+    case undefined:
     case "off":
       return undefined;
     case "minimal":
@@ -382,6 +422,7 @@ export function encodeAnthropicRequest(params: ProviderStreamStartParams): Encod
   if (isOAuthCredential(params.credential)) {
     throw new ProviderError("incompatible", "Claude OAuth credentials require the SDK transport");
   }
+  const normalizedEffort = assertSupportedAnthropicEffort(params.reasoning_effort);
   const bareModel = bareModelId(params.model);
   const turnStart = currentTurnStart(params.messages);
   const images = new ToolImageReplay(params.messages, Boolean(params.images));
@@ -419,7 +460,7 @@ export function encodeAnthropicRequest(params: ProviderStreamStartParams): Encod
 
   let maxTokens: number;
   if (usesAnthropicAdaptiveThinking(params.model)) {
-    const effort = params.reasoning_effort ? anthropicEffort(params.reasoning_effort) : undefined;
+    const effort = normalizedEffort ? anthropicEffort(normalizedEffort) : undefined;
     if (effort !== undefined) {
       const thinking: Record<string, unknown> = {
         type: "adaptive",
@@ -440,7 +481,7 @@ export function encodeAnthropicRequest(params: ProviderStreamStartParams): Encod
       maxTokens = resolveMaxTokens(params.max_output_tokens, params.output_limit, undefined)[0];
     }
   } else {
-    const budget = params.reasoning_effort ? anthropicBudget(params.reasoning_effort) : undefined;
+    const budget = normalizedEffort ? anthropicBudget(normalizedEffort) : undefined;
     const [resolvedMax, resolvedBudget] = resolveMaxTokens(
       params.max_output_tokens,
       params.output_limit,

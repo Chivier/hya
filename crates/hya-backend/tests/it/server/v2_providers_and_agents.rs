@@ -908,5 +908,177 @@ async fn v2_providers_and_agents_suite_1() {
 #[tokio::test]
 async fn v2_providers_and_agents_suite_2() {
     reasoning_effort_variants_and_session_info_effort_sources().await;
+    chatgpt_oauth_max_ultra_persistent_and_unsupported_effort_errors().await;
     message_attribution_reports_per_turn_agent_model_times_and_explicit_override().await;
+}
+
+async fn chatgpt_oauth_max_ultra_persistent_and_unsupported_effort_errors() {
+    let dir = support::tempdir("chatgpt-effort").canonicalize().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let store = SessionStore::connect_memory().await.unwrap();
+    let owner = OwnerRunId::new();
+    store.claim_runtime_owner(owner).unwrap();
+    let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
+    let runtime = support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default()));
+    let engine = Arc::new(SessionEngine::new(
+        store.clone(),
+        Arc::new(ProviderRouter::new().with(Arc::new(EffortProvider(Arc::clone(&requests))))),
+        Arc::clone(&runtime),
+        perm,
+        EventBus::default(),
+    ));
+    let chatgpt_row = |model: &str, variants: &[&str], reasoning_ok: bool| ProviderModel {
+        provider_id: "chatgpt".into(),
+        model_id: model.into(),
+        capabilities: Capabilities {
+            reasoning_request: reasoning_ok,
+            ..Capabilities::default()
+        },
+        reasoning_variants: variants.iter().map(|s| (*s).to_owned()).collect(),
+        reasoning_default: reasoning_ok.then_some(ReasoningEffort::Medium),
+        reasoning: Some(reasoning_ok),
+        display_name: None,
+        source: ModelCatalogSource::Discovered,
+    };
+    engine.publish_provider_catalog(
+        engine.provider_router(),
+        Arc::new(ProviderCatalogSnapshot::build(
+            vec![
+                chatgpt_row(
+                    "gpt-6.3-astra",
+                    &[
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                        "ultra",
+                        "persistent",
+                    ],
+                    true,
+                ),
+                chatgpt_row("gpt-5.2", &["none", "low", "medium", "high", "xhigh"], true),
+                chatgpt_row("gpt-4o", &[], false),
+                catalog_row(
+                    "gpt-5",
+                    ModelCatalogSource::Discovered,
+                    None,
+                    128_000,
+                    16_000,
+                ),
+            ],
+            vec![
+                ProviderCatalogState {
+                    provider_id: "chatgpt".into(),
+                    kind: "openai-chatgpt".into(),
+                    supports_oauth: true,
+                    min_output_tokens: 16,
+                    source: ProviderCatalogSource::Discovered,
+                    auth: ProviderAuthState::Credentialed,
+                    result: ProviderCatalogResult::Models,
+                },
+                ProviderCatalogState {
+                    provider_id: "acme".into(),
+                    kind: "openai".into(),
+                    supports_oauth: false,
+                    min_output_tokens: 1,
+                    source: ProviderCatalogSource::Discovered,
+                    auth: ProviderAuthState::Credentialed,
+                    result: ProviderCatalogResult::Models,
+                },
+            ],
+            None,
+        )),
+    );
+    let control =
+        PersistentAgentModelControl::load(store.clone(), owner, runtime, Arc::clone(&engine))
+            .await
+            .unwrap();
+    let app = router(
+        state_of(store.clone(), Arc::clone(&engine), dir.clone())
+            .with_agent_model_control(control)
+            .build(),
+    );
+
+    // Supported `max`, `ultra`, and `presist` -> `persistent` succeed on `chatgpt/gpt-6.3-astra`.
+    let created = ok_post(
+        &app,
+        "/v2/sessions",
+        json!({
+            "agent": "build",
+            "model": "chatgpt/gpt-6.3-astra#presist",
+            "workdir": dir.to_string_lossy()
+        }),
+    )
+    .await;
+    let session = id_str(&created["session"]["id"]);
+    assert_eq!(created["session"]["model"]["variant"], json!("persistent"));
+    assert_eq!(created["session"]["effectiveEffort"], json!("persistent"));
+
+    let uri = format!("/v2/sessions/{session}");
+    for (suffix, expected) in [
+        ("max", "max"),
+        ("ultra", "ultra"),
+        ("persist", "persistent"),
+    ] {
+        let updated = ok_patch(
+            &app,
+            &uri,
+            json!({"model": format!("chatgpt/gpt-6.3-astra#{suffix}")}),
+        )
+        .await;
+        assert_eq!(updated["model"]["variant"], json!(expected));
+    }
+
+    let pref = ok_put(
+        &app,
+        "/v2/model-effort-preferences/chatgpt/gpt-6.3-astra",
+        json!({"effort": "presist"}),
+    )
+    .await;
+    assert_eq!(pref["effort"], json!("persistent"));
+
+    // Unsupported model × effort combinations on `openai-chatgpt` and `ultra`/`persistent` on non-ChatGPT return 400.
+    for bad_model in [
+        "chatgpt/gpt-5.2#max",
+        "chatgpt/gpt-5.2#ultra",
+        "chatgpt/gpt-5.2#presist",
+        "chatgpt/gpt-6.3-astra#none",
+        "chatgpt/gpt-4o#high",
+        "acme/gpt-5#ultra",
+        "acme/gpt-5#presist",
+    ] {
+        assert_bad(
+            send(
+                &app,
+                Method::POST,
+                "/v2/sessions",
+                json!({"agent": "build", "model": bad_model, "workdir": dir.to_string_lossy()}),
+            )
+            .await,
+        );
+        assert_bad(send(&app, Method::PATCH, &uri, json!({"model": bad_model})).await);
+    }
+
+    for (pid, mid, bad_effort) in [
+        ("chatgpt", "gpt-5.2", "max"),
+        ("chatgpt", "gpt-5.2", "ultra"),
+        ("chatgpt", "gpt-5.2", "presist"),
+        ("chatgpt", "gpt-6.3-astra", "none"),
+        ("chatgpt", "gpt-4o", "low"),
+        ("acme", "gpt-5", "ultra"),
+        ("acme", "gpt-5", "presist"),
+    ] {
+        assert_bad(
+            send(
+                &app,
+                Method::PUT,
+                &format!("/v2/model-effort-preferences/{pid}/{mid}"),
+                json!({"effort": bad_effort}),
+            )
+            .await,
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

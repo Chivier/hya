@@ -33,7 +33,9 @@ pub fn google_budget(effort: ReasoningEffort, model_id: &str) -> Option<u32> {
         ReasoningEffort::Off
         | ReasoningEffort::Minimal
         | ReasoningEffort::Low
-        | ReasoningEffort::Medium => None,
+        | ReasoningEffort::Medium
+        | ReasoningEffort::Ultra
+        | ReasoningEffort::Persistent => None,
         ReasoningEffort::High => Some(16000),
         ReasoningEffort::XHigh => Some(20000),
         ReasoningEffort::Max => {
@@ -51,7 +53,7 @@ pub fn google_budget(effort: ReasoningEffort, model_id: &str) -> Option<u32> {
 #[must_use]
 pub fn google_thinking_level(effort: ReasoningEffort, _model_id: &str) -> Option<&'static str> {
     match effort {
-        ReasoningEffort::Off => None,
+        ReasoningEffort::Off | ReasoningEffort::Ultra | ReasoningEffort::Persistent => None,
         ReasoningEffort::Minimal => Some("minimal"),
         ReasoningEffort::Low => Some("low"),
         ReasoningEffort::Medium => Some("medium"),
@@ -464,6 +466,13 @@ impl Protocol for GoogleProtocol {
         }
         if let Some(m) = req.max_output_tokens {
             gen_config.insert("maxOutputTokens".to_string(), json!(m));
+        }
+        if let Some(effort @ (ReasoningEffort::Ultra | ReasoningEffort::Persistent)) = req.reasoning
+        {
+            return Err(ProviderError::Incompatible(format!(
+                "Google Gemini does not support `{}` reasoning effort",
+                effort.as_str()
+            )));
         }
         if uses_google_thinking_level(req.model.as_str()) {
             if let Some(level) = req

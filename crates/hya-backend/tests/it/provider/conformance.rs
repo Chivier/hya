@@ -701,6 +701,21 @@ fn openai_chat_reasoning_content_decoding_replay_and_deepseek_empty_padding() {
             "{model}"
         );
     }
+
+    for unsupported in [ReasoningEffort::Ultra, ReasoningEffort::Persistent] {
+        let mut request = req("gpt-5.5");
+        request.reasoning = Some(unsupported);
+        let err = OpenAiChatProtocol.encode(&request).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                ProviderError::Incompatible(msg)
+                    if msg.contains("OpenAI Chat Completions does not support")
+                        && msg.contains(unsupported.as_str())
+            ),
+            "expected Incompatible for {unsupported:?}, got {err:?}"
+        );
+    }
 }
 
 #[test]
