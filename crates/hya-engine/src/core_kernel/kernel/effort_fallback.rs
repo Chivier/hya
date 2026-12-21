@@ -1,14 +1,43 @@
 //! A reasoning effort downgrade recorded when the requested effort is not
-//! supported by the model or rejected by the remote provider API.
-use crate::provider::{ProviderError, ReasoningEffort};
-use hya_domain::domain::{Event, SessionId};
+//! supported by the model or rejected by the provider, and the rules every
+//! caller shares: which effort to send, when a rejection steps down, and what
+//! a session has already learned about a model.
+use crate::provider::{
+    ModelCatalogSource, ModelRouting, ProviderError, ProviderModel, ReasoningEffort,
+};
+use hya_domain::domain::{Event, ModelRef, Projection, SessionId};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 /// `Event::Extension` bundle of events the engine emits itself.
 pub const BUNDLE: &str = "hya/engine";
 /// `Event::Extension` kind of a reasoning effort fallback notice.
 pub const KIND: &str = "effort_fallback";
+/// Reason recorded when the model's advertised efforts exclude the request.
+pub const NOT_ADVERTISED: &str = "unsupported by model capabilities";
 const MAX_REASON_CHARS: usize = 300;
+
+/// Split a model reference into its base and the effort its `#suffix` names.
+#[must_use]
+pub fn split_effort(model: &ModelRef) -> (&str, Option<ReasoningEffort>) {
+    match model.as_str().rsplit_once('#') {
+        Some((base, suffix)) => (base, ReasoningEffort::parse(suffix)),
+        None => (model.as_str(), None),
+    }
+}
+
+/// `base` with `effort` as its `#suffix`, or alone when no effort is sent.
+#[must_use]
+pub fn with_effort(base: &str, effort: Option<ReasoningEffort>) -> ModelRef {
+    match effort {
+        Some(e) => ModelRef::new(format!("{base}#{}", e.as_str())),
+        None => ModelRef::new(base),
+    }
+}
+
+fn accepts(router: &dyn ModelRouting, model: &ModelRef, effort: ReasoningEffort) -> bool {
+    router.supports_reasoning_effort(model, effort) != Some(false)
+}
 
 /// Payload of a `hya/engine` `effort_fallback` extension event.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,19 +47,20 @@ pub struct EffortFallback {
     /// Canonical effort requested by the user or session configuration.
     pub requested_effort: String,
     /// Downgraded effort selected from `max -> xhigh -> high -> medium -> low`
-    /// (`"none"` when no effort in the fallback chain is supported).
+    /// (`"none"` when no effort in the fallback chain is supported, so none is
+    /// sent and the provider's default applies).
     pub effective_effort: String,
     /// Diagnostic reason from capabilities or the remote provider response.
     pub reason: String,
 }
 
 impl EffortFallback {
-    /// Record an effort fallback from `requested_effort` to `effective_effort` on `model`.
+    /// Record an effort fallback from `requested` to `effective` on `model`.
     #[must_use]
     pub fn new(
         model: impl Into<String>,
-        requested_effort: impl Into<String>,
-        effective_effort: impl Into<String>,
+        requested: ReasoningEffort,
+        effective: Option<ReasoningEffort>,
         reason: &str,
     ) -> Self {
         let trimmed = reason.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -40,10 +70,39 @@ impl EffortFallback {
         };
         Self {
             model: model.into(),
-            requested_effort: requested_effort.into(),
-            effective_effort: effective_effort.into(),
+            requested_effort: requested.as_str().into(),
+            effective_effort: effective.map_or("none", ReasoningEffort::as_str).into(),
             reason,
         }
+    }
+
+    /// The downgrade a catalog row calls for when `requested` is selected for
+    /// `model`, or `None` when the row accepts it or does not say.
+    #[must_use]
+    pub fn for_row(row: &ProviderModel, model: &str, requested: ReasoningEffort) -> Option<Self> {
+        if requested == ReasoningEffort::Off || row.source == ModelCatalogSource::Offline {
+            return None;
+        }
+        if row.reasoning == Some(false) {
+            let reason = "model does not support thinking effort";
+            return Some(Self::new(model, requested, None, reason));
+        }
+        if row.reasoning_variants.is_empty() {
+            return None;
+        }
+        let effective = requested.fallback_for(|e| {
+            row.reasoning_variants
+                .iter()
+                .any(|v| ReasoningEffort::parse(v) == Some(e))
+        });
+        (effective != Some(requested))
+            .then(|| Self::new(model, requested, effective, NOT_ADVERTISED))
+    }
+
+    /// The effort that is sent, or `None` when it is omitted.
+    #[must_use]
+    pub fn effective(&self) -> Option<ReasoningEffort> {
+        ReasoningEffort::parse(&self.effective_effort).filter(|e| *e != ReasoningEffort::Off)
     }
 
     /// The extension event that records this effort fallback.
@@ -80,22 +139,143 @@ impl EffortFallback {
     /// One concise user-facing warning line.
     #[must_use]
     pub fn summary(&self) -> String {
-        if self.effective_effort.is_empty() || self.effective_effort == "none" {
-            format!(
-                "Thinking effort \"{}\" is not supported by {}; omitted thinking effort",
-                self.requested_effort, self.model
-            )
-        } else {
-            format!(
-                "Thinking effort \"{}\" is not supported by {}; downgraded to \"{}\"",
-                self.requested_effort, self.model, self.effective_effort
-            )
-        }
+        let outcome = match self.effective() {
+            Some(e) => format!("downgraded to \"{}\"", e.as_str()),
+            None => "omitted thinking effort".into(),
+        };
+        format!(
+            "Thinking effort \"{}\" is not supported by {}; {outcome}",
+            self.requested_effort, self.model
+        )
     }
 }
 
-/// Returns `true` when `err` is an upstream validation/rejection error caused
-/// by `effort` not being supported by the remote model API.
+/// Efforts each model is known not to accept, with the effort sent instead.
+///
+/// A session's limits are folded from its own `effort_fallback` events, so an
+/// effort that no selector can be rewritten for (a configured agent model, a
+/// preference, a fallback model) is still rejected and announced only once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EffortLimits(BTreeMap<String, BTreeMap<ReasoningEffort, Option<ReasoningEffort>>>);
+
+impl EffortLimits {
+    /// The limits recorded in a session's log.
+    #[must_use]
+    pub fn of(projection: &Projection) -> Self {
+        let mut limits = Self::default();
+        let entries = projection.extensions.get(BUNDLE).and_then(Value::as_array);
+        for entry in entries.into_iter().flatten() {
+            let kind = entry["kind"].as_str().unwrap_or_default();
+            if let Some(fb) = EffortFallback::parse(BUNDLE, kind, &entry["payload"])
+                && let Some(requested) = ReasoningEffort::parse(&fb.requested_effort)
+            {
+                limits.record(&fb.model, requested, fb.effective());
+            }
+        }
+        limits
+    }
+
+    /// Note that `model` got `effective` in place of `requested`.
+    pub fn record(
+        &mut self,
+        model: &str,
+        requested: ReasoningEffort,
+        effective: Option<ReasoningEffort>,
+    ) {
+        // Only steps along the chain may be stored, or `resolve` could cycle.
+        if effective.is_some_and(|to| !requested.fallback_chain().any(|e| e == to)) {
+            return;
+        }
+        let steps = self.0.entry(model.to_owned()).or_default();
+        for e in requested.fallback_chain() {
+            if Some(e) == effective {
+                // The newest evidence is that this one works.
+                steps.remove(&e);
+                break;
+            }
+            steps.insert(e, effective);
+        }
+    }
+
+    /// The effort to send to `model` when `requested` is asked for.
+    #[must_use]
+    pub fn resolve(&self, model: &str, requested: ReasoningEffort) -> Option<ReasoningEffort> {
+        let mut effort = requested;
+        while let Some(next) = self.0.get(model).and_then(|steps| steps.get(&effort)) {
+            effort = (*next)?;
+        }
+        Some(effort)
+    }
+
+    /// The effort to send to `model`: the one these limits and its advertised
+    /// efforts allow for `requested`, or `None` to omit it.
+    #[must_use]
+    pub fn to_send(
+        &self,
+        router: &dyn ModelRouting,
+        model: &ModelRef,
+        requested: Option<ReasoningEffort>,
+    ) -> Option<ReasoningEffort> {
+        let effort = self.resolve(split_effort(model).0, requested?)?;
+        // Providers drop the effort themselves for a model without reasoning.
+        let reasons = router
+            .capabilities(model)
+            .is_some_and(|c| c.reasoning_request);
+        if reasons {
+            effort.fallback_for(|e| accepts(router, model, e))
+        } else {
+            Some(effort)
+        }
+    }
+
+    /// Learn from `err` that `model` rejected `sent`. Returns whether
+    /// [`Self::to_send`] now gives a lower effort worth a new request: false
+    /// when `err` is not about the level or the chain is exhausted. Each
+    /// rejection moves strictly along the finite chain, so retries are bounded.
+    pub fn rejected(
+        &mut self,
+        router: &dyn ModelRouting,
+        model: &ModelRef,
+        sent: Option<ReasoningEffort>,
+        err: &ProviderError,
+    ) -> bool {
+        let Some(sent) = sent.filter(|e| is_unsupported_effort_error(err, *e)) else {
+            return false;
+        };
+        let Some(next) = sent
+            .fallback_next()
+            .and_then(|e| e.fallback_for(|e| accepts(router, model, e)))
+        else {
+            return false;
+        };
+        let base = split_effort(model).0;
+        self.record(base, sent, self.resolve(base, next));
+        true
+    }
+
+    /// Try `effort` on `model` again.
+    pub fn forget(&mut self, model: &str, effort: ReasoningEffort) {
+        if let Some(steps) = self.0.get_mut(model) {
+            steps.remove(&effort);
+        }
+    }
+
+    /// Efforts that end up as `effective` on `model`, highest first.
+    pub fn replaced_by(
+        &self,
+        model: &str,
+        effective: Option<ReasoningEffort>,
+    ) -> impl Iterator<Item = ReasoningEffort> {
+        self.0
+            .get(model)
+            .into_iter()
+            .flat_map(|steps| steps.keys().rev().copied())
+            .filter(move |e| self.resolve(model, *e) == effective)
+    }
+}
+
+/// Whether `err` says the model does not accept the level `effort`. A refusal
+/// of the effort parameter itself is not one: no other level would pass.
 #[must_use]
 pub fn is_unsupported_effort_error(err: &ProviderError, effort: ReasoningEffort) -> bool {
     if effort == ReasoningEffort::Off {
@@ -106,141 +286,149 @@ pub fn is_unsupported_effort_error(err: &ProviderError, effort: ReasoningEffort)
             status: 400 | 422,
             message,
             ..
-        } => message.as_str(),
+        }
+        // A codec that cannot encode the level refuses it before sending.
+        | ProviderError::Incompatible(message) => message.to_ascii_lowercase(),
         ProviderError::Http(message) => {
-            let lower = message.to_ascii_lowercase();
-            if [
-                "rate limit",
-                "rate_limit",
-                "too many requests",
-                "overloaded",
-                "unauthorized",
-                "authentication",
-                "invalid api key",
-                "connection",
-                "timed out",
-                "timeout",
-                "internal server error",
-                "service unavailable",
-            ]
-            .iter()
-            .any(|s| lower.contains(s))
-            {
+            let m = message.to_ascii_lowercase();
+            if contains_any(
+                &m,
+                &[
+                    "rate limit",
+                    "rate_limit",
+                    "too many requests",
+                    "overloaded",
+                    "unauthorized",
+                    "authentication",
+                    "invalid api key",
+                    "connection",
+                    "timed out",
+                    "timeout",
+                    "internal server error",
+                    "service unavailable",
+                ],
+            ) {
                 return false;
             }
-            message.as_str()
+            m
         }
         _ => return false,
     };
-
-    let m = message.to_ascii_lowercase();
-    if m.is_empty() {
-        return false;
-    }
-
-    let explicit_field = [
-        "reasoning_effort",
-        "reasoning.effort",
-        "reasoning effort",
-        "output_config.effort",
-        "thinking_level",
-        "thinkinglevel",
-        "thinking_config",
-        "thinkingconfig",
-        "thinking_budget",
-        "thinkingbudget",
-    ]
-    .iter()
-    .any(|k| m.contains(k));
-    if explicit_field {
-        return true;
-    }
-
-    // Exclude token / context-window validation failures that might contain words
-    // like "max" or "thinking" in unrelated contexts.
-    if [
-        "context length",
-        "context_length",
-        "context window",
-        "prompt is too long",
-        "too many tokens",
-        "maximum context",
-        "max_tokens",
-        "max_output_tokens",
-        "max_completion_tokens",
-    ]
-    .iter()
-    .any(|k| m.contains(k))
-    {
-        return false;
-    }
-
+    let m = message.as_str();
     let label = effort.as_str();
-    let mentions_label_quoted = [
-        format!("'{label}'"),
-        format!("\"{label}\""),
-        format!("`{label}`"),
-    ]
-    .iter()
-    .any(|q| m.contains(q));
+    let lists_levels = ["minimal", "low", "medium", "high", "xhigh", "max"]
+        .iter()
+        .filter(|&&tier| tier != label && contains_word(m, tier))
+        .count()
+        >= 2;
+    if !lists_levels
+        && contains_any(
+            m,
+            &[
+                "unsupported parameter",
+                "unsupported_parameter",
+                "unknown parameter",
+                "unknown_parameter",
+                "unrecognized request argument",
+                "unknown field",
+                "unknown name",
+                "extra inputs are not permitted",
+                "extra_forbidden",
+            ],
+        )
+    {
+        return false;
+    }
 
-    let rejection_signal = [
-        "unsupported",
-        "not supported",
-        "does not support",
-        "doesn't support",
-        "invalid",
-        "unknown",
-        "unrecognized",
-        "not permitted",
-        "not allowed",
-        "valid values",
-        "supported values",
-        "allowed values",
-        "input should be",
-        "must be one of",
-        "expected one of",
-        "should be one of",
-        "literal_error",
-    ]
-    .iter()
-    .any(|k| m.contains(k));
-
-    if (contains_word(&m, "effort")
-        || m.contains("output_config")
-        || m.contains("thinking level")
-        || m.contains("thinking mode"))
-        && (rejection_signal || mentions_label_quoted)
+    // Effort levels map to token budgets on older models. A lower level sends
+    // a smaller budget, so only a refused amount counts.
+    if contains_any(m, &["thinking_budget", "thinkingbudget", "thinking budget"])
+        && contains_any(
+            m,
+            &[
+                "out of range",
+                "between",
+                "integers from",
+                "supported values",
+            ],
+        )
     {
         return true;
     }
 
-    // Some OpenAI / Responses in-stream errors omit `param` and only emit:
-    // "Invalid value: 'max'. Supported values are: 'low', 'medium', and 'high'."
-    if mentions_label_quoted && rejection_signal {
-        let tier_hits = ["minimal", "low", "medium", "high", "xhigh", "max"]
-            .iter()
-            .filter(|&&tier| tier != label && contains_word(&m, tier))
-            .count();
-        if tier_hits >= 2 {
-            return true;
-        }
+    let rejects = contains_any(
+        m,
+        &[
+            "unsupported",
+            "not supported",
+            "does not support",
+            "doesn't support",
+            "invalid",
+            "unknown",
+            "unrecognized",
+            "not permitted",
+            "not allowed",
+            "valid values",
+            "supported values",
+            "allowed values",
+            "input should be",
+            "must be one of",
+            "expected one of",
+            "should be one of",
+            "literal_error",
+        ],
+    );
+    if !rejects {
+        return false;
     }
-
-    false
+    let about_effort = contains_word(m, "effort")
+        || contains_any(
+            m,
+            &[
+                "reasoning_effort",
+                "output_config",
+                "thinking_level",
+                "thinkinglevel",
+                "thinking_config",
+                "thinkingconfig",
+                "thinking level",
+                "thinking mode",
+            ],
+        );
+    if about_effort {
+        return lists_levels
+            || contains_word(m, label)
+            || contains_any(
+                m,
+                &[
+                    "invalid value",
+                    "invalid_value",
+                    "unsupported value",
+                    "unsupported_value",
+                ],
+            );
+    }
+    // Some OpenAI Responses in-stream errors omit the parameter and only say
+    // "Invalid value: 'max'. Supported values are: 'low', 'medium', and 'high'."
+    let quoted = ['\'', '"', '`']
+        .iter()
+        .any(|q| m.contains(&format!("{q}{label}{q}")));
+    quoted && lists_levels
 }
 
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| haystack.contains(n))
+}
+
+/// Match a whole word. `-` and `_` join words, so neither the parameter
+/// `max_tokens` nor a model named `codex-max` mentions the level `max`.
 fn contains_word(haystack: &str, needle: &str) -> bool {
+    let joins = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
     let bytes = haystack.as_bytes();
-    let n = needle.len();
-    for (idx, _) in haystack.match_indices(needle) {
-        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
-        let after_ok = idx + n == bytes.len() || !bytes[idx + n].is_ascii_alphanumeric();
-        if before_ok && after_ok {
-            return true;
-        }
-    }
-    false
+    haystack.match_indices(needle).any(|(start, _)| {
+        let end = start + needle.len();
+        (start == 0 || !joins(bytes[start - 1])) && (end == bytes.len() || !joins(bytes[end]))
+    })
 }
 
 #[cfg(test)]
@@ -253,8 +441,8 @@ mod tests {
         let session = SessionId::new();
         let fb = EffortFallback::new(
             "openai/deepseek-reasoner",
-            "max",
-            "high",
+            ReasoningEffort::Max,
+            Some(ReasoningEffort::High),
             "http status 400: Invalid\n  reasoning_effort 'max'",
         );
         let Event::Extension {
@@ -273,7 +461,8 @@ mod tests {
             "Thinking effort \"max\" is not supported by openai/deepseek-reasoner; downgraded to \"high\""
         );
 
-        let omitted = EffortFallback::new("openai/custom", "low", "none", "unsupported");
+        let omitted =
+            EffortFallback::new("openai/custom", ReasoningEffort::Low, None, "unsupported");
         assert_eq!(
             omitted.summary(),
             "Thinking effort \"low\" is not supported by openai/custom; omitted thinking effort"
@@ -371,5 +560,76 @@ mod tests {
             &ProviderError::Transport("reasoning_effort connection reset".into()),
             ReasoningEffort::Max
         ));
+    }
+
+    #[test]
+    fn a_refused_parameter_is_not_an_unsupported_level() {
+        use ReasoningEffort::{Max, XHigh};
+        let http400 = |msg: &str| ProviderError::HttpStatus {
+            status: 400,
+            message: msg.to_owned(),
+            retry_after: None,
+        };
+        for refusal in [
+            "Unsupported parameter: 'reasoning_effort' is not supported with this model.",
+            r#"{"error":{"message":"Unknown parameter: 'reasoning.effort'.","code":"unknown_parameter"}}"#,
+            "reasoning_effort is not supported for gpt-5.1-codex-max",
+            "Function tools with reasoning_effort are not supported in /v1/chat/completions",
+            "output_config.effort: Extra inputs are not permitted",
+            "thinking_budget and thinking_level are not supported together",
+            "reasoning_effort is not supported together with max_tokens",
+        ] {
+            assert!(
+                !is_unsupported_effort_error(&http400(refusal), Max),
+                "{refusal}"
+            );
+        }
+        assert!(is_unsupported_effort_error(
+            &http400(
+                "thinking_budget is out of range; supported values are integers from 1 to 24576"
+            ),
+            Max
+        ));
+        // A codec's local refusal counts, but not its other incompatibilities.
+        assert!(is_unsupported_effort_error(
+            &ProviderError::Incompatible(
+                "OpenAI model `o3` does not support `xhigh` reasoning effort (supported: low, medium, high)".into()
+            ),
+            XHigh
+        ));
+        assert!(!is_unsupported_effort_error(
+            &ProviderError::Incompatible(
+                "final request for pa/a#max exceeds context window: estimated 9 input tokens + 1 output tokens > 5 tokens after context reduction".into()
+            ),
+            Max
+        ));
+    }
+
+    #[test]
+    fn limits_resolve_per_model_and_always_descend() {
+        use ReasoningEffort::{High, Low, Max, Medium, Minimal, Off, XHigh};
+        let mut limits = EffortLimits::default();
+        limits.record("a", Max, Some(XHigh));
+        limits.record("a", XHigh, Some(High));
+        assert_eq!(limits.resolve("a", Max), Some(High));
+        assert_eq!(limits.resolve("a", Medium), Some(Medium));
+        assert_eq!(limits.resolve("a", Off), Some(Off));
+        assert_eq!(limits.resolve("b", Max), Some(Max));
+        assert_eq!(
+            limits.replaced_by("a", Some(High)).collect::<Vec<_>>(),
+            [Max, XHigh]
+        );
+
+        // A user picked `max` again: only that one is tried again.
+        limits.forget("a", Max);
+        assert_eq!(limits.resolve("a", Max), Some(Max));
+        assert_eq!(limits.resolve("a", XHigh), Some(High));
+
+        limits.record("a", Minimal, Some(Low));
+        limits.record("a", Low, None);
+        assert_eq!(limits.resolve("a", Minimal), None);
+        // An event that climbs is ignored, so resolving cannot loop.
+        limits.record("a", Low, Some(High));
+        assert_eq!(limits.resolve("a", Low), None);
     }
 }

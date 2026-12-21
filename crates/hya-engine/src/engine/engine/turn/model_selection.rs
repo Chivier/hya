@@ -5,6 +5,17 @@ use crate::engine::TurnBinding;
 use crate::provider::Capabilities;
 use hya_domain::domain::{ModelRef, Projection, SessionId};
 
+/// Where a turn's model was read from, and so whether the session can change it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ModelSource {
+    /// The session's override for the agent, stored on the root session.
+    SessionAgent,
+    /// The session's own model.
+    Session,
+    /// The request, configuration or a category. Not the session's to change.
+    Fixed,
+}
+
 impl SessionEngine {
     pub async fn root_turn_model_with_capabilities(
         &self,
@@ -39,20 +50,41 @@ impl SessionEngine {
         proj: &Projection,
         agent: &AgentSpec,
     ) -> ModelRef {
+        self.turn_model_with_source(gen_, overlays, sid, explicit, proj, agent)
+            .0
+    }
+
+    pub(super) fn turn_model_with_source(
+        &self,
+        gen_: &crate::engine::RuntimeGeneration,
+        overlays: Option<&TurnBinding>,
+        sid: &str,
+        explicit: Option<&ModelRef>,
+        proj: &Projection,
+        agent: &AgentSpec,
+    ) -> (ModelRef, ModelSource) {
         let router = gen_.provider_router();
-        explicit
-            .cloned()
-            .or_else(|| overlays?.session_agent_model(sid).cloned())
-            .or_else(|| overlays?.configured_agent_model(sid).cloned())
-            .or_else(|| {
-                let def = overlays?.agent_catalog().resolve(sid)?;
+        if let Some(m) = explicit {
+            return (m.clone(), ModelSource::Fixed);
+        }
+        if let Some(m) = overlays.and_then(|b| b.session_agent_model(sid)) {
+            return (m.clone(), ModelSource::SessionAgent);
+        }
+        let configured = overlays.and_then(|b| {
+            b.configured_agent_model(sid).cloned().or_else(|| {
                 crate::engine::category::resolve_configured_agent_model(
-                    &def.model_policy,
+                    &b.agent_catalog().resolve(sid)?.model_policy,
                     gen_.model_categories(),
                     &|c| router.resolve(c).is_some(),
                 )
             })
-            .or_else(|| proj.session.model.clone())
-            .unwrap_or_else(|| agent.model.clone())
+        });
+        if let Some(m) = configured {
+            return (m, ModelSource::Fixed);
+        }
+        match &proj.session.model {
+            Some(m) => (m.clone(), ModelSource::Session),
+            None => (agent.model.clone(), ModelSource::Fixed),
+        }
     }
 }

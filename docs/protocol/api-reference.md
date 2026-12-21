@@ -70,6 +70,8 @@ distinct session override and applies the saved value live.
 
 Empty effort clears the preference. Emits a live `catalogUpdated` frame
 (sessions on the model may now resolve another `effective_effort`).
+An effort the model does not list is saved as the next lower one it lists,
+or cleared when there is none: the response has the saved value.
 
 ### `AgentModels.SetAgentEffort`
 
@@ -1202,6 +1204,7 @@ One agent's saved runtime effort choice (empty when cleared).
 | `provider_id` (1) | `string` |  |
 | `model_id` (2) | `string` |  |
 | `effort` (3) | `string` |  |
+| `session` (4) | `string` | Session that records a `hya/engine` `effort_fallback` event when the effort is lowered. Unset or unknown: the response alone shows it. |
 
 ### `AgentModelSelection`
 

@@ -898,7 +898,10 @@ pub(super) async fn set_model_effort_preference(
             .filter(|s| !s.is_empty())
         && let Ok(sid) = parse_session(sid_str)
     {
-        let _ = st.engine.emit_effort_fallback(sid, fb).await;
+        // The preference is saved. A missing session only loses the warning.
+        if st.engine.session_exists(sid).await? {
+            st.engine.emit_effort_fallback(sid, fb).await?;
+        }
     }
     st.notify_catalog_updated();
     let row = ctrl

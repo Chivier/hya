@@ -19,6 +19,7 @@ use super::{
     sessions::{Sessions, require_session},
 };
 use crate::{
+    core_kernel::kernel::effort_fallback::{EffortLimits, split_effort},
     engine::{EffortSource, SessionEngine, TurnBinding},
     provider::ReasoningEffort,
 };
@@ -535,10 +536,15 @@ impl SessionBatch<'_> {
                 &self.prefs.model,
             );
             perm_binding = Some(binding);
-            info.effective_effort = res
-                .effort
-                .map(|e| e.as_str().to_owned())
-                .unwrap_or_default();
+            // The user picked a suffix. Any other effort may be one the model
+            // has already rejected in this session.
+            let effort = match res.source {
+                EffortSource::Suffix => res.effort,
+                _ => res
+                    .effort
+                    .and_then(|e| EffortLimits::of(proj).resolve(split_effort(model).0, e)),
+            };
+            info.effective_effort = effort.map(|e| e.as_str().to_owned()).unwrap_or_default();
             use {EffortSource as E, pb::EffortSource as P};
             info.effort_source = match res.source {
                 E::Suffix => P::Suffix,

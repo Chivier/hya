@@ -31,8 +31,8 @@ use serde_json::{Value, json};
 
 use crate::server::harness::{
     assert_bad, assert_err, collect_sse, default_caps, engine_on, get_json, grpc_channel,
-    grpc_code, grpc_json, id_str, ok_get, ok_patch, ok_post, ok_put, post, put, run_prompt, send,
-    state_of, state_with_provider,
+    grpc_code, grpc_json, id_str, ok_get, ok_patch, ok_post, ok_put, patch, post, put, run_prompt,
+    send, state_of, state_with_provider,
 };
 use crate::server::support;
 
@@ -754,6 +754,149 @@ async fn reasoning_effort_variants_and_session_info_effort_sources() {
     run_prompt(&app, &session, "go").await;
     assert_eq!(requests.lock().unwrap().last().unwrap().reasoning, None);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Lists low to high for `effort/listed`. `effort/open` lists every level but
+/// only takes the same three.
+struct UpToHigh;
+#[async_trait]
+impl Provider for UpToHigh {
+    crate::doubles::provider!("effort", streaming_tool_calls: true, reasoning_request: true);
+    fn catalog(&self) -> Vec<ProviderModel> {
+        let row = |model: &str, variants: &[&str]| ProviderModel {
+            provider_id: "effort".into(),
+            reasoning_variants: variants.iter().map(|v| (*v).to_owned()).collect(),
+            reasoning_default: None,
+            ..catalog_row(model, ModelCatalogSource::Configured, None, 0, 0)
+        };
+        vec![
+            row("listed", &["low", "medium", "high"]),
+            row("open", &["low", "medium", "high", "xhigh", "max"]),
+        ]
+    }
+    async fn stream(
+        &self,
+        req: CompletionRequest,
+        session: SessionId,
+        message: MessageId,
+    ) -> Result<EventStream, ProviderError> {
+        if req.reasoning.is_some_and(|e| e > ReasoningEffort::High) {
+            return Err(ProviderError::HttpStatus {
+                status: 400,
+                message: "reasoning_effort: Input should be 'low', 'medium' or 'high'".into(),
+                retry_after: None,
+            });
+        }
+        Ok(Box::pin(futures::stream::iter([Ok(
+            crate::events::finished(session, message, Role::Assistant, FinishReason::Stop),
+        )])))
+    }
+}
+
+async fn effort_warnings(engine: &SessionEngine, session: &str) -> Vec<Value> {
+    let log = engine.replay(session.parse().unwrap()).await.unwrap();
+    log.into_iter()
+        .filter_map(|env| match env.event {
+            Event::Extension { kind, payload, .. } if kind == "effort_fallback" => Some(json!([
+                payload["model"],
+                payload["requested_effort"],
+                payload["effective_effort"]
+            ])),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn unsupported_session_efforts_are_lowered_with_a_warning_and_unknown_ones_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = SessionStore::connect_memory().await.unwrap();
+    let owner = OwnerRunId::new();
+    store.claim_runtime_owner(owner).unwrap();
+    let engine = Arc::new(
+        SessionEngine::new(
+            store.clone(),
+            Arc::new(ProviderRouter::new().with(Arc::new(UpToHigh))),
+            support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default())),
+            PermissionPlane::new(PermissionPolicy::default()).0,
+            EventBus::default(),
+        )
+        .with_global_reasoning(Some(ReasoningEffort::Max)),
+    );
+    let ctrl = PersistentAgentModelControl::load(
+        store.clone(),
+        owner,
+        engine.runtime_registry().clone(),
+        engine.clone(),
+    )
+    .await
+    .unwrap();
+    let app = router(
+        state_of(store, Arc::clone(&engine), root.clone())
+            .with_agent_model_control(ctrl)
+            .build(),
+    );
+    let create = |model: &str| json!({"agent": "build", "model": model, "title": "Old", "workdir": root.to_string_lossy()});
+    let lowered = json!(["effort/listed", "max", "high"]);
+
+    // Create and update treat the same reference alike.
+    let made = ok_post(&app, "/v2/sessions", create("effort/listed#max")).await;
+    let session = id_str(&made["session"]["id"]);
+    let uri = format!("/v2/sessions/{session}");
+    assert_eq!(made["session"]["model"]["variant"], "high");
+    assert_eq!(effort_warnings(&engine, &session).await, [lowered]);
+    let patched = json!({"title": "New", "model": "effort/listed#max"});
+    let _ = ok_patch(&app, &uri, patched).await;
+    let info = ok_get(&app, &uri).await;
+    assert_eq!(
+        (&info["title"], &info["model"]["variant"]),
+        (&json!("New"), &json!("high"))
+    );
+    assert_eq!(effort_warnings(&engine, &session).await.len(), 2);
+
+    // A refused update changes nothing, and a refused create makes nothing.
+    let sessions = ok_get(&app, "/v2/sessions").await["sessions"].clone();
+    for model in ["effort/listed#bogus", "effort/listed#"] {
+        let body = json!({"title": "Partial", "model": model});
+        assert_bad(patch(&app, &uri, body).await);
+        assert_eq!(ok_get(&app, &uri).await["title"], "New", "{model}");
+        assert_bad(post(&app, "/v2/sessions", create(model)).await);
+    }
+    assert_eq!(ok_get(&app, "/v2/sessions").await["sessions"], sessions);
+
+    // A saved preference is lowered too, and names the session if it has one.
+    let saved = ok_put(
+        &app,
+        "/v2/model-effort-preferences/effort/listed",
+        json!({"effort": "max", "session": session}),
+    )
+    .await;
+    assert_eq!(saved["effort"], "high");
+    assert_eq!(effort_warnings(&engine, &session).await.len(), 3);
+    assert_bad(
+        put(
+            &app,
+            "/v2/model-effort-preferences/effort/listed",
+            json!({"effort": "bogus"}),
+        )
+        .await,
+    );
+
+    // An effort from settings keeps its selector, and clients see what is sent.
+    let made = ok_post(&app, "/v2/sessions", create("effort/open")).await;
+    let session = id_str(&made["session"]["id"]);
+    assert_eq!(made["session"]["effectiveEffort"], "max");
+    run_prompt(&app, &session, "go").await;
+    let info = ok_get(&app, &format!("/v2/sessions/{session}")).await;
+    assert_eq!(info["effectiveEffort"], "high");
+    assert_eq!(info["effortSource"], "EFFORT_SOURCE_GLOBAL_DEFAULT");
+    assert!(
+        info["model"]["variant"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty()
+    );
 }
 
 // ---- Message Attribution ----
