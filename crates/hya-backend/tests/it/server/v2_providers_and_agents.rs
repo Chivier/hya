@@ -644,6 +644,12 @@ async fn catalog_puts_reject_non_object_json_without_clearing_state() {
     for (uri, value) in &settings {
         let _ = ok_put(&app, uri, value.clone()).await;
     }
+    // The response carries the label that was stored, not the alias that was sent.
+    for (sent, stored) in [("Presist", "persistent"), ("med", "medium"), ("low", "low")] {
+        let put = ok_put(&app, "/v2/agent-efforts/general", json!({"effort": sent})).await;
+        assert_eq!(put["effort"], stored);
+        assert_eq!(read().await.0["effort"], stored);
+    }
     let before = read().await;
     assert_eq!(before.0["preference"]["modelId"], "offline");
     assert_eq!(before.1["configuration"]["modelId"], "offline");

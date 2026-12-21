@@ -909,15 +909,15 @@ pub(super) async fn set_agent_effort(
 ) -> V2Res<pb::AgentEffort> {
     let ctrl = am_ctrl(&st)?;
     let effort = match body.as_ref().and_then(|Json(v)| v.get("effort")) {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) => s.trim().to_owned(),
+        None | Some(Value::Null) => "",
+        Some(Value::String(s)) => s.trim(),
         Some(_) => {
             return Err(V2Error::invalid_argument(
                 "invalid request body: `effort` must be a string",
             ));
         }
     };
-    provider_catalog::validate_agent_effort(&effort)?;
+    let effort = provider_catalog::canonical_agent_effort(effort)?;
     let dir = body
         .as_ref()
         .and_then(|Json(v)| v.get("directory"))
@@ -933,11 +933,11 @@ pub(super) async fn set_agent_effort(
     {
         return Err(V2Error::not_found(format!("unknown Agent `{id}`")));
     }
-    ctrl.set_agent_effort(&id, (!effort.is_empty()).then_some(effort.as_str()))
+    ctrl.set_agent_effort(&id, (!effort.is_empty()).then_some(effort))
         .await?;
     st.notify_catalog_updated();
     Ok(Json(pb::AgentEffort {
         agent_id: id,
-        effort,
+        effort: effort.to_owned(),
     }))
 }

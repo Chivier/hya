@@ -299,11 +299,11 @@ pub async fn with_agent_effort(
     Ok(row)
 }
 
-pub fn validate_agent_effort(effort: &str) -> Result<(), ApiError> {
-    if !effort.is_empty() && ReasoningEffort::parse(effort).is_none() {
-        return Err(ApiError::invalid_argument(format!(
-            "unknown thinking effort `{effort}`"
-        )));
+pub fn canonical_agent_effort(effort: &str) -> Result<&'static str, ApiError> {
+    if effort.is_empty() {
+        return Ok("");
     }
-    Ok(())
+    ReasoningEffort::parse(effort)
+        .map(ReasoningEffort::as_str)
+        .ok_or_else(|| ApiError::invalid_argument(format!("unknown thinking effort `{effort}`")))
 }
