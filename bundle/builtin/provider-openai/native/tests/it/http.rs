@@ -252,53 +252,40 @@ async fn responses_reasoning_efforts() {
         vec!["none", "low", "medium", "high", "xhigh", "max"]
     );
 
-    // Non-reasoning GPT-4o / GPT-4.1 and o-series effort bounds return Incompatible errors.
-    let strict_prov = route(
+    // Rows without metadata advertise the levels known for the family.
+    let hinted = hya_provider_openai_core::codec::catalog_discovery::parse_catalog_payload(
+        &OpenAiResponsesProtocol,
+        &json!({"data": [{"id": "gpt-4o"}, {"id": "o4-mini"}, {"id": "gpt-5.5"}]}),
+    )
+    .unwrap();
+    assert_eq!(hinted[0].reasoning_variants, ["none"]);
+    assert_eq!(hinted[1].reasoning_variants, ["low", "medium", "high"]);
+    assert!(hinted[2].reasoning_variants.is_empty());
+
+    // The encoder only hints: active labels go out verbatim, and `none` leaves the
+    // field out on models that have no reasoning to disable.
+    let hint_prov = route(
         "openai",
         "https://api.openai.com/v1",
         Some("t".into()),
-        [
-            "gpt-4o".into(),
-            "gpt-4.1".into(),
-            "o3".into(),
-            "o4-mini".into(),
-        ],
+        ["gpt-4o".into(), "gpt-4.1".into(), "o3".into()],
     )
     .unwrap();
+    let body = |model: &str, effort| {
+        let mut r = req(model);
+        r.reasoning = Some(effort);
+        hint_prov.encoded_body(r).unwrap()
+    };
     for non_reasoning in ["openai/gpt-4o", "openai/gpt-4.1"] {
-        for effort in [ReasoningEffort::Off, ReasoningEffort::High] {
-            let mut r = req(non_reasoning);
-            r.reasoning = Some(effort);
-            let err = strict_prov.encoded_body(r).unwrap_err();
-            assert!(
-                matches!(&err, ProviderError::Incompatible(msg) if msg.contains("does not support")),
-                "expected Incompatible for {non_reasoning} + {effort:?}, got {err:?}"
-            );
-        }
+        let off = body(non_reasoning, ReasoningEffort::Off);
+        assert!(off.get("reasoning").is_none(), "{non_reasoning}: {off}");
+        assert!(off.get("include").is_none(), "{non_reasoning}: {off}");
+        let high = body(non_reasoning, ReasoningEffort::High);
+        assert_eq!(high["reasoning"]["effort"], "high");
     }
-    for o_model in ["openai/o3", "openai/o4-mini"] {
-        let mut ok_req = req(o_model);
-        ok_req.reasoning = Some(ReasoningEffort::High);
-        assert!(strict_prov.encoded_body(ok_req).is_ok());
-
-        for bad in [
-            ReasoningEffort::Off,
-            ReasoningEffort::Minimal,
-            ReasoningEffort::XHigh,
-            ReasoningEffort::Max,
-        ] {
-            let mut bad_req = req(o_model);
-            bad_req.reasoning = Some(bad);
-            let err = strict_prov.encoded_body(bad_req).unwrap_err();
-            assert!(
-                matches!(
-                    &err,
-                    ProviderError::Incompatible(msg)
-                        if msg.contains("supported: low, medium, high")
-                ),
-                "expected Incompatible for {o_model} + {bad:?}, got {err:?}"
-            );
-        }
+    for effort in [ReasoningEffort::Off, ReasoningEffort::XHigh] {
+        let body = body("openai/o3", effort);
+        assert_eq!(body["reasoning"]["effort"], effort.as_str());
     }
 }
 

@@ -123,7 +123,14 @@ impl Protocol for OpenAiResponsesProtocol {
             string_rows: false,
             reasoning: openai_responses_reasoning,
         };
-        parse_rows(payload, &OPENAI_RESPONSES_ROWS)
+        let mut models = parse_rows(payload, &OPENAI_RESPONSES_ROWS)?;
+        for model in &mut models {
+            if model.reasoning_variants.is_empty() {
+                let known = known_responses_efforts(&model.id.to_ascii_lowercase());
+                model.reasoning_variants = known.iter().map(|label| (*label).to_owned()).collect();
+            }
+        }
+        Ok(models)
     }
 
     fn reasoning_replay_policy(&self) -> crate::codec::ReasoningReplayPolicy {
@@ -181,7 +188,11 @@ impl Protocol for OpenAiResponsesProtocol {
         if let Some(instructions) = &req.system {
             body["instructions"] = json!(instructions);
         }
-        if let Some(reasoning) = req.reasoning {
+        let bare = hya_bus::context::bare_model_id(&req.model).to_ascii_lowercase();
+        if let Some(reasoning) = req
+            .reasoning
+            .filter(|effort| *effort != ReasoningEffort::Off || !is_non_reasoning_gpt(&bare))
+        {
             if matches!(
                 reasoning,
                 ReasoningEffort::Ultra | ReasoningEffort::Persistent
@@ -191,7 +202,6 @@ impl Protocol for OpenAiResponsesProtocol {
                     reasoning.as_str()
                 )));
             }
-            validate_openai_responses_model_effort(&req.model, reasoning)?;
             body["reasoning"] = json!({
                 "effort": reasoning.as_str(),
                 "summary": "auto",
@@ -449,42 +459,28 @@ fn openai_responses_reasoning(
     (default, variants)
 }
 
-fn validate_openai_responses_model_effort(
-    model: &ModelRef,
-    effort: ReasoningEffort,
-) -> Result<(), ProviderError> {
-    let raw_bare = hya_bus::context::bare_model_id(model);
-    let bare = raw_bare.trim().to_ascii_lowercase();
-    let is_non_reasoning_gpt = bare.starts_with("gpt-3.5")
-        || bare == "gpt-4"
-        || bare.starts_with("gpt-4-")
-        || bare.starts_with("gpt-4o")
-        || bare.starts_with("gpt-4.1")
-        || bare.starts_with("chatgpt-4o");
-    if is_non_reasoning_gpt {
-        return Err(ProviderError::Incompatible(format!(
-            "OpenAI model `{raw_bare}` does not support `{}` reasoning effort",
-            effort.as_str()
-        )));
+/// GPT models that take no `reasoning` field.
+fn is_non_reasoning_gpt(bare: &str) -> bool {
+    bare == "gpt-4"
+        || ["gpt-3.5", "gpt-4-", "gpt-4o", "gpt-4.1", "chatgpt-4o"]
+            .iter()
+            .any(|prefix| bare.starts_with(prefix))
+}
+
+/// Levels to advertise for a row that publishes none. This is a hint: the
+/// encoder sends any other level verbatim.
+fn known_responses_efforts(bare: &str) -> &'static [&'static str] {
+    let is_o_series = ["o1", "o3", "o4"].iter().any(|family| {
+        bare.strip_prefix(family)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    });
+    if is_non_reasoning_gpt(bare) {
+        &["none"]
+    } else if is_o_series {
+        &["low", "medium", "high"]
+    } else {
+        &[]
     }
-    let is_o_series = bare == "o1"
-        || bare.starts_with("o1-")
-        || bare == "o3"
-        || bare.starts_with("o3-")
-        || bare == "o4"
-        || bare.starts_with("o4-");
-    if is_o_series
-        && !matches!(
-            effort,
-            ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High
-        )
-    {
-        return Err(ProviderError::Incompatible(format!(
-            "OpenAI model `{raw_bare}` does not support `{}` reasoning effort (supported: low, medium, high)",
-            effort.as_str()
-        )));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

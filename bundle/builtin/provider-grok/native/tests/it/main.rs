@@ -235,12 +235,7 @@ fn grok_rejects_ultra_and_persistent_reasoning_efforts() {
         Some("tok"),
         "grok-4.5",
     );
-    for effort in [
-        ReasoningEffort::Minimal,
-        ReasoningEffort::Max,
-        ReasoningEffort::Ultra,
-        ReasoningEffort::Persistent,
-    ] {
+    for effort in [ReasoningEffort::Ultra, ReasoningEffort::Persistent] {
         let mut r = req("grok/grok-4.5");
         r.reasoning = Some(effort);
         let err = provider.encoded_body(r).unwrap_err();
@@ -318,39 +313,81 @@ fn grok_enforces_per_model_and_discovered_reasoning_efforts() {
         );
     }
 
-    // Grok 4.3 accepts none, while Grok 4.5 and Grok 4.7 reject none.
-    let mut g43_none = req("grok/grok-4.3");
-    g43_none.reasoning = Some(ReasoningEffort::Off);
-    assert_eq!(
-        provider.encoded_body(g43_none).unwrap()["reasoning"]["effort"],
-        "none"
-    );
-
-    for no_none in ["grok/grok-4.5", "grok/grok-4.7"] {
-        let mut r = req(no_none);
-        r.reasoning = Some(ReasoningEffort::Off);
-        let err = provider.encoded_body(r).unwrap_err();
-        assert!(
-            matches!(&err, ProviderError::Incompatible(msg) if msg.contains("none")),
-            "expected {no_none} to reject none, got {err:?}"
+    // Without published levels every label goes out verbatim.
+    for (model, effort) in [
+        ("grok/grok-4.3", ReasoningEffort::Off),
+        ("grok/grok-4.5", ReasoningEffort::Off),
+        ("grok/grok-4.5", ReasoningEffort::Minimal),
+        ("grok/grok-4.5", ReasoningEffort::XHigh),
+        ("grok/grok-4.7", ReasoningEffort::Max),
+    ] {
+        let mut r = req(model);
+        r.reasoning = Some(effort);
+        assert_eq!(
+            provider.encoded_body(r).unwrap()["reasoning"]["effort"],
+            effort.as_str(),
+            "{model}"
         );
     }
 
-    // Grok 4.7 accepts xhigh, while Grok 4.5 and Grok 2 reject xhigh.
-    let mut g47_xhigh = req("grok/grok-4.7");
-    g47_xhigh.reasoning = Some(ReasoningEffort::XHigh);
-    assert_eq!(
-        provider.encoded_body(g47_xhigh).unwrap()["reasoning"]["effort"],
-        "xhigh"
-    );
+    // Grok 2 has no effort parameter, so `none` sends none.
+    let mut r = req("grok/grok-2");
+    r.reasoning = Some(ReasoningEffort::Off);
+    assert!(provider.encoded_body(r).unwrap().get("reasoning").is_none());
+}
 
-    for no_xhigh in ["grok/grok-4.5", "grok/grok-2"] {
-        let mut r = req(no_xhigh);
-        r.reasoning = Some(ReasoningEffort::XHigh);
-        let err = provider.encoded_body(r).unwrap_err();
-        assert!(
-            matches!(&err, ProviderError::Incompatible(msg) if msg.contains("xhigh")),
-            "expected {no_xhigh} to reject xhigh, got {err:?}"
-        );
+/// Rows without levels get the ones in xAI's reasoning guide.
+#[test]
+fn grok_rows_without_levels_advertise_documented_ones() {
+    let to_xhigh = ["low", "medium", "high", "xhigh"].as_slice();
+    for (id, expected) in [
+        ("grok-4.3", ["none", "low", "medium"].as_slice()),
+        ("grok-4.5", &["low", "medium", "high"]),
+        ("grok-4.6", to_xhigh),
+        ("grok-4-6", to_xhigh),
+        ("grok-4.7", to_xhigh),
+        ("grok-4.20-multi-agent", to_xhigh),
+        ("grok-4.20-0309-reasoning", &[]),
+        ("grok-2", &["none"]),
+    ] {
+        let rows = hya_provider_openai_core::codec::catalog_discovery::parse_catalog_payload(
+            &GrokBuildProtocol::new(CLIENT_VERSION),
+            &json!({"data": [{"id": id}]}),
+        )
+        .unwrap();
+        assert_eq!(rows[0].reasoning_variants, expected, "{id}");
     }
+}
+
+#[test]
+fn grok_catalog_refresh_replaces_published_efforts() {
+    let protocol = Arc::new(GrokBuildProtocol::new(CLIENT_VERSION));
+    let provider = HttpProvider::new(
+        "grok",
+        protocol.clone(),
+        "https://cli-chat-proxy.grok.com/v1",
+        credential("tok", None),
+        ["grok-custom".to_string()],
+    )
+    .unwrap();
+    let refresh = |row: serde_json::Value| {
+        hya_provider_openai_core::codec::catalog_discovery::parse_catalog_payload(
+            protocol.as_ref(),
+            &json!({"data": [row]}),
+        )
+        .unwrap();
+    };
+    let accepts = |effort| {
+        let mut r = req("grok/grok-custom");
+        r.reasoning = Some(effort);
+        provider.encoded_body(r).is_ok()
+    };
+    refresh(json!({"id": "grok-custom", "reasoning_efforts": ["low", "medium"]}));
+    assert!(!accepts(ReasoningEffort::High));
+    refresh(json!({"id": "grok-custom", "reasoning_efforts": ["low", "high"]}));
+    assert!(accepts(ReasoningEffort::High));
+    assert!(!accepts(ReasoningEffort::Medium));
+    // A row that stops publishing levels no longer limits the model.
+    refresh(json!({"id": "grok-custom"}));
+    assert!(accepts(ReasoningEffort::Medium));
 }

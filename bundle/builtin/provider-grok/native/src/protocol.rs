@@ -34,17 +34,14 @@ impl GrokBuildProtocol {
         }
     }
 
-    fn supported_efforts_for(&self, model_id: &str) -> Option<Vec<ReasoningEffort>> {
-        let key = model_id.trim().to_ascii_lowercase();
-        let guard = self
-            .model_efforts
+    /// Levels the catalog published for `model_id`; the built-in table never
+    /// refuses an effort.
+    fn discovered_efforts(&self, model_id: &str) -> Option<Vec<ReasoningEffort>> {
+        self.model_efforts
             .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(cached) = guard.get(&key) {
-            return Some(cached.clone());
-        }
-        drop(guard);
-        builtin_grok_supported_efforts(&key).map(<[ReasoningEffort]>::to_vec)
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&model_key(model_id))
+            .cloned()
     }
 }
 
@@ -115,20 +112,21 @@ impl Protocol for GrokBuildProtocol {
             .model_efforts
             .write()
             .unwrap_or_else(PoisonError::into_inner);
+        // Each payload replaces what an earlier one said about its models.
+        for model in &models {
+            cache.remove(&model_key(&model.id));
+        }
         for model in &mut models {
-            let key = model.id.trim().to_ascii_lowercase();
-            if !model.reasoning_variants.is_empty() {
-                let parsed: Vec<ReasoningEffort> = model
-                    .reasoning_variants
-                    .iter()
-                    .filter_map(|label| ReasoningEffort::parse(label))
-                    .collect();
-                if !parsed.is_empty() {
-                    cache.entry(key).or_insert(parsed);
-                }
-            } else if let Some(builtin) = builtin_grok_supported_efforts(&key)
-                && !builtin.is_empty()
-            {
+            let key = model_key(&model.id);
+            // `grok_reasoning` keeps only labels that parse.
+            let published: Vec<ReasoningEffort> = model
+                .reasoning_variants
+                .iter()
+                .filter_map(|label| ReasoningEffort::parse(label))
+                .collect();
+            if !published.is_empty() {
+                cache.entry(key).or_insert(published);
+            } else if let Some(builtin) = builtin_grok_supported_efforts(&key) {
                 model.reasoning_variants = builtin.iter().map(|e| e.as_str().to_owned()).collect();
             }
         }
@@ -161,12 +159,7 @@ impl Protocol for GrokBuildProtocol {
         limit: Option<u32>,
         replayed: bool,
     ) -> Result<Value, ProviderError> {
-        if let Some(
-            effort @ (ReasoningEffort::Minimal
-            | ReasoningEffort::Max
-            | ReasoningEffort::Ultra
-            | ReasoningEffort::Persistent),
-        ) = req.reasoning
+        if let Some(effort @ (ReasoningEffort::Ultra | ReasoningEffort::Persistent)) = req.reasoning
         {
             return Err(ProviderError::Incompatible(format!(
                 "Grok does not support `{}` reasoning effort",
@@ -175,15 +168,9 @@ impl Protocol for GrokBuildProtocol {
         }
         if let Some(effort) = req.reasoning {
             let bare = hya_bus::context::bare_model_id(&req.model);
-            if let Some(supported) = self.supported_efforts_for(bare)
+            if let Some(supported) = self.discovered_efforts(bare)
                 && !supported.contains(&effort)
             {
-                if supported.is_empty() {
-                    return Err(ProviderError::Incompatible(format!(
-                        "Grok model `{bare}` does not support `{}` reasoning effort",
-                        effort.as_str()
-                    )));
-                }
                 let labels: Vec<&str> = supported.iter().map(|e| e.as_str()).collect();
                 return Err(ProviderError::Incompatible(format!(
                     "Grok model `{bare}` does not support `{}` reasoning effort (supported: {})",
@@ -193,6 +180,12 @@ impl Protocol for GrokBuildProtocol {
             }
         }
         let mut body = OpenAiResponsesProtocol.encode_fields(req, limit, replayed)?;
+        if req.reasoning == Some(ReasoningEffort::Off)
+            && is_non_reasoning_grok(&model_key(hya_bus::context::bare_model_id(&req.model)))
+            && let Some(fields) = body.as_object_mut()
+        {
+            fields.shift_remove("reasoning");
+        }
 
         // Keep the Grok Build function tool payload free of OpenAI's strict field.
         if let Some(tools) = body["tools"].as_array_mut() {
@@ -267,35 +260,48 @@ fn grok_reasoning(object: &Map<String, Value>) -> (Option<String>, Vec<String>) 
     (default, variants)
 }
 
+fn model_key(model_id: &str) -> String {
+    model_id.trim().to_ascii_lowercase()
+}
+
+/// Models without a `reasoning_effort` parameter.
+fn is_non_reasoning_grok(model_id: &str) -> bool {
+    model_id == "grok-2"
+        || model_id.starts_with("grok-2-")
+        || model_id.starts_with("grok-2.")
+        || model_id == "grok-3"
+        || (model_id.starts_with("grok-3-") && !model_id.starts_with("grok-3-mini"))
+}
+
+/// Levels documented at <https://docs.x.ai/docs/guides/reasoning>, advertised
+/// for a catalog row that publishes none. `None` when the guide does not list
+/// the model.
 fn builtin_grok_supported_efforts(model_id: &str) -> Option<&'static [ReasoningEffort]> {
     use ReasoningEffort::{High, Low, Medium, Off, XHigh};
 
-    if model_id == "grok-2" || model_id.starts_with("grok-2-") || model_id.starts_with("grok-2.") {
-        return Some(&[]);
+    if is_non_reasoning_grok(model_id) {
+        return Some(&[Off]);
     }
     if model_id.starts_with("grok-3-mini") {
         return Some(&[Low, High]);
     }
-    if model_id == "grok-3" || model_id.starts_with("grok-3-") {
-        return Some(&[]);
+    // Some catalogs spell the minor version with a dash.
+    let id = model_id.replacen("grok-4-", "grok-4.", 1);
+    let is = |prefixes: &[&str]| prefixes.iter().any(|prefix| id.starts_with(prefix));
+    if is(&["grok-4.3"]) {
+        return Some(&[Off, Low, Medium]);
     }
-    if model_id.starts_with("grok-4.3") || model_id.starts_with("grok-4-3") {
-        return Some(&[Off, Low, Medium, High]);
-    }
-    if model_id.starts_with("grok-4.7")
-        || model_id.starts_with("grok-4-7")
-        || model_id.starts_with("grok-4.8")
-        || model_id.starts_with("grok-4-8")
-        || model_id.starts_with("grok-5")
-    {
-        return Some(&[Low, Medium, High, XHigh]);
-    }
-    if model_id == "grok-4"
-        || model_id.starts_with("grok-4.")
-        || model_id.starts_with("grok-4-")
-        || model_id.starts_with("grok-code")
-    {
+    if is(&["grok-4.5"]) {
         return Some(&[Low, Medium, High]);
+    }
+    if is(&[
+        "grok-4.6",
+        "grok-4.7",
+        "grok-4.8",
+        "grok-5",
+        "grok-4.20-multi-agent",
+    ]) {
+        return Some(&[Low, Medium, High, XHigh]);
     }
     None
 }

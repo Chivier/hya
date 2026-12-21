@@ -15,17 +15,10 @@ use hya_provider_openai_core::{
 use serde_json::{Value, json};
 
 const TOOL_NAMESPACE: &str = "hya";
-const CHATGPT_REASONING_LABELS: &[&str] = &[
-    "none",
-    "minimal",
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-    "ultra",
-    "persistent",
-];
+/// Labels assumed for a model with no known levels. `ultra` and `persistent`
+/// exist only on models whose catalog row or built-in profile lists them.
+const CHATGPT_REASONING_LABELS: &[&str] =
+    &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const UNSUPPORTED_FIELDS: &[&str] = &[
     "temperature",
     "max_output_tokens",
@@ -50,6 +43,21 @@ struct ModelReasoningProfile {
     default: Option<ReasoningEffort>,
     supported: Vec<ReasoningEffort>,
     multi_agent_effort: Option<ReasoningEffort>,
+}
+
+impl ModelReasoningProfile {
+    /// The level sent for `ultra`: the published multi-agent effort, else the
+    /// model's highest level. `None` when the model has no `ultra` preset.
+    fn ultra_wire_effort(&self) -> Option<ReasoningEffort> {
+        use ReasoningEffort::{High, Low, Max, Medium, Ultra, XHigh};
+        if !self.supported.contains(&Ultra) {
+            return None;
+        }
+        self.multi_agent_effort
+            .into_iter()
+            .chain([Max, XHigh, High, Medium, Low])
+            .find(|effort| self.supported.contains(effort))
+    }
 }
 
 /// Responses protocol for ChatGPT plan usage (`kind: openai-chatgpt`).
@@ -81,68 +89,63 @@ impl ChatGptProtocol {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&slug)
             .cloned();
-        let profile = match discovered.or_else(|| fallback_model_profile(&slug)) {
-            Some(profile) => profile,
-            None => {
-                if matches!(effort, ReasoningEffort::Ultra | ReasoningEffort::Persistent) {
-                    return Err(ProviderError::Incompatible(format!(
-                        "ChatGPT model `{display}` does not support `{}` reasoning effort",
-                        effort.as_str()
-                    )));
-                }
-                return Ok(Some(effort.as_str()));
+        // Only published levels can refuse an effort; the built-in table is a hint.
+        if let Some(profile) = &discovered
+            && !profile.supported.contains(&effort)
+        {
+            if profile.supported.is_empty() && effort == ReasoningEffort::Off {
+                return Ok(None);
             }
-        };
-        if !profile.supported.contains(&effort) {
-            if profile.supported.is_empty() {
-                return Err(ProviderError::Incompatible(format!(
-                    "ChatGPT model `{display}` does not support reasoning effort `{}`",
-                    effort.as_str()
-                )));
-            }
-            let supported = profile
-                .supported
-                .iter()
-                .map(|item| item.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(ProviderError::Incompatible(format!(
-                "ChatGPT model `{display}` does not support `{}` reasoning effort (supported: {supported})",
-                effort.as_str()
-            )));
+            return Err(unsupported_effort(display, effort, &profile.supported));
         }
-        let wire = match effort {
+        match effort {
             // Keep "persistent" in local settings; the Responses API calls it "disabled".
-            ReasoningEffort::Persistent => "disabled",
-            ReasoningEffort::Ultra => profile
-                .multi_agent_effort
-                .filter(|candidate| {
-                    !matches!(
-                        candidate,
-                        ReasoningEffort::Ultra | ReasoningEffort::Persistent
-                    ) && profile.supported.contains(candidate)
-                })
-                .or_else(|| {
-                    profile
-                        .supported
-                        .contains(&ReasoningEffort::Max)
-                        .then_some(ReasoningEffort::Max)
-                })
-                .or_else(|| {
-                    profile.supported.iter().rev().copied().find(|candidate| {
-                        !matches!(
-                            candidate,
-                            ReasoningEffort::Ultra
-                                | ReasoningEffort::Persistent
-                                | ReasoningEffort::Off
-                        )
+            ReasoningEffort::Persistent => Ok(Some("disabled")),
+            // "ultra" is a Codex preset, not a wire value: send the model's delegation effort.
+            ReasoningEffort::Ultra => {
+                let profile = discovered.or_else(|| fallback_model_profile(&slug));
+                profile
+                    .as_ref()
+                    .and_then(ModelReasoningProfile::ultra_wire_effort)
+                    .map(|wire| Some(wire.as_str()))
+                    .ok_or_else(|| {
+                        let supported = profile.map(|p| p.supported).unwrap_or_default();
+                        unsupported_effort(display, effort, &supported)
                     })
-                })
-                .unwrap_or(ReasoningEffort::Medium)
-                .as_str(),
-            other => other.as_str(),
-        };
-        Ok(Some(wire))
+            }
+            ReasoningEffort::Off if is_non_reasoning_slug(&slug) => Ok(None),
+            other => Ok(Some(other.as_str())),
+        }
+    }
+}
+
+fn unsupported_effort(
+    model: &str,
+    effort: ReasoningEffort,
+    supported: &[ReasoningEffort],
+) -> ProviderError {
+    let suffix = if supported.is_empty() {
+        String::new()
+    } else {
+        format!(" (supported: {})", effort_labels(supported).join(", "))
+    };
+    ProviderError::Incompatible(format!(
+        "ChatGPT model `{model}` does not support `{}` reasoning effort{suffix}",
+        effort.as_str()
+    ))
+}
+
+fn effort_labels(efforts: &[ReasoningEffort]) -> Vec<String> {
+    efforts.iter().map(|e| e.as_str().to_owned()).collect()
+}
+
+/// Variants of a catalog row. A model without reasoning levels advertises only
+/// `none`: the host reads an empty list as unknown and offers every label.
+fn advertised_variants(supported: &[ReasoningEffort]) -> Vec<String> {
+    if supported.is_empty() {
+        vec![ReasoningEffort::Off.as_str().to_owned()]
+    } else {
+        effort_labels(supported)
     }
 }
 
@@ -185,68 +188,57 @@ fn parse_gpt_minor(rest: &str) -> (u32, &str) {
     }
 }
 
+fn is_non_reasoning_slug(slug: &str) -> bool {
+    slug.starts_with("gpt-4") || slug.starts_with("gpt-3.5")
+}
+
+/// Best-known levels of a model whose row publishes none. GPT-5.6 and later
+/// follow the Codex model catalog, older models the OpenAI model pages.
 fn fallback_model_profile(slug: &str) -> Option<ModelReasoningProfile> {
     use ReasoningEffort::{High, Low, Max, Medium, Minimal, Off, Persistent, Ultra, XHigh};
+    let profile = |default, supported: &[ReasoningEffort], multi_agent_effort| {
+        Some(ModelReasoningProfile {
+            default,
+            supported: supported.to_vec(),
+            multi_agent_effort,
+        })
+    };
     if let Some(rest) = slug.strip_prefix("gpt-6") {
         let (minor, variant) = parse_gpt_minor(rest);
-        if minor >= 3 && variant.starts_with("astra") {
-            return Some(ModelReasoningProfile {
-                default: Some(Low),
-                supported: vec![Low, Medium, High, XHigh, Max, Ultra, Persistent],
-                multi_agent_effort: Some(XHigh),
-            });
+        let astra = variant.starts_with("astra");
+        let sol = variant.starts_with("sol");
+        let default = Some(if matches!(minor, 1 | 2) { Low } else { Medium });
+        if minor >= 3 && astra {
+            let levels = [Low, Medium, High, XHigh, Max, Ultra, Persistent];
+            return profile(default, &levels, Some(XHigh));
         }
-        if minor >= 3
-            || (minor == 2 && (variant.starts_with("sol") || variant.starts_with("astra")))
-            || (minor == 1 && variant.starts_with("terra"))
-        {
-            return Some(ModelReasoningProfile {
-                default: Some(Low),
-                supported: vec![Low, Medium, High, XHigh, Max, Ultra],
-                multi_agent_effort: Some(XHigh),
-            });
+        if astra || sol || variant.starts_with("terra") {
+            let multi_agent = (minor > 0 || astra).then_some(XHigh);
+            let levels = [Low, Medium, High, XHigh, Max, Ultra];
+            return profile(default, &levels, multi_agent);
         }
-        return Some(ModelReasoningProfile {
-            default: Some(Medium),
-            supported: vec![Low, Medium, High, XHigh, Max],
-            multi_agent_effort: None,
-        });
+        return profile(default, &[Low, Medium, High, XHigh, Max], None);
     }
     if let Some(rest) = slug.strip_prefix("gpt-5") {
         let (minor, variant) = parse_gpt_minor(rest);
-        if minor >= 6 && (variant.starts_with("sol") || variant.starts_with("terra")) {
-            return Some(ModelReasoningProfile {
-                default: Some(Low),
-                supported: vec![Low, Medium, High, XHigh, Max, Ultra],
-                multi_agent_effort: Some(XHigh),
-            });
-        }
-        if matches!(minor, 1 | 2) {
-            return Some(ModelReasoningProfile {
-                default: Some(Medium),
-                supported: vec![Off, Low, Medium, High, XHigh],
-                multi_agent_effort: None,
-            });
-        }
-        return Some(ModelReasoningProfile {
-            default: Some(Medium),
-            supported: vec![Off, Minimal, Low, Medium, High, XHigh],
-            multi_agent_effort: None,
-        });
+        let sol = variant.starts_with("sol");
+        return match minor {
+            0 => profile(Some(Medium), &[Minimal, Low, Medium, High], None),
+            1 => profile(Some(Medium), &[Off, Low, Medium, High], None),
+            2..=5 => profile(Some(Medium), &[Off, Low, Medium, High, XHigh], None),
+            _ if sol || variant.starts_with("terra") => profile(
+                Some(if sol { Low } else { Medium }),
+                &[Low, Medium, High, XHigh, Max, Ultra],
+                None,
+            ),
+            _ => profile(Some(Medium), &[Low, Medium, High, XHigh, Max], None),
+        };
     }
-    if slug.starts_with("gpt-4") || slug.starts_with("gpt-3.5") {
-        return Some(ModelReasoningProfile {
-            default: None,
-            supported: Vec::new(),
-            multi_agent_effort: None,
-        });
+    if is_non_reasoning_slug(slug) {
+        return profile(None, &[], None);
     }
     if slug.starts_with("o1") || slug.starts_with("o3") || slug.starts_with("o4") {
-        return Some(ModelReasoningProfile {
-            default: Some(Medium),
-            supported: vec![Low, Medium, High],
-            multi_agent_effort: None,
-        });
+        return profile(Some(Medium), &[Low, Medium, High], None);
     }
     None
 }
@@ -282,15 +274,15 @@ impl Protocol for ChatGptProtocol {
                 .and_then(Value::as_str)
                 .and_then(ReasoningEffort::parse)
                 .filter(|effort| {
-                    !matches!(effort, ReasoningEffort::Ultra | ReasoningEffort::Persistent)
+                    !matches!(
+                        effort,
+                        ReasoningEffort::Off | ReasoningEffort::Ultra | ReasoningEffort::Persistent
+                    )
                 });
             let (reasoning_default, reasoning_variants) = if let Some(supported) =
                 parse_supported_efforts(row.get("supported_reasoning_levels"))
             {
-                let variants = supported
-                    .iter()
-                    .map(|effort| effort.as_str().to_owned())
-                    .collect();
+                let variants = advertised_variants(&supported);
                 discovered_profiles.insert(
                     slug,
                     ModelReasoningProfile {
@@ -301,11 +293,7 @@ impl Protocol for ChatGptProtocol {
                 );
                 (default_str, variants)
             } else if let Some(fallback) = fallback_model_profile(&slug) {
-                let variants = fallback
-                    .supported
-                    .iter()
-                    .map(|effort| effort.as_str().to_owned())
-                    .collect();
+                let variants = advertised_variants(&fallback.supported);
                 let resolved_default = default_str
                     .or_else(|| fallback.default.map(|effort| effort.as_str().to_owned()));
                 (resolved_default, variants)
