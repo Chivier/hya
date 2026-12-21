@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { repoRoot, resolveDocsBase, resolvePagesBase } from '../src/lib/paths.mjs';
+import { assetHash } from './fingerprint-assets.mjs';
 
 const pagesOutput = path.resolve('dist-pages');
 const docsOutput = path.join(pagesOutput, 'docs');
@@ -28,6 +29,14 @@ for (const [, rawUrl] of landingHtml.matchAll(/(?:href|src)="([^"#?]+)(?:[?#][^"
 }
 assert.deepEqual(brokenLanding, [], `Broken root landing page links:\n${brokenLanding.join('\n')}`);
 assert.ok(landingHtml.includes('href="docs/"'), 'Root landing page must link to docs/');
+assert.ok(
+  landingHtml.includes(`href="style.css?v=${assetHash(path.join(pagesOutput, 'style.css'))}"`),
+  'Root landing page must fingerprint style.css with its content hash',
+);
+assert.ok(
+  landingHtml.includes(`src="main.js?v=${assetHash(path.join(pagesOutput, 'main.js'))}"`),
+  'Root landing page must fingerprint main.js with its content hash',
+);
 
 // 2. Verify Starlight documentation pages, navigation, assets, OpenAPI, and Pagefind
 const htmlFiles = readdirSync(docsOutput, { recursive: true }).filter((file) => file.endsWith('.html'));

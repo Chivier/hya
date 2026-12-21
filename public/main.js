@@ -547,8 +547,8 @@
   if (!panel || !svgArena || !svgWorkflow || !tip) return;
 
   const ARENA = [
-    { id: 'hya', name: 'Hya', ver: 'v0.67.3-rc.2', cost: 0.192558, rate: 90.964, rateDisp: '91.0%', trials: '453 / 498', costFmt: '$0.1926', passCostFmt: '$0.2117', isHya: true, label: 'Hya · 91.0% ($0.193)', dx: 16, dy: -6, anchor: 'start' },
-    { id: 'hya-internal', name: 'Hya internal version', ver: 'internal', cost: 0.150000, rate: 92.2, rateDisp: '92.2%', trials: '461 / 500', costFmt: '≈$0.15', passCostFmt: '≈$0.16', isHya: true, label: 'Hya internal version · 92.2% (461/500) · ≈$0.15', dx: 16, dy: 16, anchor: 'start' },
+    { id: 'hya', name: 'Hya', ver: 'v0.67.3-rc.2', cost: 0.192558, rate: 90.964, rateDisp: '91.0%', trials: '453 / 498', costFmt: '$0.1926', passCostFmt: '$0.2117', isHya: true, label: 'Hya · 91.0% ($0.193)', dx: 16, dy: 6, anchor: 'start' },
+    { id: 'hya-internal', name: 'Hya internal version', ver: 'internal', cost: 0.150000, rate: 92.2, rateDisp: '92.2%', trials: '461 / 500', costFmt: '≈$0.15', passCostFmt: '≈$0.16', isHya: true, label: 'Hya internal version · 92.2% (461/500) · ≈$0.15', dx: 15, dy: -15, anchor: 'start' },
     { id: 'pi', name: 'Pi', ver: 'v1.4.0', cost: 0.177633, rate: 78.2, trials: '391 / 500', costFmt: '$0.1776', passCostFmt: '$0.2272', isHya: false, label: 'Pi 78.2%', dx: -13, dy: 4, anchor: 'end' },
     { id: 'opencode', name: 'OpenCode', ver: 'v2.2.7', cost: 0.188206, rate: 79.6, trials: '398 / 500', costFmt: '$0.1882', passCostFmt: '$0.2364', isHya: false, label: 'OpenCode 79.6%', dx: -7, dy: -13, anchor: 'end' },
     { id: 'codex', name: 'Codex', ver: 'v0.164.0', cost: 0.198192, rate: 79.6, trials: '398 / 500', costFmt: '$0.1982', passCostFmt: '$0.2490', isHya: false, label: 'Codex 79.6%', dx: 12, dy: -12, anchor: 'start' },
@@ -557,9 +557,9 @@
   ];
 
   const WORKFLOW = [
-    { id: 'hya', name: 'Hya', ver: 'actions', cost: 57.104, rate: 92.857, rateDisp: '92.9%', trials: '78 / 84', costFmt: '57.1k tok', passCostFmt: '61.5k tok', isHya: true, label: 'Hya · 92.9% (57.1k)', dx: 15, dy: -14, anchor: 'start' },
+    { id: 'hya-internal', name: 'Hya internal version', ver: 'internal', cost: 55.1, rate: 95.238, rateDisp: '95.2%', trials: '80 / 84', costFmt: '55.1k tok', passCostFmt: '57.9k tok', isHya: true, label: 'Hya internal version · 95.2% (55.1k)', dx: 15, dy: -14, anchor: 'start' },
     { id: 'pi', name: 'Pi', ver: 'CLI', cost: 82.785, rate: 90.476, rateDisp: '90.5%', trials: '76 / 84', costFmt: '82.8k tok', passCostFmt: '91.5k tok', isHya: false, label: 'Pi · 90.5% (82.8k)', dx: 15, dy: 4, anchor: 'start' },
-    { id: 'opencode', name: 'OpenCode', ver: 'CLI', cost: 128.203, rate: 92.857, rateDisp: '92.9%', trials: '78 / 84', costFmt: '128.2k tok', passCostFmt: '138.1k tok', isHya: false, label: 'OpenCode · 92.9% (128.2k)', dx: -12, dy: -13, anchor: 'end' },
+    { id: 'opencode', name: 'OpenCode', ver: 'CLI', cost: 128.203, rate: 92.857, rateDisp: '92.9%', trials: '78 / 84', costFmt: '128.2k tok', passCostFmt: '138.1k tok', isHya: false, label: 'OpenCode · 92.9% (128.2k)', dx: 10, dy: 21, anchor: 'end' },
   ];
 
   const isZh = () => document.documentElement.dataset.lang === 'zh';
@@ -679,31 +679,31 @@
     drawChart(svgArena, {
       height: 176,
       xDomain: [0.145, 0.300],
-      yDomain: [74.0, 93.8],
+      yDomain: [74.0, 96.5],
       xTicks: [0.16, 0.20, 0.24, 0.28],
-      yTicks: [75, 80, 85, 90],
+      yTicks: [75, 80, 85, 90, 95],
       fmtX: (v) => '$' + v.toFixed(2),
       xTitleEn: 'Average cost per task (USD)',
       xTitleZh: '每题平均成本（美元）',
       points: ARENA,
     });
     drawChart(svgWorkflow, {
-      height: 163,
+      height: 174,
       xDomain: [40, 145],
-      yDomain: [88.3, 94.5],
+      yDomain: [89.0, 97.1],
       xTicks: [50, 75, 100, 125],
-      yTicks: [89, 91, 93],
+      yTicks: [90, 92, 94, 96],
       fmtX: (v) => v + 'k',
       xTitleEn: 'Average tokens per task (thousands)',
       xTitleZh: '每题平均消耗 Token（千）',
       points: WORKFLOW,
       annotation: {
-        xFrom: 57.104,
+        xFrom: 55.1,
         xTo: 128.203,
-        y: 92.857,
-        dy: 14,
-        textEn: '−55% tokens at equal 92.9% pass rate',
-        textZh: '同等 92.9% 成功率下节省 55% Token',
+        y: 94.2,
+        dy: 0,
+        textEn: '−57% tokens with +2.3 pp higher pass rate',
+        textZh: '成功率高出 2.3 pp，同时节省 57% Token',
       },
     });
   }

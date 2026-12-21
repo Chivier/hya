@@ -1,6 +1,7 @@
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { repoRoot } from '../src/lib/paths.mjs';
+import { fingerprintPublicAssets } from './fingerprint-assets.mjs';
 
 const docsDist = path.resolve('dist');
 const pagesDist = path.resolve('dist-pages');
@@ -17,6 +18,7 @@ rmSync(pagesDist, { recursive: true, force: true });
 mkdirSync(pagesDist, { recursive: true });
 
 cpSync(publicRoot, pagesDist, { recursive: true });
+fingerprintPublicAssets(pagesDist, publicRoot);
 cpSync(docsDist, path.join(pagesDist, 'docs'), { recursive: true });
 
 // Publish the release installer verbatim, independent of the custom domains.

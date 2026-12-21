@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 384" width="960" height="384" role="img" aria-labelledby="bench-title-dark bench-desc-dark">
   <title id="bench-title-dark">FrontierHarness Arena and Internal Workflow Benchmark</title>
-  <desc id="bench-desc-dark">Cost-vs-success-rate scatter plots comparing Hya, Hya internal version, Pi, Claude Code, Codex, OMP, and OpenCode on FrontierHarness Arena (91.0% pass rate at $0.193/task; Hya internal version 92.2% at approximately $0.15/task) and Internal Workflow Benchmark (92.9% pass rate at 57.1k tokens/task).</desc>
+  <desc id="bench-desc-dark">Cost-vs-success-rate scatter plots comparing Hya, Hya internal version, Pi, Claude Code, Codex, OMP, and OpenCode on FrontierHarness Arena (91.0% pass rate at $0.193/task; Hya internal version 92.2% at approximately $0.15/task) and Internal Workflow Benchmark (Hya internal version 95.2% pass rate at 55.1k tokens/task).</desc>
   <defs>
     <linearGradient id="crest-dark" x1="43" y1="40" x2="213" y2="211" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#8CD6F2"/>
@@ -91,13 +91,13 @@
   <circle cx="187.2" cy="117.8" r="16" fill="#73C8E8" fill-opacity="0.20"/>
   <circle cx="187.2" cy="117.8" r="12.2" fill="#18181f"/>
   <use href="#ico-hya" x="175.7" y="106.3" width="23.0" height="23.0"/>
-  <text x="204.2" y="111.8" class="mono" fill="#73C8E8" font-size="11.0" font-weight="600" text-anchor="start">Hya · 91.0% ($0.193)</text>
+  <text x="205.2" y="129.0" class="mono" fill="#73C8E8" font-size="11.0" font-weight="600" text-anchor="start">Hya · 91.0% ($0.193)</text>
   <line x1="82.4" y1="320" x2="82.4" y2="103.1" stroke="#73C8E8" stroke-width="1.2" stroke-dasharray="3 3" stroke-opacity="0.62"/>
   <circle cx="82.4" cy="103.1" r="16" fill="#73C8E8" fill-opacity="0.24"/>
   <circle cx="82.4" cy="103.1" r="12.2" fill="#18181f"/>
   <use href="#ico-hya-internal-dark" x="70.9" y="91.6" width="23.0" height="23.0"/>
-  <text x="99.0" y="96.2" class="mono" fill="#73C8E8" font-size="10.2" font-weight="600" text-anchor="start">Hya internal version</text>
-  <text x="99.0" y="109.6" class="mono" fill="#73C8E8" font-size="9.7" font-weight="500" text-anchor="start">461/500 · 92.2% · ≈$0.15/task</text>
+  <text x="99.0" y="82.0" class="mono" fill="#73C8E8" font-size="10.2" font-weight="600" text-anchor="start">Hya internal version</text>
+  <text x="99.0" y="95.0" class="mono" fill="#73C8E8" font-size="9.7" font-weight="500" text-anchor="start">461/500 · 92.2% · ≈$0.15/task</text>
   <rect x="139.9" y="259.5" width="21.0" height="21.0" rx="5.2" fill="#18181f"/>
   <use href="#ico-pi" x="141.4" y="261.0" width="18.0" height="18.0"/>
   <text x="137.4" y="274.0" class="mono" fill="#b0b0be" font-size="10.3" font-weight="400" text-anchor="end">Pi 78.2%</text>
@@ -119,13 +119,15 @@
   <text x="506" y="44" class="sans" fill="#f2f2f7" font-size="13.5" font-weight="600" letter-spacing="-0.01em">Internal Workflow Benchmark</text>
   <text x="506" y="62" class="mono" fill="#9a9aa6" font-size="10.5">42 workflows × 2 runs = 84 trials · DeepSeek V4.1 Flash</text>
   <rect x="776" y="29" width="148" height="24" rx="5" fill="#1f1f28" stroke="#2e2e3a" stroke-width="1"/>
-  <text x="850" y="45" class="mono" fill="#73C8E8" font-size="11" font-weight="600" text-anchor="middle">92.9% · 57.1k tok/task</text>
-  <line x1="540" y1="301.8" x2="922" y2="301.8" stroke="#23232e" stroke-width="1"/>
-  <text x="532" y="305.3" class="mono" fill="#9a9aa6" font-size="10.5" text-anchor="end">89%</text>
-  <line x1="540" y1="229.2" x2="922" y2="229.2" stroke="#23232e" stroke-width="1"/>
-  <text x="532" y="232.7" class="mono" fill="#9a9aa6" font-size="10.5" text-anchor="end">91%</text>
-  <line x1="540" y1="156.6" x2="922" y2="156.6" stroke="#23232e" stroke-width="1"/>
-  <text x="532" y="160.1" class="mono" fill="#9a9aa6" font-size="10.5" text-anchor="end">93%</text>
+  <text x="850" y="45" class="mono" fill="#73C8E8" font-size="11" font-weight="600" text-anchor="middle">95.2% · 55.1k tok/task</text>
+  <line x1="540" y1="284.6" x2="922" y2="284.6" stroke="#23232e" stroke-width="1"/>
+  <text x="532" y="288.1" class="mono" fill="#9a9aa6" font-size="10.5" text-anchor="end">90%</text>
+  <line x1="540" y1="225.6" x2="922" y2="225.6" stroke="#23232e" stroke-width="1"/>
+  <text x="532" y="229.1" class="mono" fill="#9a9aa6" font-size="10.5" text-anchor="end">92%</text>
+  <line x1="540" y1="166.6" x2="922" y2="166.6" stroke="#23232e" stroke-width="1"/>
+  <text x="532" y="170.1" class="mono" fill="#9a9aa6" font-size="10.5" text-anchor="end">94%</text>
+  <line x1="540" y1="107.6" x2="922" y2="107.6" stroke="#23232e" stroke-width="1"/>
+  <text x="532" y="111.1" class="mono" fill="#9a9aa6" font-size="10.5" text-anchor="end">96%</text>
   <line x1="576.4" y1="84" x2="576.4" y2="320" stroke="#23232e" stroke-width="1"/>
   <text x="576.4" y="336" class="mono" fill="#9a9aa6" font-size="10.5" text-anchor="middle">50k</text>
   <line x1="667.3" y1="84" x2="667.3" y2="320" stroke="#23232e" stroke-width="1"/>
@@ -138,18 +140,19 @@
   <line x1="540" y1="84" x2="540" y2="320" stroke="#383846" stroke-width="1"/>
   <text x="731.0" y="354" class="mono" fill="#9a9aa6" font-size="10.5" text-anchor="middle">Average tokens per task (thousands) · lower is left</text>
   <text transform="translate(503 202.0) rotate(-90)" class="mono" fill="#9a9aa6" font-size="10.5" text-anchor="middle">Pass rate</text>
-  <path d="M 602.2 320 L 602.2 161.8 L 922 161.8" fill="none" stroke="#73C8E8" stroke-width="1.5" stroke-dasharray="4 3" stroke-opacity="0.72"/>
-  <line x1="608.2" y1="187.8" x2="854.9" y2="187.8" stroke="#73C8E8" stroke-width="1.1" stroke-opacity="0.55"/>
-  <path d="M 613.2 184.3 L 607.7 187.8 L 613.2 191.3" fill="none" stroke="#73C8E8" stroke-width="1.1" stroke-opacity="0.7"/>
-  <text x="731.6" y="201.8" class="mono" fill="#73C8E8" font-size="10" font-weight="500" text-anchor="middle">−55% tokens at equal 92.9% pass rate</text>
-  <circle cx="602.2" cy="161.8" r="16" fill="#73C8E8" fill-opacity="0.20"/>
-  <circle cx="602.2" cy="161.8" r="12.2" fill="#18181f"/>
-  <use href="#ico-hya" x="590.7" y="150.3" width="23.0" height="23.0"/>
-  <text x="588.2" y="145.8" class="mono" fill="#73C8E8" font-size="11.0" font-weight="600" text-anchor="start">Hya · 92.9% (57.1k)</text>
-  <rect x="685.2" y="237.8" width="21.0" height="21.0" rx="5.2" fill="#18181f"/>
-  <use href="#ico-pi" x="686.7" y="239.3" width="18.0" height="18.0"/>
-  <text x="709.7" y="252.3" class="mono" fill="#b0b0be" font-size="10.3" font-weight="400" text-anchor="start">Pi · 90.5% (82.8k)</text>
-  <rect x="850.4" y="151.3" width="21.0" height="21.0" rx="5.2" fill="#18181f"/>
-  <use href="#ico-opencode" x="851.9" y="152.8" width="18.0" height="18.0"/>
-  <text x="896.9" y="146.8" class="mono" fill="#b0b0be" font-size="10.3" font-weight="400" text-anchor="end">OpenCode · 92.9% (128.2k)</text>
+  <path d="M 594.9 320 L 594.9 130.1 L 922 130.1" fill="none" stroke="#73C8E8" stroke-width="1.5" stroke-dasharray="4 3" stroke-opacity="0.72"/>
+  <line x1="601.0" y1="222.0" x2="854.9" y2="222.0" stroke="#73C8E8" stroke-width="1.1" stroke-opacity="0.55"/>
+  <path d="M 606.0 218.5 L 600.5 222.0 L 606.0 225.5" fill="none" stroke="#73C8E8" stroke-width="1.1" stroke-opacity="0.7"/>
+  <text x="728.0" y="236.0" class="mono" fill="#73C8E8" font-size="10" font-weight="500" text-anchor="middle">−57% tokens with +2.3 pp higher pass rate</text>
+  <circle cx="594.9" cy="130.1" r="16" fill="#73C8E8" fill-opacity="0.24"/>
+  <circle cx="594.9" cy="130.1" r="12.2" fill="#18181f"/>
+  <use href="#ico-hya-internal-dark" x="583.4" y="118.6" width="23.0" height="23.0"/>
+  <text x="612.0" y="108.0" class="mono" fill="#73C8E8" font-size="10.2" font-weight="600" text-anchor="start">Hya internal version</text>
+  <text x="612.0" y="121.0" class="mono" fill="#73C8E8" font-size="9.7" font-weight="500" text-anchor="start">80/84 · 95.2% · 55.1k tok/task</text>
+  <rect x="685.2" y="260.1" width="21.0" height="21.0" rx="5.2" fill="#18181f"/>
+  <use href="#ico-pi" x="686.7" y="261.6" width="18.0" height="18.0"/>
+  <text x="709.7" y="274.6" class="mono" fill="#b0b0be" font-size="10.3" font-weight="400" text-anchor="start">Pi · 90.5% (82.8k)</text>
+  <rect x="850.4" y="189.8" width="21.0" height="21.0" rx="5.2" fill="#18181f"/>
+  <use href="#ico-opencode" x="851.9" y="191.3" width="18.0" height="18.0"/>
+  <text x="896.9" y="184.3" class="mono" fill="#b0b0be" font-size="10.3" font-weight="400" text-anchor="end">OpenCode · 92.9% (128.2k)</text>
 </svg>
