@@ -217,6 +217,89 @@ async fn responses_reasoning_efforts() {
             "expected Incompatible for {unsupported:?}, got {err:?}"
         );
     }
+
+    // Catalog discovery preserves per-model reasoning metadata when published.
+    let discovered = hya_provider_openai_core::codec::catalog_discovery::parse_catalog_payload(
+        &OpenAiResponsesProtocol,
+        &json!({
+            "data": [
+                {
+                    "id": "o3",
+                    "default_reasoning_level": "medium",
+                    "supported_reasoning_levels": [
+                        {"effort": "low"},
+                        {"effort": "medium"},
+                        {"effort": "high"}
+                    ]
+                },
+                {
+                    "id": "gpt-5.6-sol",
+                    "reasoning_effort": "high",
+                    "reasoning_efforts": ["none", "low", "medium", "high", "xhigh", "max"]
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(discovered[0].reasoning_default.as_deref(), Some("medium"));
+    assert_eq!(
+        discovered[0].reasoning_variants,
+        vec!["low", "medium", "high"]
+    );
+    assert_eq!(discovered[1].reasoning_default.as_deref(), Some("high"));
+    assert_eq!(
+        discovered[1].reasoning_variants,
+        vec!["none", "low", "medium", "high", "xhigh", "max"]
+    );
+
+    // Non-reasoning GPT-4o / GPT-4.1 and o-series effort bounds return Incompatible errors.
+    let strict_prov = route(
+        "openai",
+        "https://api.openai.com/v1",
+        Some("t".into()),
+        [
+            "gpt-4o".into(),
+            "gpt-4.1".into(),
+            "o3".into(),
+            "o4-mini".into(),
+        ],
+    )
+    .unwrap();
+    for non_reasoning in ["openai/gpt-4o", "openai/gpt-4.1"] {
+        for effort in [ReasoningEffort::Off, ReasoningEffort::High] {
+            let mut r = req(non_reasoning);
+            r.reasoning = Some(effort);
+            let err = strict_prov.encoded_body(r).unwrap_err();
+            assert!(
+                matches!(&err, ProviderError::Incompatible(msg) if msg.contains("does not support")),
+                "expected Incompatible for {non_reasoning} + {effort:?}, got {err:?}"
+            );
+        }
+    }
+    for o_model in ["openai/o3", "openai/o4-mini"] {
+        let mut ok_req = req(o_model);
+        ok_req.reasoning = Some(ReasoningEffort::High);
+        assert!(strict_prov.encoded_body(ok_req).is_ok());
+
+        for bad in [
+            ReasoningEffort::Off,
+            ReasoningEffort::Minimal,
+            ReasoningEffort::XHigh,
+            ReasoningEffort::Max,
+        ] {
+            let mut bad_req = req(o_model);
+            bad_req.reasoning = Some(bad);
+            let err = strict_prov.encoded_body(bad_req).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    ProviderError::Incompatible(msg)
+                        if msg.contains("supported: low, medium, high")
+                ),
+                "expected Incompatible for {o_model} + {bad:?}, got {err:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

@@ -469,6 +469,45 @@ describe("Anthropic conformance (ported from Rust conformance.rs)", () => {
         }
       }
     }
+
+    // Explicit `"none"` / `"off"` disables adaptive thinking on Claude 4.6+ while keeping temperature.
+    for (const offEffort of ["none", "off"] as const) {
+      const disabledBody = encodeAnthropicRequest(
+        baseReq("claude-opus-4-7", {
+          messages: [{ role: "user", id: randomUUID(), parts: [{ type: "text", id: randomUUID(), text: "hi" }] }],
+          reasoning_effort: offEffort,
+          temperature: 0.3,
+        }),
+      ).body;
+      expect(disabledBody.thinking).toEqual({ type: "disabled" });
+      expect(disabledBody.output_config).toBeUndefined();
+      expect(disabledBody.temperature).toBe(0.3);
+    }
+
+    // Legacy non-thinking Claude < 3.7 models allow `"none"` / `"off"` and reject active efforts.
+    for (const nonThinking of [
+      "claude-3-5-sonnet-20241022",
+      "claude-3-opus-20240229",
+      "claude-2.1",
+      "claude-instant-1.2",
+    ]) {
+      const okOff = encodeAnthropicRequest(
+        baseReq(nonThinking, {
+          messages: [{ role: "user", id: randomUUID(), parts: [{ type: "text", id: randomUUID(), text: "hi" }] }],
+          reasoning_effort: "none",
+        }),
+      );
+      expect(okOff.body.thinking).toBeUndefined();
+
+      expect(() =>
+        encodeAnthropicRequest(
+          baseReq(nonThinking, {
+            messages: [{ role: "user", id: randomUUID(), parts: [{ type: "text", id: randomUUID(), text: "hi" }] }],
+            reasoning_effort: "high",
+          }),
+        ),
+      ).toThrow(/does not support `high` reasoning effort/);
+    }
   });
 
   test("null tool inputs become {}, structured tool errors serialize as JSON, and image blocks encode", () => {

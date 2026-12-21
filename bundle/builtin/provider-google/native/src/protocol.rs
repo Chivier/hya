@@ -50,14 +50,24 @@ pub fn google_budget(effort: ReasoningEffort, model_id: &str) -> Option<u32> {
 }
 
 /// Gemini 3+ `thinkingLevel` label of `effort`; `Off` omits.
+///
+/// Gemini 4+ natively accepts `"xhigh"` (`XHigh | Max -> "xhigh"`), while
+/// Gemini 3 caps `thinkingLevel` at `"high"`.
 #[must_use]
-pub fn google_thinking_level(effort: ReasoningEffort, _model_id: &str) -> Option<&'static str> {
+pub fn google_thinking_level(effort: ReasoningEffort, model_id: &str) -> Option<&'static str> {
     match effort {
         ReasoningEffort::Off | ReasoningEffort::Ultra | ReasoningEffort::Persistent => None,
         ReasoningEffort::Minimal => Some("minimal"),
         ReasoningEffort::Low => Some("low"),
         ReasoningEffort::Medium => Some("medium"),
-        ReasoningEffort::High | ReasoningEffort::XHigh | ReasoningEffort::Max => Some("high"),
+        ReasoningEffort::High => Some("high"),
+        ReasoningEffort::XHigh | ReasoningEffort::Max => {
+            if gemini_major_version(model_id).is_some_and(|v| v >= 4) {
+                Some("xhigh")
+            } else {
+                Some("high")
+            }
+        }
     }
 }
 
@@ -107,13 +117,25 @@ fn google_inline_data(media_type: &str, data: &str) -> Result<Value, ProviderErr
 /// Gemini generateContent request encoder + stream decoder factory.
 pub struct GoogleProtocol;
 
-fn uses_google_thinking_level(model_id: &str) -> bool {
+fn gemini_major_version(model_id: &str) -> Option<u32> {
     let bare = hya_bus::context::bare_model_id(&ModelRef::new(model_id)).to_ascii_lowercase();
-    let Some(rest) = bare.strip_prefix("gemini-") else {
+    let rest = bare.strip_prefix("gemini-")?;
+    rest.split(['.', '-']).next()?.parse::<u32>().ok()
+}
+
+fn uses_google_thinking_level(model_id: &str) -> bool {
+    gemini_major_version(model_id).is_some_and(|v| v >= 3)
+}
+
+fn supports_google_thinking(model_id: &str) -> bool {
+    let bare = hya_bus::context::bare_model_id(&ModelRef::new(model_id)).to_ascii_lowercase();
+    if gemini_major_version(model_id) == Some(1) {
         return false;
-    };
-    let major = rest.split(['.', '-']).next().unwrap_or_default();
-    major.parse::<u32>().is_ok_and(|v| v >= 3)
+    }
+    if bare.starts_with("gemini-2.0-") && !bare.contains("thinking") {
+        return false;
+    }
+    true
 }
 
 fn is_google_reasoning_data(data: &Value) -> bool {
@@ -372,11 +394,21 @@ impl Protocol for GoogleProtocol {
             {
                 // `name` is the `models/<id>` resource name, not a label.
                 let (display_name, context_limit, output_limit) = row_metadata(object, LABEL_KEYS);
+                let reasoning_variants =
+                    if object.get("thinking").and_then(Value::as_bool) == Some(true) {
+                        self.reasoning_variant_labels()
+                            .iter()
+                            .map(|label| (*label).to_owned())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                 models.push(DiscoveredModel {
                     id: id.to_string(),
                     display_name: display_name.filter(|name| name != id),
                     context_limit,
                     output_limit,
+                    reasoning_variants,
                     ..DiscoveredModel::default()
                 });
             }
@@ -389,7 +421,7 @@ impl Protocol for GoogleProtocol {
     }
 
     fn reasoning_variant_labels(&self) -> &'static [&'static str] {
-        &["minimal", "low", "medium", "high", "max"]
+        &["minimal", "low", "medium", "high", "xhigh", "max"]
     }
 
     fn supports_tool_images(&self) -> bool {
@@ -471,6 +503,16 @@ impl Protocol for GoogleProtocol {
         {
             return Err(ProviderError::Incompatible(format!(
                 "Google Gemini does not support `{}` reasoning effort",
+                effort.as_str()
+            )));
+        }
+        if let Some(effort) = req.reasoning
+            && effort != ReasoningEffort::Off
+            && !supports_google_thinking(req.model.as_str())
+        {
+            let bare = hya_bus::context::bare_model_id(&req.model);
+            return Err(ProviderError::Incompatible(format!(
+                "Google Gemini model `{bare}` does not support `{}` reasoning effort",
                 effort.as_str()
             )));
         }
@@ -979,13 +1021,19 @@ mod tests {
 
     #[test]
     fn google_thinking_levels_map_all_efforts() {
-        let level = |effort| google_thinking_level(effort, "gemini-3-pro");
-        assert_eq!(level(R::Off), None);
-        assert_eq!(level(R::Minimal), Some("minimal"));
-        assert_eq!(level(R::Low), Some("low"));
-        assert_eq!(level(R::Medium), Some("medium"));
-        assert_eq!(level(R::High), Some("high"));
-        assert_eq!(level(R::XHigh), Some("high"));
-        assert_eq!(level(R::Max), Some("high"));
+        let level3 = |effort| google_thinking_level(effort, "gemini-3-pro");
+        assert_eq!(level3(R::Off), None);
+        assert_eq!(level3(R::Minimal), Some("minimal"));
+        assert_eq!(level3(R::Low), Some("low"));
+        assert_eq!(level3(R::Medium), Some("medium"));
+        assert_eq!(level3(R::High), Some("high"));
+        assert_eq!(level3(R::XHigh), Some("high"));
+        assert_eq!(level3(R::Max), Some("high"));
+
+        let level4 = |effort| google_thinking_level(effort, "google/gemini-4-pro");
+        assert_eq!(level4(R::Off), None);
+        assert_eq!(level4(R::High), Some("high"));
+        assert_eq!(level4(R::XHigh), Some("xhigh"));
+        assert_eq!(level4(R::Max), Some("xhigh"));
     }
 }

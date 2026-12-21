@@ -959,6 +959,10 @@ async fn chatgpt_oauth_max_ultra_persistent_and_unsupported_effort_errors() {
                 ),
                 chatgpt_row("gpt-5.2", &["none", "low", "medium", "high", "xhigh"], true),
                 chatgpt_row("gpt-4o", &[], false),
+                ProviderModel {
+                    provider_id: "grok".into(),
+                    ..chatgpt_row("grok-4.5", &["low", "medium", "high"], true)
+                },
                 catalog_row(
                     "gpt-5",
                     ModelCatalogSource::Discovered,
@@ -971,6 +975,15 @@ async fn chatgpt_oauth_max_ultra_persistent_and_unsupported_effort_errors() {
                 ProviderCatalogState {
                     provider_id: "chatgpt".into(),
                     kind: "openai-chatgpt".into(),
+                    supports_oauth: true,
+                    min_output_tokens: 16,
+                    source: ProviderCatalogSource::Discovered,
+                    auth: ProviderAuthState::Credentialed,
+                    result: ProviderCatalogResult::Models,
+                },
+                ProviderCatalogState {
+                    provider_id: "grok".into(),
+                    kind: "grok-build".into(),
                     supports_oauth: true,
                     min_output_tokens: 16,
                     source: ProviderCatalogSource::Discovered,
@@ -1045,6 +1058,10 @@ async fn chatgpt_oauth_max_ultra_persistent_and_unsupported_effort_errors() {
         "chatgpt/gpt-5.2#presist",
         "chatgpt/gpt-6.3-astra#none",
         "chatgpt/gpt-4o#high",
+        "grok/grok-4.5#none",
+        "grok/grok-4.5#xhigh",
+        "grok/grok-4.5#max",
+        "grok/grok-4.5#minimal",
         "acme/gpt-5#ultra",
         "acme/gpt-5#presist",
     ] {
@@ -1066,6 +1083,10 @@ async fn chatgpt_oauth_max_ultra_persistent_and_unsupported_effort_errors() {
         ("chatgpt", "gpt-5.2", "presist"),
         ("chatgpt", "gpt-6.3-astra", "none"),
         ("chatgpt", "gpt-4o", "low"),
+        ("grok", "grok-4.5", "none"),
+        ("grok", "grok-4.5", "xhigh"),
+        ("grok", "grok-4.5", "max"),
+        ("grok", "grok-4.5", "minimal"),
         ("acme", "gpt-5", "ultra"),
         ("acme", "gpt-5", "presist"),
     ] {

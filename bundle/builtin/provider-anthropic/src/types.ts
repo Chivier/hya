@@ -18,6 +18,7 @@ export type FinishCause =
   | "other";
 
 export type ReasoningEffort =
+  | "none"
   | "off"
   | "minimal"
   | "low"

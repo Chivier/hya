@@ -128,10 +128,20 @@ impl Sessions<'_> {
             return Ok(model);
         };
         if let Some(r) = row {
-            let is_chatgpt_oauth = snap
+            let provider_kind = snap
                 .providers()
                 .iter()
-                .any(|p| p.provider_id == r.provider_id && p.kind == "openai-chatgpt");
+                .find(|p| p.provider_id == r.provider_id)
+                .map(|p| p.kind.as_str());
+            let is_strict_variants = matches!(provider_kind, Some("openai-chatgpt" | "grok-build"));
+            let is_grok_unsupported = provider_kind == Some("grok-build")
+                && matches!(
+                    parsed,
+                    crate::provider::ReasoningEffort::Minimal
+                        | crate::provider::ReasoningEffort::Max
+                        | crate::provider::ReasoningEffort::Ultra
+                        | crate::provider::ReasoningEffort::Persistent
+                );
             let is_ultra_or_persistent = matches!(
                 parsed,
                 crate::provider::ReasoningEffort::Ultra
@@ -141,7 +151,13 @@ impl Sessions<'_> {
                 .reasoning_variants
                 .iter()
                 .any(|v| crate::provider::ReasoningEffort::parse(v) == Some(parsed));
-            if is_chatgpt_oauth {
+            if is_grok_unsupported {
+                return Err(ApiError::invalid_argument(format!(
+                    "model `{base}` does not support `{}` reasoning effort",
+                    parsed.as_str()
+                )));
+            }
+            if is_strict_variants {
                 if r.reasoning == Some(false) || !r.capabilities.reasoning_request {
                     return Err(ApiError::invalid_argument(format!(
                         "model `{base}` does not support `{}` reasoning effort",

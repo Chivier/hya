@@ -213,3 +213,72 @@ fn google_rejects_ultra_and_persistent_reasoning_efforts() {
         }
     }
 }
+
+#[test]
+fn google_gemini4_emits_xhigh_and_non_thinking_models_reject_active_efforts() {
+    let catalog = hya_provider_openai_core::codec::catalog_discovery::parse_catalog_payload(
+        &GoogleProtocol,
+        &json!({
+            "models": [
+                {
+                    "name": "models/gemini-4-pro",
+                    "thinking": true,
+                    "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                    "name": "models/gemini-1.5-pro",
+                    "thinking": false,
+                    "supportedGenerationMethods": ["generateContent"]
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        catalog[0].reasoning_variants,
+        vec!["minimal", "low", "medium", "high", "xhigh", "max"]
+    );
+    assert!(catalog[1].reasoning_variants.is_empty());
+
+    let provider = route(
+        "google",
+        "google",
+        "https://generativelanguage.googleapis.com",
+        Some("g-token".into()),
+        [
+            "gemini-4-pro".into(),
+            "gemini-1.5-pro".into(),
+            "gemini-2.0-flash".into(),
+        ],
+    )
+    .unwrap();
+
+    for effort in [ReasoningEffort::XHigh, ReasoningEffort::Max] {
+        let mut r = req("google/gemini-4-pro");
+        r.reasoning = Some(effort);
+        let body = provider.encoded_body(r).unwrap();
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"],
+            json!({"thinkingLevel": "xhigh", "includeThoughts": true}),
+            "gemini-4-pro + {effort:?}"
+        );
+    }
+
+    for non_thinking in ["google/gemini-1.5-pro", "google/gemini-2.0-flash"] {
+        let mut off_req = req(non_thinking);
+        off_req.reasoning = Some(ReasoningEffort::Off);
+        assert!(provider.encoded_body(off_req).is_ok());
+
+        let mut high_req = req(non_thinking);
+        high_req.reasoning = Some(ReasoningEffort::High);
+        let err = provider.encoded_body(high_req).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                ProviderError::Incompatible(msg)
+                    if msg.contains("Google Gemini model") && msg.contains("high")
+            ),
+            "expected Incompatible for {non_thinking}, got {err:?}"
+        );
+    }
+}

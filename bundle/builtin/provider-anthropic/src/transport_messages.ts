@@ -37,7 +37,7 @@ export const MAX_CATALOG_PAGE_BYTES = 4 * 1024 * 1024;
 
 export function assertSupportedAnthropicEffort(
   effort: string | null | undefined,
-): Exclude<ReasoningEffort, "ultra" | "persistent"> | undefined {
+): Exclude<ReasoningEffort, "none" | "ultra" | "persistent"> | undefined {
   if (effort == null || effort === "") return undefined;
   const normalized = effort.trim().toLowerCase();
   if (
@@ -71,6 +71,14 @@ export function assertSupportedAnthropicEffort(
         `Anthropic does not support \`${effort}\` reasoning effort`,
       );
   }
+}
+
+export function canonicalReasoningReason(
+  effort: string | null | undefined,
+): Exclude<ReasoningEffort, "off" | "ultra" | "persistent"> | undefined {
+  const normalized = assertSupportedAnthropicEffort(effort);
+  if (normalized === undefined) return undefined;
+  return normalized === "off" ? "none" : normalized;
 }
 
 export function anthropicBudget(effort: ReasoningEffort): number | undefined {
@@ -139,6 +147,14 @@ export function parseClaudeVersion(modelId: string): [number, number] | undefine
     }
   }
   return [major, minor];
+}
+
+export function supportsAnthropicThinking(modelId: string): boolean {
+  const bare = bareModelId(modelId).toLowerCase();
+  if (bare.startsWith("claude-instant")) return false;
+  const version = parseClaudeVersion(modelId);
+  if (!version) return true;
+  return version[0] > 3 || (version[0] === 3 && version[1] >= 7);
 }
 
 export function usesAnthropicAdaptiveThinking(modelId: string): boolean {
@@ -424,6 +440,16 @@ export function encodeAnthropicRequest(params: ProviderStreamStartParams): Encod
   }
   const normalizedEffort = assertSupportedAnthropicEffort(params.reasoning_effort);
   const bareModel = bareModelId(params.model);
+  if (
+    normalizedEffort !== undefined &&
+    normalizedEffort !== "off" &&
+    !supportsAnthropicThinking(params.model)
+  ) {
+    throw new ProviderError(
+      "incompatible",
+      `Anthropic model \`${bareModel}\` does not support \`${normalizedEffort}\` reasoning effort`,
+    );
+  }
   const turnStart = currentTurnStart(params.messages);
   const images = new ToolImageReplay(params.messages, Boolean(params.images));
 
@@ -441,7 +467,7 @@ export function encodeAnthropicRequest(params: ProviderStreamStartParams): Encod
         i,
         msg.parts,
         isLast,
-        sameModelId(msg.model, params.model),
+        sameModelId(msg.model, params.model) && normalizedEffort !== "off",
         images,
       );
       if (replayed) replayedThinking = true;
@@ -478,6 +504,9 @@ export function encodeAnthropicRequest(params: ProviderStreamStartParams): Encod
           : ADAPTIVE_DEFAULT_MAX_TOKENS);
       maxTokens = resolveMaxTokens(fallbackOrRequested, params.output_limit, undefined)[0];
     } else {
+      if (normalizedEffort === "off") {
+        body.thinking = { type: "disabled" };
+      }
       maxTokens = resolveMaxTokens(params.max_output_tokens, params.output_limit, undefined)[0];
     }
   } else {
@@ -495,7 +524,8 @@ export function encodeAnthropicRequest(params: ProviderStreamStartParams): Encod
 
   body.max_tokens = maxTokens;
 
-  if (params.temperature != null && body.thinking === undefined) {
+  const activeThinking = isRecord(body.thinking) && body.thinking.type !== "disabled";
+  if (params.temperature != null && !activeThinking) {
     body.temperature = params.temperature;
   }
   if (params.system != null) {
@@ -731,7 +761,7 @@ export async function streamMessages(
   const decoder = new AnthropicStreamDecoder({
     session: params.session,
     message: params.message,
-    reasoningEffort: params.reasoning_effort,
+    reasoningEffort: canonicalReasoningReason(params.reasoning_effort),
     stripMcpPrefix: false,
   });
 

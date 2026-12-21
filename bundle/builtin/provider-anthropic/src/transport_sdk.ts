@@ -30,6 +30,8 @@ import {
   anthropicBudget,
   anthropicEffort,
   assertSupportedAnthropicEffort,
+  canonicalReasoningReason,
+  supportsAnthropicThinking,
   usesAnthropicAdaptiveThinking,
 } from "./transport_messages";
 import {
@@ -501,7 +503,7 @@ function hashSessionConfig(
       model: bareModelId(params.model),
       system: params.system ?? "",
       tools: params.tools,
-      reasoning: params.reasoning_effort ?? null,
+      reasoning: canonicalReasoningReason(params.reasoning_effort) ?? null,
     }),
   );
   return hash.digest("hex");
@@ -515,6 +517,12 @@ function buildSdkThinkingOptions(
   if (!normalized) return {};
   if (normalized === "off") {
     return { thinking: { type: "disabled" } };
+  }
+  if (!supportsAnthropicThinking(model)) {
+    throw new ProviderError(
+      "incompatible",
+      `Anthropic model \`${bareModelId(model)}\` does not support \`${normalized}\` reasoning effort`,
+    );
   }
   if (usesAnthropicAdaptiveThinking(model)) {
     const level = anthropicEffort(normalized);
@@ -782,6 +790,7 @@ function resolveUpstreamCallId(
 export class SdkSessionManager {
   private readonly sessions = new Map<string, ActiveSdkSession>();
   private readonly sessionLocks = new Map<string, Promise<void>>();
+  private readonly discoveredModelEfforts = new Map<string, readonly string[]>();
   private readonly queryFn: SdkQueryFn;
   private readonly executableDeps?: ExecutableResolverDeps;
   private readonly idleTtlMs: number;
@@ -1070,7 +1079,26 @@ export class SdkSessionManager {
     emit: (events: ProviderEvent[]) => Promise<void> | void,
     signal: AbortSignal,
   ): Promise<void> {
-    assertSupportedAnthropicEffort(params.reasoning_effort);
+    const normalizedEffort = assertSupportedAnthropicEffort(params.reasoning_effort);
+    const bareModel = bareModelId(params.model);
+    if (normalizedEffort !== undefined && normalizedEffort !== "off") {
+      if (!supportsAnthropicThinking(params.model)) {
+        throw new ProviderError(
+          "incompatible",
+          `Anthropic model \`${bareModel}\` does not support \`${normalizedEffort}\` reasoning effort`,
+        );
+      }
+      const discovered = this.discoveredModelEfforts.get(
+        `${params.provider_id}::${bareModel.toLowerCase()}`,
+      );
+      if (discovered !== undefined && !discovered.includes(normalizedEffort)) {
+        const suffix = discovered.length > 0 ? ` (supported: ${discovered.join(", ")})` : "";
+        throw new ProviderError(
+          "incompatible",
+          `Anthropic model \`${bareModel}\` does not support \`${normalizedEffort}\` reasoning effort${suffix}`,
+        );
+      }
+    }
     const releaseLock = await this.acquireSessionLock(params.session, signal);
     try {
       if (signal.aborted) {
@@ -1087,7 +1115,7 @@ export class SdkSessionManager {
       const decoder = new AnthropicStreamDecoder({
         session: params.session,
         message: params.message,
-        reasoningEffort: params.reasoning_effort,
+        reasoningEffort: canonicalReasoningReason(params.reasoning_effort),
         stripMcpPrefix: true,
       });
 
@@ -1351,6 +1379,7 @@ export class SdkSessionManager {
 
       const signedIn = isAccountSignedIn(account) || hasCredential;
       const models = mapSdkModels(rawModels);
+      this.recordDiscoveredEfforts(params.provider_id, rawModels);
       return {
         auth: signedIn ? "credentialed" : "auth_required",
         models,
@@ -1393,6 +1422,24 @@ export class SdkSessionManager {
         queryHandle?.close();
       } catch {
         // ignore
+      }
+    }
+  }
+
+  private recordDiscoveredEfforts(providerId: string, items: readonly ModelInfo[]): void {
+    for (const item of items) {
+      let allowed: readonly string[] | undefined;
+      if (item.supportedEffortLevels && item.supportedEffortLevels.length > 0) {
+        allowed = [...item.supportedEffortLevels];
+      } else if (item.supportsEffort === false && item.supportsAdaptiveThinking === false) {
+        allowed = [];
+      }
+      if (allowed === undefined) continue;
+      for (const candidate of [item.resolvedModel, item.value]) {
+        const trimmed = candidate?.trim().toLowerCase();
+        if (trimmed) {
+          this.discoveredModelEfforts.set(`${providerId}::${trimmed}`, allowed);
+        }
       }
     }
   }

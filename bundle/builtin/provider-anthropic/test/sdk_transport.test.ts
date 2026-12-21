@@ -1819,3 +1819,81 @@ test("SDK transport maps an empty stop_reason refusal turn to finish refusal, no
   expect(finished).toHaveLength(1);
   expect(finished[0]).toMatchObject({ finish: "refusal" });
 });
+
+test("SDK transport enforces discovered supportedEffortLevels and rejects non-thinking Claude < 3.7", async () => {
+  const manager = new SdkSessionManager({
+    queryFn: () => {
+      async function* run(): AsyncGenerator<SDKMessage, void> {
+        yield {
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          result: "ok",
+          stop_reason: "end_turn",
+        } as unknown as SDKMessage;
+      }
+      return createMockQueryHandle(run(), {
+        models: [
+          {
+            value: "sonnet",
+            resolvedModel: "claude-sonnet-4-6",
+            displayName: "Claude Sonnet 4.6",
+            description: "Balanced",
+            supportsEffort: true,
+            supportedEffortLevels: ["low", "medium", "high"],
+            supportsAdaptiveThinking: true,
+          },
+        ],
+        account: { email: "dev@example.com" },
+      });
+    },
+    executableDeps: { which: () => "/usr/bin/claude", exists: () => true },
+  });
+
+  try {
+    await manager.discoverModels(
+      { kind: "anthropic", provider_id: "anthropic", base_url: "https://api.anthropic.com/v1" },
+      { transport: "sdk" },
+    );
+
+    // Supported effort ("high") and explicit disable ("none") succeed.
+    await manager.stream(
+      sdkParams({ model: "claude-sonnet-4-6", reasoning_effort: "high" }),
+      { transport: "sdk" },
+      () => {},
+      new AbortController().signal,
+    );
+    await manager.stream(
+      sdkParams({
+        session: "hysec_9876543210abcdefghij",
+        model: "claude-sonnet-4-6",
+        reasoning_effort: "none",
+      }),
+      { transport: "sdk" },
+      () => {},
+      new AbortController().signal,
+    );
+
+    // Unsupported effort ("max") on claude-sonnet-4-6 is rejected with ProviderError("incompatible").
+    await expect(
+      manager.stream(
+        sdkParams({ model: "claude-sonnet-4-6", reasoning_effort: "max" }),
+        { transport: "sdk" },
+        () => {},
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow(/claude-sonnet-4-6.*does not support `max` reasoning effort \(supported: low, medium, high\)/);
+
+    // Non-thinking Claude 3.5 rejects active efforts before spawning a session.
+    await expect(
+      manager.stream(
+        sdkParams({ model: "claude-3-5-sonnet-20241022", reasoning_effort: "medium" }),
+        { transport: "sdk" },
+        () => {},
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow(/claude-3-5-sonnet-20241022.*does not support `medium` reasoning effort/);
+  } finally {
+    manager.closeAll();
+  }
+});

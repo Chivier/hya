@@ -200,10 +200,20 @@ impl PersistentAgentModelControl {
         let parsed = check_effort(eff)?;
         let snap = self.engine.provider_catalog_snapshot();
         let router = self.engine.provider_router();
-        let is_chatgpt_oauth = snap
+        let provider_kind = snap
             .providers()
             .iter()
-            .any(|p| p.provider_id == pid && p.kind == "openai-chatgpt");
+            .find(|p| p.provider_id == pid)
+            .map(|p| p.kind.as_str());
+        let is_strict_variants = matches!(provider_kind, Some("openai-chatgpt" | "grok-build"));
+        let is_grok_unsupported = provider_kind == Some("grok-build")
+            && matches!(
+                parsed,
+                crate::provider::ReasoningEffort::Minimal
+                    | crate::provider::ReasoningEffort::Max
+                    | crate::provider::ReasoningEffort::Ultra
+                    | crate::provider::ReasoningEffort::Persistent
+            );
         let is_ultra_or_persistent = matches!(
             parsed,
             crate::provider::ReasoningEffort::Ultra | crate::provider::ReasoningEffort::Persistent
@@ -221,12 +231,18 @@ impl PersistentAgentModelControl {
                 .iter()
                 .find(|r| r.provider_id == pid && r.model_id == mid)
         };
+        if is_grok_unsupported {
+            return Err(AgentModelControlError::InvalidRequest(format!(
+                "model `{pid}/{mid}` does not support `{}` reasoning effort",
+                parsed.as_str()
+            )));
+        }
         if let Some(row) = found_row {
             let has_variant = row
                 .reasoning_variants
                 .iter()
                 .any(|v| crate::provider::ReasoningEffort::parse(v) == Some(parsed));
-            if is_chatgpt_oauth {
+            if is_strict_variants {
                 if row.reasoning == Some(false) || !row.capabilities.reasoning_request {
                     return Err(AgentModelControlError::InvalidRequest(format!(
                         "model `{pid}/{mid}` does not support `{}` reasoning effort",

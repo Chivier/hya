@@ -1,13 +1,13 @@
 use hya_bus::{Message, MessageId, ModelRef, Part, SessionId};
 use serde_json::{Value, json};
 
-use crate::codec::catalog_discovery::models_resource_url;
+use crate::codec::catalog_discovery::{NAME_KEYS, RowShape, models_resource_url, parse_rows};
 use crate::codec::compact::parse_responses_compact_items;
 use crate::codec::media::image_url;
 use crate::codec::wire::{ToolImages, tool_input, tool_result};
 use crate::codec::{
-    CatalogFailure, CompactWire, CompletionRequest, Decoder, MessageContext, MessageRows, Protocol,
-    ProviderError, ReasoningEffort,
+    CatalogFailure, CompactWire, CompletionRequest, Decoder, DiscoveredModel, MessageContext,
+    MessageRows, Protocol, ProviderError, ReasoningEffort,
 };
 
 use crate::OpenAiResponsesDecoder;
@@ -114,6 +114,18 @@ impl Protocol for OpenAiResponsesProtocol {
     fn models_url(&self, base: &str) -> Result<String, CatalogFailure> {
         models_resource_url(base, Some("/responses")).map(String::from)
     }
+
+    fn parse_models(&self, payload: &Value) -> Result<Vec<DiscoveredModel>, CatalogFailure> {
+        const OPENAI_RESPONSES_ROWS: RowShape = RowShape {
+            arrays: &["data"],
+            ids: &["id"],
+            names: NAME_KEYS,
+            string_rows: false,
+            reasoning: openai_responses_reasoning,
+        };
+        parse_rows(payload, &OPENAI_RESPONSES_ROWS)
+    }
+
     fn reasoning_replay_policy(&self) -> crate::codec::ReasoningReplayPolicy {
         crate::codec::ReasoningReplayPolicy::ProviderData
     }
@@ -179,6 +191,7 @@ impl Protocol for OpenAiResponsesProtocol {
                     reasoning.as_str()
                 )));
             }
+            validate_openai_responses_model_effort(&req.model, reasoning)?;
             body["reasoning"] = json!({
                 "effort": reasoning.as_str(),
                 "summary": "auto",
@@ -387,6 +400,91 @@ fn user_content(parts: &[Part]) -> Result<Option<Value>, ProviderError> {
     } else {
         Ok(Some(Value::String(text)))
     }
+}
+
+fn openai_responses_level_labels(levels: Option<&Value>) -> Vec<String> {
+    let Some(array) = levels.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in array {
+        let raw = if let Some(s) = entry.as_str() {
+            Some(s)
+        } else if let Some(obj) = entry.as_object() {
+            ["effort", "value", "id"]
+                .iter()
+                .find_map(|key| obj.get(*key).and_then(Value::as_str))
+        } else {
+            None
+        };
+        if let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(parsed) = ReasoningEffort::parse(trimmed)
+            && !matches!(parsed, ReasoningEffort::Ultra | ReasoningEffort::Persistent)
+        {
+            let canonical = parsed.as_str().to_owned();
+            if !out.contains(&canonical) {
+                out.push(canonical);
+            }
+        }
+    }
+    out
+}
+
+fn openai_responses_reasoning(
+    object: &serde_json::Map<String, Value>,
+) -> (Option<String>, Vec<String>) {
+    let default = non_empty_string(
+        object
+            .get("default_reasoning_level")
+            .or_else(|| object.get("reasoning_effort")),
+    )
+    .and_then(|raw| ReasoningEffort::parse(&raw))
+    .filter(|parsed| !matches!(parsed, ReasoningEffort::Ultra | ReasoningEffort::Persistent))
+    .map(|parsed| parsed.as_str().to_owned());
+    let variants = openai_responses_level_labels(
+        object
+            .get("supported_reasoning_levels")
+            .or_else(|| object.get("reasoning_efforts")),
+    );
+    (default, variants)
+}
+
+fn validate_openai_responses_model_effort(
+    model: &ModelRef,
+    effort: ReasoningEffort,
+) -> Result<(), ProviderError> {
+    let raw_bare = hya_bus::context::bare_model_id(model);
+    let bare = raw_bare.trim().to_ascii_lowercase();
+    let is_non_reasoning_gpt = bare.starts_with("gpt-3.5")
+        || bare == "gpt-4"
+        || bare.starts_with("gpt-4-")
+        || bare.starts_with("gpt-4o")
+        || bare.starts_with("gpt-4.1")
+        || bare.starts_with("chatgpt-4o");
+    if is_non_reasoning_gpt {
+        return Err(ProviderError::Incompatible(format!(
+            "OpenAI model `{raw_bare}` does not support `{}` reasoning effort",
+            effort.as_str()
+        )));
+    }
+    let is_o_series = bare == "o1"
+        || bare.starts_with("o1-")
+        || bare == "o3"
+        || bare.starts_with("o3-")
+        || bare == "o4"
+        || bare.starts_with("o4-");
+    if is_o_series
+        && !matches!(
+            effort,
+            ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High
+        )
+    {
+        return Err(ProviderError::Incompatible(format!(
+            "OpenAI model `{raw_bare}` does not support `{}` reasoning effort (supported: low, medium, high)",
+            effort.as_str()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

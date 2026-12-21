@@ -235,7 +235,12 @@ fn grok_rejects_ultra_and_persistent_reasoning_efforts() {
         Some("tok"),
         "grok-4.5",
     );
-    for effort in [ReasoningEffort::Ultra, ReasoningEffort::Persistent] {
+    for effort in [
+        ReasoningEffort::Minimal,
+        ReasoningEffort::Max,
+        ReasoningEffort::Ultra,
+        ReasoningEffort::Persistent,
+    ] {
         let mut r = req("grok/grok-4.5");
         r.reasoning = Some(effort);
         let err = provider.encoded_body(r).unwrap_err();
@@ -246,6 +251,106 @@ fn grok_rejects_ultra_and_persistent_reasoning_efforts() {
                     if msg.contains("Grok does not support") && msg.contains(effort.as_str())
             ),
             "expected Incompatible error for {effort:?}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn grok_enforces_per_model_and_discovered_reasoning_efforts() {
+    let protocol = Arc::new(GrokBuildProtocol::new(CLIENT_VERSION));
+    assert_eq!(
+        hya_provider_openai_core::codec::Protocol::reasoning_variant_labels(protocol.as_ref()),
+        &["none", "low", "medium", "high", "xhigh"]
+    );
+
+    let catalog = hya_provider_openai_core::codec::catalog_discovery::parse_catalog_payload(
+        protocol.as_ref(),
+        &json!({
+            "data": [
+                {
+                    "id": "grok-custom-pro",
+                    "reasoning_effort": "medium",
+                    "reasoning_efforts": ["low", "medium"]
+                },
+                {
+                    "id": "grok-4.7"
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(catalog[0].reasoning_variants, vec!["low", "medium"]);
+    assert_eq!(
+        catalog[1].reasoning_variants,
+        vec!["low", "medium", "high", "xhigh"]
+    );
+
+    let provider = HttpProvider::new(
+        "grok",
+        protocol,
+        "https://cli-chat-proxy.grok.com/v1",
+        credential("tok", None),
+        [
+            "grok-custom-pro".to_string(),
+            "grok-4.3".to_string(),
+            "grok-4.5".to_string(),
+            "grok-4.7".to_string(),
+            "grok-2".to_string(),
+        ],
+    )
+    .unwrap();
+
+    // Discovered model allows low/medium and rejects high/none.
+    let mut ok_custom = req("grok/grok-custom-pro");
+    ok_custom.reasoning = Some(ReasoningEffort::Medium);
+    assert!(provider.encoded_body(ok_custom).is_ok());
+    for bad in [ReasoningEffort::Off, ReasoningEffort::High] {
+        let mut bad_req = req("grok/grok-custom-pro");
+        bad_req.reasoning = Some(bad);
+        let err = provider.encoded_body(bad_req).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                ProviderError::Incompatible(msg)
+                    if msg.contains("grok-custom-pro") && msg.contains("supported: low, medium")
+            ),
+            "expected Incompatible for grok-custom-pro + {bad:?}, got {err:?}"
+        );
+    }
+
+    // Grok 4.3 accepts none, while Grok 4.5 and Grok 4.7 reject none.
+    let mut g43_none = req("grok/grok-4.3");
+    g43_none.reasoning = Some(ReasoningEffort::Off);
+    assert_eq!(
+        provider.encoded_body(g43_none).unwrap()["reasoning"]["effort"],
+        "none"
+    );
+
+    for no_none in ["grok/grok-4.5", "grok/grok-4.7"] {
+        let mut r = req(no_none);
+        r.reasoning = Some(ReasoningEffort::Off);
+        let err = provider.encoded_body(r).unwrap_err();
+        assert!(
+            matches!(&err, ProviderError::Incompatible(msg) if msg.contains("none")),
+            "expected {no_none} to reject none, got {err:?}"
+        );
+    }
+
+    // Grok 4.7 accepts xhigh, while Grok 4.5 and Grok 2 reject xhigh.
+    let mut g47_xhigh = req("grok/grok-4.7");
+    g47_xhigh.reasoning = Some(ReasoningEffort::XHigh);
+    assert_eq!(
+        provider.encoded_body(g47_xhigh).unwrap()["reasoning"]["effort"],
+        "xhigh"
+    );
+
+    for no_xhigh in ["grok/grok-4.5", "grok/grok-2"] {
+        let mut r = req(no_xhigh);
+        r.reasoning = Some(ReasoningEffort::XHigh);
+        let err = provider.encoded_body(r).unwrap_err();
+        assert!(
+            matches!(&err, ProviderError::Incompatible(msg) if msg.contains("xhigh")),
+            "expected {no_xhigh} to reject xhigh, got {err:?}"
         );
     }
 }
