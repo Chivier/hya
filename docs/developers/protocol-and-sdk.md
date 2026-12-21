@@ -358,7 +358,7 @@ Core `hya.v2` services stay free of bundle-specific RPCs. Instead, [native](nati
 
 Durable domain events emitted by bundles stream inside `StreamEvent.extensionEvent` (`{ sessionId, bundle, kind, payload }`), while each bundle's folded `ProjectionReducer` snapshot is returned on `SessionInfo.extensions["<bundle-id>"]` (accessible via `mirror.extension("hya/workflow")` in Rust).
 
-The engine itself emits one extension event, under bundle `hya/engine`. Kind
+The engine itself emits extension events under bundle `hya/engine`. Kind
 `round_retry` records that a model round failed with a transient provider error
 and will be sent again. Its payload is
 `{ message, attempt, max_attempts, wait_ms, error }`: the assistant message
@@ -367,5 +367,17 @@ turn, the wait before the round is sent again, and the provider error (at most
 500 characters). The retry has ended once the session starts a new part or
 finishes the message. In Rust, read it with
 `hya_engine::core_kernel::kernel::round_retry::RoundRetry::parse`.
+
+Kind `effort_fallback` records that a model did not get the thinking effort that
+was asked for. Its payload is
+`{ model, requested_effort, effective_effort, reason }`: the model reference
+without its `#effort` suffix, the requested level, the level sent instead
+(`none` when no effort is sent and the provider's default applies), and the
+provider's error or `unsupported by model capabilities` (at most 300
+characters). `model` can be a failover model rather than the session's own.
+Creating or updating a session with an effort its model does not list records
+it too, as does `PUT /v2/model-effort-preferences/{provider_id}/{model_id}` when
+the body names a `session`. In Rust, read it with
+`hya_engine::core_kernel::kernel::effort_fallback::EffortFallback::parse`.
 
 Explore every message, query parameter, and enum in the **[Full `hya.v2` API Reference](../protocol/api-reference.md)** and **[OpenAPI 3.1 Schema](../protocol/openapi.json)**.

@@ -237,6 +237,13 @@ ACP editors receive a warning notice, and `hya exec` prints a line to stderr.
 Errors that cannot succeed on retry, such as a 400 for insufficient credits,
 end the turn at once with the provider's message.
 
+A request rejected because the model does not support its thinking effort is
+sent again at once with the next lower level, without using up a retry. The
+session records a `hya/engine` `effort_fallback` event: the TUI shows a warning
+in the transcript, ACP editors receive a warning notice, and `hya exec` prints a
+line to stderr. See
+[Unsupported effort levels](../guide/models-and-auth.md#unsupported-effort-levels).
+
 ### `catalog_scopes`
 
 Bound cached Directory/Project catalog overlays and in-memory folded session projections (see [Limits & Tuning](../advanced/tuning.md)):
