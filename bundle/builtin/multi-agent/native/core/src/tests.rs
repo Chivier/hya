@@ -988,6 +988,21 @@ async fn spawn_and_lifecycle_tools_session_requirement_overload_and_input_classi
     );
     assert_eq!(host.logs.lock().unwrap().len(), sessions_before);
 
+    // An effort the child's model does not list is lowered, and the caller is told.
+    let lowered = TaskTool::new(Arc::clone(&supervisor))
+        .execute(
+            &make_ctx(Some(root)),
+            json!({"description": "a", "prompt": "work", "subagent_type": "hya-task", "effort": "medium"}),
+        )
+        .await
+        .unwrap();
+    let output = lowered["output"].as_str().unwrap();
+    assert!(output.contains("fake/model#low"), "{output}");
+    assert!(
+        output.contains("`fake/model` does not support `medium` effort; using `low`"),
+        "{output}"
+    );
+
     // Report gate rejection on lead classifies as `ToolError::Input` (not internal error).
     let lead_report = ReportTool::new(Arc::clone(&supervisor))
         .execute(

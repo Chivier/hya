@@ -306,7 +306,7 @@ fn task_schema() -> ToolSchema {
             },
             "effort": {
                 "type": "string",
-                "description": "Optional thinking effort override for this subagent. Omit to inherit the child agent's default effort (shown by list_agents) or an explicit model#effort override; only pass a value supported by the child's model."
+                "description": "Optional thinking effort override for this subagent. Omit to inherit the child agent's default effort (shown by list_agents) or an explicit model#effort override; a level the child's model does not support is lowered to the next one it does."
             },
             "command": {
                 "type": "string",
@@ -469,13 +469,14 @@ impl Tool for TaskTool {
             .await
             .map_err(spawn_error)?;
         let mut specs = Vec::with_capacity(members.len());
+        let mut effort_warnings = Vec::with_capacity(members.len());
         for member in &members {
             let agent = AgentName::new(&member.subagent_type);
             let (definition, call_options) = resolved_agents
                 .get(&member.subagent_type)
                 .map_or((None, None), |(def, opts)| (def.as_ref(), opts.as_ref()));
             let inline = member.inline_agent.as_ref();
-            let model = resolve_spawn_model(
+            let resolved = resolve_spawn_model(
                 &model_catalog,
                 definition,
                 call_options,
@@ -489,9 +490,10 @@ impl Tool for TaskTool {
                 },
             )
             .map_err(|error| spawn_error(HostError::InvalidInput(error.to_string())))?;
+            effort_warnings.push(resolved.effort_warning);
             specs.push(MemberSpec {
                 agent,
-                model,
+                model: resolved.model,
                 directive: member.prompt.clone(),
                 deliver: true,
                 subagent_type: member.subagent_type.clone(),
@@ -511,15 +513,21 @@ impl Tool for TaskTool {
         };
         let outcomes: Vec<(String, String, String, String, Option<String>)> = spawned
             .into_iter()
-            .map(|member| {
+            .zip(effort_warnings)
+            .map(|(member, effort_warning)| {
+                let mut summary = format!(
+                    "Resident {} is live; results arrive as its report.",
+                    member.handle
+                );
+                if let Some(warning) = effort_warning {
+                    summary.push(' ');
+                    summary.push_str(&warning);
+                }
                 (
                     member.handle.clone(),
                     member.session.to_string(),
                     "running".to_owned(),
-                    format!(
-                        "Resident {} is live; results arrive as its report.",
-                        member.handle
-                    ),
+                    summary,
                     Some(member.model.to_string()),
                 )
             })

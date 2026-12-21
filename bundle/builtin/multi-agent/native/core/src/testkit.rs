@@ -771,7 +771,7 @@ impl HostModelCaller for FakeHost {
                 provider_id: "fake".into(),
                 model_id: "model".into(),
                 servable: true,
-                reasoning_variants: Vec::new(),
+                reasoning_variants: vec!["low".into(), "high".into()],
             }],
             categories: std::collections::BTreeMap::new(),
         })

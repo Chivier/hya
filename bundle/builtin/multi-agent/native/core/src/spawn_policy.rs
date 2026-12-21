@@ -47,7 +47,7 @@ pub enum SpawnModelError {
         /// Target agent id.
         agent_id: String,
     },
-    /// `effort` is not a known label, or the child's model does not advertise it.
+    /// `effort` is not a known label.
     InvalidEffort {
         /// Requested effort label.
         effort: String,
@@ -105,6 +105,42 @@ impl ParsedEffort {
             _ => None,
         }
     }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+            Self::Ultra => "ultra",
+            Self::Persistent => "persistent",
+        }
+    }
+
+    /// The level tried when a model does not advertise this one.
+    const fn fallback(self) -> Option<Self> {
+        match self {
+            Self::Ultra | Self::Persistent => Some(Self::Max),
+            Self::Max => Some(Self::XHigh),
+            Self::XHigh => Some(Self::High),
+            Self::High => Some(Self::Medium),
+            Self::Medium | Self::Minimal => Some(Self::Low),
+            Self::Low | Self::Off => None,
+        }
+    }
+}
+
+/// A spawned child's model, and what changed when its requested effort was
+/// lowered to one the model advertises.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpawnModel {
+    /// Model reference, with any `#effort` suffix.
+    pub model: ModelRef,
+    /// Warning for the caller when the effort was lowered or dropped.
+    pub effort_warning: Option<String>,
 }
 
 /// Normalize a requested target agent id, defaulting empty strings to [`TASK_AGENT_ID`].
@@ -200,6 +236,7 @@ pub async fn resolve_authorized_spawn_model_for_host(
         call_options.as_ref(),
         request,
     )
+    .map(|resolved| resolved.model)
     .map_err(|error| HostError::InvalidInput(error.to_string()))
 }
 
@@ -216,13 +253,13 @@ pub async fn resolve_authorized_spawn_model_for_host(
 ///
 /// # Errors
 /// Returns [`SpawnModelError::InvalidEffort`] when the requested effort label
-/// is unknown or not advertised by the resolved model.
+/// is unknown.
 pub fn resolve_spawn_model(
     catalog: &ModelCatalogSnapshot,
     definition: Option<&PreparedAgent>,
     call_options: Option<&AgentCallOptions>,
     request: SpawnModelRequest,
-) -> Result<ModelRef, SpawnModelError> {
+) -> Result<SpawnModel, SpawnModelError> {
     let base_model = call_options
         .and_then(|options| options.model.clone())
         .unwrap_or_else(|| catalog.default_model.clone());
@@ -323,54 +360,65 @@ pub fn apply_spawn_model_policy(
 }
 
 /// Apply a spawn-time `effort` as the model's `#effort` suffix, the effort
-/// resolver's highest layer. An unknown label, or one the model's catalog
-/// row does not advertise, is refused (`none` / `off` is always allowed).
+/// resolver's highest layer. A level the model's catalog row does not
+/// advertise is lowered to the next one it does, or dropped when there is
+/// none, with a warning. `none` / `off` is always kept, and a row without
+/// variants accepts every level.
 ///
 /// # Errors
-/// Returns [`SpawnModelError::InvalidEffort`] when `effort` is invalid or
-/// unadvertised for `model`.
+/// Returns [`SpawnModelError::InvalidEffort`] when `effort` is not a known label.
 pub fn apply_spawn_effort(
     catalog: &ModelCatalogSnapshot,
     model: ModelRef,
     effort: Option<&str>,
-) -> Result<ModelRef, SpawnModelError> {
+) -> Result<SpawnModel, SpawnModelError> {
     let Some(label) = effort.map(str::trim).filter(|label| !label.is_empty()) else {
-        return Ok(model);
+        return Ok(SpawnModel {
+            model,
+            effort_warning: None,
+        });
     };
     let base = model
         .as_str()
         .rsplit_once('#')
         .map_or(model.as_str(), |(base, _)| base)
         .to_owned();
-    let invalid = || SpawnModelError::InvalidEffort {
+    let parsed = ParsedEffort::parse(label).ok_or_else(|| SpawnModelError::InvalidEffort {
         effort: label.to_owned(),
         model: base.clone(),
+    })?;
+    let advertised: Vec<ParsedEffort> = catalog
+        .models
+        .iter()
+        .find(|row| base == format!("{}/{}", row.provider_id, row.model_id) || base == row.model_id)
+        .into_iter()
+        .flat_map(|row| &row.reasoning_variants)
+        .filter_map(|variant| ParsedEffort::parse(variant))
+        .collect();
+    let applied = if parsed == ParsedEffort::Off || advertised.is_empty() {
+        Some(parsed)
+    } else {
+        std::iter::successors(Some(parsed), |effort| effort.fallback())
+            .find(|effort| advertised.contains(effort))
     };
-    let parsed = ParsedEffort::parse(label).ok_or_else(invalid)?;
-    if parsed != ParsedEffort::Off {
-        let advertised = catalog
-            .models
-            .iter()
-            .find(|row| {
-                base == format!("{}/{}", row.provider_id, row.model_id) || base == row.model_id
-            })
-            .map(|row| &row.reasoning_variants)
-            .filter(|variants| !variants.is_empty());
-        if let Some(variants) = advertised
-            && !variants
-                .iter()
-                .any(|variant| ParsedEffort::parse(variant) == Some(parsed))
-        {
-            return Err(invalid());
-        }
-    }
-    let canonical = match parsed {
-        ParsedEffort::Max => "max",
-        ParsedEffort::Ultra => "ultra",
-        ParsedEffort::Persistent => "persistent",
-        _ => label,
-    };
-    Ok(ModelRef::new(format!("{base}#{canonical}")))
+    let effort_warning = (applied != Some(parsed)).then(|| {
+        let used = applied.map_or_else(
+            || "the model's default effort".to_owned(),
+            |effort| format!("`{}`", effort.as_str()),
+        );
+        format!(
+            "Warning: `{base}` does not support `{}` effort; using {used}.",
+            parsed.as_str()
+        )
+    });
+    let model = applied.map_or_else(
+        || ModelRef::new(&base),
+        |effort| ModelRef::new(format!("{base}#{}", effort.as_str())),
+    );
+    Ok(SpawnModel {
+        model,
+        effort_warning,
+    })
 }
 
 /// Resolve a dispatch-time model request against the current catalog.
@@ -619,7 +667,7 @@ mod tests {
                 },
             )
             .unwrap_or_else(|e| panic!("{label}: {e}"));
-            assert_eq!(resolved.as_str(), expected, "{label}");
+            assert_eq!(resolved.model.as_str(), expected, "{label}");
         }
 
         // Remembered preference + effort suffix + explicit effort override + invalid effort.
@@ -641,7 +689,7 @@ mod tests {
                     effort: effort.map(str::to_string),
                 },
             )
-            .map(|m| m.to_string())
+            .map(|resolved| resolved.model.to_string())
         };
         assert_eq!(resolve(None, None).unwrap(), "remembered/model");
         assert_eq!(
@@ -664,10 +712,6 @@ mod tests {
             resolve(None, Some("ludicrous")),
             Err(SpawnModelError::InvalidEffort { effort, .. }) if effort == "ludicrous"
         ));
-        assert!(matches!(
-            resolve(Some("offline"), Some("medium")),
-            Err(SpawnModelError::InvalidEffort { effort, .. }) if effort == "medium"
-        ));
         // `none` is always allowed even if not listed in reasoning_variants.
         assert_eq!(
             resolve(Some("offline"), Some("none")).unwrap(),
@@ -686,14 +730,33 @@ mod tests {
             resolve(Some("gpt-6.3-astra"), Some("presist")).unwrap(),
             "openai/gpt-6.3-astra#persistent"
         );
-        assert!(matches!(
-            resolve(Some("offline"), Some("ultra")),
-            Err(SpawnModelError::InvalidEffort { effort, .. }) if effort == "ultra"
-        ));
-        assert!(matches!(
-            resolve(Some("offline"), Some("presist")),
-            Err(SpawnModelError::InvalidEffort { effort, .. }) if effort == "presist"
-        ));
+        // An unadvertised level is lowered to the next advertised one (`offline` has low and
+        // high), or dropped when there is none; the caller is told. `none` never becomes active.
+        let warned = |effort: &str, variants: &[&str]| {
+            let mut catalog = sample_catalog();
+            for row in &mut catalog.models {
+                row.reasoning_variants = variants.iter().map(|v| (*v).to_string()).collect();
+            }
+            let resolved =
+                apply_spawn_effort(&catalog, ModelRef::new("hya/offline"), Some(effort)).unwrap();
+            (resolved.model.to_string(), resolved.effort_warning)
+        };
+        for (effort, variants, expected, used) in [
+            ("medium", &["low", "high"][..], "hya/offline#low", "`low`"),
+            ("ultra", &["low", "high"], "hya/offline#high", "`high`"),
+            ("presist", &["low", "max"], "hya/offline#max", "`max`"),
+            ("minimal", &["low", "high"], "hya/offline#low", "`low`"),
+            ("low", &["high"], "hya/offline", "default effort"),
+        ] {
+            let (model, warning) = warned(effort, variants);
+            assert_eq!(model, expected, "{effort}");
+            let warning = warning.unwrap();
+            assert!(warning.contains(used), "{warning}");
+        }
+        for (effort, variants) in [("none", &["low"][..]), ("high", &["high"]), ("ultra", &[])] {
+            let expected = format!("hya/offline#{effort}");
+            assert_eq!(warned(effort, variants), (expected, None));
+        }
     }
 
     #[test]
