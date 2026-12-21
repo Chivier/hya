@@ -547,12 +547,12 @@
   if (!panel || !svgArena || !svgWorkflow || !tip) return;
 
   const ARENA = [
-    { id: 'hya', name: 'Hya', ver: 'v0.67.1', cost: 0.144686, rate: 85.0, trials: '425 / 500', costFmt: '$0.1447', passCostFmt: '$0.1702', isHya: true, label: 'Hya · 85.0% ($0.145)', dx: 15, dy: -13, anchor: 'start' },
-    { id: 'pi', name: 'Pi', ver: 'v1.4.0', cost: 0.177633, rate: 78.2, trials: '391 / 500', costFmt: '$0.1776', passCostFmt: '$0.2272', isHya: false, label: 'Pi 78.2%', dx: -14, dy: 4, anchor: 'end' },
-    { id: 'opencode', name: 'OpenCode', ver: 'v2.2.7', cost: 0.188206, rate: 79.6, trials: '398 / 500', costFmt: '$0.1882', passCostFmt: '$0.2364', isHya: false, label: 'OpenCode 79.6%', dx: -11, dy: -12, anchor: 'end' },
-    { id: 'codex', name: 'Codex', ver: 'v0.164.0', cost: 0.198192, rate: 79.6, trials: '398 / 500', costFmt: '$0.1982', passCostFmt: '$0.2490', isHya: false, label: 'Codex 79.6%', dx: 11, dy: -12, anchor: 'start' },
+    { id: 'hya', name: 'Hya', ver: 'v0.67.3-rc.2', cost: 0.192558, rate: 90.964, rateDisp: '91.0%', trials: '453 / 498', costFmt: '$0.1926', passCostFmt: '$0.2117', isHya: true, label: 'Hya · 91.0% ($0.193)', dx: 16, dy: -6, anchor: 'start' },
+    { id: 'pi', name: 'Pi', ver: 'v1.4.0', cost: 0.177633, rate: 78.2, trials: '391 / 500', costFmt: '$0.1776', passCostFmt: '$0.2272', isHya: false, label: 'Pi 78.2%', dx: -13, dy: 4, anchor: 'end' },
+    { id: 'opencode', name: 'OpenCode', ver: 'v2.2.7', cost: 0.188206, rate: 79.6, trials: '398 / 500', costFmt: '$0.1882', passCostFmt: '$0.2364', isHya: false, label: 'OpenCode 79.6%', dx: -7, dy: -13, anchor: 'end' },
+    { id: 'codex', name: 'Codex', ver: 'v0.164.0', cost: 0.198192, rate: 79.6, trials: '398 / 500', costFmt: '$0.1982', passCostFmt: '$0.2490', isHya: false, label: 'Codex 79.6%', dx: 12, dy: -12, anchor: 'start' },
     { id: 'omp', name: 'OMP', ver: 'v18.12.6', cost: 0.200062, rate: 76.4, trials: '382 / 500', costFmt: '$0.2001', passCostFmt: '$0.2619', isHya: false, label: 'OMP 76.4%', dx: 14, dy: 4, anchor: 'start' },
-    { id: 'claude-code', name: 'Claude Code', ver: 'v2.1.308', cost: 0.285552, rate: 78.4, trials: '392 / 500', costFmt: '$0.2856', passCostFmt: '$0.3642', isHya: false, label: 'Claude Code 78.4%', dx: -12, dy: -12, anchor: 'end' },
+    { id: 'claude-code', name: 'Claude Code', ver: 'v2.1.308', cost: 0.285552, rate: 78.4, trials: '392 / 500', costFmt: '$0.2856', passCostFmt: '$0.3642', isHya: false, label: 'Claude Code 78.4%', dx: -13, dy: -12, anchor: 'end' },
   ];
 
   const WORKFLOW = [
@@ -616,10 +616,24 @@
     s += `<text class="b-ax-title" x="${((L + R) / 2).toFixed(1)}" y="${H - 4}" text-anchor="middle">${zh ? cfg.xTitleZh : cfg.xTitleEn}</text>`;
     s += `<text class="b-ax-title" transform="translate(10 ${((T + B) / 2).toFixed(1)}) rotate(-90)" text-anchor="middle">${zh ? '成功率' : 'Pass rate'}</text>`;
 
-    const hyaPt = cfg.points.find((p) => p.isHya);
-    if (hyaPt) {
-      const hx = X(hyaPt.cost).toFixed(1), hy = Y(hyaPt.rate).toFixed(1);
-      s += `<path class="b-frontier" d="M ${hx} ${B} L ${hx} ${hy} L ${R} ${hy}"/>`;
+    const sortedPts = [...cfg.points].sort((a, b) => a.cost - b.cost || b.rate - a.rate);
+    const frontier = [];
+    let bestRate = -Infinity;
+    for (const pt of sortedPts) {
+      if (pt.rate > bestRate) {
+        frontier.push(pt);
+        bestRate = pt.rate;
+      }
+    }
+    if (frontier.length) {
+      let d = `M ${X(frontier[0].cost).toFixed(1)} ${B}`;
+      for (let i = 0; i < frontier.length; i++) {
+        const fx = X(frontier[i].cost).toFixed(1), fy = Y(frontier[i].rate).toFixed(1);
+        if (i > 0) d += ` L ${fx} ${Y(frontier[i - 1].rate).toFixed(1)}`;
+        d += ` L ${fx} ${fy}`;
+      }
+      d += ` L ${R} ${Y(frontier[frontier.length - 1].rate).toFixed(1)}`;
+      s += `<path class="b-frontier" d="${d}"/>`;
     }
 
     if (cfg.annotation) {
@@ -663,10 +677,10 @@
   function renderAll() {
     drawChart(svgArena, {
       height: 176,
-      xDomain: [0.125, 0.305],
-      yDomain: [74.5, 88.5],
-      xTicks: [0.14, 0.18, 0.22, 0.26, 0.30],
-      yTicks: [76, 79, 82, 85],
+      xDomain: [0.145, 0.300],
+      yDomain: [74.0, 93.8],
+      xTicks: [0.16, 0.20, 0.24, 0.28],
+      yTicks: [75, 80, 85, 90],
       fmtX: (v) => '$' + v.toFixed(2),
       xTitleEn: 'Average cost per task (USD)',
       xTitleZh: '每题平均成本（美元）',
