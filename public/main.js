@@ -548,6 +548,7 @@
 
   const ARENA = [
     { id: 'hya', name: 'Hya', ver: 'v0.67.3-rc.2', cost: 0.192558, rate: 90.964, rateDisp: '91.0%', trials: '453 / 498', costFmt: '$0.1926', passCostFmt: '$0.2117', isHya: true, label: 'Hya · 91.0% ($0.193)', dx: 16, dy: -6, anchor: 'start' },
+    { id: 'hya-internal', name: 'Hya internal version', ver: 'internal', cost: 0.150000, rate: 92.2, rateDisp: '92.2%', trials: '461 / 500', costFmt: '≈$0.15', passCostFmt: '≈$0.16', isHya: true, label: 'Hya internal version · 92.2% (461/500) · ≈$0.15', dx: 16, dy: 16, anchor: 'start' },
     { id: 'pi', name: 'Pi', ver: 'v1.4.0', cost: 0.177633, rate: 78.2, trials: '391 / 500', costFmt: '$0.1776', passCostFmt: '$0.2272', isHya: false, label: 'Pi 78.2%', dx: -13, dy: 4, anchor: 'end' },
     { id: 'opencode', name: 'OpenCode', ver: 'v2.2.7', cost: 0.188206, rate: 79.6, trials: '398 / 500', costFmt: '$0.1882', passCostFmt: '$0.2364', isHya: false, label: 'OpenCode 79.6%', dx: -7, dy: -13, anchor: 'end' },
     { id: 'codex', name: 'Codex', ver: 'v0.164.0', cost: 0.198192, rate: 79.6, trials: '398 / 500', costFmt: '$0.1982', passCostFmt: '$0.2490', isHya: false, label: 'Codex 79.6%', dx: 12, dy: -12, anchor: 'start' },

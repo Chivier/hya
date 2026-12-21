@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 384" width="960" height="384" role="img" aria-labelledby="bench-title-dark bench-desc-dark">
   <title id="bench-title-dark">FrontierHarness Arena and Internal Workflow Benchmark</title>
-  <desc id="bench-desc-dark">Cost-vs-success-rate scatter plots comparing Hya against Pi, Claude Code, Codex, OMP, and OpenCode on FrontierHarness Arena (91.0% pass rate at $0.193/task) and Internal Workflow Benchmark (92.9% pass rate at 57.1k tokens/task).</desc>
+  <desc id="bench-desc-dark">Cost-vs-success-rate scatter plots comparing Hya, Hya internal version, Pi, Claude Code, Codex, OMP, and OpenCode on FrontierHarness Arena (91.0% pass rate at $0.193/task; Hya internal version 92.2% at approximately $0.15/task) and Internal Workflow Benchmark (92.9% pass rate at 57.1k tokens/task).</desc>
   <defs>
     <linearGradient id="crest-dark" x1="43" y1="40" x2="213" y2="211" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#8CD6F2"/>
@@ -13,6 +13,15 @@
     </linearGradient>
     <symbol id="ico-hya" viewBox="36 30 185 186">
       <path d="M 128 64 C 143 64 157 68 168 75 L 199 42 Q 206 36 207 45 L 213 130 C 214 174 177 211 128 211 C 79 211 42 174 43 130 L 49 45 Q 50 36 57 42 L 88 75 C 99 68 113 64 128 64 Z" fill="url(#crest-dark)"/>
+      <path d="M 66 125 L 75.5 115.5 L 100 140 L 75.5 164.5 L 66 155 L 81 140 Z M 97 164.5 L 108.5 153 L 140.5 153 L 129 164.5 Z" fill="#0B111B"/>
+      <ellipse cx="167" cy="140" rx="16.5" ry="19" fill="none" stroke="#FFFFFF" stroke-width="11.5"/>
+    </symbol>
+    <linearGradient id="crest-internal-dark" x1="43" y1="40" x2="213" y2="211" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C8F1FF"/>
+      <stop offset="100%" stop-color="#73C8E8"/>
+    </linearGradient>
+    <symbol id="ico-hya-internal-dark" viewBox="36 30 185 186">
+      <path d="M 128 64 C 143 64 157 68 168 75 L 199 42 Q 206 36 207 45 L 213 130 C 214 174 177 211 128 211 C 79 211 42 174 43 130 L 49 45 Q 50 36 57 42 L 88 75 C 99 68 113 64 128 64 Z" fill="url(#crest-internal-dark)"/>
       <path d="M 66 125 L 75.5 115.5 L 100 140 L 75.5 164.5 L 66 155 L 81 140 Z M 97 164.5 L 108.5 153 L 140.5 153 L 129 164.5 Z" fill="#0B111B"/>
       <ellipse cx="167" cy="140" rx="16.5" ry="19" fill="none" stroke="#FFFFFF" stroke-width="11.5"/>
     </symbol>
@@ -83,6 +92,12 @@
   <circle cx="187.2" cy="117.8" r="12.2" fill="#18181f"/>
   <use href="#ico-hya" x="175.7" y="106.3" width="23.0" height="23.0"/>
   <text x="204.2" y="111.8" class="mono" fill="#73C8E8" font-size="11.0" font-weight="600" text-anchor="start">Hya · 91.0% ($0.193)</text>
+  <line x1="82.4" y1="320" x2="82.4" y2="103.1" stroke="#73C8E8" stroke-width="1.2" stroke-dasharray="3 3" stroke-opacity="0.62"/>
+  <circle cx="82.4" cy="103.1" r="16" fill="#73C8E8" fill-opacity="0.24"/>
+  <circle cx="82.4" cy="103.1" r="12.2" fill="#18181f"/>
+  <use href="#ico-hya-internal-dark" x="70.9" y="91.6" width="23.0" height="23.0"/>
+  <text x="99.0" y="96.2" class="mono" fill="#73C8E8" font-size="10.2" font-weight="600" text-anchor="start">Hya internal version</text>
+  <text x="99.0" y="109.6" class="mono" fill="#73C8E8" font-size="9.7" font-weight="500" text-anchor="start">461/500 · 92.2% · ≈$0.15/task</text>
   <rect x="139.9" y="259.5" width="21.0" height="21.0" rx="5.2" fill="#18181f"/>
   <use href="#ico-pi" x="141.4" y="261.0" width="18.0" height="18.0"/>
   <text x="137.4" y="274.0" class="mono" fill="#b0b0be" font-size="10.3" font-weight="400" text-anchor="end">Pi 78.2%</text>
