@@ -341,6 +341,11 @@ export const effortFallbackSummary = (model: string, requestedEffort: string, ef
   const eff = effectiveEffort.trim()
   return `Thinking effort "${requestedEffort}" is not supported by ${model}; ${!eff || eff === "none" ? "omitted thinking effort" : `downgraded to "${eff}"`}`
 }
+/** The warning due when `s` does not take the effort picked in the model reference `ref`. */
+export const effortPickWarning = (ref: string, s: SessionInfo): string | undefined => {
+  const [base = "", suffix = ""] = ref.split("#", 2), picked = canonicalEffort(suffix), used = s.effectiveEffort || "none"
+  return picked && picked !== used ? `⚠ ${effortFallbackSummary(base, picked, used)}` : undefined
+}
 export function effortFallbackOf(e: StreamEvent): { session: string; model: string; requestedEffort: string; effectiveEffort: string; summary: string } | undefined {
   const x = e.extensionEvent
   if (x?.bundle !== "hya/engine" || x.kind !== "effort_fallback" || !x.payload || typeof x.payload !== "object") return undefined

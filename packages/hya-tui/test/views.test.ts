@@ -185,5 +185,14 @@ describe("Views controller across all 7 ListDetail views", () => {
     const agentClient = new HyaClient("http://127.0.0.1:9999", "", async (_url, request) => Response.json(request?.method === "PUT" ? { agentId: "a", effort: "ultra" } : { ...session, effectiveEffort: "high" }))
     await reg.dispatch("/effort ultra", { store, client: agentClient, actions })
     expect(store.state.status).toBe('⚠ Thinking effort "ultra" is not supported by openai/gpt-5; downgraded to "high"')
+
+    // The model lists `max`, but its provider refused it earlier in this session.
+    const refused = { ...session, effortSource: "EFFORT_SOURCE_PREFERENCE" as const, effectiveEffort: "high" }
+    store.syncSession(refused)
+    const refusedClient = new HyaClient("http://127.0.0.1:9999", "", async (_url, request) => Response.json(request?.method === "PUT" ? { effort: "max" } : refused))
+    await reg.dispatch("/effort max", { store, client: refusedClient, actions })
+    expect(store.state.status).toBe('⚠ Thinking effort "max" is not supported by openai/gpt-5; downgraded to "high"')
+    await reg.dispatch("/effort high", { store, client: refusedClient, actions })
+    expect(store.state.status).toBe("Thinking effort → high")
   })
 })

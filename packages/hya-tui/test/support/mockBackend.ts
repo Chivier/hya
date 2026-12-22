@@ -269,10 +269,11 @@ export class FakeBackend {
   }
   createSession(body?: Record<string, unknown>): SessionInfo {
     const id = `hysec_${++this.sessionCounter}`
+    const model = parseModelRef(typeof body?.model === "string" && body.model ? body.model : "fake/model")
     const session: SessionInfo = {
       id, agent: typeof body?.agent === "string" && body.agent ? body.agent : (this.agents[0]?.name ?? "hya-main"),
       workdir: String(body?.workdir ?? (body?.kind === "SESSION_KIND_TEMPORARY" ? "/tmp/scratch" : this.directory)),
-      model: parseModelRef(typeof body?.model === "string" && body.model ? body.model : "fake/model"),
+      model, ...(model.variant ? { effectiveEffort: model.variant } : {}),
       ...(body?.projectId ? { projectId: String(body.projectId) } : {}),
       kind: (body?.kind as SessionInfo["kind"]) ?? "SESSION_KIND_PROJECT",
       ...(body?.ephemeral ? { ephemeral: true } : {}),
