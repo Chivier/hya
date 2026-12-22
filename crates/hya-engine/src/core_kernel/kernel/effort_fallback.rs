@@ -41,7 +41,7 @@ pub struct EffortFallback {
     pub model: String,
     /// Canonical effort requested by the user or session configuration.
     pub requested_effort: String,
-    /// Downgraded effort selected from `max -> xhigh -> high -> medium -> low`
+    /// Downgraded effort along [`ReasoningEffort::fallback_next`]
     /// (`"none"` when no effort in the fallback chain is supported, so none is
     /// sent and the provider's default applies).
     pub effective_effort: String,
@@ -241,22 +241,18 @@ impl EffortLimits {
         model: &ModelRef,
         requested: Option<ReasoningEffort>,
     ) -> Option<ReasoningEffort> {
-        let effort = self.refused.resolve(split_effort(model).0, requested?)?;
-        // Providers drop the effort themselves for a model without reasoning.
-        let reasons = router
-            .capabilities(model)
-            .is_some_and(|c| c.reasoning_request);
-        if reasons {
-            effort.fallback_for(|e| self.allows(router, model, e))
-        } else {
-            Some(effort)
-        }
+        self.refused
+            .resolve(split_effort(model).0, requested?)?
+            .fallback_for(|e| self.allows(router, model, e))
     }
 
     /// Learn from `err` that `model` rejected `sent`. Returns whether
     /// [`Self::to_send`] now gives a lower effort worth a new request: false
     /// when `err` is not about the level or the chain is exhausted. Each
     /// rejection moves strictly along the finite chain, so retries are bounded.
+    /// A refused `none` is omitted: it never becomes an active effort. So is an
+    /// effort whose whole chain the codec refuses to encode: the model takes no
+    /// level, as when its catalog row lists none.
     pub fn rejected(
         &mut self,
         router: &dyn ModelRouting,
@@ -270,10 +266,13 @@ impl EffortLimits {
         let next = sent
             .fallback_next()
             .and_then(|e| e.fallback_for(|e| self.allows(router, model, e)));
-        if next.is_some() {
+        let retry = next.is_some()
+            || sent == ReasoningEffort::Off
+            || matches!(err, ProviderError::Incompatible(_));
+        if retry {
             self.refused.record(split_effort(model).0, sent, next);
         }
-        next.is_some()
+        retry
     }
 
     /// The warning due when `model` got `sent` in place of `requested`, or
@@ -297,10 +296,10 @@ impl EffortLimits {
 
     /// The user picked `effort` for `model`: try it again, and warn again if it
     /// still steps down. A pick with no lower level stays in the selector, so
-    /// it is met on every request and its one warning is kept.
+    /// it is met on every request: its refusal and one warning are kept.
     pub fn pick(&mut self, model: &str, effort: ReasoningEffort) {
-        self.refused.forget(model, effort);
         if self.announced.resolve(model, effort).is_some() {
+            self.refused.forget(model, effort);
             self.announced.forget(model, effort);
         }
     }
@@ -335,9 +334,6 @@ impl EffortLimits {
 /// of the effort parameter itself is not one: no other level would pass.
 #[must_use]
 pub fn is_unsupported_effort_error(err: &ProviderError, effort: ReasoningEffort) -> bool {
-    if effort == ReasoningEffort::Off {
-        return false;
-    }
     let message = match err {
         ProviderError::HttpStatus {
             status: 400 | 422,
@@ -373,7 +369,17 @@ pub fn is_unsupported_effort_error(err: &ProviderError, effort: ReasoningEffort)
     };
     let m = message.as_str();
     let label = effort.as_str();
-    let lists_levels = ["minimal", "low", "medium", "high", "xhigh", "max"]
+    let levels = [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+        "persistent",
+    ];
+    let lists_levels = levels
         .iter()
         .filter(|&&tier| tier != label && contains_word(m, tier))
         .count()
@@ -664,6 +670,27 @@ mod tests {
             Max
         ));
         // A codec's local refusal counts, but not its other incompatibilities.
+        for (effort, refusal) in [
+            (
+                ReasoningEffort::Ultra,
+                "OpenAI Chat Completions does not support `ultra` reasoning effort; use Sign in with ChatGPT (`openai-chatgpt`) with a compatible model",
+            ),
+            (
+                ReasoningEffort::Persistent,
+                "Grok model `grok-4.5` does not support `persistent` reasoning effort (supported: low, medium, high)",
+            ),
+            (
+                ReasoningEffort::Off,
+                "ChatGPT model `gpt-6.3-astra` does not support `none` reasoning effort (supported: low, medium, high)",
+            ),
+            (
+                Max,
+                "Anthropic model `claude-3-5-haiku` does not support `max` reasoning effort",
+            ),
+        ] {
+            let refusal = ProviderError::Incompatible(refusal.into());
+            assert!(is_unsupported_effort_error(&refusal, effort), "{refusal}");
+        }
         assert!(is_unsupported_effort_error(
             &ProviderError::Incompatible(
                 "OpenAI model `o3` does not support `xhigh` reasoning effort (supported: low, medium, high)".into()

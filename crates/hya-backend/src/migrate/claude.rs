@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use super::inspect::{
     Builtin,
     Directory::{Markdown, Skills},
-    Inspection, Settings, probe,
+    Inspection, SUPPORTED_EFFORTS, Settings, probe,
 };
 use super::plan::{
     ActionScope, CredentialNote, CredentialNoteKind, MigratedProvider, MigrationAction,
@@ -328,7 +328,7 @@ fn inspect_settings_pair(
                 src_path,
                 format!("effortLevel = \"{raw_effort}\""),
                 "unrecognized reasoning effort level".into(),
-                Some("Hya supports: none, minimal, low, medium, high, xhigh, max.".into()),
+                Some(SUPPORTED_EFFORTS.into()),
             ),
         }
     }

@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 const UP_TO_HIGH: &[E] = &[E::Low, E::Medium, E::High];
 const ALL: &[E] = &[E::Minimal, E::Low, E::Medium, E::High, E::XHigh, E::Max];
+const WITH_PRESETS: &[E] = &[E::Low, E::High, E::Max, E::Ultra, E::Persistent];
 
 /// How a model refuses an effort outside `accepts`.
 #[derive(Clone, Copy)]
@@ -77,7 +78,7 @@ impl Provider for Model {
             streaming_tool_calls: true,
             usage_reporting: true,
             max_context: 200_000,
-            reasoning_request: true,
+            reasoning_request: !self.advertises.is_empty(),
             ..Capabilities::default()
         })
     }
@@ -705,6 +706,85 @@ async fn a_codecs_local_refusal_steps_down() {
     assert_eq!(fx.calls().await, ["pa/a@xhigh", "pa/a@high"]);
     assert_eq!(fx.model().await, "pa/a#high");
     assert_eq!(fx.warnings().await, ["pa/a xhigh->high"]);
+}
+
+/// Failover and defaults carry `ultra` and `persistent` to models without them.
+#[tokio::test]
+async fn ultra_and_persistent_step_to_max_on_other_models() {
+    for (top, primary) in [(E::Ultra, "pa/a#ultra"), (E::Persistent, "pa/a#persistent")] {
+        let label = top.as_str();
+        // Not advertised, and advertised but refused by the codec.
+        for (advertises, tried) in [(ALL, None), (WITH_PRESETS, Some(label))] {
+            let fx = Rig::default()
+                .model(
+                    "pa/a",
+                    WITH_PRESETS,
+                    WITH_PRESETS,
+                    Refusal::Local,
+                    &[Reply::Down],
+                )
+                .model("pb/b", advertises, ALL, Refusal::Local, &[])
+                .chain(primary, &["pb/b"])
+                .start("build", primary)
+                .await;
+            let mut expected = vec![format!("pa/a@{label}")];
+            expected.extend(tried.map(|e| format!("pb/b@{e}")));
+            expected.push("pb/b@max".into());
+            assert_eq!(fx.calls().await, expected);
+            assert_eq!(fx.warnings().await, [format!("pb/b {label}->max")]);
+            assert_eq!(fx.model().await, primary);
+        }
+
+        let fx = Rig::default()
+            .model("pa/a", ALL, UP_TO_HIGH, Refusal::Local, &[])
+            .global(top)
+            .start("build", "pa/a")
+            .await;
+        assert_eq!(fx.calls().await, ["pa/a@max", "pa/a@xhigh", "pa/a@high"]);
+        assert_eq!(fx.warnings().await, [format!("pa/a {label}->high")]);
+    }
+}
+
+#[tokio::test]
+async fn a_model_without_reasoning_gets_no_effort_and_a_warning() {
+    let fx = Rig::default()
+        .model("pa/a", &[], &[], Refusal::Local, &[Reply::Tool])
+        .start("build", "pa/a#ultra")
+        .await;
+    assert_eq!(fx.calls().await, ["pa/a@-", "pa/a@-"]);
+    assert_eq!(fx.warnings().await, ["pa/a ultra->none"]);
+    assert_eq!(fx.model().await, "pa/a#ultra");
+}
+
+/// As for a Claude model without thinking, whose codec has no level to send.
+#[tokio::test]
+async fn an_effort_the_codec_refuses_at_every_level_is_omitted() {
+    let fx = Rig::default()
+        .model("pa/a", ALL, &[], Refusal::Local, &[Reply::Tool])
+        .start("build", "pa/a#high")
+        .await;
+    assert_eq!(
+        fx.calls().await,
+        ["pa/a@high", "pa/a@medium", "pa/a@low", "pa/a@-", "pa/a@-"]
+    );
+    assert_eq!(fx.calls().await, ["pa/a@-"]);
+    assert_eq!(fx.model().await, "pa/a#high");
+    assert_eq!(fx.warnings().await, ["pa/a high->none"]);
+}
+
+#[tokio::test]
+async fn a_refused_none_is_omitted_and_never_raised() {
+    for refusal in [Refusal::Local, Refusal::Status, Refusal::InStream] {
+        let fx = Rig::default()
+            .model("pa/a", UP_TO_HIGH, UP_TO_HIGH, refusal, &[Reply::Tool])
+            .global(E::High)
+            .start("build", "pa/a#none")
+            .await;
+        assert_eq!(fx.calls().await, ["pa/a@none", "pa/a@-", "pa/a@-"]);
+        assert_eq!(fx.calls().await, ["pa/a@-"]);
+        assert_eq!(fx.model().await, "pa/a#none");
+        assert_eq!(fx.warnings().await, ["pa/a none->none"]);
+    }
 }
 
 #[tokio::test]

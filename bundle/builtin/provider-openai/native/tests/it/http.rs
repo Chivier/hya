@@ -202,6 +202,91 @@ async fn responses_reasoning_efforts() {
             }
         }
     }
+
+    for unsupported in [ReasoningEffort::Ultra, ReasoningEffort::Persistent] {
+        let mut r = req("openai/gpt-5.6-sol");
+        r.reasoning = Some(unsupported);
+        let err = r_prov.encoded_body(r).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                ProviderError::Incompatible(msg)
+                    if msg.contains("OpenAI Responses (`openai-response`) does not support")
+                        && msg.contains(unsupported.as_str())
+            ),
+            "expected Incompatible for {unsupported:?}, got {err:?}"
+        );
+    }
+
+    // Catalog discovery preserves per-model reasoning metadata when published.
+    let discovered = hya_provider_openai_core::codec::catalog_discovery::parse_catalog_payload(
+        &OpenAiResponsesProtocol,
+        &json!({
+            "data": [
+                {
+                    "id": "o3",
+                    "default_reasoning_level": "medium",
+                    "supported_reasoning_levels": [
+                        {"effort": "low"},
+                        {"effort": "medium"},
+                        {"effort": "high"}
+                    ]
+                },
+                {
+                    "id": "gpt-5.6-sol",
+                    "reasoning_effort": "high",
+                    "reasoning_efforts": ["none", "low", "medium", "high", "xhigh", "max"]
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(discovered[0].reasoning_default.as_deref(), Some("medium"));
+    assert_eq!(
+        discovered[0].reasoning_variants,
+        vec!["low", "medium", "high"]
+    );
+    assert_eq!(discovered[1].reasoning_default.as_deref(), Some("high"));
+    assert_eq!(
+        discovered[1].reasoning_variants,
+        vec!["none", "low", "medium", "high", "xhigh", "max"]
+    );
+
+    // Rows without metadata advertise the levels known for the family.
+    let hinted = hya_provider_openai_core::codec::catalog_discovery::parse_catalog_payload(
+        &OpenAiResponsesProtocol,
+        &json!({"data": [{"id": "gpt-4o"}, {"id": "o4-mini"}, {"id": "gpt-5.5"}]}),
+    )
+    .unwrap();
+    assert_eq!(hinted[0].reasoning_variants, ["none"]);
+    assert_eq!(hinted[1].reasoning_variants, ["low", "medium", "high"]);
+    assert!(hinted[2].reasoning_variants.is_empty());
+
+    // The encoder only hints: active labels go out verbatim, and `none` leaves the
+    // field out on models that have no reasoning to disable.
+    let hint_prov = route(
+        "openai",
+        "https://api.openai.com/v1",
+        Some("t".into()),
+        ["gpt-4o".into(), "gpt-4.1".into(), "o3".into()],
+    )
+    .unwrap();
+    let body = |model: &str, effort| {
+        let mut r = req(model);
+        r.reasoning = Some(effort);
+        hint_prov.encoded_body(r).unwrap()
+    };
+    for non_reasoning in ["openai/gpt-4o", "openai/gpt-4.1"] {
+        let off = body(non_reasoning, ReasoningEffort::Off);
+        assert!(off.get("reasoning").is_none(), "{non_reasoning}: {off}");
+        assert!(off.get("include").is_none(), "{non_reasoning}: {off}");
+        let high = body(non_reasoning, ReasoningEffort::High);
+        assert_eq!(high["reasoning"]["effort"], "high");
+    }
+    for effort in [ReasoningEffort::Off, ReasoningEffort::XHigh] {
+        let body = body("openai/o3", effort);
+        assert_eq!(body["reasoning"]["effort"], effort.as_str());
+    }
 }
 
 #[tokio::test]

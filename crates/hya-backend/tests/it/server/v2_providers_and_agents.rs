@@ -644,6 +644,12 @@ async fn catalog_puts_reject_non_object_json_without_clearing_state() {
     for (uri, value) in &settings {
         let _ = ok_put(&app, uri, value.clone()).await;
     }
+    // The response carries the label that was stored, not the alias that was sent.
+    for (sent, stored) in [("Presist", "persistent"), ("med", "medium"), ("low", "low")] {
+        let put = ok_put(&app, "/v2/agent-efforts/general", json!({"effort": sent})).await;
+        assert_eq!(put["effort"], stored);
+        assert_eq!(read().await.0["effort"], stored);
+    }
     let before = read().await;
     assert_eq!(before.0["preference"]["modelId"], "offline");
     assert_eq!(before.1["configuration"]["modelId"], "offline");
@@ -928,6 +934,23 @@ async fn unsupported_session_efforts_are_lowered_with_a_warning_and_unknown_ones
             .unwrap_or_default()
             .is_empty()
     );
+
+    // An agent effort applies to whatever model the agent uses, so it is stored
+    // as given and lowered for each model.
+    let saved = ok_put(&app, "/v2/agent-efforts/build", json!({"effort": "ultra"})).await;
+    assert_eq!(saved["effort"], "ultra");
+    for model in ["effort/listed", "effort/open"] {
+        let made = ok_post(&app, "/v2/sessions", create(model)).await;
+        let session = id_str(&made["session"]["id"]);
+        run_prompt(&app, &session, "go").await;
+        let info = ok_get(&app, &format!("/v2/sessions/{session}")).await;
+        assert_eq!(info["effectiveEffort"], "high", "{model}");
+        assert_eq!(info["effortSource"], "EFFORT_SOURCE_AGENT");
+        assert_eq!(
+            effort_warnings(&engine, &session).await,
+            [json!([model, "ultra", "high"])]
+        );
+    }
 }
 
 // ---- Message Attribution ----
@@ -1082,5 +1105,215 @@ async fn v2_providers_and_agents_suite_1() {
 #[tokio::test]
 async fn v2_providers_and_agents_suite_2() {
     reasoning_effort_variants_and_session_info_effort_sources().await;
+    every_provider_kind_lowers_efforts_its_model_does_not_list().await;
     message_attribution_reports_per_turn_agent_model_times_and_explicit_override().await;
+}
+
+async fn every_provider_kind_lowers_efforts_its_model_does_not_list() {
+    let dir = support::tempdir("chatgpt-effort").canonicalize().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let store = SessionStore::connect_memory().await.unwrap();
+    let owner = OwnerRunId::new();
+    store.claim_runtime_owner(owner).unwrap();
+    let (perm, _) = PermissionPlane::new(PermissionPolicy::default());
+    let runtime = support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default()));
+    let engine = Arc::new(SessionEngine::new(
+        store.clone(),
+        Arc::new(ProviderRouter::new().with(Arc::new(EffortProvider(Arc::clone(&requests))))),
+        Arc::clone(&runtime),
+        perm,
+        EventBus::default(),
+    ));
+    let chatgpt_row = |model: &str, variants: &[&str], reasoning_ok: bool| ProviderModel {
+        provider_id: "chatgpt".into(),
+        model_id: model.into(),
+        capabilities: Capabilities {
+            reasoning_request: reasoning_ok,
+            ..Capabilities::default()
+        },
+        reasoning_variants: variants.iter().map(|s| (*s).to_owned()).collect(),
+        reasoning_default: reasoning_ok.then_some(ReasoningEffort::Medium),
+        reasoning: Some(reasoning_ok),
+        display_name: None,
+        source: ModelCatalogSource::Discovered,
+    };
+    engine.publish_provider_catalog(
+        engine.provider_router(),
+        Arc::new(ProviderCatalogSnapshot::build(
+            vec![
+                chatgpt_row(
+                    "gpt-6.3-astra",
+                    &[
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                        "ultra",
+                        "persistent",
+                    ],
+                    true,
+                ),
+                chatgpt_row("gpt-5.2", &["none", "low", "medium", "high", "xhigh"], true),
+                chatgpt_row("gpt-4o", &[], false),
+                ProviderModel {
+                    provider_id: "grok".into(),
+                    ..chatgpt_row("grok-4.5", &["low", "medium", "high"], true)
+                },
+                ProviderModel {
+                    provider_id: "grok".into(),
+                    ..chatgpt_row("custom", &["low", "max"], true)
+                },
+                // Another provider's model ID that reads like `acme`'s reference.
+                ProviderModel {
+                    provider_id: "aaa".into(),
+                    ..chatgpt_row("acme/gpt-5", &["ultra", "persistent"], true)
+                },
+                catalog_row(
+                    "gpt-5",
+                    ModelCatalogSource::Discovered,
+                    None,
+                    128_000,
+                    16_000,
+                ),
+            ],
+            vec![
+                ProviderCatalogState {
+                    provider_id: "chatgpt".into(),
+                    kind: "openai-chatgpt".into(),
+                    supports_oauth: true,
+                    min_output_tokens: 16,
+                    source: ProviderCatalogSource::Discovered,
+                    auth: ProviderAuthState::Credentialed,
+                    result: ProviderCatalogResult::Models,
+                },
+                ProviderCatalogState {
+                    provider_id: "grok".into(),
+                    kind: "grok-build".into(),
+                    supports_oauth: true,
+                    min_output_tokens: 16,
+                    source: ProviderCatalogSource::Discovered,
+                    auth: ProviderAuthState::Credentialed,
+                    result: ProviderCatalogResult::Models,
+                },
+                ProviderCatalogState {
+                    provider_id: "acme".into(),
+                    kind: "openai".into(),
+                    supports_oauth: false,
+                    min_output_tokens: 1,
+                    source: ProviderCatalogSource::Discovered,
+                    auth: ProviderAuthState::Credentialed,
+                    result: ProviderCatalogResult::Models,
+                },
+            ],
+            None,
+        )),
+    );
+    let control =
+        PersistentAgentModelControl::load(store.clone(), owner, runtime, Arc::clone(&engine))
+            .await
+            .unwrap();
+    let app = router(
+        state_of(store.clone(), Arc::clone(&engine), dir.clone())
+            .with_agent_model_control(control)
+            .build(),
+    );
+
+    // Supported `max`, `ultra`, and `presist` -> `persistent` succeed on `chatgpt/gpt-6.3-astra`.
+    let created = ok_post(
+        &app,
+        "/v2/sessions",
+        json!({
+            "agent": "build",
+            "model": "chatgpt/gpt-6.3-astra#presist",
+            "workdir": dir.to_string_lossy()
+        }),
+    )
+    .await;
+    let session = id_str(&created["session"]["id"]);
+    assert_eq!(created["session"]["model"]["variant"], json!("persistent"));
+    assert_eq!(created["session"]["effectiveEffort"], json!("persistent"));
+
+    let uri = format!("/v2/sessions/{session}");
+    for (suffix, expected) in [
+        ("max", "max"),
+        ("ultra", "ultra"),
+        ("persist", "persistent"),
+    ] {
+        let updated = ok_patch(
+            &app,
+            &uri,
+            json!({"model": format!("chatgpt/gpt-6.3-astra#{suffix}")}),
+        )
+        .await;
+        assert_eq!(updated["model"]["variant"], json!(expected));
+    }
+
+    let pref = ok_put(
+        &app,
+        "/v2/model-effort-preferences/chatgpt/gpt-6.3-astra",
+        json!({"effort": "presist"}),
+    )
+    .await;
+    assert_eq!(pref["effort"], json!("persistent"));
+
+    // Whatever the provider's kind, POST, PATCH and PUT lower an effort alike.
+    // `none` is never raised, and with no lower level none is sent.
+    for (base, effort, requested, effective) in [
+        ("chatgpt/gpt-5.2", "max", "max", "xhigh"),
+        ("chatgpt/gpt-5.2", "ultra", "ultra", "xhigh"),
+        ("chatgpt/gpt-5.2", "presist", "persistent", "xhigh"),
+        ("chatgpt/gpt-6.3-astra", "none", "none", "none"),
+        ("chatgpt/gpt-4o", "high", "high", ""),
+        ("grok/grok-4.5", "none", "none", "none"),
+        ("grok/grok-4.5", "xhigh", "xhigh", "high"),
+        ("grok/grok-4.5", "max", "max", "high"),
+        ("grok/grok-4.5", "minimal", "minimal", "low"),
+        ("grok/custom", "max", "max", "max"),
+        ("acme/gpt-5", "ultra", "ultra", "low"),
+        ("acme/gpt-5", "presist", "persistent", "low"),
+    ] {
+        let model = format!("{base}#{effort}");
+        let variant = if effective.is_empty() {
+            requested
+        } else {
+            effective
+        };
+        let warning = (effective != requested).then(|| {
+            let sent = if effective.is_empty() {
+                "none"
+            } else {
+                effective
+            };
+            json!([base, requested, sent])
+        });
+        let body = json!({"agent": "build", "model": model, "workdir": dir.to_string_lossy()});
+        let created = ok_post(&app, "/v2/sessions", body).await;
+        assert_eq!(created["session"]["model"]["variant"], variant, "{model}");
+        let id = id_str(&created["session"]["id"]);
+        assert_eq!(
+            effort_warnings(&engine, &id).await,
+            Vec::from_iter(warning.clone())
+        );
+        let warned = effort_warnings(&engine, &session).await.len();
+        let updated = ok_patch(&app, &uri, json!({"model": model})).await;
+        assert_eq!(updated["model"]["variant"], variant, "{model}");
+        assert_eq!(
+            effort_warnings(&engine, &session).await[warned..],
+            Vec::from_iter(warning)
+        );
+        let saved = ok_put(
+            &app,
+            &format!("/v2/model-effort-preferences/{base}"),
+            json!({"effort": effort}),
+        )
+        .await;
+        assert_eq!(
+            saved["effort"].as_str().unwrap_or_default(),
+            effective,
+            "{model}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

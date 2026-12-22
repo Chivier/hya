@@ -26,7 +26,15 @@ import {
   ToolImageReplay,
   toolInput,
 } from "./media";
-import { anthropicBudget, anthropicEffort, usesAnthropicAdaptiveThinking } from "./transport_messages";
+import {
+  acceptsAnthropicDisabledThinking,
+  anthropicBudget,
+  anthropicEffort,
+  assertAnthropicModelEffort,
+  assertSupportedAnthropicEffort,
+  canonicalReasoningReason,
+  usesAnthropicAdaptiveThinking,
+} from "./transport_messages";
 import {
   type DiscoveredModelWire,
   type Message,
@@ -496,7 +504,7 @@ function hashSessionConfig(
       model: bareModelId(params.model),
       system: params.system ?? "",
       tools: params.tools,
-      reasoning: params.reasoning_effort ?? null,
+      reasoning: canonicalReasoningReason(params.reasoning_effort) ?? null,
     }),
   );
   return hash.digest("hex");
@@ -506,22 +514,21 @@ function buildSdkThinkingOptions(
   model: string,
   effort: ReasoningEffort | null | undefined,
 ): { thinking?: SdkOptions["thinking"]; effort?: SdkOptions["effort"] } {
-  if (!effort) return {};
-  if (effort === "off" || effort === "none") {
-    return { thinking: { type: "disabled" } };
-  }
+  const normalized = assertSupportedAnthropicEffort(effort);
+  if (!normalized) return {};
+  // The SDK thinks by default, so an unknown model is still told not to.
+  const off: { thinking?: SdkOptions["thinking"] } =
+    acceptsAnthropicDisabledThinking(model) === false ? {} : { thinking: { type: "disabled" } };
   if (usesAnthropicAdaptiveThinking(model)) {
-    const level = anthropicEffort(effort);
-    if (!level) return { thinking: { type: "disabled" } };
+    const level = anthropicEffort(normalized);
+    if (!level) return off;
     return {
       thinking: { type: "adaptive", display: "summarized" },
       effort: level as SdkOptions["effort"],
     };
   }
-  const budgetTokens = anthropicBudget(effort);
-  if (budgetTokens === undefined) {
-    return { thinking: { type: "disabled" } };
-  }
+  const budgetTokens = anthropicBudget(normalized);
+  if (budgetTokens === undefined) return off;
   return {
     thinking: { type: "enabled", budgetTokens, display: "summarized" },
   };
@@ -776,6 +783,9 @@ function resolveUpstreamCallId(
 export class SdkSessionManager {
   private readonly sessions = new Map<string, ActiveSdkSession>();
   private readonly sessionLocks = new Map<string, Promise<void>>();
+  private readonly discoveredModelEfforts = new Map<string, readonly string[]>();
+  /** Model behind each discovered alias, such as `haiku`. */
+  private readonly resolvedModels = new Map<string, string>();
   private readonly queryFn: SdkQueryFn;
   private readonly executableDeps?: ExecutableResolverDeps;
   private readonly idleTtlMs: number;
@@ -960,6 +970,12 @@ export class SdkSessionManager {
     return undefined;
   }
 
+  /** The model an alias stood for at discovery, whose ID tells how it thinks. */
+  private resolvedModel(params: ProviderStreamStartParams): string {
+    const key = `${params.provider_id}::${bareModelId(params.model).toLowerCase()}`;
+    return this.resolvedModels.get(key) ?? params.model;
+  }
+
   private openFreshSession(
     params: ProviderStreamStartParams,
     configHash: string,
@@ -989,7 +1005,10 @@ export class SdkSessionManager {
       MCP_TOOL_TIMEOUT: String(MCP_TOOL_TIMEOUT_MS),
     });
 
-    const thinkingOpts = buildSdkThinkingOptions(params.model, params.reasoning_effort);
+    const thinkingOpts = buildSdkThinkingOptions(
+      this.resolvedModel(params),
+      params.reasoning_effort,
+    );
     const options: SdkOptions = {
       pathToClaudeCodeExecutable: executable,
       model: bareModelId(params.model),
@@ -1064,6 +1083,28 @@ export class SdkSessionManager {
     emit: (events: ProviderEvent[]) => Promise<void> | void,
     signal: AbortSignal,
   ): Promise<void> {
+    const normalizedEffort = assertSupportedAnthropicEffort(params.reasoning_effort);
+    const bareModel = bareModelId(params.model);
+    const resolvedModel = this.resolvedModel(params);
+    if (normalizedEffort) assertAnthropicModelEffort(resolvedModel, normalizedEffort);
+    // Published levels limit the `effort` that is sent. Older models get a token budget instead.
+    const level =
+      normalizedEffort && usesAnthropicAdaptiveThinking(resolvedModel)
+        ? anthropicEffort(normalizedEffort)
+        : undefined;
+    if (level !== undefined) {
+      // The SDK has no `minimal`. The host then steps down to `low` and says so.
+      const discovered =
+        this.discoveredModelEfforts.get(`${params.provider_id}::${bareModel.toLowerCase()}`) ??
+        (level === "minimal" ? [] : undefined);
+      if (discovered !== undefined && !discovered.includes(level)) {
+        const suffix = discovered.length > 0 ? ` (supported: ${discovered.join(", ")})` : "";
+        throw new ProviderError(
+          "incompatible",
+          `Anthropic model \`${bareModel}\` does not support \`${normalizedEffort}\` reasoning effort${suffix}`,
+        );
+      }
+    }
     const releaseLock = await this.acquireSessionLock(params.session, signal);
     try {
       if (signal.aborted) {
@@ -1080,7 +1121,7 @@ export class SdkSessionManager {
       const decoder = new AnthropicStreamDecoder({
         session: params.session,
         message: params.message,
-        reasoningEffort: params.reasoning_effort,
+        reasoningEffort: canonicalReasoningReason(params.reasoning_effort),
         stripMcpPrefix: true,
       });
 
@@ -1344,6 +1385,7 @@ export class SdkSessionManager {
 
       const signedIn = isAccountSignedIn(account) || hasCredential;
       const models = mapSdkModels(rawModels);
+      this.recordDiscoveredModels(params.provider_id, rawModels);
       return {
         auth: signedIn ? "credentialed" : "auth_required",
         models,
@@ -1386,6 +1428,27 @@ export class SdkSessionManager {
         queryHandle?.close();
       } catch {
         // ignore
+      }
+    }
+  }
+
+  private recordDiscoveredModels(providerId: string, items: readonly ModelInfo[]): void {
+    for (const item of items) {
+      const alias = item.value?.trim().toLowerCase();
+      const resolved = item.resolvedModel?.trim();
+      if (alias && resolved) this.resolvedModels.set(`${providerId}::${alias}`, resolved);
+      let allowed: readonly string[] | undefined;
+      if (item.supportedEffortLevels && item.supportedEffortLevels.length > 0) {
+        allowed = [...item.supportedEffortLevels];
+      } else if (item.supportsEffort === false && item.supportsAdaptiveThinking === false) {
+        allowed = [];
+      }
+      if (allowed === undefined) continue;
+      for (const candidate of [item.resolvedModel, item.value]) {
+        const trimmed = candidate?.trim().toLowerCase();
+        if (trimmed) {
+          this.discoveredModelEfforts.set(`${providerId}::${trimmed}`, allowed);
+        }
       }
     }
   }

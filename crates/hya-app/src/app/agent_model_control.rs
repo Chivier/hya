@@ -9,6 +9,7 @@ use tokio::sync::Mutex;
 
 use super::agent_model::{AgentModelControlError, AgentModelIdentity};
 use super::control::ApiError;
+use super::provider_catalog::catalog_model;
 use crate::app::agent_model_config::AgentModelConfigFiles;
 use crate::core_kernel::kernel::effort_fallback::EffortFallback;
 use crate::engine::{
@@ -200,16 +201,9 @@ impl PersistentAgentModelControl {
             return Ok(());
         }
         let requested = check_effort(eff)?;
-        let snap = self.engine.provider_catalog_snapshot();
-        let names = |r: &&ProviderModel| r.provider_id == pid && r.model_id == mid;
-        let router_models;
-        let mut row = snap.models().iter().find(names);
-        if row.is_none() {
-            router_models = self.engine.provider_router().catalog();
-            row = router_models.iter().find(names);
-        }
-        let fallback =
-            row.and_then(|r| EffortFallback::for_row(r, &format!("{pid}/{mid}"), requested));
+        let model = format!("{pid}/{mid}");
+        let fallback = catalog_model(&self.engine, &model)
+            .and_then(|row| EffortFallback::for_row(&row, &model, requested));
         let effort = match &fallback {
             Some(fb) => fb.effective(),
             None => Some(requested),

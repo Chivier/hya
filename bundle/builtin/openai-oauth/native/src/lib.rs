@@ -22,8 +22,8 @@ impl Providers for BundleProviders {
     type Auth = ChatGptAuthFlow;
 
     fn protocols(_: &str) -> Vec<Arc<dyn Protocol>> {
-        vec![Arc::new(ChatGptProtocol)]
+        vec![Arc::new(ChatGptProtocol::new())]
     }
 }
 
-hya_bus::export_native_bundle_v3!(Bundle, id = "hya/openai-oauth", version = "0.2.7");
+hya_bus::export_native_bundle_v3!(Bundle, id = "hya/openai-oauth", version = "0.2.8");

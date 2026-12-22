@@ -556,7 +556,7 @@ pub(crate) fn merge_model_effort(
     else {
         return Ok(model);
     };
-    crate::provider::ReasoningEffort::parse(&e)
+    let parsed = crate::provider::ReasoningEffort::parse(&e)
         .ok_or_else(|| anyhow::anyhow!("invalid effort `{e}`"))?;
     let Some(m) = model else {
         anyhow::bail!("--effort requires --model")
@@ -565,7 +565,7 @@ pub(crate) fn merge_model_effort(
         !m.contains('#'),
         "--effort conflicts with a model effort suffix"
     );
-    Ok(Some(format!("{m}#{e}")))
+    Ok(Some(format!("{m}#{}", parsed.as_str())))
 }
 
 /// Bundle co-upgrade policy for `hya update --bundles <profile|compat|all|none>`.

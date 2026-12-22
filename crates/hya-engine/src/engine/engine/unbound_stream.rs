@@ -2,7 +2,7 @@
 use super::{SessionEngine, turn_gate::held_session};
 use crate::core_kernel::kernel::effort_fallback::EffortLimits;
 use crate::provider::{
-    CompletionRequest, EventStream, ProviderError, ReasoningEffort, router::CompletionRequestView,
+    CompletionRequest, EventStream, ProviderError, router::CompletionRequestView,
 };
 use futures::{StreamExt as _, stream};
 use hya_domain::domain::{MessageId, SessionId};
@@ -36,7 +36,7 @@ impl SessionEngine {
                 .stream_view(view, SessionId::new(), MessageId::new())
                 .await;
             let rejected = match opened {
-                Ok(mut events) if sent.is_some_and(|e| e != ReasoningEffort::Off) => {
+                Ok(mut events) if sent.is_some() => {
                     // Some endpoints accept the request, then reject the
                     // effort in the first frame.
                     match events.next().await {
@@ -78,7 +78,7 @@ mod tests {
         bus::EventBus,
         test_support::{runtime, stand_in_registry},
     };
-    use crate::provider::{Capabilities, Provider, ProviderRouter};
+    use crate::provider::{Capabilities, Provider, ProviderRouter, ReasoningEffort};
     use crate::provider_test_support::{FakeProvider, FakeStep};
     use crate::tool::{PermissionPlane, PermissionPolicy};
     use hya_domain::domain::{AgentName, Event, FinishReason, ModelRef};

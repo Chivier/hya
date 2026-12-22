@@ -1,13 +1,13 @@
 use hya_bus::{Message, MessageId, ModelRef, Part, SessionId};
 use serde_json::{Value, json};
 
-use crate::codec::catalog_discovery::models_resource_url;
+use crate::codec::catalog_discovery::{NAME_KEYS, RowShape, models_resource_url, parse_rows};
 use crate::codec::compact::parse_responses_compact_items;
 use crate::codec::media::image_url;
 use crate::codec::wire::{ToolImages, tool_input, tool_result};
 use crate::codec::{
-    CatalogFailure, CompactWire, CompletionRequest, Decoder, MessageContext, MessageRows, Protocol,
-    ProviderError, ReasoningEffort,
+    CatalogFailure, CompactWire, CompletionRequest, Decoder, DiscoveredModel, MessageContext,
+    MessageRows, Protocol, ProviderError, ReasoningEffort,
 };
 
 use crate::OpenAiResponsesDecoder;
@@ -114,6 +114,25 @@ impl Protocol for OpenAiResponsesProtocol {
     fn models_url(&self, base: &str) -> Result<String, CatalogFailure> {
         models_resource_url(base, Some("/responses")).map(String::from)
     }
+
+    fn parse_models(&self, payload: &Value) -> Result<Vec<DiscoveredModel>, CatalogFailure> {
+        const OPENAI_RESPONSES_ROWS: RowShape = RowShape {
+            arrays: &["data"],
+            ids: &["id"],
+            names: NAME_KEYS,
+            string_rows: false,
+            reasoning: openai_responses_reasoning,
+        };
+        let mut models = parse_rows(payload, &OPENAI_RESPONSES_ROWS)?;
+        for model in &mut models {
+            if model.reasoning_variants.is_empty() {
+                let known = known_responses_efforts(&model.id.to_ascii_lowercase());
+                model.reasoning_variants = known.iter().map(|label| (*label).to_owned()).collect();
+            }
+        }
+        Ok(models)
+    }
+
     fn reasoning_replay_policy(&self) -> crate::codec::ReasoningReplayPolicy {
         crate::codec::ReasoningReplayPolicy::ProviderData
     }
@@ -169,7 +188,20 @@ impl Protocol for OpenAiResponsesProtocol {
         if let Some(instructions) = &req.system {
             body["instructions"] = json!(instructions);
         }
-        if let Some(reasoning) = req.reasoning {
+        let bare = hya_bus::context::bare_model_id(&req.model).to_ascii_lowercase();
+        if let Some(reasoning) = req
+            .reasoning
+            .filter(|effort| *effort != ReasoningEffort::Off || !is_non_reasoning_gpt(&bare))
+        {
+            if matches!(
+                reasoning,
+                ReasoningEffort::Ultra | ReasoningEffort::Persistent
+            ) {
+                return Err(ProviderError::Incompatible(format!(
+                    "OpenAI Responses (`openai-response`) does not support `{}` reasoning effort; use Sign in with ChatGPT (`openai-chatgpt`) with a compatible model",
+                    reasoning.as_str()
+                )));
+            }
             body["reasoning"] = json!({
                 "effort": reasoning.as_str(),
                 "summary": "auto",
@@ -377,6 +409,77 @@ fn user_content(parts: &[Part]) -> Result<Option<Value>, ProviderError> {
         Ok(None)
     } else {
         Ok(Some(Value::String(text)))
+    }
+}
+
+fn openai_responses_level_labels(levels: Option<&Value>) -> Vec<String> {
+    let Some(array) = levels.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in array {
+        let raw = if let Some(s) = entry.as_str() {
+            Some(s)
+        } else if let Some(obj) = entry.as_object() {
+            ["effort", "value", "id"]
+                .iter()
+                .find_map(|key| obj.get(*key).and_then(Value::as_str))
+        } else {
+            None
+        };
+        if let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(parsed) = ReasoningEffort::parse(trimmed)
+            && !matches!(parsed, ReasoningEffort::Ultra | ReasoningEffort::Persistent)
+        {
+            let canonical = parsed.as_str().to_owned();
+            if !out.contains(&canonical) {
+                out.push(canonical);
+            }
+        }
+    }
+    out
+}
+
+fn openai_responses_reasoning(
+    object: &serde_json::Map<String, Value>,
+) -> (Option<String>, Vec<String>) {
+    let default = non_empty_string(
+        object
+            .get("default_reasoning_level")
+            .or_else(|| object.get("reasoning_effort")),
+    )
+    .and_then(|raw| ReasoningEffort::parse(&raw))
+    .filter(|parsed| !matches!(parsed, ReasoningEffort::Ultra | ReasoningEffort::Persistent))
+    .map(|parsed| parsed.as_str().to_owned());
+    let variants = openai_responses_level_labels(
+        object
+            .get("supported_reasoning_levels")
+            .or_else(|| object.get("reasoning_efforts")),
+    );
+    (default, variants)
+}
+
+/// GPT models that take no `reasoning` field.
+fn is_non_reasoning_gpt(bare: &str) -> bool {
+    bare == "gpt-4"
+        || ["gpt-3.5", "gpt-4-", "gpt-4o", "gpt-4.1", "chatgpt-4o"]
+            .iter()
+            .any(|prefix| bare.starts_with(prefix))
+}
+
+/// Levels to advertise for a row that publishes none. This is a hint: the
+/// encoder sends any other level verbatim.
+fn known_responses_efforts(bare: &str) -> &'static [&'static str] {
+    let is_o_series = ["o1", "o3", "o4"].iter().any(|family| {
+        bare.strip_prefix(family)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    });
+    if is_non_reasoning_gpt(bare) {
+        &["none"]
+    } else if is_o_series {
+        &["low", "medium", "high"]
+    } else {
+        &[]
     }
 }
 

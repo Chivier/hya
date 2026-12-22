@@ -331,11 +331,11 @@ export const mainContent = (s: AppState, view: View = s.view) => !s.ready ? "" :
 export const secretMask = (len: number) => len ? `${"•".repeat(Math.min(len, 32))}${len > 32 ? "…" : ""}  ${len} character${len === 1 ? "" : "s"}` : " "
 
 export const modelRows = (models: readonly ModelSummary[], current: string): PickerRow[] => { const base = current.split("#", 1)[0]; return models.map((m) => ({ id: m.id, label: m.displayName || m.modelId || m.id, tag: m.providerId || m.id.split("/")[0] || "", detail: m.contextLimit && m.contextLimit !== "0" ? `${Math.round(Number(m.contextLimit) / 1000)}k ctx` : "", current: m.id === base })) }
-/** Efforts the backend accepts for any reasoning model: it steps down one the model lacks. */
-export const fallbackChainEfforts = ["max", "xhigh", "high", "medium", "low", "minimal"] as const
-export const canonicalEffort = (e: string) => { const low = e.trim().toLowerCase(); return low === "off" ? "none" : low === "med" ? "medium" : low }
+/** Effort labels in ascending order. Mirrors `ReasoningEffort` in hya-model: the backend steps down one the model lacks and refuses any other. */
+export const knownEfforts: readonly string[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+export const canonicalEffort = (e: string) => { const low = e.trim().toLowerCase(); return low === "off" ? "none" : low === "med" ? "medium" : low === "persist" || low === "presist" ? "persistent" : low }
 export const effortChoices = (m: ModelSummary | undefined) => m?.reasoning === false ? ["none"] : ["none", ...(m?.reasoningVariants ?? []).filter((v) => v !== "none")]
-export const isKnownEffort = (m: ModelSummary | undefined, e: string) => { const c = canonicalEffort(e); return Boolean(c) && (c === "default" || !m || effortChoices(m).includes(c) || (m.reasoning !== false && (fallbackChainEfforts as readonly string[]).includes(c))) }
+export const isKnownEffort = (m: ModelSummary | undefined, e: string) => { const c = canonicalEffort(e); return Boolean(c) && (c === "default" || !m || knownEfforts.includes(c)) }
 /** Mirrors `EffortFallback::summary` in hya-engine. `none` means no effort is sent, so the provider's default applies. */
 export const effortFallbackSummary = (model: string, requestedEffort: string, effectiveEffort: string) => {
   const eff = effectiveEffort.trim()

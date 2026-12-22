@@ -8,6 +8,7 @@ use super::{
     HostControls, PersistentAgentModelControl,
     control::{ApiError, parse_msg, parse_project, parse_session},
     projects::{Projects, canonical_workdir},
+    provider_catalog::catalog_model,
     runs::{RunRegistry, SessionRuns},
     service_storage::ServiceStorage,
 };
@@ -22,7 +23,7 @@ use crate::{
         SessionEngine, SessionPermissionMode, TurnBinding, catalog_scope::canonical_project_path,
         fork_cut,
     },
-    provider::{ProviderModel, ReasoningEffort},
+    provider::ReasoningEffort,
 };
 use hya_api::{error::Code, v2 as pb};
 use hya_domain::domain::{
@@ -124,20 +125,7 @@ impl Sessions<'_> {
                 "model reference `{model}` ends with an empty `#effort` suffix"
             )));
         }
-        let names = |r: &&ProviderModel| {
-            base == r.model_id
-                || base
-                    .strip_prefix(r.provider_id.as_str())
-                    .and_then(|m| m.strip_prefix('/'))
-                    == Some(r.model_id.as_str())
-        };
-        let snap = self.engine.provider_catalog_snapshot();
-        let router_models;
-        let mut row = snap.models().iter().find(names);
-        if row.is_none() {
-            router_models = self.engine.provider_router().catalog();
-            row = router_models.iter().find(names);
-        }
+        let row = catalog_model(self.engine, base);
         let Some(requested) = ReasoningEffort::parse(suffix) else {
             if row.is_some() {
                 return Err(ApiError::invalid_argument(format!(
@@ -146,7 +134,7 @@ impl Sessions<'_> {
             }
             return Ok((model, None));
         };
-        let fallback = row.and_then(|r| EffortFallback::for_row(r, base, requested));
+        let fallback = row.and_then(|r| EffortFallback::for_row(&r, base, requested));
         let lowered = fallback.as_ref().and_then(EffortFallback::effective);
         Ok((with_effort(base, lowered.unwrap_or(requested)), fallback))
     }

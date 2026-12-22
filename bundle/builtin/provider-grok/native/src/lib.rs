@@ -27,7 +27,7 @@ impl Providers for BundleProviders {
     }
 }
 
-hya_bus::export_native_bundle_v3!(Bundle, id = "hya/provider-grok", version = "0.2.7");
+hya_bus::export_native_bundle_v3!(Bundle, id = "hya/provider-grok", version = "0.2.8");
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

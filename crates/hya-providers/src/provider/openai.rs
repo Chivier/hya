@@ -245,6 +245,12 @@ fn chat_body<'a>(
         };
         body[k] = json!(m);
     }
+    if let Some(effort @ (ReasoningEffort::Ultra | ReasoningEffort::Persistent)) = req.reasoning {
+        return Err(ProviderError::Incompatible(format!(
+            "OpenAI Chat Completions does not support `{}` reasoning effort; use Sign in with ChatGPT (`openai-chatgpt`) with a compatible model",
+            effort.as_str()
+        )));
+    }
     if let Some(l) = req
         .reasoning
         .and_then(|e| e.openai_label(req.model.as_str()))

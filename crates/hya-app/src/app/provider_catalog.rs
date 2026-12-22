@@ -7,7 +7,7 @@ use super::{
 use crate::engine::{AgentEffortSource, SessionEngine, TurnBinding};
 use crate::provider::{
     ProviderAuthState, ProviderCatalogResult, ProviderCatalogSnapshot, ProviderCatalogSource,
-    ProviderError, ReasoningEffort, valid_provider_id,
+    ProviderError, ProviderModel, ReasoningEffort, valid_provider_id,
 };
 use hya_api::v2 as pb;
 use hya_domain::domain::{FinishReason, ModelRef};
@@ -299,11 +299,29 @@ pub async fn with_agent_effort(
     Ok(row)
 }
 
-pub fn validate_agent_effort(effort: &str) -> Result<(), ApiError> {
-    if !effort.is_empty() && ReasoningEffort::parse(effort).is_none() {
-        return Err(ApiError::invalid_argument(format!(
-            "unknown thinking effort `{effort}`"
-        )));
+pub fn canonical_agent_effort(effort: &str) -> Result<&'static str, ApiError> {
+    if effort.is_empty() {
+        return Ok("");
     }
-    Ok(())
+    ReasoningEffort::parse(effort)
+        .map(ReasoningEffort::as_str)
+        .ok_or_else(|| ApiError::invalid_argument(format!("unknown thinking effort `{effort}`")))
+}
+
+/// The catalog row of `base`, a reference without its `#effort`. A provider's
+/// own model wins over another provider's model ID that contains the same text.
+pub(super) fn catalog_model(engine: &SessionEngine, base: &str) -> Option<ProviderModel> {
+    let find = |rows: &[ProviderModel]| {
+        let named = |r: &&ProviderModel| {
+            base.strip_prefix(r.provider_id.as_str())
+                .and_then(|m| m.strip_prefix('/'))
+                == Some(r.model_id.as_str())
+        };
+        rows.iter()
+            .find(named)
+            .or_else(|| rows.iter().find(|r| base == r.model_id))
+            .cloned()
+    };
+    find(engine.provider_catalog_snapshot().models())
+        .or_else(|| find(&engine.provider_router().catalog()))
 }

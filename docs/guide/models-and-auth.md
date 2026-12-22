@@ -159,28 +159,51 @@ You can also set it without editing the file: `hya provider add --proxy http://1
 Inside any chat:
 
 - **`/model`** opens a searchable model picker showing every ready provider and context window size. Hya remembers your choice for future sessions.
-- **`/effort`** (or `/think`) tunes how deeply reasoning models think before replying: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `default`. Effort labels are sent verbatim. If the model does not support the level, Hya steps down and shows a warning; see [Unsupported effort levels](#unsupported-effort-levels). You can also pass an inline suffix anywhere a model ID is accepted, such as `openai/gpt-5#high` or `hya model default anthropic/claude-sonnet-4-6#medium`.
+- **`/effort`** (or `/think`) tunes how deeply reasoning models think before replying: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent` (aliases `persist` and `presist`), or `default`. If the model does not support the level, Hya steps down and shows a warning; see [Unsupported effort levels](#unsupported-effort-levels). `ultra` and `persistent` exist only on some ChatGPT subscription models (`hya/openai-oauth`). `none` turns thinking off only on models that allow it. Current Claude Opus, Sonnet and Fable releases always think, so `none` leaves them at their default. You can also pass an inline suffix anywhere a model ID is accepted, such as `openai/gpt-5#high` or `hya model default anthropic/claude-sonnet-4-6#medium`.
 - **`/agent`** lets you pin different models to different roles—press **`m`** to set an agent's model and **`t`** to set its thinking effort (for example, keeping `hya-scout` on a fast model while `hya-main` uses your strongest model).
 
 ### Unsupported effort levels
 
 When a model does not list the requested level, or its provider rejects it, Hya
 tries the next one along `max` → `xhigh` → `high` → `medium` → `low`.
-`minimal` steps to `low`. If no level fits, Hya sends none and the provider's
-default applies. `none` is never raised to an active level, and an unknown label
-is refused. A provider that refuses the effort parameter itself, whatever its
-level, ends the turn with its error.
+`ultra` and `persistent` step to `max`, and `minimal` steps to `low`. This works
+the same for every provider, for failover models and for host model calls.
+
+- If the model lists none of these levels, Hya sends no effort and the
+  provider's default applies.
+- If Hya cannot encode any of them for the model, as for Claude before 3.7, it
+  also sends no effort.
+- If the provider rejects every level down to `low`, the turn ends with its
+  error. So does a provider that refuses the effort parameter itself.
+- `reasoning = true` in `models.toml` outranks a catalog that lists no level for
+  the model: Hya then offers the default levels.
+- `none` is never raised to an active level. If the model refuses it, Hya sends
+  no effort.
+- An unknown label is refused.
+
+Levels are sent under their own names, with these exceptions. ChatGPT models
+receive `persistent` as `disabled`, and `ultra` as the level the model publishes
+for it. Models that take a thinking token budget receive one for the level:
+Claude before 4.6 from `low` up, and Gemini 2.5 from `high` up. Below that, they
+receive no budget.
+
+What happens to your setting depends on where it came from:
 
 - An effort in the session's own model, such as `openai/gpt-5#max`, is rewritten
   to the level that worked. If no level fits, it stays as you picked it, so a
   default effort never replaces it.
-- An effort from a preference, an agent, `config.toml` or a failover model stays
-  as you set it. The session remembers a level the provider rejected and does
-  not send or announce it again. To retry it, pick the model with that `#effort`.
+- `/effort` saves the preference as the level the model lists. If no level fits,
+  the preference is cleared and your other defaults apply.
+- An effort already saved as a preference, or set by an agent, `config.toml` or a
+  failover model, stays as you set it. The session remembers a level the provider
+  rejected and does not send or announce it again. To retry it, pick the model
+  with that `#effort`.
 - A level the model only did not list is used as soon as the model lists it, for
   example after a catalog refresh.
 - A model or effort you pick during the turn always wins, and the failover
   models configured for the original reference still apply.
+- When the `task` tool asks for an effort the subagent's model does not list, the
+  subagent starts at the lower level and the tool result says so.
 
 Clients can read each downgrade from the
 [`effort_fallback` event](../reference/configuration.md#effort_fallback-event).

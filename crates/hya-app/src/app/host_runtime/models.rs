@@ -149,11 +149,6 @@ impl ports::ModelCalls for AppHostRuntime {
                 if ms.is_empty() { return Err(bad("model candidate id must not be empty")); }
                 let req = e.reasoning.as_deref().map(|r| ReasoningEffort::parse(r).ok_or_else(|| bad(format!("invalid reasoning effort `{r}`")))).transpose()?;
                 let prov = router.resolve(&e.model);
-                if let Some(eff) = req && eff != ReasoningEffort::Off
-                    && let Some(ref p) = prov && p.capabilities(&e.model).is_some_and(|c| !c.reasoning_request)
-                {
-                    return Err(bad(format!("model `{}` does not support explicit reasoning effort `{}`", e.model, eff.as_str())));
-                }
                 let reasoning = req.or_else(|| router.reasoning_default(&e.model)).unwrap_or(ReasoningEffort::Off).as_str().to_string();
                 if !seen.insert((ms.to_string(), reasoning.clone())) { return Err(bad(format!("duplicate model route candidate `{ms}` with reasoning `{reasoning}`"))); }
                 if selected_index.is_none() && prov.is_some() { selected_index = Some(candidates.len()); }

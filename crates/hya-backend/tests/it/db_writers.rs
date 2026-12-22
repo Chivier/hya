@@ -255,7 +255,7 @@ fn exec_prints_effort_downgrades() -> TestResult {
     let lis = TcpListener::bind("127.0.0.1:0")?;
     let url = format!("http://{}/v1", lis.local_addr()?);
     serve_mock_llm(lis, |body| {
-        let refused = ["max", "xhigh"]
+        let refused = ["max", "xhigh", "ultra"]
             .iter()
             .any(|e| body.contains(&format!("\"reasoning_effort\":\"{e}\"")));
         if refused {
@@ -276,7 +276,7 @@ fn exec_prints_effort_downgrades() -> TestResult {
         ),
     )?;
     let check = |mode: &str| -> TestResult {
-        for (model, asked) in [("stub/listed", "max"), ("stub/remote", "max")] {
+        for (model, asked) in [("stub/listed", "ultra"), ("stub/remote", "max")] {
             let reference = format!("{model}#{asked}");
             let out = s.run(&["--model", &reference, "exec", "hi"])?;
             assert_success(&format!("{mode} {reference}"), &out);

@@ -185,3 +185,117 @@ async fn http_provider_google_route_thought_policy_media_and_gemini3_thinking_le
         e, Event::ReasoningEnd { provider_data: Some(d), .. } if d["type"] == "google_thought" && d["thought_signature"] == "s1"
     )));
 }
+
+#[test]
+fn google_rejects_ultra_and_persistent_reasoning_efforts() {
+    let provider = route(
+        "google",
+        "google",
+        "https://generativelanguage.googleapis.com",
+        Some("g-token".into()),
+        ["gemini-2.5-pro".into(), "gemini-3-pro-preview".into()],
+    )
+    .unwrap();
+    for model in ["google/gemini-2.5-pro", "google/gemini-3-pro-preview"] {
+        for effort in [ReasoningEffort::Ultra, ReasoningEffort::Persistent] {
+            let mut r = req(model);
+            r.reasoning = Some(effort);
+            let err = provider.encoded_body(r).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    ProviderError::Incompatible(msg)
+                        if msg.contains("Google Gemini does not support")
+                            && msg.contains(effort.as_str())
+                ),
+                "expected Incompatible error for {model} + {effort:?}, got {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn google_advertises_documented_levels_and_sends_labels_verbatim() {
+    let to_high = ["low", "medium", "high"].as_slice();
+    let to_xhigh = ["low", "medium", "high", "xhigh"].as_slice();
+    let all_levels = ["minimal", "low", "medium", "high", "xhigh"].as_slice();
+    let budgets = ["minimal", "low", "medium", "high", "xhigh", "max"].as_slice();
+    for (id, thinking, expected) in [
+        ("gemini-4-carbon", Some(true), to_high),
+        ("gemini-4-argon", Some(true), to_high),
+        ("gemini-4-neon", Some(true), to_xhigh),
+        ("gemini-4-hydrogen", None, to_xhigh),
+        ("gemini-helium", Some(true), all_levels),
+        ("gemini-3.8-flash", Some(true), to_high),
+        ("gemini-3.1-pro-preview", Some(true), to_high),
+        ("gemini-3-pro-preview", Some(true), &["low", "high"]),
+        (
+            "gemini-3.1-flash-lite-image",
+            Some(true),
+            &["minimal", "high"],
+        ),
+        (
+            "gemini-3.1-flash-lite",
+            Some(true),
+            &["minimal", "low", "medium", "high"],
+        ),
+        // Not in the documented table.
+        ("gemini-4-pro", Some(true), all_levels),
+        ("gemini-2.5-pro", Some(true), budgets),
+        ("gemini-1.5-pro", Some(false), &["none"]),
+        ("gemini-1.5-pro", None, &[]),
+    ] {
+        let mut row = json!({
+            "name": format!("models/{id}"),
+            "supportedGenerationMethods": ["generateContent"]
+        });
+        if let Some(thinking) = thinking {
+            row["thinking"] = json!(thinking);
+        }
+        let rows = hya_provider_openai_core::codec::catalog_discovery::parse_catalog_payload(
+            &GoogleProtocol,
+            &json!({"models": [row]}),
+        )
+        .unwrap();
+        assert_eq!(rows[0].reasoning_variants, expected, "{id} {thinking:?}");
+    }
+
+    let models = [
+        "gemini-4-carbon",
+        "gemini-3.8-flash",
+        "gemini-helium",
+        "gemini-1.5-pro",
+    ];
+    let provider = route(
+        "google",
+        "google",
+        "https://generativelanguage.googleapis.com",
+        Some("g-token".into()),
+        models.map(String::from),
+    )
+    .unwrap();
+    let config = |model: &str, effort| {
+        let mut r = req(&format!("google/{model}"));
+        r.reasoning = Some(effort);
+        provider.encoded_body(r).unwrap()["generationConfig"]["thinkingConfig"].clone()
+    };
+    for model in &models[..3] {
+        for effort in [
+            ReasoningEffort::High,
+            ReasoningEffort::XHigh,
+            ReasoningEffort::Max,
+        ] {
+            assert_eq!(
+                config(model, effort),
+                json!({"thinkingLevel": effort.as_str(), "includeThoughts": true}),
+                "{model}"
+            );
+        }
+        assert!(config(model, ReasoningEffort::Off).is_null());
+    }
+    // The model table does not refuse a request.
+    assert_eq!(
+        config("gemini-1.5-pro", ReasoningEffort::High)["thinkingBudget"],
+        16000
+    );
+}

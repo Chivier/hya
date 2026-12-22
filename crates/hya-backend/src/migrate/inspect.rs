@@ -13,6 +13,10 @@ use super::plan::{
     validate_migration_url,
 };
 
+/// Suggestion for an effort label [`crate::provider::ReasoningEffort`] does not know.
+pub(super) const SUPPORTED_EFFORTS: &str =
+    "Hya supports: none, minimal, low, medium, high, xhigh, max, ultra, persistent.";
+
 /// Each source owns its file formats. The driver visits home before project
 /// so that notes and conflicting actions retain their original order.
 pub(super) trait Builtin: Send + Sync {

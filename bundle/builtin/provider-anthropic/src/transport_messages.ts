@@ -35,10 +35,56 @@ const MAX_ERROR_BODY_BYTES = 8 * 1024;
 const MAX_SSE_EVENT_BYTES = 4 * 1024 * 1024;
 export const MAX_CATALOG_PAGE_BYTES = 4 * 1024 * 1024;
 
-export function anthropicBudget(effort: ReasoningEffort): number | undefined {
-  switch (effort) {
+export function assertSupportedAnthropicEffort(
+  effort: string | null | undefined,
+): Exclude<ReasoningEffort, "none" | "ultra" | "persistent"> | undefined {
+  if (effort == null || effort === "") return undefined;
+  const normalized = effort.trim().toLowerCase();
+  if (
+    normalized === "ultra" ||
+    normalized === "persistent" ||
+    normalized === "persist" ||
+    normalized === "presist"
+  ) {
+    const canonical = normalized === "ultra" ? "ultra" : "persistent";
+    throw new ProviderError(
+      "incompatible",
+      `Anthropic does not support \`${canonical}\` reasoning effort`,
+    );
+  }
+  switch (normalized) {
     case "off":
     case "none":
+      return "off";
+    case "minimal":
+    case "low":
+    case "medium":
+    case "high":
+    case "xhigh":
+    case "max":
+      return normalized;
+    case "med":
+      return "medium";
+    default:
+      throw new ProviderError(
+        "incompatible",
+        `Anthropic does not support \`${effort}\` reasoning effort`,
+      );
+  }
+}
+
+export function canonicalReasoningReason(
+  effort: string | null | undefined,
+): Exclude<ReasoningEffort, "off" | "ultra" | "persistent"> | undefined {
+  const normalized = assertSupportedAnthropicEffort(effort);
+  if (normalized === undefined) return undefined;
+  return normalized === "off" ? "none" : normalized;
+}
+
+export function anthropicBudget(effort: ReasoningEffort): number | undefined {
+  switch (assertSupportedAnthropicEffort(effort)) {
+    case undefined:
+    case "off":
     case "minimal":
       return undefined;
     case "low":
@@ -57,9 +103,9 @@ export function anthropicBudget(effort: ReasoningEffort): number | undefined {
 export function anthropicEffort(
   effort: ReasoningEffort,
 ): "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | undefined {
-  switch (effort) {
+  switch (assertSupportedAnthropicEffort(effort)) {
+    case undefined:
     case "off":
-    case "none":
       return undefined;
     case "minimal":
       return "minimal";
@@ -76,17 +122,15 @@ export function anthropicEffort(
   }
 }
 
+const CLAUDE_FAMILIES = ["opus", "sonnet", "haiku", "fable", "mythos"];
+
 export function parseClaudeVersion(modelId: string): [number, number] | undefined {
   const bare = bareModelId(modelId).toLowerCase();
   const tokens = bare.split(/[-._@:]/).filter((s) => s.length > 0);
   const idx = tokens.indexOf("claude");
   if (idx === -1) return undefined;
   let cursor = idx + 1;
-  while (
-    tokens[cursor] === "opus" ||
-    tokens[cursor] === "sonnet" ||
-    tokens[cursor] === "haiku"
-  ) {
+  while (CLAUDE_FAMILIES.includes(tokens[cursor])) {
     cursor++;
   }
   const majorStr = tokens[cursor];
@@ -102,6 +146,46 @@ export function parseClaudeVersion(modelId: string): [number, number] | undefine
     }
   }
   return [major, minor];
+}
+
+function supportsAnthropicThinking(modelId: string): boolean {
+  if (bareModelId(modelId).toLowerCase().startsWith("claude-instant")) return false;
+  const version = parseClaudeVersion(modelId);
+  if (!version) return true;
+  return version[0] > 3 || (version[0] === 3 && version[1] >= 7);
+}
+
+/** Refuse an effort that needs a thinking parameter on a model without thinking. */
+export function assertAnthropicModelEffort(modelId: string, effort: ReasoningEffort): void {
+  // `off` and `minimal` have no budget: they send these models no thinking parameter.
+  if (supportsAnthropicThinking(modelId) || anthropicBudget(effort) === undefined) return;
+  throw new ProviderError(
+    "incompatible",
+    `Anthropic model \`${bareModelId(modelId)}\` does not support \`${effort}\` reasoning effort`,
+  );
+}
+
+/**
+ * Whether `thinking: {type: "disabled"}` is valid for the model, or `undefined` when its ID does
+ * not say. Models that do not accept it return a 400, so the field is left out and the model keeps
+ * its default thinking.
+ * https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration
+ */
+export function acceptsAnthropicDisabledThinking(modelId: string): boolean | undefined {
+  if (/fable|mythos/.test(bareModelId(modelId).toLowerCase())) return false;
+  const version = parseClaudeVersion(modelId);
+  if (!version) return undefined;
+  const [major, minor] = version;
+  if (major < 5) return true;
+  if (major > 5) return false;
+  const family = /opus|sonnet|haiku/.exec(bareModelId(modelId).toLowerCase())?.[0];
+  return minor === 0 ? family === "opus" || family === "sonnet" : minor === 5 && family === "haiku";
+}
+
+/** Claude 4.7 and later return a 400 for any `temperature` other than the default, 1. */
+function acceptsAnthropicTemperature(modelId: string): boolean {
+  const version = parseClaudeVersion(modelId);
+  return !version || version[0] < 4 || (version[0] === 4 && version[1] < 7);
 }
 
 export function usesAnthropicAdaptiveThinking(modelId: string): boolean {
@@ -385,7 +469,11 @@ export function encodeAnthropicRequest(params: ProviderStreamStartParams): Encod
   if (isOAuthCredential(params.credential)) {
     throw new ProviderError("incompatible", "Claude OAuth credentials require the SDK transport");
   }
+  const normalizedEffort = assertSupportedAnthropicEffort(params.reasoning_effort);
   const bareModel = bareModelId(params.model);
+  if (normalizedEffort) assertAnthropicModelEffort(params.model, normalizedEffort);
+  const thinkingOff =
+    normalizedEffort === "off" && acceptsAnthropicDisabledThinking(params.model) === true;
   const turnStart = currentTurnStart(params.messages);
   const images = new ToolImageReplay(params.messages, Boolean(params.images));
 
@@ -403,7 +491,7 @@ export function encodeAnthropicRequest(params: ProviderStreamStartParams): Encod
         i,
         msg.parts,
         isLast,
-        sameModelId(msg.model, params.model),
+        sameModelId(msg.model, params.model) && !thinkingOff,
         images,
       );
       if (replayed) replayedThinking = true;
@@ -422,7 +510,7 @@ export function encodeAnthropicRequest(params: ProviderStreamStartParams): Encod
 
   let maxTokens: number;
   if (usesAnthropicAdaptiveThinking(params.model)) {
-    const effort = params.reasoning_effort ? anthropicEffort(params.reasoning_effort) : undefined;
+    const effort = normalizedEffort ? anthropicEffort(normalizedEffort) : undefined;
     if (effort !== undefined) {
       const thinking: Record<string, unknown> = {
         type: "adaptive",
@@ -440,10 +528,13 @@ export function encodeAnthropicRequest(params: ProviderStreamStartParams): Encod
           : ADAPTIVE_DEFAULT_MAX_TOKENS);
       maxTokens = resolveMaxTokens(fallbackOrRequested, params.output_limit, undefined)[0];
     } else {
+      if (thinkingOff) {
+        body.thinking = { type: "disabled" };
+      }
       maxTokens = resolveMaxTokens(params.max_output_tokens, params.output_limit, undefined)[0];
     }
   } else {
-    const budget = params.reasoning_effort ? anthropicBudget(params.reasoning_effort) : undefined;
+    const budget = normalizedEffort ? anthropicBudget(normalizedEffort) : undefined;
     const [resolvedMax, resolvedBudget] = resolveMaxTokens(
       params.max_output_tokens,
       params.output_limit,
@@ -457,7 +548,12 @@ export function encodeAnthropicRequest(params: ProviderStreamStartParams): Encod
 
   body.max_tokens = maxTokens;
 
-  if (params.temperature != null && body.thinking === undefined) {
+  const activeThinking = isRecord(body.thinking) && body.thinking.type !== "disabled";
+  if (
+    params.temperature != null &&
+    !activeThinking &&
+    acceptsAnthropicTemperature(params.model)
+  ) {
     body.temperature = params.temperature;
   }
   if (params.system != null) {
@@ -693,7 +789,7 @@ export async function streamMessages(
   const decoder = new AnthropicStreamDecoder({
     session: params.session,
     message: params.message,
-    reasoningEffort: params.reasoning_effort,
+    reasoningEffort: canonicalReasoningReason(params.reasoning_effort),
     stripMcpPrefix: false,
   });
 

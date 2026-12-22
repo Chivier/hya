@@ -7,7 +7,14 @@ import {
   anthropicEffort,
   encodeAnthropicRequest,
 } from "../src/transport_messages";
-import type { Message, Part, ProviderEvent, ProviderStreamStartParams, ReasoningEffort } from "../src/types";
+import {
+  type Message,
+  type Part,
+  ProviderError,
+  type ProviderEvent,
+  type ProviderStreamStartParams,
+  type ReasoningEffort,
+} from "../src/types";
 
 const SESSION = "hysec_0123456789abcdefghij";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -440,6 +447,123 @@ describe("Anthropic conformance (ported from Rust conformance.rs)", () => {
     expect(anthropicEffort("high")).toBe("high");
     expect(anthropicEffort("xhigh")).toBe("xhigh");
     expect(anthropicEffort("max")).toBe("max");
+
+    for (const unsupported of ["ultra", "persistent", "presist"] as const) {
+      expect(() => anthropicBudget(unsupported as ReasoningEffort)).toThrow(
+        /Anthropic does not support/,
+      );
+      expect(() => anthropicEffort(unsupported as ReasoningEffort)).toThrow(
+        /Anthropic does not support/,
+      );
+      for (const model of ["claude-opus-4-7", "claude-3-7-sonnet-20250219"]) {
+        try {
+          encodeAnthropicRequest(
+            baseReq(model, {
+              messages: [{ role: "user", id: randomUUID(), parts: [{ type: "text", id: randomUUID(), text: "hi" }] }],
+              reasoning_effort: unsupported as ReasoningEffort,
+            }),
+          );
+          throw new Error(`expected ${model} + ${unsupported} to fail`);
+        } catch (err) {
+          expect(err).toBeInstanceOf(ProviderError);
+          expect((err as ProviderError).kind).toBe("incompatible");
+        }
+      }
+    }
+
+    // Explicit `"none"` / `"off"` disables adaptive thinking on Claude 4.6 while keeping temperature.
+    for (const offEffort of ["none", "off"] as const) {
+      const disabledBody = encodeAnthropicRequest(
+        baseReq("claude-opus-4-6", {
+          messages: [{ role: "user", id: randomUUID(), parts: [{ type: "text", id: randomUUID(), text: "hi" }] }],
+          reasoning_effort: offEffort,
+          temperature: 0.3,
+        }),
+      ).body;
+      expect(disabledBody.thinking).toEqual({ type: "disabled" });
+      expect(disabledBody.output_config).toBeUndefined();
+      expect(disabledBody.temperature).toBe(0.3);
+    }
+
+    // `"none"` follows Anthropic's per-model table: `disabled` where it is accepted, no field where
+    // it is a 400. Claude 4.7 and later take no custom temperature either way.
+    const say = [{ role: "user" as const, id: randomUUID(), parts: [{ type: "text" as const, id: randomUUID(), text: "hi" }] }];
+    const none = (model: string, extra: Partial<ProviderStreamStartParams> = {}) =>
+      encodeAnthropicRequest(
+        baseReq(model, { messages: say, reasoning_effort: "none", temperature: 0.3, ...extra }),
+      ).body;
+    for (const model of ["claude-opus-4-7", "claude-opus-4-8", "claude-opus-5", "claude-sonnet-5", "claude-haiku-5-5"]) {
+      expect(none(model).thinking).toEqual({ type: "disabled" });
+      expect(none(model).temperature).toBeUndefined();
+    }
+    for (const model of [
+      "claude-opus-5-5",
+      "claude-opus-5-6",
+      "claude-sonnet-5-5",
+      "claude-sonnet-5-6",
+      "claude-fable-5",
+      "claude-fable-5-2",
+      "claude-mythos-5-1",
+    ]) {
+      expect(none(model).thinking).toBeUndefined();
+      expect(none(model).temperature).toBeUndefined();
+      // `enabled` with a token budget is a 400 for all of them.
+      const high = none(model, { reasoning_effort: "high" });
+      expect(high.thinking).toEqual({ type: "adaptive", display: "summarized" });
+      expect(high.output_config).toEqual({ effort: "high" });
+    }
+    expect(none("claude-mythos-preview").thinking).toBeUndefined();
+
+    // Thinking stays on where it cannot be disabled, so its blocks are still replayed.
+    const thought = (model: string) =>
+      JSON.stringify(
+        none(model, {
+          messages: [
+            ...say,
+            {
+              role: "assistant",
+              id: randomUUID(),
+              agent: "build",
+              model,
+              parts: [
+                { type: "reasoning", id: randomUUID(), text: "why", provider_data: { type: "thinking", signature: "sig" } },
+                { type: "text", id: randomUUID(), text: "ok" },
+              ],
+            },
+          ] as Message[],
+        }).messages,
+      ).includes('"sig"');
+    expect(thought("claude-opus-5-5")).toBe(true);
+    expect(thought("claude-opus-5")).toBe(false);
+
+    // Legacy non-thinking Claude < 3.7 models allow `"none"` / `"off"` and reject active efforts.
+    for (const nonThinking of [
+      "claude-3-5-sonnet-20241022",
+      "claude-3-opus-20240229",
+      "claude-2.1",
+      "claude-instant-1.2",
+    ]) {
+      const okOff = encodeAnthropicRequest(
+        baseReq(nonThinking, {
+          messages: [{ role: "user", id: randomUUID(), parts: [{ type: "text", id: randomUUID(), text: "hi" }] }],
+          reasoning_effort: "none",
+        }),
+      );
+      expect(okOff.body.thinking).toBeUndefined();
+
+      // `minimal` never sent these models a thinking parameter, so it stays accepted.
+      const okMinimal = encodeAnthropicRequest(baseReq(nonThinking, { messages: say, reasoning_effort: "minimal" }));
+      expect(okMinimal.body.thinking).toBeUndefined();
+
+      expect(() =>
+        encodeAnthropicRequest(
+          baseReq(nonThinking, {
+            messages: [{ role: "user", id: randomUUID(), parts: [{ type: "text", id: randomUUID(), text: "hi" }] }],
+            reasoning_effort: "high",
+          }),
+        ),
+      ).toThrow(/does not support `high` reasoning effort/);
+    }
   });
 
   test("null tool inputs become {}, structured tool errors serialize as JSON, and image blocks encode", () => {

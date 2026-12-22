@@ -871,6 +871,11 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
                 ],
                 ..cached_row("rich-model")
             },
+            // A row listing only `none` marks a model without reasoning levels.
+            hya_backend::app::model_cache::CachedModel {
+                reasoning_variants: vec!["none".into()],
+                ..cached_row("plain-model")
+            },
             cached_row("other-model"),
         ],
     )
@@ -899,6 +904,14 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
         vec!["none", "low", "medium", "high"]
     );
     assert_eq!(rich.reasoning_default, None);
+    let plain = loaded
+        .catalog
+        .models()
+        .iter()
+        .find(|m| m.model_id == "plain-model")
+        .unwrap();
+    assert_eq!(plain.reasoning, Some(false));
+    assert!(plain.reasoning_variants.is_empty());
     assert_eq!(loaded.pending_discovery.len(), 1);
     assert!(
         env_hit
@@ -912,7 +925,7 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
     let _env_merge = env(
         "cache-merge",
         Some(
-            "schema_version = 3\ndefault_model = \"gateway/shared\"\n\n[providers.gateway]\nkind = \"openai\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodels = [{ id = \"shared\", name = \"Shared (config)\", limit = { output = 2048 } }, \"pinned\"]\n",
+            "schema_version = 3\ndefault_model = \"gateway/shared\"\n\n[providers.gateway]\nkind = \"openai\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodels = [{ id = \"shared\", name = \"Shared (config)\", limit = { output = 2048 } }, { id = \"declared\", reasoning = true }, \"pinned\"]\n",
         ),
     );
     seed_cache(
@@ -923,6 +936,10 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
                 context_limit: 64_000,
                 output_limit: 8_192,
                 ..cached_row("shared")
+            },
+            hya_backend::app::model_cache::CachedModel {
+                reasoning_variants: vec!["none".into()],
+                ..cached_row("declared")
             },
             cached_row("remote"),
         ],
@@ -949,6 +966,14 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
     assert_eq!(shared.display_name.as_deref(), Some("Shared (config)"));
     assert_eq!(shared.capabilities.max_context, 64_000);
     assert_eq!(shared.capabilities.max_output, 2_048);
+    // A row without levels does not overrule a model declared to reason.
+    let declared = find("declared");
+    assert_eq!(declared.reasoning, Some(true));
+    assert!(
+        declared.reasoning_variants.contains(&"high".to_owned()),
+        "{:?}",
+        declared.reasoning_variants
+    );
     assert_eq!(find("remote").source, S::Discovered);
     assert_eq!(find("pinned").source, S::Configured);
     assert!(loaded.pending_discovery.is_empty());

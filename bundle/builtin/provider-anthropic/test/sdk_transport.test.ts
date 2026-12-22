@@ -26,7 +26,7 @@ import {
   type SdkQueryFn,
   ToolResultMailbox,
 } from "../src/transport_sdk";
-import type { Message, ProviderEvent, ProviderStreamStartParams } from "../src/types";
+import type { Message, ProviderEvent, ProviderStreamStartParams, ReasoningEffort } from "../src/types";
 
 const SESSION = "hysec_0123456789abcdefghij";
 
@@ -1818,4 +1818,162 @@ test("SDK transport maps an empty stop_reason refusal turn to finish refusal, no
   const finished = events.filter((e) => e.type === "message_finished");
   expect(finished).toHaveLength(1);
   expect(finished[0]).toMatchObject({ finish: "refusal" });
+});
+
+test("SDK transport enforces discovered supportedEffortLevels and rejects non-thinking Claude < 3.7", async () => {
+  const manager = new SdkSessionManager({
+    queryFn: () => {
+      async function* run(): AsyncGenerator<SDKMessage, void> {
+        yield {
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          result: "ok",
+          stop_reason: "end_turn",
+        } as unknown as SDKMessage;
+      }
+      return createMockQueryHandle(run(), {
+        models: [
+          {
+            value: "sonnet",
+            resolvedModel: "claude-sonnet-4-6",
+            displayName: "Claude Sonnet 4.6",
+            description: "Balanced",
+            supportsEffort: true,
+            supportedEffortLevels: ["low", "medium", "high"],
+            supportsAdaptiveThinking: true,
+          },
+        ],
+        account: { email: "dev@example.com" },
+      });
+    },
+    executableDeps: { which: () => "/usr/bin/claude", exists: () => true },
+  });
+
+  try {
+    await manager.discoverModels(
+      { kind: "anthropic", provider_id: "anthropic", base_url: "https://api.anthropic.com/v1" },
+      { transport: "sdk" },
+    );
+
+    // Supported effort ("high") and explicit disable ("none") succeed.
+    await manager.stream(
+      sdkParams({ model: "claude-sonnet-4-6", reasoning_effort: "high" }),
+      { transport: "sdk" },
+      () => {},
+      new AbortController().signal,
+    );
+    await manager.stream(
+      sdkParams({
+        session: "hysec_9876543210abcdefghij",
+        model: "claude-sonnet-4-6",
+        reasoning_effort: "none",
+      }),
+      { transport: "sdk" },
+      () => {},
+      new AbortController().signal,
+    );
+
+    // Unsupported effort ("max") on claude-sonnet-4-6 is rejected with ProviderError("incompatible").
+    await expect(
+      manager.stream(
+        sdkParams({ model: "claude-sonnet-4-6", reasoning_effort: "max" }),
+        { transport: "sdk" },
+        () => {},
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow(/claude-sonnet-4-6.*does not support `max` reasoning effort \(supported: low, medium, high\)/);
+
+    // Non-thinking Claude 3.5 rejects active efforts before spawning a session.
+    await expect(
+      manager.stream(
+        sdkParams({ model: "claude-3-5-sonnet-20241022", reasoning_effort: "medium" }),
+        { transport: "sdk" },
+        () => {},
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow(/claude-3-5-sonnet-20241022.*does not support `medium` reasoning effort/);
+  } finally {
+    manager.closeAll();
+  }
+});
+
+test("SDK transport handles none and minimal per model, before and after discovery", async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const model = (id: string, levels?: string[], alias = id) => ({
+    value: alias,
+    resolvedModel: id,
+    displayName: id,
+    description: "",
+    supportsEffort: levels !== undefined,
+    supportsAdaptiveThinking: levels !== undefined,
+    ...(levels ? { supportedEffortLevels: levels } : {}),
+  });
+  const manager = new SdkSessionManager({
+    queryFn: (input) => {
+      const { thinking, effort } = input.options ?? {};
+      seen.push({ thinking, effort });
+      async function* run(): AsyncGenerator<SDKMessage, void> {
+        yield { type: "result", subtype: "success", is_error: false, result: "ok", stop_reason: "end_turn" } as unknown as SDKMessage;
+      }
+      return createMockQueryHandle(run(), {
+        models: [
+          model("claude-sonnet-4-6", ["low", "medium", "high"]),
+          model("claude-haiku-4-5"),
+          model("claude-haiku-5-5", ["low", "medium", "high", "xhigh", "max"], "haiku"),
+          model("claude-opus-5-6", ["low", "medium", "high", "xhigh", "max"], "opus"),
+        ] as never,
+        account: { email: "dev@example.com" },
+      });
+    },
+    executableDeps: { which: () => "/usr/bin/claude", exists: () => true },
+  });
+  let turn = 0;
+  const options = async (name: string, reasoning_effort: ReasoningEffort) => {
+    seen.length = 0;
+    turn += 1;
+    await manager.stream(
+      sdkParams({ session: `hysec_${String(turn).padStart(20, "0")}`, model: name, reasoning_effort }),
+      { transport: "sdk" },
+      () => {},
+      new AbortController().signal,
+    );
+    return seen[0];
+  };
+  const disabled = { thinking: { type: "disabled" }, effort: undefined };
+  const omitted = { thinking: undefined, effort: undefined };
+  try {
+    // The SDK has no `minimal` level. A refusal lets the host step down to `low` with a warning.
+    const refused = /`claude-sonnet-4-6` does not support `minimal` reasoning effort/;
+    await expect(options("claude-sonnet-4-6", "minimal")).rejects.toThrow(refused);
+    // Nothing says that these refuse `disabled`, and the SDK would think without it.
+    for (const name of ["haiku", "opus", "glm-5"]) {
+      expect(await options(name, "none")).toEqual(disabled);
+    }
+    await manager.discoverModels(
+      { kind: "anthropic", provider_id: "anthropic", base_url: "https://api.anthropic.com/v1" },
+      { transport: "sdk" },
+    );
+    await expect(options("claude-sonnet-4-6", "minimal")).rejects.toThrow(refused);
+    // Discovery says which model an alias is.
+    expect(await options("haiku", "none")).toEqual(disabled);
+    expect(await options("opus", "none")).toEqual(omitted);
+    expect(await options("opus", "high")).toEqual({
+      thinking: { type: "adaptive", display: "summarized" },
+      effort: "high",
+    });
+    // Budget models list no effort levels, and take a token budget instead.
+    expect(await options("claude-haiku-4-5", "high")).toEqual({
+      thinking: { type: "enabled", budgetTokens: 16000, display: "summarized" },
+      effort: undefined,
+    });
+    expect(await options("claude-haiku-4-5", "minimal")).toEqual(disabled);
+    expect(await options("claude-3-5-sonnet-20241022", "minimal")).toEqual(disabled);
+    expect(await options("claude-opus-5", "none")).toEqual(disabled);
+    for (const name of ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5", "claude-sonnet-5-6", "claude-fable-5-2"]) {
+      expect(await options(name, "none")).toEqual(omitted);
+    }
+  } finally {
+    manager.closeAll();
+  }
 });

@@ -7,6 +7,8 @@ pub enum ReasoningEffort {
     High,
     XHigh,
     Max,
+    Ultra,
+    Persistent,
 }
 
 impl ReasoningEffort {
@@ -20,6 +22,8 @@ impl ReasoningEffort {
             "high" => Self::High,
             "xhigh" => Self::XHigh,
             "max" => Self::Max,
+            "ultra" => Self::Ultra,
+            "persistent" | "persist" | "presist" => Self::Persistent,
             _ => return None,
         })
     }
@@ -34,23 +38,27 @@ impl ReasoningEffort {
             Self::High => "high",
             Self::XHigh => "xhigh",
             Self::Max => "max",
+            Self::Ultra => "ultra",
+            Self::Persistent => "persistent",
         }
     }
 
     #[must_use]
     pub fn openai_label(self, _: &str) -> Option<&'static str> {
         match self {
-            Self::Off => None,
+            Self::Off | Self::Ultra | Self::Persistent => None,
             o => Some(o.as_str()),
         }
     }
 
     /// Next step in the reasoning effort fallback chain
-    /// (`max -> xhigh -> high -> medium -> low`). `minimal` steps to `low`, the
-    /// cheapest level every effort-capable model names. The chain is finite.
+    /// (`max -> xhigh -> high -> medium -> low`). `ultra` and `persistent`
+    /// enter it at `max`, and `minimal` at `low`, the cheapest level every
+    /// effort-capable model names. The chain is finite.
     #[must_use]
     pub const fn fallback_next(self) -> Option<Self> {
         match self {
+            Self::Ultra | Self::Persistent => Some(Self::Max),
             Self::Max => Some(Self::XHigh),
             Self::XHigh => Some(Self::High),
             Self::High => Some(Self::Medium),
@@ -94,6 +102,10 @@ mod tests {
     fn fallback_chain_steps_strictly_down_from_max_to_low() {
         let chain: Vec<_> = E::Max.fallback_chain().collect();
         assert_eq!(chain, vec![E::Max, E::XHigh, E::High, E::Medium, E::Low]);
+        for top in [E::Ultra, E::Persistent] {
+            assert_eq!(top.fallback_next(), Some(E::Max));
+            assert_eq!(top.fallback_for(|e| e <= E::High), Some(E::High));
+        }
         assert_eq!(E::Minimal.fallback_next(), Some(E::Low));
         assert_eq!(E::Off.fallback_next(), None);
 
@@ -109,5 +121,17 @@ mod tests {
         assert_eq!(E::Minimal.fallback_for(|e| e == E::Low), Some(E::Low));
         assert_eq!(E::Minimal.fallback_for(|_| true), Some(E::Minimal));
         assert_eq!(E::Off.fallback_for(|_| false), Some(E::Off));
+    }
+
+    #[test]
+    fn parses_and_labels_ultra_and_persistent_aliases() {
+        assert_eq!(E::parse("ultra"), Some(E::Ultra));
+        assert_eq!(E::parse("persistent"), Some(E::Persistent));
+        assert_eq!(E::parse("persist"), Some(E::Persistent));
+        assert_eq!(E::parse("presist"), Some(E::Persistent));
+        assert_eq!(E::Ultra.as_str(), "ultra");
+        assert_eq!(E::Persistent.as_str(), "persistent");
+        assert_eq!(E::Ultra.openai_label("gpt-6.2-sol"), None);
+        assert_eq!(E::Persistent.openai_label("gpt-6.3-astra"), None);
     }
 }
