@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test"
-import { HyaClient } from "../src/client"
+import { HyaClient, type SessionInfo } from "../src/client"
 import { createCommandRegistry, type AppActions } from "../src/commands"
 import type { KeyLike } from "../src/keys"
-import { canonicalEffort, createAppStore, effortChoices, isKnownEffort } from "../src/state/store"
+import { canonicalEffort, createAppStore, effortChoices, effortPickWarning, isKnownEffort } from "../src/state/store"
 import { commonListKey, createViewsController, defaultModelRef, errorText, invalidEffortSuffix, offlineProviderId, parseDiff, serverStateText, settleId, stepId, viewKeyHelp } from "../src/views/views"
 import { FakeBackend } from "./support/mockBackend"
 
@@ -162,6 +162,10 @@ describe("Views controller across all 7 ListDetail views", () => {
 
     await reg.dispatch("/model chatgpt/gpt-6.3-astra#presist", { store, client, actions })
     expect(store.state.pendingModel).toBe("chatgpt/gpt-6.3-astra#persistent")
+    // `#default` names no effort, so it is neither sent nor reported as lowered.
+    await reg.dispatch("/model chatgpt/gpt-6.3-astra#default", { store, client, actions })
+    expect(store.state.pendingModel).toBe("chatgpt/gpt-6.3-astra")
+    expect(effortPickWarning("chatgpt/gpt-6.3-astra#default", { id: "s", effectiveEffort: "high" } as SessionInfo)).toBeUndefined()
 
     // Every provider kind takes the same path.
     for (const [base, effort, effective] of [

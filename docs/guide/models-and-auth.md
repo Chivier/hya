@@ -179,6 +179,7 @@ the same for every provider, for failover models and for host model calls.
   the model: Hya then offers the default levels.
 - `none` is never raised to an active level. If the model refuses it, Hya sends
   no effort.
+- `#default` on a model reference is the same as no suffix.
 - An unknown label is refused.
 
 Levels are sent under their own names, with these exceptions. ChatGPT models
