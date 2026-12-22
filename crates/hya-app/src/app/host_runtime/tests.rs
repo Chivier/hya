@@ -313,6 +313,16 @@ async fn host_runtime_config_catalog_and_model_handoff() {
         .await
         .unwrap();
     assert_eq!(route.candidates[route.selected_index].model, entry.model);
+    // The turn lowers or omits an effort the model lacks. Only an unknown one is refused.
+    for (effort, known) in [("ultra", true), ("bogus", false)] {
+        let entry = ModelRouteEntry {
+            reasoning: Some(effort.into()),
+            ..entry.clone()
+        };
+        let route = ports.models.resolve_model_route(&[entry]).await;
+        let resolved = route.ok().map(|r| r.candidates[0].reasoning.clone());
+        assert_eq!(resolved, known.then(|| effort.to_owned()));
+    }
     assert!(matches!(
         ports
             .models
