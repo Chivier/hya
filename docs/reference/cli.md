@@ -50,7 +50,7 @@ Global flags work before or after core subcommands. For bundle-contributed comma
 | `--profile <NAME>` | `$HYA_PROFILE`, `config.toml`, or `default` | Select a standalone profile from `profiles/<NAME>.toml`. |
 | `--trust <all\|limited>` | Saved decision, else `limited` | One-off checkout trust override for headless runs (`exec`, `-p`, `goal`, `loop`, `workflow`) without saving to `permissions.toml`. |
 | `-m, --model <MODEL>` | Config `default_model` | Override the active model (`provider/model`, `provider/model#effort`, or `@role`). |
-| `--effort <EFFORT>` | Model/agent default | Reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, plus `ultra` and `persistent`/`presist` on supported `openai-chatgpt` models). Requires `--model` without a `#effort` suffix. |
+| `--effort <EFFORT>` | Model/agent default | Reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`). An [unsupported level](../guide/models-and-auth.md#unsupported-effort-levels) is lowered with a warning. Requires `--model` without a `#effort` suffix. |
 | `--yolo` | `false` | Switch permission mode to `bypass` (skips interactive prompts; explicit `deny` rules still apply unless `bypass_ignores_deny = true`). |
 | `--bare` | `false` | Run with zero bundles (`hya-bare` agent and core tools only; conflicts with `--bundles`). Keeps `AGENTS.md`, disk skills, MCP, and plugins. |
 | `--bundles <SPEC>` | `$HYA_BUILTIN_BUNDLES` or `config.toml` | Enable a specific subset of installed bundles for this run (conflicts with `--bare`). |

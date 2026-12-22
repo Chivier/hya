@@ -405,6 +405,9 @@ impl Config {
                 ch.push(S::new(e.clone(), e.clone()));
             }
             let cur = ne(&self.4).unwrap_or_else(|| "default".into());
+            if cur != "default" && !eff.iter().any(|e| e == &cur) {
+                ch.push(S::new(cur.clone(), cur.clone()));
+            }
             opts.push(O::select("effort", "Thinking effort", cur, ch).category(C::ThoughtLevel));
         }
         (SessionModeState::new(self.2.clone(), ms), opts)
@@ -428,11 +431,17 @@ impl Config {
             "model" if v == self.3 => req.model = Some(mr(v, &self.4)),
             "model" => {
                 let m = self.1.iter().find(|m| m.id == v).ok_or_else(u)?;
-                let has = m.reasoning_variants.contains(&self.4);
-                req.model = Some(mr(v, if has { &self.4 } else { "" }));
+                let carry = !m.reasoning_variants.is_empty() && !self.4.is_empty();
+                req.model = Some(mr(v, if carry { &self.4 } else { "" }));
             }
             "effort" if v == "default" => req.model = Some(mr(&self.3, "")),
-            "effort" if eff.iter().any(|e| e == v) => req.model = Some(mr(&self.3, v)),
+            "effort"
+                if eff.iter().any(|e| e == v)
+                    || (!eff.is_empty()
+                        && crate::provider::ReasoningEffort::parse(v).is_some()) =>
+            {
+                req.model = Some(mr(&self.3, v));
+            }
             "mode" | "effort" => return Err(u()),
             _ => return Err(inv(format!("unknown config option `{id}`"))),
         }
@@ -826,8 +835,18 @@ impl Session {
     }
     // Idle streaming and pre-prompt catch-up continue the same load replay.
     fn observe(&self, c: &Editor, ev: pb::StreamEvent) -> Result<()> {
+        self.observe_with_wants(c, 0, ev)
+    }
+    fn observe_with_wants(&self, c: &Editor, w: u8, ev: pb::StreamEvent) -> Result<()> {
         if ev.seq != 0 && ev.seq <= self.wm() {
             return Ok(());
+        }
+        if (ev.session.is_empty() || ev.session == self.id)
+            && (w & 4) != 0
+            && let Some(P::ExtensionEvent(x)) = &ev.payload
+            && let Some(n) = effort_fallback_notice(x)
+        {
+            self.send(c, SessionUpdate::Notice(n))?;
         }
         if ev.session.is_empty() || ev.session == self.id {
             let (mirror, updates) = &mut *lock(&self.observed);
@@ -1686,7 +1705,7 @@ async fn watch_run(
                     Err(_) => break false,
                     Ok(Some((next, evs))) => {
                         for ev in evs {
-                            if when_idle(&session, |t| t.observe(&c, ev))
+                            if when_idle(&session, |t| t.observe_with_wants(&c, w, ev))
                                 .await
                                 .transpose()
                                 .is_err()
@@ -1714,7 +1733,7 @@ async fn watch_run(
                         Some(P::ServerStopping(st)) => session
                             .upgrade()
                             .map_or(Ok(()), |t| t.stop_notice(&c, w, st)),
-                        _ => when_idle(&session, |t| t.observe(&c, ev))
+                        _ => when_idle(&session, |t| t.observe_with_wants(&c, w, ev))
                             .await
                             .unwrap_or(Ok(())),
                     };
@@ -2492,6 +2511,22 @@ fn retry_notice(x: &pb::ExtensionEvent) -> Option<Notice> {
     })
 }
 
+/// A requested reasoning effort was unsupported and downgraded along the fallback chain.
+fn effort_fallback_notice(x: &pb::ExtensionEvent) -> Option<Notice> {
+    use hya_engine::core_kernel::kernel::effort_fallback::{BUNDLE, EffortFallback, KIND};
+    if x.bundle != BUNDLE || x.kind != KIND {
+        return None;
+    }
+    let payload = serde_json::to_value(x.payload.as_ref()?).ok()?;
+    let fb = EffortFallback::parse(&x.bundle, &x.kind, &payload)?;
+    let n = Notice::new(NoticeSeverity::Warning, fb.summary());
+    Some(if fb.reason.is_empty() {
+        n
+    } else {
+        n.description(fb.reason)
+    })
+}
+
 fn record_turn_usage(sum: &mut Option<Usage>, turn: &str, event: &pb::TokensRecorded) {
     if event.message != turn {
         return;
@@ -2816,7 +2851,7 @@ impl<'a> Output<'a> {
                 }
                 if self.3
                     && self.6 & 4 != 0
-                    && let Some(n) = retry_notice(x)
+                    && let Some(n) = retry_notice(x).or_else(|| effort_fallback_notice(x))
                 {
                     self.0.send(&self.1, SessionUpdate::Notice(n))?;
                 }
@@ -4038,6 +4073,17 @@ mod tests {
             .unwrap();
         let wire = serde_json::to_value(response).unwrap();
         assert_eq!(wire["agentCapabilities"]["auth"]["status"], json!({}));
+
+        // Boolean options are a capability of their own. Agents must not send
+        // notices or compaction updates that the client did not advertise.
+        let wants = |session: serde_json::Value| {
+            let caps: ClientCapabilities =
+                serde_json::from_value(json!({ "session": session })).unwrap();
+            wants_of(&caps) & 6
+        };
+        assert_eq!(wants(json!({ "configOptions": { "boolean": {} } })), 0);
+        assert_eq!(wants(json!({ "notices": {} })), 4);
+        assert_eq!(wants(json!({ "compaction": {} })), 2);
     }
 
     #[tokio::test]

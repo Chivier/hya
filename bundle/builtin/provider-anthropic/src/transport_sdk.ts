@@ -133,7 +133,7 @@ export function createHyaMcpServer(
             respond({
               protocolVersion,
               capabilities: { tools: {} },
-              serverInfo: { name: MCP_SERVER_NAME, version: "0.4.3" },
+              serverInfo: { name: MCP_SERVER_NAME, version: "0.4.4" },
             });
             return;
           }
@@ -524,7 +524,7 @@ function buildSdkThinkingOptions(
     if (!level) return off;
     return {
       thinking: { type: "adaptive", display: "summarized" },
-      effort: level,
+      effort: level as SdkOptions["effort"],
     };
   }
   const budgetTokens = anthropicBudget(normalized);
@@ -1081,9 +1081,10 @@ export class SdkSessionManager {
         ? anthropicEffort(normalizedEffort)
         : undefined;
     if (level !== undefined) {
-      const discovered = this.discoveredModelEfforts.get(
-        `${params.provider_id}::${bareModel.toLowerCase()}`,
-      );
+      // The SDK has no `minimal`. The host then steps down to `low` and says so.
+      const discovered =
+        this.discoveredModelEfforts.get(`${params.provider_id}::${bareModel.toLowerCase()}`) ??
+        (level === "minimal" ? [] : undefined);
       if (discovered !== undefined && !discovered.includes(level)) {
         const suffix = discovered.length > 0 ? ` (supported: ${discovered.join(", ")})` : "";
         throw new ProviderError(

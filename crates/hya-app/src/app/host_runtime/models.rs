@@ -7,7 +7,7 @@ use crate::tool::host_runtime::{
     ResolvedModelRouteCandidate, ports,
 };
 use futures::StreamExt as _;
-use hya_domain::domain::{Event, FinishReason, Message, MessageId, ModelRef, SessionId};
+use hya_domain::domain::{Event, FinishReason, Message, ModelRef};
 use std::collections::BTreeSet;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -49,11 +49,10 @@ async fn open_model_rx(
         account_selector: None,
         skip_transient_retry: false,
     };
-    let router = engine.provider_router();
     let mut stream = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(HostError::Cancelled),
-        res = router.stream(comp, SessionId::new(), MessageId::new()) => res.map_err(unavail)?,
+        res = engine.stream_unbound(comp) => res.map_err(unavail)?,
     };
     let (tx, rx) = mpsc::channel(32);
     tokio::spawn(crate::tool::deadline::inherit(async move {

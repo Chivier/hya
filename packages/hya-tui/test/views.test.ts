@@ -44,29 +44,15 @@ describe("Generic ListDetail primitives", () => {
     expect(defaultModelRef({ pendingModel: "openai/gpt-5", agents: [], models: [] })).toBe("openai/gpt-5")
     const models = [{ id: "openai/gpt-5", reasoning: true, reasoningVariants: ["low", "high"] }]
     expect(invalidEffortSuffix("openai/gpt-5#high", models)).toBeUndefined()
-    expect(invalidEffortSuffix("openai/gpt-5#ultra", models)).toBeDefined()
-    expect(invalidEffortSuffix("openai/gpt-5#presist", models)).toBeDefined()
+    // The backend steps a known effort down, whatever the model lists. Only an unknown one is refused.
+    for (const effort of ["ultra", "presist", "minimal", "none"]) expect(invalidEffortSuffix(`openai/gpt-5#${effort}`, models)).toBeUndefined()
+    expect(invalidEffortSuffix("openai/gpt-5#bogus", models)).toBe("bogus")
+    expect(isKnownEffort({ id: "openai/gpt-4o", reasoning: false }, "high")).toBe(true)
     expect(invalidEffortSuffix("openai/gpt-5#", models)).toBe("")
     expect(canonicalEffort("presist")).toBe("persistent")
     expect(canonicalEffort("persist")).toBe("persistent")
 
-    const chatgptProviders = [{ id: "chatgpt", name: "ChatGPT", kind: "openai-chatgpt" }]
-    const chatgptModels = [
-      { id: "chatgpt/gpt-6.3-astra", providerId: "chatgpt", modelId: "gpt-6.3-astra", reasoning: true, reasoningVariants: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] },
-      { id: "chatgpt/gpt-5.2", providerId: "chatgpt", modelId: "gpt-5.2", reasoning: true, reasoningVariants: ["none", "low", "medium", "high", "xhigh"] },
-    ]
-    expect(effortChoices(chatgptModels[0], "openai-chatgpt")).toEqual(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"])
-    expect(isKnownEffort(chatgptModels[0], "max", "openai-chatgpt")).toBe(true)
-    expect(isKnownEffort(chatgptModels[0], "ultra", "openai-chatgpt")).toBe(true)
-    expect(isKnownEffort(chatgptModels[0], "presist", "openai-chatgpt")).toBe(true)
-    expect(isKnownEffort(chatgptModels[0], "none", "openai-chatgpt")).toBe(false)
-    expect(isKnownEffort(chatgptModels[1], "max", "openai-chatgpt")).toBe(false)
-    expect(isKnownEffort(chatgptModels[1], "ultra", "openai-chatgpt")).toBe(false)
-    expect(isKnownEffort(chatgptModels[1], "presist", "openai-chatgpt")).toBe(false)
-    expect(invalidEffortSuffix("chatgpt/gpt-6.3-astra#presist", chatgptModels, chatgptProviders)).toBeUndefined()
-    expect(invalidEffortSuffix("chatgpt/gpt-5.2#max", chatgptModels, chatgptProviders)).toBe("max")
-    expect(invalidEffortSuffix("chatgpt/gpt-5.2#ultra", chatgptModels, chatgptProviders)).toBe("ultra")
-    expect(invalidEffortSuffix("chatgpt/gpt-5.2#presist", chatgptModels, chatgptProviders)).toBe("presist")
+    expect(effortChoices({ id: "chatgpt/gpt-6.3-astra", reasoning: true, reasoningVariants: ["low", "max", "ultra"] })).toEqual(["none", "low", "max", "ultra"])
     expect(errorText(new Error("oops"))).toBe("oops")
 
     const diff = parseDiff([
@@ -142,7 +128,7 @@ describe("Views controller across all 7 ListDetail views", () => {
     }
   })
 
-  test("/effort and /model validate openai-chatgpt max, ultra, persistent/presist and reject unsupported combinations", async () => {
+  test("/effort and /model send every known effort, warn when the backend lowers it, and refuse unknown ones", async () => {
     const backend = new FakeBackend()
     const store = createAppStore()
     store.set("providers", [
@@ -157,7 +143,13 @@ describe("Views controller across all 7 ListDetail views", () => {
       { id: "openai/gpt-5", providerId: "openai", modelId: "gpt-5", reasoning: true, reasoningVariants: ["low", "medium", "high"] },
     ])
     store.set("pendingModel", "chatgpt/gpt-6.3-astra")
-    const client = new HyaClient("http://127.0.0.1:9999", backend.directory, backend.fetcher)
+    let lowered: string | undefined
+    const sent: string[] = []
+    const client = new HyaClient("http://127.0.0.1:9999", backend.directory, async (url, request) => {
+      if (lowered === undefined || request?.method !== "PUT") return backend.fetcher(url, request)
+      sent.push(JSON.parse(String(request.body)).effort)
+      return Response.json({ effort: lowered })
+    })
     const actions = { refresh: async () => {} } as unknown as AppActions
     const reg = createCommandRegistry()
 
@@ -171,18 +163,27 @@ describe("Views controller across all 7 ListDetail views", () => {
     await reg.dispatch("/model chatgpt/gpt-6.3-astra#presist", { store, client, actions })
     expect(store.state.pendingModel).toBe("chatgpt/gpt-6.3-astra#persistent")
 
-    store.set("pendingModel", "chatgpt/gpt-5.2")
-    await expect(reg.dispatch("/effort max", { store, client, actions })).rejects.toThrow("Unknown thinking effort max for chatgpt/gpt-5.2")
-    await expect(reg.dispatch("/effort ultra", { store, client, actions })).rejects.toThrow("Unknown thinking effort ultra for chatgpt/gpt-5.2")
-    await expect(reg.dispatch("/effort presist", { store, client, actions })).rejects.toThrow("Unknown thinking effort presist for chatgpt/gpt-5.2")
-    await expect(reg.dispatch("/model chatgpt/gpt-5.2#ultra", { store, client, actions })).rejects.toThrow("Unknown thinking effort ultra for chatgpt/gpt-5.2")
-    await expect(reg.dispatch("/model openai/gpt-5#ultra", { store, client, actions })).rejects.toThrow("Unknown thinking effort ultra for openai/gpt-5")
+    // Every provider kind takes the same path.
+    for (const [base, effort, effective] of [
+      ["chatgpt/gpt-5.2", "max", "xhigh"], ["chatgpt/gpt-5.2", "ultra", "xhigh"], ["chatgpt/gpt-5.2", "persistent", "xhigh"],
+      ["grok/grok-4.5", "max", "high"], ["grok/grok-4.5", "minimal", "low"], ["openai/gpt-5", "ultra", "high"],
+    ] as const) {
+      store.set("pendingModel", base)
+      lowered = effective
+      await reg.dispatch(`/effort ${effort}`, { store, client, actions })
+      expect(sent.pop()).toBe(effort)
+      expect(store.state.status).toBe(`⚠ Thinking effort "${effort}" is not supported by ${base}; downgraded to "${effective}"`)
+      await reg.dispatch(`/model ${base}#${effort}`, { store, client, actions })
+      expect(store.state.pendingModel).toBe(`${base}#${effort}`)
+      await expect(reg.dispatch("/effort bogus", { store, client, actions })).rejects.toThrow(`Unknown thinking effort bogus for ${base}`)
+      await expect(reg.dispatch(`/model ${base}#bogus`, { store, client, actions })).rejects.toThrow(`Unknown thinking effort bogus for ${base}`)
+    }
 
-    store.set("pendingModel", "grok/grok-4.5")
-    await reg.dispatch("/effort high", { store, client, actions })
-    expect(store.state.status).toBe("Thinking effort → high")
-    await expect(reg.dispatch("/effort none", { store, client, actions })).rejects.toThrow("Unknown thinking effort none for grok/grok-4.5")
-    await expect(reg.dispatch("/effort max", { store, client, actions })).rejects.toThrow("Unknown thinking effort max for grok/grok-4.5")
-    await expect(reg.dispatch("/model grok/grok-4.5#xhigh", { store, client, actions })).rejects.toThrow("Unknown thinking effort xhigh for grok/grok-4.5")
+    // An agent effort is stored as given. The session says what its model gets.
+    const session = { id: "s", agent: "a", workdir: "/w", lastSeq: "1", model: { providerId: "openai", modelId: "gpt-5" }, effortSource: "EFFORT_SOURCE_AGENT" as const }
+    store.openSession(session)
+    const agentClient = new HyaClient("http://127.0.0.1:9999", "", async (_url, request) => Response.json(request?.method === "PUT" ? { agentId: "a", effort: "ultra" } : { ...session, effectiveEffort: "high" }))
+    await reg.dispatch("/effort ultra", { store, client: agentClient, actions })
+    expect(store.state.status).toBe('⚠ Thinking effort "ultra" is not supported by openai/gpt-5; downgraded to "high"')
   })
 })

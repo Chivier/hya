@@ -102,12 +102,13 @@ export function anthropicBudget(effort: ReasoningEffort): number | undefined {
 
 export function anthropicEffort(
   effort: ReasoningEffort,
-): "low" | "medium" | "high" | "xhigh" | "max" | undefined {
+): "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | undefined {
   switch (assertSupportedAnthropicEffort(effort)) {
     case undefined:
     case "off":
       return undefined;
     case "minimal":
+      return "minimal";
     case "low":
       return "low";
     case "medium":

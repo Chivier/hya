@@ -1622,6 +1622,9 @@
           },
           "effort": {
             "type": "string"
+          },
+          "session": {
+            "type": "string"
           }
         }
       },

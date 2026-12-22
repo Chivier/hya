@@ -1935,3 +1935,247 @@ async fn p1_hook_error_sanitization_pool_exhausted_and_midstream_transient_guard
     assert_eq!(obs[0].http_status, Some(429));
     assert!(!obs[0].attempt_id.is_empty());
 }
+
+struct EffortChainTestProvider {
+    model_prefix: &'static str,
+    supported: Option<Vec<ReasoningEffort>>,
+    outcomes: Mutex<VecDeque<FallbackOutcome>>,
+    seen_efforts: Arc<Mutex<Vec<Option<ReasoningEffort>>>>,
+}
+
+impl EffortChainTestProvider {
+    fn matches(&self, model: &ModelRef) -> bool {
+        let bare = model
+            .as_str()
+            .rsplit_once('#')
+            .map_or(model.as_str(), |(b, _)| b);
+        bare == self.model_prefix
+    }
+}
+
+#[async_trait]
+impl Provider for EffortChainTestProvider {
+    fn id(&self) -> &str {
+        "effort-test"
+    }
+
+    fn capabilities(&self, model: &ModelRef) -> Option<Capabilities> {
+        self.matches(model).then(|| Capabilities {
+            streaming_tool_calls: true,
+            usage_reporting: true,
+            max_context: 200_000,
+            reasoning_request: true,
+            ..Capabilities::default()
+        })
+    }
+
+    fn supports_reasoning_effort(&self, model: &ModelRef, effort: ReasoningEffort) -> Option<bool> {
+        if !self.matches(model) {
+            return None;
+        }
+        if effort == ReasoningEffort::Off {
+            return Some(true);
+        }
+        Some(
+            self.supported
+                .as_ref()
+                .is_none_or(|list| list.contains(&effort)),
+        )
+    }
+
+    async fn stream(
+        &self,
+        req: CompletionRequest,
+        session: SessionId,
+        message: MessageId,
+    ) -> Result<EventStream, ProviderError> {
+        assert!(self.matches(&req.model));
+        self.seen_efforts.lock().unwrap().push(req.reasoning);
+        let outcome = self
+            .outcomes
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("effort test outcomes exhausted");
+        match outcome {
+            FallbackOutcome::PreStreamFailure(err) => Err(err),
+            FallbackOutcome::MidStreamFailure(err) => {
+                Ok(Box::pin(stream::once(async move { Err(err) })))
+            }
+            FallbackOutcome::Complete(text) => {
+                let events = FakeProvider::materialize(
+                    &[
+                        FakeStep::Text(text.into()),
+                        FakeStep::Finish(FinishReason::Stop),
+                    ],
+                    session,
+                    message,
+                );
+                Ok(Box::pin(stream::iter(
+                    events.into_iter().map(Ok::<Event, ProviderError>),
+                )))
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn reasoning_effort_fallback_chain_downgrades_persists_model_and_emits_warning() {
+    use hya_backend::core_kernel::kernel::effort_fallback::EffortFallback;
+
+    // 1. Dynamic remote HTTP 400 rejection walks `max -> xhigh -> high`, persists `#high`,
+    //    emits one `effort_fallback` warning, and Turn 2 starts directly at `high`.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let provider = EffortChainTestProvider {
+        model_prefix: "effort-test/reasoner",
+        supported: None,
+        outcomes: Mutex::new(VecDeque::from(vec![
+            FallbackOutcome::PreStreamFailure(ProviderError::HttpStatus {
+                status: 400,
+                message: r#"{"error":{"message":"Invalid value: 'max'. Supported values are: 'low', 'medium', and 'high'.","param":"reasoning_effort"}}"#.into(),
+                retry_after: None,
+            }),
+            FallbackOutcome::PreStreamFailure(ProviderError::HttpStatus {
+                status: 400,
+                message: r#"{"error":{"message":"Invalid value: 'xhigh'. Supported values are: 'low', 'medium', and 'high'.","param":"reasoning_effort"}}"#.into(),
+                retry_after: None,
+            }),
+            FallbackOutcome::Complete("TURN_1_OK"),
+            FallbackOutcome::Complete("TURN_2_OK"),
+        ])),
+        seen_efforts: Arc::clone(&seen),
+    };
+    let dir = support::TestDir::new("effort-dynamic-fallback");
+    let engine = fallback_engine(ProviderRouter::new().with(Arc::new(provider))).await;
+    let fx = FallbackFixture::start(
+        dir,
+        engine,
+        "effort-test/reasoner#max",
+        "solve with max effort",
+    )
+    .await;
+    fx.expect_stop().await;
+    assert!(
+        support::assistant_text(&fx.engine, fx.session)
+            .await
+            .contains("TURN_1_OK")
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            Some(ReasoningEffort::Max),
+            Some(ReasoningEffort::XHigh),
+            Some(ReasoningEffort::High),
+        ]
+    );
+
+    let proj = fx
+        .engine
+        .store()
+        .read_projection_core(fx.session)
+        .await
+        .unwrap();
+    assert_eq!(
+        proj.session.model,
+        Some(ModelRef::new("effort-test/reasoner#high"))
+    );
+    let notices: Vec<EffortFallback> = fx
+        .engine
+        .store()
+        .replay(fx.session)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|env| match env.event {
+            Event::Extension {
+                bundle,
+                kind,
+                payload,
+                ..
+            } => EffortFallback::parse(&bundle, &kind, &payload),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].model, "effort-test/reasoner");
+    assert_eq!(notices[0].requested_effort, "max");
+    assert_eq!(notices[0].effective_effort, "high");
+
+    // Turn 2 must use the persisted `#high` directly without re-sending `max`.
+    fx.engine.admit_ok(fx.session, "follow up".into()).await;
+    fx.expect_stop().await;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            Some(ReasoningEffort::Max),
+            Some(ReasoningEffort::XHigh),
+            Some(ReasoningEffort::High),
+            Some(ReasoningEffort::High),
+        ]
+    );
+
+    // 2. First-frame in-stream SSE rejection before text/tool call downgrades `high -> medium`.
+    let sse_seen = Arc::new(Mutex::new(Vec::new()));
+    let sse_provider = EffortChainTestProvider {
+        model_prefix: "effort-test/sse",
+        supported: None,
+        outcomes: Mutex::new(VecDeque::from(vec![
+            FallbackOutcome::MidStreamFailure(ProviderError::Http(
+                "invalid_value: Invalid value: 'high'. Supported values are: 'low' and 'medium'."
+                    .into(),
+            )),
+            FallbackOutcome::Complete("SSE_DOWNGRADED_OK"),
+        ])),
+        seen_efforts: Arc::clone(&sse_seen),
+    };
+    let dir2 = support::TestDir::new("effort-sse-fallback");
+    let engine2 = fallback_engine(ProviderRouter::new().with(Arc::new(sse_provider))).await;
+    let fx2 = FallbackFixture::start(dir2, engine2, "effort-test/sse#high", "hello").await;
+    fx2.expect_stop().await;
+    assert_eq!(
+        *sse_seen.lock().unwrap(),
+        vec![Some(ReasoningEffort::High), Some(ReasoningEffort::Medium)]
+    );
+    let proj2 = fx2
+        .engine
+        .store()
+        .read_projection_core(fx2.session)
+        .await
+        .unwrap();
+    assert_eq!(
+        proj2.session.model,
+        Some(ModelRef::new("effort-test/sse#medium"))
+    );
+
+    // 3. Static capability downgrade (`supported: [Low, Medium, High]`) downgrades `#max -> #high`
+    //    before sending any upstream request.
+    let static_seen = Arc::new(Mutex::new(Vec::new()));
+    let static_provider = EffortChainTestProvider {
+        model_prefix: "effort-test/static",
+        supported: Some(vec![
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+        ]),
+        outcomes: Mutex::new(VecDeque::from(vec![FallbackOutcome::Complete("STATIC_OK")])),
+        seen_efforts: Arc::clone(&static_seen),
+    };
+    let dir3 = support::TestDir::new("effort-static-fallback");
+    let engine3 = fallback_engine(ProviderRouter::new().with(Arc::new(static_provider))).await;
+    let fx3 = FallbackFixture::start(dir3, engine3, "effort-test/static#max", "hello").await;
+    fx3.expect_stop().await;
+    assert_eq!(
+        *static_seen.lock().unwrap(),
+        vec![Some(ReasoningEffort::High)]
+    );
+    let proj3 = fx3
+        .engine
+        .store()
+        .read_projection_core(fx3.session)
+        .await
+        .unwrap();
+    assert_eq!(
+        proj3.session.model,
+        Some(ModelRef::new("effort-test/static#high"))
+    );
+}

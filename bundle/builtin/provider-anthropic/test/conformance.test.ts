@@ -440,7 +440,8 @@ describe("Anthropic conformance (ported from Rust conformance.rs)", () => {
     expect(anthropicBudget("off")).toBeUndefined();
 
     expect(anthropicEffort("off")).toBeUndefined();
-    expect(anthropicEffort("minimal")).toBe("low");
+    expect(anthropicEffort("none")).toBeUndefined();
+    expect(anthropicEffort("minimal")).toBe("minimal");
     expect(anthropicEffort("low")).toBe("low");
     expect(anthropicEffort("medium")).toBe("medium");
     expect(anthropicEffort("high")).toBe("high");

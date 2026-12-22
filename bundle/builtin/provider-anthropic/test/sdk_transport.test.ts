@@ -263,7 +263,7 @@ describe("Claude Agent SDK transport (mock SDK)", () => {
         const initResp = await transport.request("initialize", { protocolVersion: "2025-11-25" });
         expect((initResp.result as Record<string, unknown>).serverInfo).toEqual({
           name: "hya",
-          version: "0.4.3",
+          version: "0.4.4",
         });
         mcpToolsListResult = await transport.request("tools/list");
 
@@ -1898,7 +1898,7 @@ test("SDK transport enforces discovered supportedEffortLevels and rejects non-th
   }
 });
 
-test("SDK transport maps none and minimal per model, before and after discovery", async () => {
+test("SDK transport handles none and minimal per model, before and after discovery", async () => {
   const seen: Array<Record<string, unknown>> = [];
   const model = (id: string, levels?: string[]) => ({
     value: id,
@@ -1935,17 +1935,17 @@ test("SDK transport maps none and minimal per model, before and after discovery"
     );
     return seen[0];
   };
-  const low = { thinking: { type: "adaptive", display: "summarized" }, effort: "low" };
   const disabled = { thinking: { type: "disabled" }, effort: undefined };
   const omitted = { thinking: undefined, effort: undefined };
   try {
-    expect(await options("claude-sonnet-4-6", "minimal")).toEqual(low);
+    // The SDK has no `minimal` level. A refusal lets the host step down to `low` with a warning.
+    const refused = /`claude-sonnet-4-6` does not support `minimal` reasoning effort/;
+    await expect(options("claude-sonnet-4-6", "minimal")).rejects.toThrow(refused);
     await manager.discoverModels(
       { kind: "anthropic", provider_id: "anthropic", base_url: "https://api.anthropic.com/v1" },
       { transport: "sdk" },
     );
-    // The SDK never lists `minimal`; the level it maps to is what counts.
-    expect(await options("claude-sonnet-4-6", "minimal")).toEqual(low);
+    await expect(options("claude-sonnet-4-6", "minimal")).rejects.toThrow(refused);
     // Budget models list no effort levels, and take a token budget instead.
     expect(await options("claude-haiku-4-5", "high")).toEqual({
       thinking: { type: "enabled", budgetTokens: 16000, display: "summarized" },

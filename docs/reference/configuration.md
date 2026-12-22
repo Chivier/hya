@@ -57,7 +57,7 @@ reasoning = "medium"
 | `schema_version` | `u32` | **Required (`3`)** | Base configuration schema version. |
 | `default_model` | `string` | First live model, else `hya/offline` | Default `provider/model` (`#effort` suffix or `@role` allowed) when no agent pin or `--model` applies. |
 | `default_agent` | `string` | `hya-main` (or `hya-bare` under `--bare`) | Default root agent ID for new sessions. |
-| `reasoning` | `string` | — | Fallback reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, plus `ultra` and `persistent`/`presist` on supported `openai-chatgpt` models). |
+| `reasoning` | `string` | — | Fallback reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`). An [unsupported level](../guide/models-and-auth.md#unsupported-effort-levels) is lowered with a warning. |
 | `profile` | `string` | `"default"` | Default standalone profile when `--profile` and `$HYA_PROFILE` are unset. |
 | `models_file` | `string` | Sibling `models.toml` | Path override for model and provider declarations (`$HYA_MODELS_CONFIG` wins). |
 | `permissions_file` | `string` | Sibling `permissions.toml` | Path override for permission rules and Project trust (`$HYA_PERMISSIONS_CONFIG` wins). |
@@ -236,6 +236,13 @@ show why the turn is waiting: the TUI shows a countdown on its working line,
 ACP editors receive a warning notice, and `hya exec` prints a line to stderr.
 Errors that cannot succeed on retry, such as a 400 for insufficient credits,
 end the turn at once with the provider's message.
+
+A request rejected because the model does not support its thinking effort is
+sent again at once with the next lower level, without using up a retry. The
+session records a `hya/engine` `effort_fallback` event: the TUI shows a warning
+in the transcript, ACP editors receive a warning notice, and `hya exec` prints a
+line to stderr. See
+[Unsupported effort levels](../guide/models-and-auth.md#unsupported-effort-levels).
 
 ### `catalog_scopes`
 

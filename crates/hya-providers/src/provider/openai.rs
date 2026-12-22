@@ -35,7 +35,7 @@ impl Protocol for OpenAiChatProtocol {
         ReasoningReplayPolicy::ReasoningContent
     }
     fn reasoning_variant_labels(&self) -> &'static [&'static str] {
-        &["minimal", "low", "medium", "high", "xhigh"]
+        &["minimal", "low", "medium", "high", "xhigh", "max"]
     }
     fn encode(&self, req: &CompletionRequest) -> Result<Value, ProviderError> {
         self.encode_for_model(req, None, false)
@@ -255,19 +255,7 @@ fn chat_body<'a>(
         .reasoning
         .and_then(|e| e.openai_label(req.model.as_str()))
     {
-        let eff = if l == "xhigh"
-            && req
-                .model
-                .as_str()
-                .rsplit('/')
-                .next()
-                .is_some_and(|n| n.eq_ignore_ascii_case("kimi-k3"))
-        {
-            "max"
-        } else {
-            l
-        };
-        body["reasoning_effort"] = json!(eff);
+        body["reasoning_effort"] = json!(l);
     }
     Ok(ChatBody {
         model: req.model.as_str(),

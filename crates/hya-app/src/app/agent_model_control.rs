@@ -9,7 +9,9 @@ use tokio::sync::Mutex;
 
 use super::agent_model::{AgentModelControlError, AgentModelIdentity};
 use super::control::ApiError;
+use super::provider_catalog::catalog_model;
 use crate::app::agent_model_config::AgentModelConfigFiles;
+use crate::core_kernel::kernel::effort_fallback::EffortFallback;
 use crate::engine::{
     AgentDefinition, AgentModelConfiguration, AgentOrigin, CategoryRegistry, RuntimeRegistry,
     SessionEngine, TurnBinding, resolve_configured_agent_model,
@@ -186,6 +188,19 @@ impl PersistentAgentModelControl {
     }
 
     pub async fn set_model_effort_preference(&self, pid: &str, mid: &str, eff: &str) -> Res {
+        self.set_model_effort_preference_with_fallback(pid, mid, eff)
+            .await
+            .map(|_| ())
+    }
+
+    /// Save the effort the model's catalog row accepts, and return the
+    /// downgrade when that is not the requested one.
+    pub async fn set_model_effort_preference_with_fallback(
+        &self,
+        pid: &str,
+        mid: &str,
+        eff: &str,
+    ) -> Res<Option<EffortFallback>> {
         if pid.trim().is_empty() || mid.trim().is_empty() {
             return Err(AgentModelControlError::InvalidRequest(
                 "provider_id and model_id must not be empty".into(),
@@ -195,92 +210,29 @@ impl PersistentAgentModelControl {
             self.store
                 .clear_model_effort_preference(self.owner, pid, mid)
                 .await?;
-            return Ok(());
+            return Ok(None);
         }
-        let parsed = check_effort(eff)?;
-        let snap = self.engine.provider_catalog_snapshot();
-        let router = self.engine.provider_router();
-        let provider_kind = snap
-            .providers()
-            .iter()
-            .find(|p| p.provider_id == pid)
-            .map(|p| p.kind.as_str());
-        let is_strict_variants = matches!(provider_kind, Some("openai-chatgpt" | "grok-build"));
-        let is_grok_unsupported = provider_kind == Some("grok-build")
-            && matches!(
-                parsed,
-                crate::provider::ReasoningEffort::Minimal
-                    | crate::provider::ReasoningEffort::Max
-                    | crate::provider::ReasoningEffort::Ultra
-                    | crate::provider::ReasoningEffort::Persistent
-            );
-        let is_ultra_or_persistent = matches!(
-            parsed,
-            crate::provider::ReasoningEffort::Ultra | crate::provider::ReasoningEffort::Persistent
-        );
-        let router_models;
-        let found_row = if let Some(r) = snap
-            .models()
-            .iter()
-            .find(|r| r.provider_id == pid && r.model_id == mid)
-        {
-            Some(r)
-        } else {
-            router_models = router.catalog();
-            router_models
-                .iter()
-                .find(|r| r.provider_id == pid && r.model_id == mid)
+        let requested = check_effort(eff)?;
+        let model = format!("{pid}/{mid}");
+        let fallback = catalog_model(&self.engine, &model)
+            .and_then(|row| EffortFallback::for_row(&row, &model, requested));
+        let effort = match &fallback {
+            Some(fb) => fb.effective(),
+            None => Some(requested),
         };
-        if is_grok_unsupported {
-            return Err(AgentModelControlError::InvalidRequest(format!(
-                "model `{pid}/{mid}` does not support `{}` reasoning effort",
-                parsed.as_str()
-            )));
-        }
-        if let Some(row) = found_row {
-            let has_variant = row
-                .reasoning_variants
-                .iter()
-                .any(|v| crate::provider::ReasoningEffort::parse(v) == Some(parsed));
-            if is_strict_variants {
-                if row.reasoning == Some(false) || !row.capabilities.reasoning_request {
-                    return Err(AgentModelControlError::InvalidRequest(format!(
-                        "model `{pid}/{mid}` does not support `{}` reasoning effort",
-                        parsed.as_str()
-                    )));
-                }
-                if !row.reasoning_variants.is_empty() && !has_variant {
-                    return Err(AgentModelControlError::InvalidRequest(format!(
-                        "model `{pid}/{mid}` does not support `{}` reasoning effort (supported: {})",
-                        parsed.as_str(),
-                        row.reasoning_variants.join(", ")
-                    )));
-                }
-            } else if is_ultra_or_persistent
-                && (row.reasoning == Some(false)
-                    || !row.capabilities.reasoning_request
-                    || !has_variant)
-            {
-                return Err(AgentModelControlError::InvalidRequest(
-                    if row.reasoning_variants.is_empty() {
-                        format!(
-                            "model `{pid}/{mid}` does not support `{}` reasoning effort",
-                            parsed.as_str()
-                        )
-                    } else {
-                        format!(
-                            "model `{pid}/{mid}` does not support `{}` reasoning effort (supported: {})",
-                            parsed.as_str(),
-                            row.reasoning_variants.join(", ")
-                        )
-                    },
-                ));
+        match effort {
+            Some(e) => {
+                self.store
+                    .upsert_model_effort_preference(self.owner, pid, mid, e.as_str(), now_millis())
+                    .await?;
+            }
+            None => {
+                self.store
+                    .clear_model_effort_preference(self.owner, pid, mid)
+                    .await?;
             }
         }
-        self.store
-            .upsert_model_effort_preference(self.owner, pid, mid, parsed.as_str(), now_millis())
-            .await?;
-        Ok(())
+        Ok(fallback)
     }
 
     pub async fn set_agent_effort(&self, id: &str, eff: Option<&str>) -> Res {

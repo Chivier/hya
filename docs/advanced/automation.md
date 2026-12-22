@@ -49,6 +49,11 @@ to stderr before each retry. With `--json`, the same retry appears as a
 cannot succeed on retry ends the run with a nonzero status and the provider's
 message.
 
+If the model does not support the requested thinking effort, `hya exec` prints
+`hya: Thinking effort "max" is not supported by openai/gpt-5; downgraded to "high"`
+to stderr and goes on with the lower level. With `--json`, it appears as a
+`hya/engine` `effort_fallback` extension event.
+
 You can also bound total wall-clock execution time with `--time-budget <SECS>`, which injects wrap-up notices before the deadline and caps individual `bash` calls so a hung command cannot stall a CI runner:
 
 ```sh
