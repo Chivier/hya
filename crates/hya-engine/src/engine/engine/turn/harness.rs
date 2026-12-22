@@ -12,6 +12,7 @@ use super::{
     exec::{GateCtx, ToolState, TurnToolGate},
     invocation::TurnContext,
     messages::{self, binding_recorded},
+    model_selection::ModelSource,
     rewrite_host,
     routes::{
         ExplicitTurnRoute, TurnRoutes, can_advance, can_failover_account, classify_attempt_error,
@@ -19,6 +20,9 @@ use super::{
     },
 };
 use crate::core_kernel::CoreError;
+use crate::core_kernel::kernel::effort_fallback::{
+    EffortLimits, is_unsupported_effort_error, split_effort, with_effort,
+};
 use crate::core_kernel::kernel::request::{RenderedTranscriptCache, RequestTokenEstimate};
 use crate::core_kernel::kernel::{self, Failure, Harness, Round, ToolCall, ToolGate, View};
 use crate::engine::RuntimeGeneration;
@@ -41,8 +45,8 @@ use crate::tool::{ResolvedTool, ToolError, rewrite::RewriteCtx};
 use futures::future::BoxFuture;
 use hya_domain::domain::context::ReasoningReplayPolicy;
 use hya_domain::domain::{
-    AgentName, ConfigGeneration, Event, FinishReason, MessageId, ModelRef, PartProjection,
-    Projection, Role, SessionId, TokenUsage, ToolCallId, ToolSchema,
+    AgentName, ConfigGeneration, Event, EventSeq, FinishReason, MessageId, ModelRef,
+    PartProjection, Projection, Role, SessionId, TokenUsage, ToolCallId, ToolSchema,
 };
 use std::{
     ops::Deref,
@@ -52,6 +56,7 @@ use std::{
 
 const MODEL_FALLBACK_MAX_ATTEMPTS: usize = 8;
 const ACCOUNT_FAILOVER_MAX_ATTEMPTS: usize = 8;
+const SELECTOR_WRITE_ATTEMPTS: usize = 8;
 
 pub(super) struct RoundStart<'a> {
     pub(super) tc: Arc<TurnContext>,
@@ -125,7 +130,7 @@ impl SessionEngine {
             .unwrap_or(&tc.agent.name)
             .as_str()
             .to_string();
-        let model = self.requested_turn_model(
+        let (model, model_source) = self.turn_model_with_source(
             turn_gen,
             overlays.then_some(&tc.binding),
             &stable_id,
@@ -198,6 +203,7 @@ impl SessionEngine {
             stable_id,
             projected_model,
             model,
+            model_source,
             effort_fb,
             s: HarnessState {
                 parent_session,
@@ -478,6 +484,24 @@ struct HarnessState {
     last_finish: Option<FinishReason>,
     total_tokens: Option<TokenUsage>,
     active_account_attempt: Option<ActiveAccountAttempt>,
+    /// The session's effort limits plus what this round's rejections have taught.
+    efforts: EffortLimits,
+    /// The attempt that opened the current stream.
+    opened: Option<EffortAttempt>,
+    /// The last unannounced effort rejection of this round: the model and its error.
+    effort_rejection: Option<(ModelRef, String)>,
+    /// Attempts that stepped down, then failed for another reason. The model
+    /// still refused the effort, whichever model serves the round.
+    failed_steps: Vec<(EffortAttempt, String)>,
+    /// An accepted stream of this round rejected the effort later.
+    rejected_in_stream: bool,
+}
+
+#[derive(Clone)]
+struct EffortAttempt {
+    model: ModelRef,
+    requested: Option<ReasoningEffort>,
+    sent: Option<ReasoningEffort>,
 }
 
 type RebindState<'a> = (
@@ -504,6 +528,7 @@ struct EngineHarness<'a> {
     stable_id: String,
     projected_model: Option<ModelRef>,
     model: ModelRef,
+    model_source: ModelSource,
     effort_fb: TurnEffortFallback,
     s: HarnessState,
 }
@@ -594,7 +619,234 @@ impl EngineHarness<'_> {
             .await
     }
 
+    /// The effort in the session's own selector, which the user picked.
+    fn picked_effort(&self) -> Option<(&str, ReasoningEffort)> {
+        let own = match self.model_source {
+            ModelSource::Session => true,
+            // A child reads this from its root, where it applies to every run.
+            ModelSource::SessionAgent => self.s.parent_session.is_none(),
+            ModelSource::Fixed => false,
+        };
+        let (base, effort) = split_effort(&self.model);
+        (own && self.explicit_route.is_none()).then_some((base, effort?))
+    }
+
+    fn step_effort_down(
+        &mut self,
+        model: &ModelRef,
+        sent: Option<ReasoningEffort>,
+        err: &ProviderError,
+    ) -> bool {
+        let stepped = self
+            .s
+            .efforts
+            .rejected(self.routes.router(), model, sent, err);
+        if stepped {
+            self.s.effort_rejection = Some((model.clone(), err.to_string()));
+        }
+        stepped
+    }
+
+    /// Record the opened stream's downgrade.
+    async fn record_opened_effort(&mut self) -> Result<(), CoreError> {
+        let Some(attempt) = self.s.opened.clone() else {
+            return Ok(());
+        };
+        let base = split_effort(&attempt.model).0;
+        let rejection = match &self.s.effort_rejection {
+            Some((m, reason)) if split_effort(m).0 == base => Some(reason.clone()),
+            _ => None,
+        };
+        if self
+            .record_effort_downgrade(attempt, rejection.as_deref())
+            .await?
+        {
+            self.s.effort_rejection = None;
+        }
+        Ok(())
+    }
+
+    /// Warn about the downgrade of `attempt` unless the session already knows
+    /// of it, and keep it for later turns. Returns whether it was news.
+    async fn record_effort_downgrade(
+        &mut self,
+        attempt: EffortAttempt,
+        rejection: Option<&str>,
+    ) -> Result<bool, CoreError> {
+        let EffortAttempt {
+            model,
+            requested: Some(requested),
+            sent,
+        } = attempt
+        else {
+            return Ok(false);
+        };
+        let base = split_effort(&model).0;
+        let efforts = &self.s.efforts;
+        let Some(fallback) = efforts.downgrade(&model, requested, sent, rejection) else {
+            return Ok(false);
+        };
+        let notice = fallback.event(self.session);
+        // Only rewrite a selector the session owns and that asked for this
+        // effort. The notice is enough to remember every other downgrade.
+        // Without its suffix a selector would fall back to a default effort,
+        // so one that no level fits stays as it is. An earlier step of this
+        // round may already have rewritten it.
+        let owned = self.picked_effort().is_some_and(|(b, picked)| {
+            b == base && (picked == requested || efforts.replaces(base, requested, picked))
+        });
+        match sent.filter(|_| owned) {
+            Some(e) => self.replace_selector(with_effort(base, e), notice).await?,
+            None => self.emit_batch(vec![notice]).await?,
+        }
+        self.s.efforts.announce(&fallback);
+        tracing::warn!(
+            session = %self.session,
+            model = base,
+            requested = requested.as_str(),
+            effective = sent.map_or("none", ReasoningEffort::as_str),
+            "reasoning effort unsupported; downgraded along fallback chain"
+        );
+        Ok(true)
+    }
+
+    /// Record `notice` and point the selectors this turn's model came from at
+    /// `model`, unless the user has changed them since.
+    async fn replace_selector(&mut self, model: ModelRef, notice: Event) -> Result<(), CoreError> {
+        let session = self.session;
+        for _ in 0..SELECTOR_WRITE_ATTEMPTS {
+            let proj = self.engine.store.read_projection_shared(session).await?;
+            let (mut events, s) = (Vec::with_capacity(3), &proj.session);
+            let switched = s.model.as_ref() == Some(&self.model);
+            if switched {
+                events.push(Event::ModelSwitched {
+                    session,
+                    model: model.clone(),
+                });
+            }
+            let overridden = s.agent_model_overrides.get(&self.stable_id) == Some(&self.model);
+            if overridden {
+                events.push(Event::SessionAgentModelOverrideSet {
+                    session,
+                    agent: AgentName::new(self.stable_id.as_str()),
+                    model: Some(model.clone()),
+                });
+            }
+            events.push(notice.clone());
+            let last = EventSeq(proj.last_seq);
+            drop(proj);
+            if !self
+                .engine
+                .emit_batch_at(self.claim(), session, last, events)
+                .await?
+            {
+                continue;
+            }
+            if switched {
+                self.projected_model = Some(model.clone());
+            }
+            if overridden {
+                self.engine.scope_invalidations.advance();
+            }
+            if switched || overridden {
+                self.model = model;
+            }
+            return Ok(());
+        }
+        // Other writers kept winning. The warning still holds on its own.
+        self.emit_batch(vec![notice]).await
+    }
+
     async fn stream_model(
+        &mut self,
+        req: &mut CompletionRequest,
+        model: &ModelRef,
+        requested: Option<ReasoningEffort>,
+    ) -> Result<BatchEventStream, ProviderError> {
+        loop {
+            let sent = self
+                .s
+                .efforts
+                .to_send(self.routes.router(), model, requested);
+            match self.stream_model_once(req, model, sent).await {
+                Ok(st) => {
+                    self.s.opened = Some(EffortAttempt {
+                        model: model.clone(),
+                        requested,
+                        sent,
+                    });
+                    return Ok(st);
+                }
+                Err(e) if !self.cancel.is_cancelled() && self.step_effort_down(model, sent, &e) => {
+                }
+                Err(e) => {
+                    // An exhausted chain found no level to keep.
+                    let exhausted = sent.is_some_and(|s| is_unsupported_effort_error(&e, s));
+                    if !exhausted
+                        && let Some((_, reason)) =
+                            self.s.effort_rejection.take_if(|(m, _)| m == model)
+                    {
+                        let attempt = EffortAttempt {
+                            model: model.clone(),
+                            requested,
+                            sent,
+                        };
+                        self.s.failed_steps.push((attempt, reason));
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// The configured cross-model fallbacks of `model`, starting with itself.
+    fn fallback_candidates(&self, model: &ModelRef) -> Vec<ModelRef> {
+        let gen_ = self.engine.generation_for_session(Some(self.session));
+        let chains = gen_.model_fallbacks();
+        // Chains are keyed by the configured reference. A downgrade may have
+        // replaced its effort in the session's selector.
+        let configured = chains.get(model).or_else(|| {
+            let (base, effort) = split_effort(model);
+            self.s
+                .efforts
+                .replaced_by(base, effort)
+                .find_map(|e| chains.get(&with_effort(base, e)))
+        });
+        let rest = configured.into_iter().flatten().skip(1).cloned();
+        std::iter::once(model.clone()).chain(rest).collect()
+    }
+
+    /// Drop the parts a failed step left behind, before sending it again.
+    async fn discard_failed_step(&mut self, failure: &Failure) -> Result<(), CoreError> {
+        if !failure.step_started {
+            return Ok(());
+        }
+        let (s, m) = (self.session, self.message);
+        let disc: Vec<_> = self
+            .engine
+            .store
+            .read_projection_shared(s)
+            .await?
+            .session
+            .messages
+            .iter()
+            .find(|r| r.id == m)
+            .and_then(|r| r.parts.get(r.last_step_start?..))
+            .unwrap_or_default()
+            .iter()
+            .map(|pt| Event::PartDeleted {
+                session: s,
+                message: m,
+                part: pt.id(),
+            })
+            .collect();
+        if !disc.is_empty() {
+            self.emit_batch(disc).await?;
+        }
+        Ok(())
+    }
+
+    async fn stream_model_once(
         &mut self,
         req: &mut CompletionRequest,
         model: &ModelRef,
@@ -1008,14 +1260,7 @@ impl EngineHarness<'_> {
             let r = messages::reasoning_for_model(&cm, req.reasoning);
             return Ok((self.stream_model(req, &cm, r).await?, cm));
         }
-        let pref = req.model.clone();
-        let gen_ = self.tc.engine.generation_for_session(Some(self.session));
-        let cands: Vec<_> = gen_
-            .model_fallbacks()
-            .get(&pref)
-            .map(Vec::as_slice)
-            .unwrap_or(std::slice::from_ref(&pref))
-            .to_vec();
+        let cands = self.fallback_candidates(&req.model);
         let (mut tried, mut last_fail) = (Vec::new(), None);
         for (i, cand) in cands.iter().enumerate() {
             tried.push(cand.clone());
@@ -1154,7 +1399,7 @@ impl Harness for EngineHarness<'_> {
             if refresh {
                 self.projected_model.clone_from(&proj.session.model);
                 let gen_ = self.engine.generation_for_session(Some(self.session));
-                self.model = self.engine.requested_turn_model(
+                (self.model, self.model_source) = self.engine.turn_model_with_source(
                     &gen_,
                     self.overlays.then_some(&self.binding),
                     &self.stable_id,
@@ -1233,6 +1478,13 @@ impl Harness for EngineHarness<'_> {
         view: &'a View<'b>,
     ) -> BoxFuture<'a, Result<CompletionRequest, CoreError>> {
         Box::pin(async move {
+            let mut efforts = EffortLimits::of(view.projection);
+            if let Some((base, effort)) = self.picked_effort() {
+                efforts.pick(base, effort);
+            }
+            self.s.efforts = efforts;
+            self.s.effort_rejection = None;
+            self.s.rejected_in_stream = false;
             let effort = self
                 .tc
                 .engine
@@ -1381,6 +1633,7 @@ impl Harness for EngineHarness<'_> {
                 );
             }
             self.s.stream_permit = Some(self.engine.admit_model_stream(self.depth, &cancel).await?);
+            self.s.opened = None;
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Ok(None),
@@ -1396,9 +1649,20 @@ impl Harness for EngineHarness<'_> {
                     }
                 } => o,
             };
+            let failed_steps = std::mem::take(&mut self.s.failed_steps);
+            if !cancel.is_cancelled() {
+                for (attempt, reason) in failed_steps {
+                    self.record_effort_downgrade(attempt, Some(&reason)).await?;
+                }
+            }
             match res {
                 Ok((st, model)) => {
                     self.s.serving_model = Some(model.clone());
+                    // After an in-stream rejection only a collected round
+                    // shows which effort the model takes.
+                    if !self.s.rejected_in_stream {
+                        self.record_opened_effort().await?;
+                    }
                     Ok(Some((st, model)))
                 }
                 Err(_) if cancel.is_cancelled() => Ok(None),
@@ -1446,6 +1710,16 @@ impl Harness for EngineHarness<'_> {
             if self.cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
+            if !failure.saw_text
+                && !failure.saw_tool_call
+                && let CoreError::Provider(pe) = &failure.error
+                && let Some(EffortAttempt { model, sent, .. }) = self.s.opened.clone()
+                && self.step_effort_down(&model, sent, pe)
+            {
+                self.s.rejected_in_stream = true;
+                self.discard_failed_step(failure).await?;
+                return Ok(true);
+            }
             let dl = deadline::current();
             let retryable = matches!(
                 &failure.error,
@@ -1476,30 +1750,7 @@ impl Harness for EngineHarness<'_> {
                 return Err(CoreError::Cancelled);
             }
             if let Some(wait) = retry {
-                if failure.step_started {
-                    let (s, m) = (self.session, self.message);
-                    let disc: Vec<_> = self
-                        .engine
-                        .store
-                        .read_projection_shared(s)
-                        .await?
-                        .session
-                        .messages
-                        .iter()
-                        .find(|r| r.id == m)
-                        .and_then(|r| r.parts.get(r.last_step_start?..))
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|pt| Event::PartDeleted {
-                            session: s,
-                            message: m,
-                            part: pt.id(),
-                        })
-                        .collect();
-                    if !disc.is_empty() {
-                        self.emit_batch(disc).await?;
-                    }
-                }
+                self.discard_failed_step(failure).await?;
                 self.s.retries += 1;
                 // Retries can wait minutes in total. Record each one so
                 // clients show why the turn has not moved.
@@ -1532,6 +1783,7 @@ impl Harness for EngineHarness<'_> {
     fn collected<'a>(&'a mut self, round: &'a Round) -> BoxFuture<'a, Result<(), CoreError>> {
         Box::pin(async move {
             self.s.stream_permit = None;
+            self.record_opened_effort().await?;
             if let Some(att) = self.s.active_account_attempt.take()
                 && let Some(hooks) = self.engine.active_hook_dispatcher(self.session)
             {

@@ -25,7 +25,7 @@ impl Providers for BundleProviders {
     }
 }
 
-hya_bus::export_native_bundle_v3!(Bundle, id = "hya/provider-google", version = "0.2.8");
+hya_bus::export_native_bundle_v3!(Bundle, id = "hya/provider-google", version = "0.2.9");
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

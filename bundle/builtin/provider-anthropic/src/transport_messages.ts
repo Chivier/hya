@@ -38,6 +38,7 @@ export const MAX_CATALOG_PAGE_BYTES = 4 * 1024 * 1024;
 export function anthropicBudget(effort: ReasoningEffort): number | undefined {
   switch (effort) {
     case "off":
+    case "none":
     case "minimal":
       return undefined;
     case "low":
@@ -55,11 +56,13 @@ export function anthropicBudget(effort: ReasoningEffort): number | undefined {
 
 export function anthropicEffort(
   effort: ReasoningEffort,
-): "low" | "medium" | "high" | "xhigh" | "max" | undefined {
+): "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | undefined {
   switch (effort) {
     case "off":
+    case "none":
       return undefined;
     case "minimal":
+      return "minimal";
     case "low":
       return "low";
     case "medium":

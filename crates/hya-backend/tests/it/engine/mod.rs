@@ -3,6 +3,7 @@
 pub(crate) mod support;
 
 mod catalog_and_agents;
+mod effort_fallback;
 mod hooks_and_scope;
 mod kernel;
 mod permissions_and_tools;

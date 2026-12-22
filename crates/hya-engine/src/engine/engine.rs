@@ -64,6 +64,7 @@ mod effort;
 mod history;
 mod model_probe;
 mod services;
+mod unbound_stream;
 
 use crate::core_kernel::{CoreError, kernel::round::CompleteText};
 use crate::engine::generation::publish_generation;

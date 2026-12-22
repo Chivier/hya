@@ -5,9 +5,9 @@ use super::{SessionEngine, host_runtime::StagedEvent};
 use crate::core_kernel::CoreError;
 use crate::engine::hooks::{activation_hook_for, scope_optional_activation_hooks};
 use crate::engine::store_bridge::{
-    SessionStoreExt as _, ToolResultBatch, commit_staged_tool_results,
+    SessionStoreExt as _, ToolResultBatch, claim_to_bundle, commit_staged_tool_results,
 };
-use crate::store::StoreHealth;
+use crate::store::{GuardedAppend, StoreError, StoreHealth};
 use hya_domain::domain::{
     ActorClaim, Envelope, Event, EventSeq, Projection, SessionId, now_millis,
 };
@@ -64,6 +64,30 @@ impl SessionEngine {
         let envs = self.commit_events(claim, session, events).await?;
         self.emit_committed(envs).await;
         Ok(())
+    }
+    /// Append `events` only if `last` is still the session's last event.
+    /// Returns false, with nothing written, when the log has moved on.
+    pub(super) async fn emit_batch_at(
+        &self,
+        claim: Option<&ActorClaim>,
+        session: SessionId,
+        last: EventSeq,
+        events: Vec<Event>,
+    ) -> Result<bool, CoreError> {
+        let batch = GuardedAppend {
+            fence: claim.map(claim_to_bundle),
+            expect: vec![(session, last)],
+            events: events.into_iter().map(|e| (session, e)).collect(),
+            ..GuardedAppend::default()
+        };
+        match self.store.append_guarded(batch).await {
+            Ok((envs, _)) => {
+                self.emit_committed(envs).await;
+                Ok(true)
+            }
+            Err(StoreError::StaleSessionSeq { .. }) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
     pub(super) async fn commit_events(
         &self,

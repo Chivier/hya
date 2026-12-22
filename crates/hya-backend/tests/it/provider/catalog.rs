@@ -91,7 +91,7 @@ fn catalog_snapshot_provider_and_core_unit_contracts() {
     );
     assert_eq!(
         hya_backend::provider::ReasoningEffort::Max.openai_label("gpt-5"),
-        Some("xhigh")
+        Some("max")
     );
     let cred = hya_backend::provider::OAuthCredential {
         oauth_type: "t".into(),

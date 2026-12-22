@@ -52,10 +52,7 @@ pub fn google_budget(effort: ReasoningEffort, model_id: &str) -> Option<u32> {
 pub fn google_thinking_level(effort: ReasoningEffort, _model_id: &str) -> Option<&'static str> {
     match effort {
         ReasoningEffort::Off => None,
-        ReasoningEffort::Minimal => Some("minimal"),
-        ReasoningEffort::Low => Some("low"),
-        ReasoningEffort::Medium => Some("medium"),
-        ReasoningEffort::High | ReasoningEffort::XHigh | ReasoningEffort::Max => Some("high"),
+        other => Some(other.as_str()),
     }
 }
 
@@ -387,7 +384,7 @@ impl Protocol for GoogleProtocol {
     }
 
     fn reasoning_variant_labels(&self) -> &'static [&'static str] {
-        &["minimal", "low", "medium", "high", "max"]
+        &["minimal", "low", "medium", "high", "xhigh", "max"]
     }
 
     fn supports_tool_images(&self) -> bool {
@@ -976,7 +973,7 @@ mod tests {
         assert_eq!(level(R::Low), Some("low"));
         assert_eq!(level(R::Medium), Some("medium"));
         assert_eq!(level(R::High), Some("high"));
-        assert_eq!(level(R::XHigh), Some("high"));
-        assert_eq!(level(R::Max), Some("high"));
+        assert_eq!(level(R::XHigh), Some("xhigh"));
+        assert_eq!(level(R::Max), Some("max"));
     }
 }

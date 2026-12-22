@@ -10,6 +10,7 @@ use tokio::sync::Mutex;
 use super::agent_model::{AgentModelControlError, AgentModelIdentity};
 use super::control::ApiError;
 use crate::app::agent_model_config::AgentModelConfigFiles;
+use crate::core_kernel::kernel::effort_fallback::EffortFallback;
 use crate::engine::{
     AgentDefinition, AgentModelConfiguration, AgentOrigin, CategoryRegistry, RuntimeRegistry,
     SessionEngine, TurnBinding, resolve_configured_agent_model,
@@ -185,6 +186,7 @@ impl PersistentAgentModelControl {
         Ok(self.store.list_model_effort_preferences().await?)
     }
 
+    /// Save the effort the model's catalog row accepts. The saved row shows it.
     pub async fn set_model_effort_preference(&self, pid: &str, mid: &str, eff: &str) -> Res {
         if pid.trim().is_empty() || mid.trim().is_empty() {
             return Err(AgentModelControlError::InvalidRequest(
@@ -195,11 +197,34 @@ impl PersistentAgentModelControl {
             self.store
                 .clear_model_effort_preference(self.owner, pid, mid)
                 .await?;
-        } else {
-            check_effort(eff)?;
-            self.store
-                .upsert_model_effort_preference(self.owner, pid, mid, eff, now_millis())
-                .await?;
+            return Ok(());
+        }
+        let requested = check_effort(eff)?;
+        let snap = self.engine.provider_catalog_snapshot();
+        let names = |r: &&ProviderModel| r.provider_id == pid && r.model_id == mid;
+        let router_models;
+        let mut row = snap.models().iter().find(names);
+        if row.is_none() {
+            router_models = self.engine.provider_router().catalog();
+            row = router_models.iter().find(names);
+        }
+        let fallback =
+            row.and_then(|r| EffortFallback::for_row(r, &format!("{pid}/{mid}"), requested));
+        let effort = match &fallback {
+            Some(fb) => fb.effective(),
+            None => Some(requested),
+        };
+        match effort {
+            Some(e) => {
+                self.store
+                    .upsert_model_effort_preference(self.owner, pid, mid, e.as_str(), now_millis())
+                    .await?;
+            }
+            None => {
+                self.store
+                    .clear_model_effort_preference(self.owner, pid, mid)
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -212,9 +237,9 @@ impl PersistentAgentModelControl {
                     .await?;
             }
             Some(e) => {
-                check_effort(e)?;
+                let parsed = check_effort(e)?;
                 self.store
-                    .upsert_agent_effort_preference(self.owner, id, e, now_millis())
+                    .upsert_agent_effort_preference(self.owner, id, parsed.as_str(), now_millis())
                     .await?;
             }
         }
@@ -370,9 +395,8 @@ fn def_of<'a>(b: &'a TurnBinding, id: &str) -> Res<AgentDefinition<'a>> {
         })
 }
 
-fn check_effort(e: &str) -> Res {
+fn check_effort(e: &str) -> Res<crate::provider::ReasoningEffort> {
     crate::provider::ReasoningEffort::parse(e)
-        .map(|_| ())
         .ok_or_else(|| AgentModelControlError::InvalidRequest(format!("invalid effort `{e}`")))
 }
 

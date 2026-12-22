@@ -7,7 +7,7 @@ import { extensionManager } from "./extensions/manager"
 import { sandboxPolicies, type SandboxPolicy } from "./extensions/sandbox"
 import { activeInheritedBindingRows, bindingScopes, bindingSettings, customKeybindings, findBindingSetting, inheritedBindingRows, parseShortcut, sameShortcut, setCustomKeybindings, validateCustomKeybindings, type BindingSetting, type CommandBindingScope, type CustomKeybindings } from "./keys"
 import { bubblePane, closePane, defaultPaneLayout, insertPane, isSelectablePane, layoutBreakpoints, movePane, movePaneFocus, openLayoutPane, paneKinds, paneLeaves, parseSwitch, projectsSidebarVisible, resizePane, rotatePaneFocus, setPaneKind, sidebarTooNarrowNotice, sidebarVisible, splitPane, visiblePaneLayout, wrapPane, type LayoutDirection, type PaneDirection, type PaneKind, type PaneLayout, type Rect } from "./state/panes"
-import { type AppStore, type BackendInfo, formatUpdateProgress, lastReplyText, transcriptViews, canonicalMode, currentModel, effectiveMode, effortRows, forkSourceText, isKnownEffort, modelBaseReference, modelReference, modelRows, modeRows, relativeTime, reloadAllTargets, reloadSummary, reloadTargetDescriptions, reloadTargets, sessionCostText, sessionNumbers, sessionRows, sessionTree, startupLines, strategyText, stripTerminalControls, thinkingEffortLabel, truncate, webTabBackgroundNotice, type PickerRow, type PickerSpec, type ReloadOutcome, type ReloadTarget } from "./state/store"
+import { type AppStore, type BackendInfo, canonicalEffort, effortFallbackSummary, effortPickWarning, formatUpdateProgress, lastReplyText, transcriptViews, canonicalMode, currentModel, effectiveMode, effortRows, forkSourceText, isKnownEffort, modelBaseReference, modelReference, modelRows, modeRows, relativeTime, reloadAllTargets, reloadSummary, reloadTargetDescriptions, reloadTargets, sessionCostText, sessionNumbers, sessionRows, sessionTree, startupLines, strategyText, stripTerminalControls, thinkingEffortLabel, truncate, webTabBackgroundNotice, type PickerRow, type PickerSpec, type ReloadOutcome, type ReloadTarget } from "./state/store"
 import { autoThemeFor, autoThemeSetting, resolveThemeSetting, setTheme, setThemeSetting, terminalThemeMode, themeSetting, themes, type ThemeDefinition } from "./theme"
 import { answerPrompt, revertReadOnlyStatus, startupInput } from "./app/sessionActions"
 import type { StructureControl, SwitchableComponent } from "./config/tuiConfig"
@@ -104,12 +104,30 @@ export async function selectEffort(ctx: CommandContext, effort: string) {
   const base = effortBase(ctx); if (!base) throw new Error("No model is available; configure a provider on the backend")
   const [providerId, ...rest] = base.split("/"), modelId = rest.join("/"); if (!providerId || !modelId) throw new Error(`Invalid model reference ${base}`)
   if (!isKnownEffort(store.state.models.find((r) => r.id === base), effort)) throw new Error(`Unknown thinking effort ${effort} for ${base}`)
-  const value = effort === "default" ? "" : effort; let s = store.state.selected
+  const norm = effort === "default" ? "default" : canonicalEffort(effort)
+  const value = norm === "default" ? "" : norm; let s = store.state.selected
   if (s?.model?.variant) { s = await client.updateSessionModel(s.id, base); store.syncSession(s) }
   const agentDecides = s?.effortSource === "EFFORT_SOURCE_AGENT"; if (s && agentDecides) await client.setAgentEffort(s.agent, value)
-  if (!agentDecides || !value) await client.setModelEffortPreference(providerId, modelId, value)
-  if (s) store.syncSession(await client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(s.id)}`))
-  store.set("status", `Thinking effort → ${effort}`); await actions.refresh()
+  let savedEffort = value
+  if (!agentDecides || !value) {
+    const pref = await client.setModelEffortPreference(providerId, modelId, value)
+    savedEffort = pref?.effort ?? ""
+  }
+  if (s) {
+    s = await client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(s.id)}`)
+    store.syncSession(s)
+  }
+  // The session can send less than was saved, if the provider refused the level before.
+  if (s && value) savedEffort = s.effectiveEffort || "none"
+  const downgraded = value && savedEffort !== value
+  if (downgraded) {
+    const warn = `⚠ ${effortFallbackSummary(base, value, savedEffort || "none")}`
+    store.addTranscriptNotice(warn)
+    store.set("status", warn)
+  } else {
+    store.set("status", `Thinking effort → ${savedEffort || norm}`)
+  }
+  await actions.refresh()
 }
 export function openEffortPicker(ctx: CommandContext) {
   const { store, actions } = ctx; if (store.state.selected?.parent) { store.set("status", revertReadOnlyStatus); return }
@@ -454,7 +472,7 @@ export const nativeCommandSpecs = (): CommandSpec[] => [
   cmd("/clear", "Start a fresh session in the active Project (same as /new)", async ({ store, actions }) => { await actions.newSession(); store.setProjectsFocus(false) }),
   cmd("/open", "Open a session", async ({ store, actions }, { args }) => { const t = args[0], id = t && /^\d+(?:\.\d+)*$/.test(t) ? [...sessionNumbers(store.state.sessions, store.state.activeProjectId)].find(([, n]) => n === t)?.[0] : t; if (!id) throw new Error("Usage: /open <session id or number>"); await actions.openSession(id) }, "<id|number>", (p, c) => p.words.length === 1 ? matchSessions(p, c.sessions) : []),
   cmd("/models", "List models", async ({ store, actions }) => { store.set("view", "models"); await actions.refresh() }),
-  cmd("/model", "Pick a session model (models grouped by provider), or set one directly; with no session the choice is remembered for the next one", async (ctx, { args }) => { const { store, client, actions } = ctx; if (store.state.selected?.parent) { store.set("status", revertReadOnlyStatus); return }; if (args[0]) { const ref = args[0], bad = invalidEffortSuffix(ref, store.state.models); if (bad !== undefined) throw new Error(bad ? `Unknown thinking effort ${bad} for ${ref.split("#", 1)[0]}` : `Model reference ${ref} ends with an empty "#effort" suffix`); if (!store.state.selected) { store.set("pendingModel", ref); store.set("status", `Model → ${ref} · applies when the session is created`); return }; const upd = await client.updateSessionModel(store.state.selected.id, ref); store.syncSession(upd); await persistAgentModel(ctx, upd, ref); store.set("status", `Model → ${modelReference(upd) || ref}`); await actions.refresh(); return }; if (typeof client.listModels === "function") try { store.setProviderCatalog(store.state.providers, await client.listModels()) } catch {}; openModelPicker(ctx) }, "[provider/model]", w1((c) => c.models)),
+  cmd("/model", "Pick a session model (models grouped by provider), or set one directly; with no session the choice is remembered for the next one", async (ctx, { args }) => { const { store, client, actions } = ctx; if (store.state.selected?.parent) { store.set("status", revertReadOnlyStatus); return }; if (args[0]) { const ref = args[0], bad = invalidEffortSuffix(ref, store.state.models); if (bad !== undefined) throw new Error(bad ? `Unknown thinking effort ${bad} for ${ref.split("#", 1)[0]}` : `Model reference ${ref} ends with an empty "#effort" suffix`); if (!store.state.selected) { store.set("pendingModel", ref); store.set("status", `Model → ${ref} · applies when the session is created`); return }; const upd = await client.updateSessionModel(store.state.selected.id, ref); store.syncSession(upd); const resolvedRef = modelReference(upd) || ref; await persistAgentModel(ctx, upd, resolvedRef); store.set("status", effortPickWarning(ref, upd) ?? `Model → ${resolvedRef}`); await actions.refresh(); return }; if (typeof client.listModels === "function") try { store.setProviderCatalog(store.state.providers, await client.listModels()) } catch {}; openModelPicker(ctx) }, "[provider/model]", w1((c) => c.models)),
   cmd("/effort", "Pick the thinking effort for the current model; choices are remembered per model", (c, { args }) => args[0] ? selectEffort(c, args[0]) : openEffortPicker(c), effHint, ({ current, head }) => matchValues(head, current, efforts)),
   cmd("/think", "Set the thinking effort (alias of /effort)", (c, { args }) => args[0] ? selectEffort(c, args[0]) : openEffortPicker(c), effHint, ({ current, head }) => matchValues(head, current, efforts)),
   cmd("/agent", "Open the Agents view (primary, subagent, and system agents: select, model, effort), or switch to one directly; with no session the choice is remembered for the next one", async (c, { args }) => args[0] ? selectAgent(c, args[0]) : c.actions.openAgents(), "[name]", w1((c) => c.agents)),

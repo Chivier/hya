@@ -366,6 +366,109 @@ async fn host_runtime_config_catalog_and_model_handoff() {
 }
 
 #[tokio::test]
+async fn model_call_steps_an_unsupported_effort_down() {
+    use crate::provider::{
+        Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ReasoningEffort as E,
+    };
+    use hya_domain::domain::ModelRef;
+
+    struct UpToHigh {
+        in_stream: bool,
+        seen: Mutex<Vec<Option<E>>>,
+    }
+    #[async_trait::async_trait]
+    impl Provider for UpToHigh {
+        fn id(&self) -> &str {
+            "p"
+        }
+        fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
+            Some(Capabilities {
+                reasoning_request: true,
+                ..Default::default()
+            })
+        }
+        async fn stream(
+            &self,
+            req: CompletionRequest,
+            session: SessionId,
+            message: MessageId,
+        ) -> Result<EventStream, ProviderError> {
+            self.seen.lock().unwrap().push(req.reasoning);
+            let Some(effort) = req.reasoning.filter(|e| *e > E::High) else {
+                let steps = [
+                    FakeStep::Text("ok".into()),
+                    FakeStep::Finish(FinishReason::Stop),
+                ];
+                let events = FakeProvider::materialize(&steps, session, message);
+                return Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))));
+            };
+            let error = ProviderError::HttpStatus {
+                status: 400,
+                message: format!(
+                    "Invalid value: '{}'. Supported values are: 'low', 'medium', and 'high'.",
+                    effort.as_str()
+                ),
+                retry_after: None,
+            };
+            if self.in_stream {
+                return Ok(Box::pin(futures::stream::iter([Err(error)])));
+            }
+            Err(error)
+        }
+    }
+
+    for in_stream in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::connect_memory().await.unwrap();
+        let agent = crate::fixtures::agent(crate::engine::BARE_AGENT_ID, "m", dir.path().into());
+        let host = AppHostRuntime::new(
+            store.clone(),
+            OwnerRunId::new(),
+            dir.path().join("config.toml"),
+            #[cfg(all(unix, feature = "native-v3"))]
+            Default::default(),
+            agent,
+            Arc::new(CategoryRegistry::default()),
+        );
+        let provider = Arc::new(UpToHigh {
+            in_stream,
+            seen: Mutex::default(),
+        });
+        let cat = crate::bundle::BundleCatalog::from_verified_catalogs(&[]).unwrap();
+        let engine = Arc::new(SessionEngine::new(
+            store,
+            Arc::new(ProviderRouter::new().with(provider.clone())),
+            Arc::new(RuntimeRegistry::from_snapshot(
+                ToolRegistry::default().snapshot(),
+                Arc::new(AgentCatalog::new(Arc::new(cat)).unwrap()),
+            )),
+            PermissionPlane::new(PermissionPolicy::default()).0,
+            EventBus::default(),
+        ));
+        host.attach_engine(&engine);
+        let call = |effort: &str| ModelCallRequest {
+            model: None,
+            system: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+            reasoning_effort: Some(effort.into()),
+            json_schema: None,
+            purpose: None,
+        };
+        let reply = host.complete(call("max"), CancellationToken::new()).await;
+        assert_eq!(reply.unwrap().text, "ok");
+        let reply = host.complete(call("none"), CancellationToken::new()).await;
+        assert_eq!(reply.unwrap().text, "ok");
+        assert_eq!(
+            *provider.seen.lock().unwrap(),
+            [Some(E::Max), Some(E::XHigh), Some(E::High), Some(E::Off)]
+        );
+    }
+}
+
+#[tokio::test]
 async fn model_call_rejects_json_schema_and_unknown_reasoning_effort() {
     let dir = std::env::temp_dir().join(format!("hya-model-call-{}", SessionId::new()));
     tokio::fs::create_dir_all(&dir).await.unwrap();

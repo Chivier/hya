@@ -19,6 +19,7 @@ use super::{
     sessions::{Sessions, require_session},
 };
 use crate::{
+    core_kernel::kernel::effort_fallback::{EffortLimits, split_effort},
     engine::{EffortSource, SessionEngine, TurnBinding},
     provider::ReasoningEffort,
 };
@@ -535,10 +536,15 @@ impl SessionBatch<'_> {
                 &self.prefs.model,
             );
             perm_binding = Some(binding);
-            info.effective_effort = res
-                .effort
-                .map(|e| e.as_str().to_owned())
-                .unwrap_or_default();
+            // Show what the next request sends, given what the model has
+            // already rejected in this session. A picked suffix is tried again.
+            let mut limits = EffortLimits::of(proj);
+            if let (EffortSource::Suffix, Some(e)) = (res.source, res.effort) {
+                limits.pick(split_effort(model).0, e);
+            }
+            let router = reader.engine.provider_router();
+            let effort = limits.to_send(router.as_ref(), model, res.effort);
+            info.effective_effort = effort.map(|e| e.as_str().to_owned()).unwrap_or_default();
             use {EffortSource as E, pb::EffortSource as P};
             info.effort_source = match res.source {
                 E::Suffix => P::Suffix,

@@ -1,3 +1,4 @@
+pub mod effort_fallback;
 mod emit;
 pub mod file_snapshot;
 mod file_stamp;

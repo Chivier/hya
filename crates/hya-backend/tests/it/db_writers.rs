@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::common::{
     ForegroundServer, Scratch, TestResult, assert_no_memory_fallback, assert_success, create_db,
-    run_bounded,
+    run_bounded, serve_mock_llm,
 };
 
 const EXIT_DB_IN_USE: i32 = 75;
@@ -244,6 +244,54 @@ async fn routed_exec_fails_when_the_turn_never_finishes() -> TestResult {
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(err.contains("did not finish"), "{err}");
     Ok(())
+}
+
+/// Text-mode `exec` prints each effort downgrade to stderr, in process and
+/// through a running server, whether the catalog or the provider causes it.
+#[test]
+fn exec_prints_effort_downgrades() -> TestResult {
+    let s = WriterScratch::new("hya-writers-effort")?;
+    create_db(&s.db())?;
+    let lis = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/v1", lis.local_addr()?);
+    serve_mock_llm(lis, |body| {
+        let refused = ["max", "xhigh"]
+            .iter()
+            .any(|e| body.contains(&format!("\"reasoning_effort\":\"{e}\"")));
+        if refused {
+            "data: {\"error\":{\"message\":\"Invalid value for reasoning_effort. Supported values are: 'low', 'medium', and 'high'.\",\"code\":\"invalid_value\"}}\n\n"
+        } else {
+            "data: {\"choices\":[{\"delta\":{\"content\":\"stub reply\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        }
+    });
+    std::fs::create_dir_all(s.0.0.join("config/hya"))?;
+    std::fs::write(
+        s.0.0.join("config/hya/config.toml"),
+        "schema_version = 3\ndefault_model = \"stub/listed\"\n",
+    )?;
+    std::fs::write(
+        s.0.0.join("config/hya/models.toml"),
+        format!(
+            "schema_version = 1\n\n[providers.stub]\nkind = \"openai-completion\"\nbase_url = \"{url}\"\napi_key = \"test\"\nmodels = [\n  {{ id = \"listed\", reasoning = {{ variants = [\"low\", \"high\"] }} }},\n  {{ id = \"remote\", reasoning = {{ variants = [\"low\", \"medium\", \"high\", \"xhigh\", \"max\"] }} }},\n]\n"
+        ),
+    )?;
+    let check = |mode: &str| -> TestResult {
+        for (model, asked) in [("stub/listed", "max"), ("stub/remote", "max")] {
+            let reference = format!("{model}#{asked}");
+            let out = s.run(&["--model", &reference, "exec", "hi"])?;
+            assert_success(&format!("{mode} {reference}"), &out);
+            let err = String::from_utf8(out.stderr)?;
+            let line = format!(
+                "hya: Thinking effort \"{asked}\" is not supported by {model}; downgraded to \"high\""
+            );
+            assert_eq!(err.matches(&line).count(), 1, "{mode} {reference}: {err}");
+            assert!(String::from_utf8(out.stdout)?.contains("stub reply"));
+        }
+        Ok(())
+    };
+    check("direct")?;
+    let _server = s.start_server()?;
+    check("routed")
 }
 
 #[test]
