@@ -250,7 +250,9 @@ impl EffortLimits {
     /// [`Self::to_send`] now gives a lower effort worth a new request: false
     /// when `err` is not about the level or the chain is exhausted. Each
     /// rejection moves strictly along the finite chain, so retries are bounded.
-    /// A refused `none` is omitted: it never becomes an active effort.
+    /// A refused `none` is omitted: it never becomes an active effort. So is an
+    /// effort whose whole chain the codec refuses to encode: the model takes no
+    /// level, as when its catalog row lists none.
     pub fn rejected(
         &mut self,
         router: &dyn ModelRouting,
@@ -264,7 +266,9 @@ impl EffortLimits {
         let next = sent
             .fallback_next()
             .and_then(|e| e.fallback_for(|e| self.allows(router, model, e)));
-        let retry = next.is_some() || sent == ReasoningEffort::Off;
+        let retry = next.is_some()
+            || sent == ReasoningEffort::Off
+            || matches!(err, ProviderError::Incompatible(_));
         if retry {
             self.refused.record(split_effort(model).0, sent, next);
         }
@@ -298,6 +302,17 @@ impl EffortLimits {
             self.refused.forget(model, effort);
             self.announced.forget(model, effort);
         }
+    }
+
+    /// Whether the session was told that `requested` ends up as `effective`.
+    #[must_use]
+    pub fn replaces(
+        &self,
+        model: &str,
+        requested: ReasoningEffort,
+        effective: ReasoningEffort,
+    ) -> bool {
+        self.announced.resolve(model, requested) == Some(effective)
     }
 
     /// Efforts announced to end up as `effective` on `model`, highest first.
@@ -446,6 +461,8 @@ pub fn is_unsupported_effort_error(err: &ProviderError, effort: ReasoningEffort)
     if about_effort {
         return lists_levels
             || contains_word(m, label)
+            // The name Google gives the level in its API enum.
+            || contains_word(m, &format!("thinking_level_{label}"))
             || contains_any(
                 m,
                 &[
@@ -582,6 +599,20 @@ mod tests {
             &http400("Thinking level MEDIUM is not supported for this model."),
             ReasoningEffort::Medium
         ));
+        for (name, effort) in [
+            ("XHIGH", ReasoningEffort::XHigh),
+            ("MINIMAL", ReasoningEffort::Minimal),
+            ("MAX", ReasoningEffort::Max),
+        ] {
+            let refusal = http400(&format!(
+                "Thinking level is unsupported: THINKING_LEVEL_{name}"
+            ));
+            assert!(is_unsupported_effort_error(&refusal, effort), "{name}");
+            assert!(!is_unsupported_effort_error(
+                &refusal,
+                ReasoningEffort::High
+            ));
+        }
 
         // Must NOT match unrelated 400s, auth, rate-limits, or context length errors
         assert!(!is_unsupported_effort_error(

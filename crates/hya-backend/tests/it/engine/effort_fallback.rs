@@ -34,6 +34,8 @@ const WITH_PRESETS: &[E] = &[E::Low, E::High, E::Max, E::Ultra, E::Persistent];
 enum Refusal {
     Status,
     InStream,
+    /// `max` before the stream, any other effort in the stream.
+    Mixed,
     Local,
     Parameter,
 }
@@ -106,7 +108,8 @@ impl Provider for Model {
             );
             return match self.refusal {
                 Refusal::Status => Err(status(level)),
-                Refusal::InStream => {
+                Refusal::Mixed if effort == E::Max => Err(status(level)),
+                Refusal::InStream | Refusal::Mixed => {
                     let error = ProviderError::Http(level);
                     Ok(Box::pin(stream::once(async move { Err(error) })))
                 }
@@ -471,6 +474,50 @@ async fn cross_model_fallbacks_survive_a_downgrade() {
 }
 
 #[tokio::test]
+async fn refusals_before_and_in_the_stream_rewrite_the_selector_to_what_works() {
+    let fx = Rig::default()
+        .model("pa/a", ALL, UP_TO_HIGH, Refusal::Mixed, &[])
+        .start("build", "pa/a#max")
+        .await;
+    assert_eq!(fx.calls().await, ["pa/a@max", "pa/a@xhigh", "pa/a@high"]);
+    assert_eq!(fx.model().await, "pa/a#high");
+    let warnings = ["pa/a max->xhigh", "pa/a max->high"];
+    assert_eq!(fx.warnings().await, warnings);
+    assert_eq!(fx.calls().await, ["pa/a@high"]);
+    assert_eq!(fx.warnings().await, warnings);
+}
+
+#[tokio::test]
+async fn a_refusal_is_remembered_when_another_model_serves_the_round() {
+    for (model, global, stored) in [
+        ("pa/a#max", None, "pa/a#high"),
+        ("pa/a", Some(E::Max), "pa/a"),
+    ] {
+        let mut rig = Rig::default()
+            .model("pa/a", ALL, UP_TO_HIGH, Refusal::Status, &[Reply::Down; 3])
+            .model("pb/b", ALL, ALL, Refusal::Status, &[Reply::Tool])
+            .chain(model, &["pb/b#max"]);
+        rig.global = global;
+        let fx = rig.start("build", model).await;
+        assert_eq!(
+            fx.calls().await,
+            [
+                "pa/a@max",
+                "pa/a@xhigh",
+                "pa/a@high",
+                "pb/b@max",
+                "pa/a@high",
+                "pb/b@max"
+            ],
+            "{model}"
+        );
+        assert_eq!(fx.calls().await, ["pa/a@high", "pb/b@max"], "{model}");
+        assert_eq!(fx.model().await, stored);
+        assert_eq!(fx.warnings().await, ["pa/a max->high"], "{model}");
+    }
+}
+
+#[tokio::test]
 async fn configured_agent_model_is_rejected_and_announced_once() {
     let fx = Rig::default()
         .model("pa/a", ALL, UP_TO_HIGH, Refusal::Status, &[])
@@ -707,6 +754,22 @@ async fn a_model_without_reasoning_gets_no_effort_and_a_warning() {
     assert_eq!(fx.calls().await, ["pa/a@-", "pa/a@-"]);
     assert_eq!(fx.warnings().await, ["pa/a ultra->none"]);
     assert_eq!(fx.model().await, "pa/a#ultra");
+}
+
+/// As for a Claude model without thinking, whose codec has no level to send.
+#[tokio::test]
+async fn an_effort_the_codec_refuses_at_every_level_is_omitted() {
+    let fx = Rig::default()
+        .model("pa/a", ALL, &[], Refusal::Local, &[Reply::Tool])
+        .start("build", "pa/a#high")
+        .await;
+    assert_eq!(
+        fx.calls().await,
+        ["pa/a@high", "pa/a@medium", "pa/a@low", "pa/a@-", "pa/a@-"]
+    );
+    assert_eq!(fx.calls().await, ["pa/a@-"]);
+    assert_eq!(fx.model().await, "pa/a#high");
+    assert_eq!(fx.warnings().await, ["pa/a high->none"]);
 }
 
 #[tokio::test]

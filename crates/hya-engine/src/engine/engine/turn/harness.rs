@@ -20,7 +20,9 @@ use super::{
     },
 };
 use crate::core_kernel::CoreError;
-use crate::core_kernel::kernel::effort_fallback::{EffortLimits, split_effort, with_effort};
+use crate::core_kernel::kernel::effort_fallback::{
+    EffortLimits, is_unsupported_effort_error, split_effort, with_effort,
+};
 use crate::core_kernel::kernel::request::{RenderedTranscriptCache, RequestTokenEstimate};
 use crate::core_kernel::kernel::{self, Failure, Harness, Round, ToolCall, ToolGate, View};
 use crate::engine::RuntimeGeneration;
@@ -488,6 +490,9 @@ struct HarnessState {
     opened: Option<EffortAttempt>,
     /// The last unannounced effort rejection of this round: the model and its error.
     effort_rejection: Option<(ModelRef, String)>,
+    /// Attempts that stepped down, then failed for another reason. The model
+    /// still refused the effort, whichever model serves the round.
+    failed_steps: Vec<(EffortAttempt, String)>,
     /// An accepted stream of this round rejected the effort later.
     rejected_in_stream: bool,
 }
@@ -642,37 +647,59 @@ impl EngineHarness<'_> {
         stepped
     }
 
-    /// Warn about the opened stream's downgrade unless the session already
-    /// knows of it, and keep it for later turns.
-    async fn record_effort_downgrade(&mut self) -> Result<(), CoreError> {
-        let Some(EffortAttempt {
+    /// Record the opened stream's downgrade.
+    async fn record_opened_effort(&mut self) -> Result<(), CoreError> {
+        let Some(attempt) = self.s.opened.clone() else {
+            return Ok(());
+        };
+        let base = split_effort(&attempt.model).0;
+        let rejection = match &self.s.effort_rejection {
+            Some((m, reason)) if split_effort(m).0 == base => Some(reason.clone()),
+            _ => None,
+        };
+        if self
+            .record_effort_downgrade(attempt, rejection.as_deref())
+            .await?
+        {
+            self.s.effort_rejection = None;
+        }
+        Ok(())
+    }
+
+    /// Warn about the downgrade of `attempt` unless the session already knows
+    /// of it, and keep it for later turns. Returns whether it was news.
+    async fn record_effort_downgrade(
+        &mut self,
+        attempt: EffortAttempt,
+        rejection: Option<&str>,
+    ) -> Result<bool, CoreError> {
+        let EffortAttempt {
             model,
             requested: Some(requested),
             sent,
-        }) = self.s.opened.clone()
+        } = attempt
         else {
-            return Ok(());
+            return Ok(false);
         };
         let base = split_effort(&model).0;
-        let rejection = match &self.s.effort_rejection {
-            Some((m, reason)) if split_effort(m).0 == base => Some(reason.as_str()),
-            _ => None,
-        };
         let efforts = &self.s.efforts;
         let Some(fallback) = efforts.downgrade(&model, requested, sent, rejection) else {
-            return Ok(());
+            return Ok(false);
         };
         let notice = fallback.event(self.session);
         // Only rewrite a selector the session owns and that asked for this
         // effort. The notice is enough to remember every other downgrade.
         // Without its suffix a selector would fall back to a default effort,
-        // so one that no level fits stays as it is.
-        match sent.filter(|_| self.picked_effort() == Some((base, requested))) {
+        // so one that no level fits stays as it is. An earlier step of this
+        // round may already have rewritten it.
+        let owned = self.picked_effort().is_some_and(|(b, picked)| {
+            b == base && (picked == requested || efforts.replaces(base, requested, picked))
+        });
+        match sent.filter(|_| owned) {
             Some(e) => self.replace_selector(with_effort(base, e), notice).await?,
             None => self.emit_batch(vec![notice]).await?,
         }
         self.s.efforts.announce(&fallback);
-        self.s.effort_rejection = None;
         tracing::warn!(
             session = %self.session,
             model = base,
@@ -680,7 +707,7 @@ impl EngineHarness<'_> {
             effective = sent.map_or("none", ReasoningEffort::as_str),
             "reasoning effort unsupported; downgraded along fallback chain"
         );
-        Ok(())
+        Ok(true)
     }
 
     /// Record `notice` and point the selectors this turn's model came from at
@@ -752,7 +779,22 @@ impl EngineHarness<'_> {
                 }
                 Err(e) if !self.cancel.is_cancelled() && self.step_effort_down(model, sent, &e) => {
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    // An exhausted chain found no level to keep.
+                    let exhausted = sent.is_some_and(|s| is_unsupported_effort_error(&e, s));
+                    if !exhausted
+                        && let Some((_, reason)) =
+                            self.s.effort_rejection.take_if(|(m, _)| m == model)
+                    {
+                        let attempt = EffortAttempt {
+                            model: model.clone(),
+                            requested,
+                            sent,
+                        };
+                        self.s.failed_steps.push((attempt, reason));
+                    }
+                    return Err(e);
+                }
             }
         }
     }
@@ -1607,13 +1649,19 @@ impl Harness for EngineHarness<'_> {
                     }
                 } => o,
             };
+            let failed_steps = std::mem::take(&mut self.s.failed_steps);
+            if !cancel.is_cancelled() {
+                for (attempt, reason) in failed_steps {
+                    self.record_effort_downgrade(attempt, Some(&reason)).await?;
+                }
+            }
             match res {
                 Ok((st, model)) => {
                     self.s.serving_model = Some(model.clone());
                     // After an in-stream rejection only a collected round
                     // shows which effort the model takes.
                     if !self.s.rejected_in_stream {
-                        self.record_effort_downgrade().await?;
+                        self.record_opened_effort().await?;
                     }
                     Ok(Some((st, model)))
                 }
@@ -1735,7 +1783,7 @@ impl Harness for EngineHarness<'_> {
     fn collected<'a>(&'a mut self, round: &'a Round) -> BoxFuture<'a, Result<(), CoreError>> {
         Box::pin(async move {
             self.s.stream_permit = None;
-            self.record_effort_downgrade().await?;
+            self.record_opened_effort().await?;
             if let Some(att) = self.s.active_account_attempt.take()
                 && let Some(hooks) = self.engine.active_hook_dispatcher(self.session)
             {

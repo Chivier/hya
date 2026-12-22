@@ -171,8 +171,12 @@ the same for every provider, for failover models and for host model calls.
 
 - If the model lists none of these levels, Hya sends no effort and the
   provider's default applies.
+- If Hya cannot encode any of them for the model, as for Claude before 3.7, it
+  also sends no effort.
 - If the provider rejects every level down to `low`, the turn ends with its
   error. So does a provider that refuses the effort parameter itself.
+- `reasoning = true` in `models.toml` outranks a catalog that lists no level for
+  the model: Hya then offers the default levels.
 - `none` is never raised to an active level. If the model refuses it, Hya sends
   no effort.
 - An unknown label is refused.
