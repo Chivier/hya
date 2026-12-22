@@ -244,6 +244,19 @@ in the transcript, ACP editors receive a warning notice, and `hya exec` prints a
 line to stderr. See
 [Unsupported effort levels](../guide/models-and-auth.md#unsupported-effort-levels).
 
+#### `effort_fallback` event
+
+Clients receive it as a `StreamEvent.extensionEvent` with the payload
+`{ model, requested_effort, effective_effort, reason }`: the model reference
+without its `#effort` suffix, the requested level, the level sent instead
+(`none` when no effort is sent and the provider's default applies), and the
+provider's error (at most 300 characters), or a fixed text when the model's
+catalog row excludes the level. `model` can be a failover model rather than the session's own.
+Creating or updating a session with an effort its model does not list records
+it too. `PUT /v2/model-effort-preferences/{provider_id}/{model_id}` records no
+event: its response has the level that was saved. In Rust, read the event with
+`hya_engine::core_kernel::kernel::effort_fallback::EffortFallback::parse`.
+
 ### `catalog_scopes`
 
 Bound cached Directory/Project catalog overlays and in-memory folded session projections (see [Limits & Tuning](../advanced/tuning.md)):

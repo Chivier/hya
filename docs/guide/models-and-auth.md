@@ -206,7 +206,7 @@ What happens to your setting depends on where it came from:
   subagent starts at the lower level and the tool result says so.
 
 Clients can read each downgrade from the
-[`effort_fallback` event](../developers/protocol-and-sdk.md#bundle-endpoints-bundleapi--extensionevents).
+[`effort_fallback` event](../reference/configuration.md#effort_fallback-event).
 
 ### Automatic failover roles in `config.toml`
 
