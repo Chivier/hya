@@ -120,7 +120,8 @@ impl ParsedEffort {
         }
     }
 
-    /// The level tried when a model does not advertise this one.
+    /// The level tried when a model does not advertise this one. Mirrors the
+    /// host's `ReasoningEffort::fallback_next`.
     const fn fallback(self) -> Option<Self> {
         match self {
             Self::Ultra | Self::Persistent => Some(Self::Max),
@@ -139,7 +140,7 @@ impl ParsedEffort {
 pub struct SpawnModel {
     /// Model reference, with any `#effort` suffix.
     pub model: ModelRef,
-    /// Warning for the caller when the effort was lowered or dropped.
+    /// Warning for the caller when the effort was lowered or is not sent.
     pub effort_warning: Option<String>,
 }
 
@@ -361,9 +362,10 @@ pub fn apply_spawn_model_policy(
 
 /// Apply a spawn-time `effort` as the model's `#effort` suffix, the effort
 /// resolver's highest layer. A level the model's catalog row does not
-/// advertise is lowered to the next one it does, or dropped when there is
-/// none, with a warning. `none` / `off` is always kept, and a row without
-/// variants accepts every level.
+/// advertise is lowered to the next one it does, with a warning. When there is
+/// none the suffix stays, so that no default effort replaces it, and the host
+/// sends no effort. `none` / `off` is always kept, and a row without variants
+/// accepts every level.
 ///
 /// # Errors
 /// Returns [`SpawnModelError::InvalidEffort`] when `effort` is not a known label.
@@ -403,20 +405,17 @@ pub fn apply_spawn_effort(
     };
     let effort_warning = (applied != Some(parsed)).then(|| {
         let used = applied.map_or_else(
-            || "the model's default effort".to_owned(),
-            |effort| format!("`{}`", effort.as_str()),
+            || "no effort is sent".to_owned(),
+            |effort| format!("using `{}`", effort.as_str()),
         );
         format!(
-            "Warning: `{base}` does not support `{}` effort; using {used}.",
+            "Warning: `{base}` does not support `{}` effort; {used}.",
             parsed.as_str()
         )
     });
-    let model = applied.map_or_else(
-        || ModelRef::new(&base),
-        |effort| ModelRef::new(format!("{base}#{}", effort.as_str())),
-    );
+    let suffix = applied.unwrap_or(parsed).as_str();
     Ok(SpawnModel {
-        model,
+        model: ModelRef::new(format!("{base}#{suffix}")),
         effort_warning,
     })
 }
@@ -730,8 +729,8 @@ mod tests {
             resolve(Some("gpt-6.3-astra"), Some("presist")).unwrap(),
             "openai/gpt-6.3-astra#persistent"
         );
-        // An unadvertised level is lowered to the next advertised one (`offline` has low and
-        // high), or dropped when there is none; the caller is told. `none` never becomes active.
+        // An unadvertised level is lowered to the next advertised one, or kept but not
+        // sent when there is none; the caller is told. `none` never becomes active.
         let warned = |effort: &str, variants: &[&str]| {
             let mut catalog = sample_catalog();
             for row in &mut catalog.models {
@@ -746,7 +745,7 @@ mod tests {
             ("ultra", &["low", "high"], "hya/offline#high", "`high`"),
             ("presist", &["low", "max"], "hya/offline#max", "`max`"),
             ("minimal", &["low", "high"], "hya/offline#low", "`low`"),
-            ("low", &["high"], "hya/offline", "default effort"),
+            ("low", &["high"], "hya/offline#low", "no effort is sent"),
         ] {
             let (model, warning) = warned(effort, variants);
             assert_eq!(model, expected, "{effort}");
