@@ -64,7 +64,7 @@ pub enum ReasoningEffort {
     Medium,
     /// High effort.
     High,
-    /// Extra-high effort (OpenAI label collapses with Max).
+    /// Extra-high effort.
     XHigh,
     /// Maximum effort where the provider advertises it.
     Max,

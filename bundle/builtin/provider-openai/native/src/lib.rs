@@ -22,7 +22,7 @@ impl Providers for BundleProviders {
     }
 }
 
-hya_bus::export_native_bundle_v3!(Bundle, id = "hya/provider-openai", version = "0.3.7");
+hya_bus::export_native_bundle_v3!(Bundle, id = "hya/provider-openai", version = "0.3.8");
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

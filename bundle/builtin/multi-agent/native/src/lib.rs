@@ -2,7 +2,7 @@
 
 pub use hya_multi_agent_core::*;
 
-hya_bus::export_native_bundle_v3!(MultiAgent, id = "hya/multi-agent", version = "0.2.8");
+hya_bus::export_native_bundle_v3!(MultiAgent, id = "hya/multi-agent", version = "0.2.9");
 
 #[cfg(test)]
 mod tests {

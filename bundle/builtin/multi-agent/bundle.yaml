@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/multi-agent
-  version: "0.2.8"
+  version: "0.2.9"
   publisher: hya
 tool_plane: full
 namespace: multi-agent
