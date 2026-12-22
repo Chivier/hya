@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { HyaClient } from "../src/client"
+import { createCommandRegistry, type AppActions } from "../src/commands"
 import type { KeyLike } from "../src/keys"
 import { createAppStore } from "../src/state/store"
 import { commonListKey, createViewsController, defaultModelRef, errorText, invalidEffortSuffix, offlineProviderId, parseDiff, serverStateText, settleId, stepId, viewKeyHelp } from "../src/views/views"
@@ -117,5 +118,18 @@ describe("Views controller across all 7 ListDetail views", () => {
       views.close()
       expect(store.state.activeView).toBeUndefined()
     }
+  })
+
+  test("/effort reports the level the session still sends after a provider refusal", async () => {
+    const store = createAppStore()
+    const refused = { id: "s", agent: "a", workdir: "/w", lastSeq: "1", model: { providerId: "openai", modelId: "gpt-5" }, effortSource: "EFFORT_SOURCE_PREFERENCE" as const, effectiveEffort: "high" }
+    store.openSession(refused)
+    const client = new HyaClient("http://127.0.0.1:9999", "", async (_url, request) => Response.json(request?.method === "PUT" ? { effort: "max" } : refused))
+    const actions = { refresh: async () => {} } as unknown as AppActions
+    const reg = createCommandRegistry()
+    await reg.dispatch("/effort max", { store, client, actions })
+    expect(store.state.status).toBe('⚠ Thinking effort "max" is not supported by openai/gpt-5; downgraded to "high"')
+    await reg.dispatch("/effort high", { store, client, actions })
+    expect(store.state.status).toBe("Thinking effort → high")
   })
 })

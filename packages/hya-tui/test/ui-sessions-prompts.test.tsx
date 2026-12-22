@@ -152,6 +152,20 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
     expect({ walked: walked > 0, again: pages() - walked, first: s.messages[0]?.id, running: s.running }).toEqual({ walked: true, again: 0, first: user, running: true })
   })
 
+  test("/new warns when creation lowers the effort of the remembered model", async () => {
+    app = await renderApp({ seed: { sessions: [promptSession] } })
+    const { controller, store, backend } = app
+    const create = backend.createSession.bind(backend)
+    spyOn(backend, "createSession").mockImplementation((body) => create({ ...body, model: String(body?.model).replace("#ultra", "#max") }))
+    const warning = '⚠ Thinking effort "ultra" is not supported by fake/model; downgraded to "max"'
+    const notices = () => store.state.dividers.filter((d) => d.text.includes("is not supported by")).length
+    store.set("pendingModel", "fake/model#ultra")
+    await controller.newSession()
+    expect({ status: store.state.status, effort: store.state.selected?.effectiveEffort, notices: notices() }).toEqual({ status: warning, effort: "max", notices: 1 })
+    await controller.newSession(undefined, "fake/model#max")
+    expect({ status: store.state.status, notices: notices() }).toEqual({ status: `Created ${store.state.selected!.id}`, notices: 0 })
+  })
+
   test("a late transcript cannot replace the stream opened by /new", async () => {
     app = await renderApp({ seed: { sessions: [promptSession, { ...promptSession, id: "older" }] } })
     const { controller, client, store, backend } = app

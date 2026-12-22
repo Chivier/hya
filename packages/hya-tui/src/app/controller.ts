@@ -14,7 +14,7 @@ import { isJson, resolveBundleApiRequest, type HostCommand, type JsonValue, type
 import { customKeybindings, setCustomKeybindings, type KeyLike } from "../keyBindings"
 import type { ExitMetadata, ReloadReason } from "../reload"
 import { chatPaneLayout, closeExtensionPane, defaultPaneLayout, focusExtensionPane, openExtensionPane, paneLeaves, pinExtensionPane, projectsSidebarVisible, type PaneLayout } from "../state/panes"
-import { activeProject, askFrameRoute, askSessionLabel, assistantRole, canonicalMode, confirmKey, createAppStore, createPicker, currentModel, defaultMode, effectiveMode, endsRoundRetry, errorLine, forkHeadId, forkRows, formatUpdateProgress, globalAskRoute, hasBusyDescendant, isQuestion, isSessionPinnedToOlderGeneration, modeCycle, modeDisplay, modelReference, newestTopLevelSession, nextMode, noProjectStatus, otherAskNotice, pickerHighlighted, pickerKey as pickerKeyOutcome, projectScope, promptQueue, requestMode, resumeRows, revertSummary, roundRetryOf, sessionPlacement, sessionRow, shellMarker, stripTerminalControls, toolCallsFinish, transcriptLimit, transcriptViews, treeSessionIds, truncate, turnActive, webNotice, type AppState, type AppStore, type FinishedInfo, type OverlayEffect, type PickerRow, type PickerSpec, type PromptChoice, type QueuedPrompt, type ReloadOutcome, type ReloadTarget, type SessionMetaPatch } from "../state/store"
+import { activeProject, askFrameRoute, askSessionLabel, assistantRole, canonicalMode, confirmKey, createAppStore, createPicker, currentModel, defaultMode, effectiveMode, effortPickWarning, endsRoundRetry, errorLine, forkHeadId, forkRows, formatUpdateProgress, globalAskRoute, hasBusyDescendant, isQuestion, isSessionPinnedToOlderGeneration, modeCycle, modeDisplay, modelReference, newestTopLevelSession, nextMode, noProjectStatus, otherAskNotice, pickerHighlighted, pickerKey as pickerKeyOutcome, projectScope, promptQueue, requestMode, resumeRows, revertSummary, roundRetryOf, sessionPlacement, sessionRow, shellMarker, stripTerminalControls, toolCallsFinish, transcriptLimit, transcriptViews, treeSessionIds, truncate, turnActive, webNotice, type AppState, type AppStore, type FinishedInfo, type OverlayEffect, type PickerRow, type PickerSpec, type PromptChoice, type QueuedPrompt, type ReloadOutcome, type ReloadTarget, type SessionMetaPatch } from "../state/store"
 import { autoThemeSetting, resolveThemeSetting, setThemeSetting, themeSetting } from "../theme"
 import { backendVersionError } from "../version"
 import { createViewsController } from "../views/controller"
@@ -1240,10 +1240,13 @@ export function createController({ client, store, directory, remote: startedRemo
     await backend.ensureLatestServerForNewSession()
     const placement = sessionPlacement({ project: activeProject(store.state), directory, remote: backend.remote, ...(o.temporary ? { temporary: true } : {}) })
     if (!placement) { status(noProjectStatus); void openProjectOverlay(); throw new NoProjectError() }
-    const session = await client.createSession(agentArg ?? store.state.pendingAgent ?? "", modelArg || store.state.pendingModel || "", placement, { ephemeral: true })
+    const model = modelArg || store.state.pendingModel || ""
+    const session = await client.createSession(agentArg ?? store.state.pendingAgent ?? "", model, placement, { ephemeral: true })
     keeper.created(session.id); store.set("pendingAgent", undefined); store.set("pendingModel", undefined); store.upsertSession(session)
     if (!await openSession(session.id, undefined, { prefetched: session, skipMessages: true })) return
-    status(`Created ${session.id}`); await modes.applyPending()
+    // The stream starts after creation, so it does not replay a downgrade made there.
+    const lowered = effortPickWarning(model, session); if (lowered) store.addTranscriptNotice(lowered)
+    status(lowered ?? `Created ${session.id}`); await modes.applyPending()
   }
   async function leaveOpenSession() { openRequest++; subscriptions.stopSessionStream(); store.closeSession() }
 
