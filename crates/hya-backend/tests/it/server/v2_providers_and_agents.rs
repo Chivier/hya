@@ -1249,6 +1249,22 @@ async fn every_provider_kind_lowers_efforts_its_model_does_not_list() {
         assert_eq!(updated["model"]["variant"], json!(expected));
     }
 
+    // `#default` names no effort: the bare model is stored, with no warning.
+    for suffix in ["default", "Default"] {
+        let model = format!("chatgpt/gpt-6.3-astra#{suffix}");
+        let warned = effort_warnings(&engine, &session).await.len();
+        let updated = ok_patch(&app, &uri, json!({"model": model})).await;
+        let body = json!({"agent": "build", "model": model, "workdir": dir.to_string_lossy()});
+        let created = ok_post(&app, "/v2/sessions", body).await;
+        for info in [&updated, &created["session"]] {
+            assert_eq!(info["model"]["modelId"], "gpt-6.3-astra", "{model}");
+            assert_eq!(info["model"]["variant"].as_str().unwrap_or_default(), "");
+        }
+        let id = id_str(&created["session"]["id"]);
+        assert!(effort_warnings(&engine, &id).await.is_empty());
+        assert_eq!(effort_warnings(&engine, &session).await.len(), warned);
+    }
+
     let pref = ok_put(
         &app,
         "/v2/model-effort-preferences/chatgpt/gpt-6.3-astra",

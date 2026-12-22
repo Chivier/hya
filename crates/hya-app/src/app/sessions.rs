@@ -111,8 +111,8 @@ impl Sessions<'_> {
     }
     /// Check a requested model reference and lower an effort its catalog row
     /// does not list. When no lower level fits, the reference stays as it is:
-    /// without its suffix a default effort would apply. An unknown effort is
-    /// refused for a catalogued model.
+    /// without its suffix a default effort would apply. `#default` asks for
+    /// that and is dropped. An unknown effort is refused for a catalogued model.
     fn resolve_model_effort_ref(
         &self,
         model: ModelRef,
@@ -124,6 +124,9 @@ impl Sessions<'_> {
             return Err(ApiError::invalid_argument(format!(
                 "model reference `{model}` ends with an empty `#effort` suffix"
             )));
+        }
+        if suffix.trim().eq_ignore_ascii_case("default") {
+            return Ok((ModelRef::new(base), None));
         }
         let row = catalog_model(self.engine, base);
         let Some(requested) = ReasoningEffort::parse(suffix) else {

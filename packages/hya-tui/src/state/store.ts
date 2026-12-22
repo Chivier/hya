@@ -344,7 +344,7 @@ export const effortFallbackSummary = (model: string, requestedEffort: string, ef
 /** The warning due when `s` does not take the effort picked in the model reference `ref`. */
 export const effortPickWarning = (ref: string, s: SessionInfo): string | undefined => {
   const [base = "", suffix = ""] = ref.split("#", 2), picked = canonicalEffort(suffix), used = s.effectiveEffort || "none"
-  return picked && picked !== used ? `⚠ ${effortFallbackSummary(base, picked, used)}` : undefined
+  return picked && picked !== "default" && picked !== used ? `⚠ ${effortFallbackSummary(base, picked, used)}` : undefined
 }
 export function effortFallbackOf(e: StreamEvent): { session: string; model: string; requestedEffort: string; effectiveEffort: string; summary: string } | undefined {
   const x = e.extensionEvent
