@@ -1900,8 +1900,8 @@ test("SDK transport enforces discovered supportedEffortLevels and rejects non-th
 
 test("SDK transport handles none and minimal per model, before and after discovery", async () => {
   const seen: Array<Record<string, unknown>> = [];
-  const model = (id: string, levels?: string[]) => ({
-    value: id,
+  const model = (id: string, levels?: string[], alias = id) => ({
+    value: alias,
     resolvedModel: id,
     displayName: id,
     description: "",
@@ -1917,7 +1917,12 @@ test("SDK transport handles none and minimal per model, before and after discove
         yield { type: "result", subtype: "success", is_error: false, result: "ok", stop_reason: "end_turn" } as unknown as SDKMessage;
       }
       return createMockQueryHandle(run(), {
-        models: [model("claude-sonnet-4-6", ["low", "medium", "high"]), model("claude-haiku-4-5")] as never,
+        models: [
+          model("claude-sonnet-4-6", ["low", "medium", "high"]),
+          model("claude-haiku-4-5"),
+          model("claude-haiku-5-5", ["low", "medium", "high", "xhigh", "max"], "haiku"),
+          model("claude-opus-5-6", ["low", "medium", "high", "xhigh", "max"], "opus"),
+        ] as never,
         account: { email: "dev@example.com" },
       });
     },
@@ -1941,11 +1946,22 @@ test("SDK transport handles none and minimal per model, before and after discove
     // The SDK has no `minimal` level. A refusal lets the host step down to `low` with a warning.
     const refused = /`claude-sonnet-4-6` does not support `minimal` reasoning effort/;
     await expect(options("claude-sonnet-4-6", "minimal")).rejects.toThrow(refused);
+    // Nothing says that these refuse `disabled`, and the SDK would think without it.
+    for (const name of ["haiku", "opus", "glm-5"]) {
+      expect(await options(name, "none")).toEqual(disabled);
+    }
     await manager.discoverModels(
       { kind: "anthropic", provider_id: "anthropic", base_url: "https://api.anthropic.com/v1" },
       { transport: "sdk" },
     );
     await expect(options("claude-sonnet-4-6", "minimal")).rejects.toThrow(refused);
+    // Discovery says which model an alias is.
+    expect(await options("haiku", "none")).toEqual(disabled);
+    expect(await options("opus", "none")).toEqual(omitted);
+    expect(await options("opus", "high")).toEqual({
+      thinking: { type: "adaptive", display: "summarized" },
+      effort: "high",
+    });
     // Budget models list no effort levels, and take a token budget instead.
     expect(await options("claude-haiku-4-5", "high")).toEqual({
       thinking: { type: "enabled", budgetTokens: 16000, display: "summarized" },

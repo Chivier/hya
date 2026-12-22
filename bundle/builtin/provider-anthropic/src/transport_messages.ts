@@ -122,17 +122,15 @@ export function anthropicEffort(
   }
 }
 
+const CLAUDE_FAMILIES = ["opus", "sonnet", "haiku", "fable", "mythos"];
+
 export function parseClaudeVersion(modelId: string): [number, number] | undefined {
   const bare = bareModelId(modelId).toLowerCase();
   const tokens = bare.split(/[-._@:]/).filter((s) => s.length > 0);
   const idx = tokens.indexOf("claude");
   if (idx === -1) return undefined;
   let cursor = idx + 1;
-  while (
-    tokens[cursor] === "opus" ||
-    tokens[cursor] === "sonnet" ||
-    tokens[cursor] === "haiku"
-  ) {
+  while (CLAUDE_FAMILIES.includes(tokens[cursor])) {
     cursor++;
   }
   const majorStr = tokens[cursor];
@@ -168,13 +166,15 @@ export function assertAnthropicModelEffort(modelId: string, effort: ReasoningEff
 }
 
 /**
- * Whether `thinking: {type: "disabled"}` is valid for the model. Others return a 400, so the
- * field is left out and the model keeps its default thinking.
+ * Whether `thinking: {type: "disabled"}` is valid for the model, or `undefined` when its ID does
+ * not say. Models that do not accept it return a 400, so the field is left out and the model keeps
+ * its default thinking.
  * https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration
  */
-export function acceptsAnthropicDisabledThinking(modelId: string): boolean {
+export function acceptsAnthropicDisabledThinking(modelId: string): boolean | undefined {
+  if (/fable|mythos/.test(bareModelId(modelId).toLowerCase())) return false;
   const version = parseClaudeVersion(modelId);
-  if (!version) return false;
+  if (!version) return undefined;
   const [major, minor] = version;
   if (major < 5) return true;
   if (major > 5) return false;
@@ -473,7 +473,7 @@ export function encodeAnthropicRequest(params: ProviderStreamStartParams): Encod
   const bareModel = bareModelId(params.model);
   if (normalizedEffort) assertAnthropicModelEffort(params.model, normalizedEffort);
   const thinkingOff =
-    normalizedEffort === "off" && acceptsAnthropicDisabledThinking(params.model);
+    normalizedEffort === "off" && acceptsAnthropicDisabledThinking(params.model) === true;
   const turnStart = currentTurnStart(params.messages);
   const images = new ToolImageReplay(params.messages, Boolean(params.images));
 

@@ -501,10 +501,18 @@ describe("Anthropic conformance (ported from Rust conformance.rs)", () => {
       "claude-opus-5-6",
       "claude-sonnet-5-5",
       "claude-sonnet-5-6",
+      "claude-fable-5",
       "claude-fable-5-2",
+      "claude-mythos-5-1",
     ]) {
       expect(none(model).thinking).toBeUndefined();
+      expect(none(model).temperature).toBeUndefined();
+      // `enabled` with a token budget is a 400 for all of them.
+      const high = none(model, { reasoning_effort: "high" });
+      expect(high.thinking).toEqual({ type: "adaptive", display: "summarized" });
+      expect(high.output_config).toEqual({ effort: "high" });
     }
+    expect(none("claude-mythos-preview").thinking).toBeUndefined();
 
     // Thinking stays on where it cannot be disabled, so its blocks are still replayed.
     const thought = (model: string) =>

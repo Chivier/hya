@@ -516,9 +516,9 @@ function buildSdkThinkingOptions(
 ): { thinking?: SdkOptions["thinking"]; effort?: SdkOptions["effort"] } {
   const normalized = assertSupportedAnthropicEffort(effort);
   if (!normalized) return {};
-  const off: { thinking?: SdkOptions["thinking"] } = acceptsAnthropicDisabledThinking(model)
-    ? { thinking: { type: "disabled" } }
-    : {};
+  // The SDK thinks by default, so an unknown model is still told not to.
+  const off: { thinking?: SdkOptions["thinking"] } =
+    acceptsAnthropicDisabledThinking(model) === false ? {} : { thinking: { type: "disabled" } };
   if (usesAnthropicAdaptiveThinking(model)) {
     const level = anthropicEffort(normalized);
     if (!level) return off;
@@ -784,6 +784,8 @@ export class SdkSessionManager {
   private readonly sessions = new Map<string, ActiveSdkSession>();
   private readonly sessionLocks = new Map<string, Promise<void>>();
   private readonly discoveredModelEfforts = new Map<string, readonly string[]>();
+  /** Model behind each discovered alias, such as `haiku`. */
+  private readonly resolvedModels = new Map<string, string>();
   private readonly queryFn: SdkQueryFn;
   private readonly executableDeps?: ExecutableResolverDeps;
   private readonly idleTtlMs: number;
@@ -968,6 +970,12 @@ export class SdkSessionManager {
     return undefined;
   }
 
+  /** The model an alias stood for at discovery, whose ID tells how it thinks. */
+  private resolvedModel(params: ProviderStreamStartParams): string {
+    const key = `${params.provider_id}::${bareModelId(params.model).toLowerCase()}`;
+    return this.resolvedModels.get(key) ?? params.model;
+  }
+
   private openFreshSession(
     params: ProviderStreamStartParams,
     configHash: string,
@@ -997,7 +1005,10 @@ export class SdkSessionManager {
       MCP_TOOL_TIMEOUT: String(MCP_TOOL_TIMEOUT_MS),
     });
 
-    const thinkingOpts = buildSdkThinkingOptions(params.model, params.reasoning_effort);
+    const thinkingOpts = buildSdkThinkingOptions(
+      this.resolvedModel(params),
+      params.reasoning_effort,
+    );
     const options: SdkOptions = {
       pathToClaudeCodeExecutable: executable,
       model: bareModelId(params.model),
@@ -1074,10 +1085,11 @@ export class SdkSessionManager {
   ): Promise<void> {
     const normalizedEffort = assertSupportedAnthropicEffort(params.reasoning_effort);
     const bareModel = bareModelId(params.model);
-    if (normalizedEffort) assertAnthropicModelEffort(params.model, normalizedEffort);
+    const resolvedModel = this.resolvedModel(params);
+    if (normalizedEffort) assertAnthropicModelEffort(resolvedModel, normalizedEffort);
     // Published levels limit the `effort` that is sent. Older models get a token budget instead.
     const level =
-      normalizedEffort && usesAnthropicAdaptiveThinking(params.model)
+      normalizedEffort && usesAnthropicAdaptiveThinking(resolvedModel)
         ? anthropicEffort(normalizedEffort)
         : undefined;
     if (level !== undefined) {
@@ -1373,7 +1385,7 @@ export class SdkSessionManager {
 
       const signedIn = isAccountSignedIn(account) || hasCredential;
       const models = mapSdkModels(rawModels);
-      this.recordDiscoveredEfforts(params.provider_id, rawModels);
+      this.recordDiscoveredModels(params.provider_id, rawModels);
       return {
         auth: signedIn ? "credentialed" : "auth_required",
         models,
@@ -1420,8 +1432,11 @@ export class SdkSessionManager {
     }
   }
 
-  private recordDiscoveredEfforts(providerId: string, items: readonly ModelInfo[]): void {
+  private recordDiscoveredModels(providerId: string, items: readonly ModelInfo[]): void {
     for (const item of items) {
+      const alias = item.value?.trim().toLowerCase();
+      const resolved = item.resolvedModel?.trim();
+      if (alias && resolved) this.resolvedModels.set(`${providerId}::${alias}`, resolved);
       let allowed: readonly string[] | undefined;
       if (item.supportedEffortLevels && item.supportedEffortLevels.length > 0) {
         allowed = [...item.supportedEffortLevels];
