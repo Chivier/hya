@@ -389,10 +389,12 @@ pub fn apply_spawn_effort(
         effort: label.to_owned(),
         model: base.clone(),
     })?;
-    let advertised: Vec<ParsedEffort> = catalog
-        .models
+    // A bare model ID can read like another provider's `provider/model`.
+    let rows = &catalog.models;
+    let advertised: Vec<ParsedEffort> = rows
         .iter()
-        .find(|row| base == format!("{}/{}", row.provider_id, row.model_id) || base == row.model_id)
+        .find(|row| base == format!("{}/{}", row.provider_id, row.model_id))
+        .or_else(|| rows.iter().find(|row| base == row.model_id))
         .into_iter()
         .flat_map(|row| &row.reasoning_variants)
         .filter_map(|variant| ParsedEffort::parse(variant))
@@ -752,6 +754,22 @@ mod tests {
             let warning = warning.unwrap();
             assert!(warning.contains(used), "{warning}");
         }
+        // Another provider's model ID can read like this model's reference.
+        let mut catalog = sample_catalog();
+        let row = |provider: &str, model: &str, variants: &[&str]| ModelCatalogEntry {
+            provider_id: provider.into(),
+            model_id: model.into(),
+            servable: true,
+            reasoning_variants: variants.iter().map(|v| (*v).to_string()).collect(),
+        };
+        catalog.models = vec![
+            row("aihub", "openai/gpt-5", &["low"]),
+            row("openai", "gpt-5", &["low", "high", "max"]),
+        ];
+        let resolved =
+            apply_spawn_effort(&catalog, ModelRef::new("openai/gpt-5"), Some("max")).unwrap();
+        assert_eq!(resolved.model.as_str(), "openai/gpt-5#max");
+        assert_eq!(resolved.effort_warning, None);
         for (effort, variants) in [("none", &["low"][..]), ("high", &["high"]), ("ultra", &[])] {
             let expected = format!("hya/offline#{effort}");
             assert_eq!(warned(effort, variants), (expected, None));
