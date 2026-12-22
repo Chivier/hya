@@ -110,7 +110,7 @@ export async function selectEffort(ctx: CommandContext, effort: string) {
   const agentDecides = s?.effortSource === "EFFORT_SOURCE_AGENT"; if (s && agentDecides) await client.setAgentEffort(s.agent, value)
   let savedEffort = value
   if (!agentDecides || !value) {
-    const pref = await client.setModelEffortPreference(providerId, modelId, value, undefined, s?.id)
+    const pref = await client.setModelEffortPreference(providerId, modelId, value)
     savedEffort = pref?.effort ?? ""
   }
   if (s) {
@@ -122,7 +122,7 @@ export async function selectEffort(ctx: CommandContext, effort: string) {
   const downgraded = value && savedEffort !== value
   if (downgraded) {
     const warn = `⚠ ${effortFallbackSummary(base, value, savedEffort || "none")}`
-    if (!s) store.addTranscriptNotice(warn)
+    store.addTranscriptNotice(warn)
     store.set("status", warn)
   } else {
     store.set("status", `Thinking effort → ${savedEffort || norm}`)

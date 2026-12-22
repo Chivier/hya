@@ -183,7 +183,7 @@ level, ends the turn with its error.
   models configured for the original reference still apply.
 
 Clients can read each downgrade from the
-[`effort_fallback` event](../developers/protocol-and-sdk.md#bundle-endpoints-bundleapi--extensionevents).
+[`effort_fallback` event](../reference/configuration.md#effort_fallback-event).
 
 ### Automatic failover roles in `config.toml`
 

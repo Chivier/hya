@@ -186,20 +186,8 @@ impl PersistentAgentModelControl {
         Ok(self.store.list_model_effort_preferences().await?)
     }
 
+    /// Save the effort the model's catalog row accepts. The saved row shows it.
     pub async fn set_model_effort_preference(&self, pid: &str, mid: &str, eff: &str) -> Res {
-        self.set_model_effort_preference_with_fallback(pid, mid, eff)
-            .await
-            .map(|_| ())
-    }
-
-    /// Save the effort the model's catalog row accepts, and return the
-    /// downgrade when that is not the requested one.
-    pub async fn set_model_effort_preference_with_fallback(
-        &self,
-        pid: &str,
-        mid: &str,
-        eff: &str,
-    ) -> Res<Option<EffortFallback>> {
         if pid.trim().is_empty() || mid.trim().is_empty() {
             return Err(AgentModelControlError::InvalidRequest(
                 "provider_id and model_id must not be empty".into(),
@@ -209,7 +197,7 @@ impl PersistentAgentModelControl {
             self.store
                 .clear_model_effort_preference(self.owner, pid, mid)
                 .await?;
-            return Ok(None);
+            return Ok(());
         }
         let requested = check_effort(eff)?;
         let snap = self.engine.provider_catalog_snapshot();
@@ -238,7 +226,7 @@ impl PersistentAgentModelControl {
                     .await?;
             }
         }
-        Ok(fallback)
+        Ok(())
     }
 
     pub async fn set_agent_effort(&self, id: &str, eff: Option<&str>) -> Res {

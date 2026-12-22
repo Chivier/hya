@@ -886,23 +886,7 @@ pub(super) async fn set_model_effort_preference(
             ));
         }
     };
-    let fb = ctrl
-        .set_model_effort_preference_with_fallback(&pid, &mid, effort)
-        .await?;
-    if let Some(fb) = fb
-        && let Some(sid_str) = body
-            .as_ref()
-            .and_then(|Json(v)| v.get("session"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        && let Ok(sid) = parse_session(sid_str)
-    {
-        // The preference is saved. A missing session only loses the warning.
-        if st.engine.session_exists(sid).await? {
-            st.engine.emit_effort_fallback(sid, fb).await?;
-        }
-    }
+    ctrl.set_model_effort_preference(&pid, &mid, effort).await?;
     st.notify_catalog_updated();
     let row = ctrl
         .list_model_effort_preferences()

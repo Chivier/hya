@@ -896,15 +896,15 @@ async fn unsupported_session_efforts_are_lowered_with_a_warning_and_unknown_ones
         assert_eq!(effort_warnings(&engine, &session).await.len(), 2);
     }
 
-    // A saved preference is lowered too, and names the session if it has one.
+    // A saved preference is lowered too. The response alone shows it.
     let saved = ok_put(
         &app,
         "/v2/model-effort-preferences/effort/listed",
-        json!({"effort": "max", "session": session}),
+        json!({"effort": "max"}),
     )
     .await;
     assert_eq!(saved["effort"], "high");
-    assert_eq!(effort_warnings(&engine, &session).await.len(), 3);
+    assert_eq!(effort_warnings(&engine, &session).await.len(), 2);
     assert_bad(
         put(
             &app,
