@@ -305,6 +305,17 @@ impl EffortLimits {
         }
     }
 
+    /// Whether the session was told that `requested` ends up as `effective`.
+    #[must_use]
+    pub fn replaces(
+        &self,
+        model: &str,
+        requested: ReasoningEffort,
+        effective: ReasoningEffort,
+    ) -> bool {
+        self.announced.resolve(model, requested) == Some(effective)
+    }
+
     /// Efforts announced to end up as `effective` on `model`, highest first.
     pub fn replaced_by(
         &self,
@@ -444,6 +455,8 @@ pub fn is_unsupported_effort_error(err: &ProviderError, effort: ReasoningEffort)
     if about_effort {
         return lists_levels
             || contains_word(m, label)
+            // The name Google gives the level in its API enum.
+            || contains_word(m, &format!("thinking_level_{label}"))
             || contains_any(
                 m,
                 &[
@@ -580,6 +593,20 @@ mod tests {
             &http400("Thinking level MEDIUM is not supported for this model."),
             ReasoningEffort::Medium
         ));
+        for (name, effort) in [
+            ("XHIGH", ReasoningEffort::XHigh),
+            ("MINIMAL", ReasoningEffort::Minimal),
+            ("MAX", ReasoningEffort::Max),
+        ] {
+            let refusal = http400(&format!(
+                "Thinking level is unsupported: THINKING_LEVEL_{name}"
+            ));
+            assert!(is_unsupported_effort_error(&refusal, effort), "{name}");
+            assert!(!is_unsupported_effort_error(
+                &refusal,
+                ReasoningEffort::High
+            ));
+        }
 
         // Must NOT match unrelated 400s, auth, rate-limits, or context length errors
         assert!(!is_unsupported_effort_error(

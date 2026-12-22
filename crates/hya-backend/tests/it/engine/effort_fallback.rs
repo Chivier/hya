@@ -33,6 +33,8 @@ const ALL: &[E] = &[E::Minimal, E::Low, E::Medium, E::High, E::XHigh, E::Max];
 enum Refusal {
     Status,
     InStream,
+    /// `max` before the stream, any other effort in the stream.
+    Mixed,
     Local,
     Parameter,
 }
@@ -105,7 +107,8 @@ impl Provider for Model {
             );
             return match self.refusal {
                 Refusal::Status => Err(status(level)),
-                Refusal::InStream => {
+                Refusal::Mixed if effort == E::Max => Err(status(level)),
+                Refusal::InStream | Refusal::Mixed => {
                     let error = ProviderError::Http(level);
                     Ok(Box::pin(stream::once(async move { Err(error) })))
                 }
@@ -465,6 +468,50 @@ async fn cross_model_fallbacks_survive_a_downgrade() {
         let later = fx.calls().await;
         assert_eq!(later[0], "pa/a@high", "{model}");
         assert!(later[1].starts_with("pb/b@"), "{model}: {later:?}");
+        assert_eq!(fx.warnings().await, ["pa/a max->high"], "{model}");
+    }
+}
+
+#[tokio::test]
+async fn refusals_before_and_in_the_stream_rewrite_the_selector_to_what_works() {
+    let fx = Rig::default()
+        .model("pa/a", ALL, UP_TO_HIGH, Refusal::Mixed, &[])
+        .start("build", "pa/a#max")
+        .await;
+    assert_eq!(fx.calls().await, ["pa/a@max", "pa/a@xhigh", "pa/a@high"]);
+    assert_eq!(fx.model().await, "pa/a#high");
+    let warnings = ["pa/a max->xhigh", "pa/a max->high"];
+    assert_eq!(fx.warnings().await, warnings);
+    assert_eq!(fx.calls().await, ["pa/a@high"]);
+    assert_eq!(fx.warnings().await, warnings);
+}
+
+#[tokio::test]
+async fn a_refusal_is_remembered_when_another_model_serves_the_round() {
+    for (model, global, stored) in [
+        ("pa/a#max", None, "pa/a#high"),
+        ("pa/a", Some(E::Max), "pa/a"),
+    ] {
+        let mut rig = Rig::default()
+            .model("pa/a", ALL, UP_TO_HIGH, Refusal::Status, &[Reply::Down; 3])
+            .model("pb/b", ALL, ALL, Refusal::Status, &[Reply::Tool])
+            .chain(model, &["pb/b#max"]);
+        rig.global = global;
+        let fx = rig.start("build", model).await;
+        assert_eq!(
+            fx.calls().await,
+            [
+                "pa/a@max",
+                "pa/a@xhigh",
+                "pa/a@high",
+                "pb/b@max",
+                "pa/a@high",
+                "pb/b@max"
+            ],
+            "{model}"
+        );
+        assert_eq!(fx.calls().await, ["pa/a@high", "pb/b@max"], "{model}");
+        assert_eq!(fx.model().await, stored);
         assert_eq!(fx.warnings().await, ["pa/a max->high"], "{model}");
     }
 }
