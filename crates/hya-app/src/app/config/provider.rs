@@ -879,7 +879,10 @@ fn eff_model(
     } else if rd == Some(false) {
         Vec::new()
     } else {
+        // The user's word that the model reasons outranks a `none`-only row,
+        // which can be a guess from the model's name.
         let rv: Vec<_> = row
+            .filter(|_| row_rd != Some(false))
             .into_iter()
             .flat_map(|r| &r.reasoning_variants)
             .filter_map(|v| ReasoningEffort::parse(v))
