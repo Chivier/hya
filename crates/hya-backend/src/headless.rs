@@ -586,14 +586,21 @@ fn remote_retry_line(ev: &pb::StreamEvent) -> Option<String> {
     None
 }
 
-/// Prints retry lines for `session` from the live bus until aborted.
+/// Prints retry lines for `session` from the live bus until `done`, then the
+/// ones already queued.
 fn print_retries(
     mut rx: broadcast::Receiver<Envelope>,
     session: SessionId,
+    done: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            match rx.recv().await {
+            let event = tokio::select! {
+                biased;
+                e = rx.recv() => e,
+                () = done.cancelled() => break,
+            };
+            match event {
                 Ok(e) => {
                     if let Some(l) = retry_line(&e, session) {
                         eprintln!("{l}");
@@ -604,6 +611,18 @@ fn print_retries(
             }
         }
     })
+}
+
+/// Prints the retry lines `session` recorded after `since` and returns the
+/// next cursor.
+async fn print_remote_retries(sdk: &Sdk, session: &str, since: u64) -> u64 {
+    let Ok(r) = sdk.list_events(session, since).await else {
+        return since;
+    };
+    for l in r.events.iter().filter_map(remote_retry_line) {
+        eprintln!("{l}");
+    }
+    r.next_seq.max(since)
 }
 
 async fn replay_remote(sdk: &Sdk, id: &str, since: u64) -> Result<(Vec<Envelope>, u64)> {
@@ -626,6 +645,7 @@ async fn routed_exec(
     cont: bool,
 ) -> Result<()> {
     let (sdk, wd) = sdk_client(url)?;
+    let created = session.is_none() && !cont;
     let id = if let Some(ex) = session {
         ex
     } else if cont {
@@ -663,9 +683,12 @@ async fn routed_exec(
         };
         sdk.update_session(req).await.map_err(sdk_err)?;
     }
-    // Text mode reports only this run's retries, not a resumed session's history.
+    // Text mode reports only this run's retries, not a resumed session's
+    // history. Creating the session can already lower its effort.
     let mut retries_since = if json {
         None
+    } else if created {
+        Some(0)
     } else {
         Some(sdk.get_session(&id).await.map_err(sdk_err)?.last_seq)
     };
@@ -694,13 +717,8 @@ async fn routed_exec(
             }
             p.out.flush()?;
             since = next;
-        } else if let Some(from) = retries_since
-            && let Ok(r) = sdk.list_events(&id, from).await
-        {
-            for l in r.events.iter().filter_map(remote_retry_line) {
-                eprintln!("{l}");
-            }
-            retries_since = Some(r.next_seq.max(from));
+        } else if let Some(from) = retries_since {
+            retries_since = Some(print_remote_retries(&sdk, &id, from).await);
         }
         asks.reject_pending(&sdk).await;
         tokio::select! {
@@ -726,6 +744,9 @@ async fn routed_exec(
             }
         }
     };
+    if let Some(from) = retries_since {
+        print_remote_retries(&sdk, &id, from).await;
+    }
     let failed = info.state == pb::TurnState::Failed as i32;
     if let Some(mut p) = printer.take() {
         for e in &replay_remote(&sdk, &id, since).await?.0 {
@@ -945,10 +966,10 @@ async fn cmd_exec(
             let rx = eng
                 .bus()
                 .subscribe_filtered(std::sync::Arc::new(move |e: &Envelope| {
-                    matches!(&e.event, Event::Extension { session: s, bundle, kind, .. }
-                    if *s == session && bundle == retry::BUNDLE && kind == retry::KIND)
+                    retry_line(e, session).is_some()
                 }));
-            print_retries(rx, session)
+            let done = CancellationToken::new();
+            (print_retries(rx, session, done.clone()), done)
         });
         let cancel = CancellationToken::new();
         let (turn, stop) = rt
@@ -956,8 +977,9 @@ async fn cmd_exec(
                 run_headless_lead(eng, session, &rt.agent, cancel.clone(), prompt)
             })
             .await;
-        if let Some(t) = retries {
-            t.abort();
+        if let Some((task, done)) = retries {
+            done.cancel();
+            let _ = task.await;
         }
         let stopped = stop.is_some();
         sigs.guard_drain(&es, stopped, shutdown_background_jobs)
