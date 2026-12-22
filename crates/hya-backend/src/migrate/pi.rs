@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use super::inspect::{
     Builtin,
     Directory::{Markdown, Skills},
-    Inspection, Settings, probe,
+    Inspection, SUPPORTED_EFFORTS, Settings, probe,
 };
 use super::plan::{
     ActionScope, CredentialNote, CredentialNoteKind, MigratedModelEntry, MigratedProvider,
@@ -190,7 +190,7 @@ fn parse_pi_settings(
                 source_path.to_path_buf(),
                 format!("defaultThinkingLevel = \"{thinking}\""),
                 "unrecognized thinking level".into(),
-                Some("Hya supports: none, minimal, low, medium, high, xhigh, max.".into()),
+                Some(SUPPORTED_EFFORTS.into()),
             ),
         }
     }

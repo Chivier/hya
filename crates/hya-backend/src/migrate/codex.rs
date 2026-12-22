@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value as JV;
 use toml::Value as TV;
 
-use super::inspect::{Builtin, Directory::Skills, Inspection, Settings, probe};
+use super::inspect::{Builtin, Directory::Skills, Inspection, SUPPORTED_EFFORTS, Settings, probe};
 use super::plan::{
     ActionScope, CredentialNote, CredentialNoteKind, InteroperableNote, MigratedProvider,
     MigrationAction, MigrationContext, Scope, SecretClassification, SourceKind, classify_api_key,
@@ -134,10 +134,7 @@ fn inspect_codex_toml(
                 path.to_path_buf(),
                 format!("model_reasoning_effort = \"{effort}\""),
                 "unrecognized reasoning effort value".into(),
-                Some(
-                    "Hya supports: none, minimal, low, medium, high, xhigh, max, ultra, persistent."
-                        .into(),
-                ),
+                Some(SUPPORTED_EFFORTS.into()),
             ),
         }
     }

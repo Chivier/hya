@@ -1103,6 +1103,36 @@ url = "https://mcp.example.test/sse?token={url_query_secret}#{url_frag_secret}"
 }
 
 #[test]
+fn an_unknown_effort_lists_every_supported_level() -> Result<()> {
+    for (source, path, settings) in [
+        (
+            "claude",
+            ".claude/settings.json",
+            r#"{ "effortLevel": "bogus" }"#,
+        ),
+        (
+            "codex",
+            ".codex/config.toml",
+            "model_reasoning_effort = \"bogus\"\n",
+        ),
+        (
+            "pi",
+            ".pi/agent/settings.json",
+            r#"{ "defaultThinkingLevel": "bogus" }"#,
+        ),
+    ] {
+        let fx = EnvFixture::new()?;
+        fx.write(&fx.home.join(path), settings)?;
+        let (_, raw, _) = fx.run_ok_json(&["migrate", "--from", source, "--dry-run", "--json"])?;
+        assert!(
+            raw.contains("none, minimal, low, medium, high, xhigh, max, ultra, persistent."),
+            "{source}: {raw}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn migrate_preflight_path_traversal_symlink_and_encoding_safety() -> Result<()> {
     // 1. Source TOML parse diagnostics omit source excerpts and secrets.
     {
