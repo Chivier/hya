@@ -76,7 +76,7 @@ impl Provider for Model {
             streaming_tool_calls: true,
             usage_reporting: true,
             max_context: 200_000,
-            reasoning_request: true,
+            reasoning_request: !self.advertises.is_empty(),
             ..Capabilities::default()
         })
     }
@@ -696,6 +696,17 @@ async fn ultra_and_persistent_step_to_max_on_other_models() {
         assert_eq!(fx.calls().await, ["pa/a@max", "pa/a@xhigh", "pa/a@high"]);
         assert_eq!(fx.warnings().await, [format!("pa/a {label}->high")]);
     }
+}
+
+#[tokio::test]
+async fn a_model_without_reasoning_gets_no_effort_and_a_warning() {
+    let fx = Rig::default()
+        .model("pa/a", &[], &[], Refusal::Local, &[Reply::Tool])
+        .start("build", "pa/a#ultra")
+        .await;
+    assert_eq!(fx.calls().await, ["pa/a@-", "pa/a@-"]);
+    assert_eq!(fx.warnings().await, ["pa/a ultra->none"]);
+    assert_eq!(fx.model().await, "pa/a#ultra");
 }
 
 #[tokio::test]
