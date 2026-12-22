@@ -1164,6 +1164,11 @@ async fn every_provider_kind_lowers_efforts_its_model_does_not_list() {
                     provider_id: "grok".into(),
                     ..chatgpt_row("custom", &["low", "max"], true)
                 },
+                // Another provider's model ID that reads like `acme`'s reference.
+                ProviderModel {
+                    provider_id: "aaa".into(),
+                    ..chatgpt_row("acme/gpt-5", &["ultra", "persistent"], true)
+                },
                 catalog_row(
                     "gpt-5",
                     ModelCatalogSource::Discovered,
