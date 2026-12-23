@@ -15,7 +15,7 @@ use std::sync::{
 use crate::engine::hya_bus::{self as bus, Error};
 use crate::engine::mount_table::{MountStatus, ResolvedMount};
 use crate::tool::host_runtime::{BundleApiInvocation, ports::ExtensionDispatch as _};
-use crate::tool_loader::{Attachment, BusContext, BusHost, Incoming};
+use crate::tool_loader::{Attachment, BusCallPort, BusContext, BusHost};
 use futures::future::BoxFuture;
 use hya_domain::domain::{
     SessionId,
@@ -278,7 +278,7 @@ impl Directory {
     async fn invoke_api_mount(
         &self,
         ctx: &BusContext,
-        incoming: &Incoming,
+        port: &dyn BusCallPort,
         call: ApiMountCall<'_>,
     ) -> Result<Packet<h::InvokeCapabilityResponse, Attachment>, CallError> {
         let ApiMountCall {
@@ -387,7 +387,7 @@ impl Directory {
                 if bundle != &provider {
                     return Err(status(Error::Denied));
                 }
-                let minted = incoming.mint_prepared_event(&mut pkt, ev)?;
+                let minted = port.mint_prepared_event(&mut pkt, ev)?;
                 pkt.message.prepared_events.push(minted);
             }
         }
@@ -553,10 +553,9 @@ impl BusHost for Directory {
     fn invoke_packet<'a>(
         &'a self,
         ctx: BusContext,
-        incoming: &Incoming,
+        port: Arc<dyn BusCallPort>,
         req: h::InvokeCapabilityRequest,
     ) -> BoxFuture<'a, Result<Packet<h::InvokeCapabilityResponse, Attachment>, CallError>> {
-        let incoming = incoming.clone();
         Box::pin(self.host.on_host(async move {
             let caller = self.authorize(&ctx)?;
             let id = &caller.description.bundle_id;
@@ -571,7 +570,7 @@ impl BusHost for Directory {
                     } => {
                         self.invoke_api_mount(
                             &ctx,
-                            &incoming,
+                            port.as_ref(),
                             ApiMountCall {
                                 caller_id: id,
                                 point,
@@ -601,10 +600,9 @@ impl BusHost for Directory {
     fn invoke_next<'a>(
         &'a self,
         ctx: BusContext,
-        incoming: &Incoming,
+        port: Arc<dyn BusCallPort>,
         req: h::InvokeNextRequest,
     ) -> BoxFuture<'a, Result<Packet<h::InvokeCapabilityResponse, Attachment>, CallError>> {
-        let incoming = incoming.clone();
         Box::pin(self.host.on_host(async move {
             let caller = self.authorize(&ctx)?;
             let id = &caller.description.bundle_id;
@@ -623,7 +621,7 @@ impl BusHost for Directory {
                 } => {
                     self.invoke_api_mount(
                         &ctx,
-                        &incoming,
+                        port.as_ref(),
                         ApiMountCall {
                             caller_id: id,
                             point: &point,
@@ -643,10 +641,9 @@ impl BusHost for Directory {
     fn open_stream<'a>(
         &'a self,
         ctx: BusContext,
-        incoming: &Incoming,
+        port: Arc<dyn BusCallPort>,
         req: h::OpenBusStreamRequest,
     ) -> BoxFuture<'a, Result<h::OpenBusStreamResponse, CallError>> {
-        let incoming = incoming.clone();
         Box::pin(self.host.on_host(async move {
             let caller = self.authorize(&ctx)?;
             let id = &caller.description.bundle_id;
@@ -706,8 +703,8 @@ impl BusHost for Directory {
                 direction: HOST_TO_BUNDLE,
                 ..send_cfg
             };
-            let (send_id, _send_conduit) = incoming.open_bus_conduit(send_cfg)?;
-            let (recv_id, _recv_conduit) = incoming.open_bus_conduit(recv_cfg)?;
+            let (send_id, _send_conduit) = port.open_bus_conduit(send_cfg)?;
+            let (recv_id, _recv_conduit) = port.open_bus_conduit(recv_cfg)?;
             let stream_id = NEXT_BUS_STREAM_ID.fetch_add(1, Ordering::Relaxed);
             Ok(h::OpenBusStreamResponse {
                 served_by: Some(mount_match(target.provider_id.clone())),

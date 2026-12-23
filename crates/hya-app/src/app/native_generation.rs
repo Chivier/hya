@@ -85,9 +85,9 @@ impl Offers {
             HostRpc::default()
         };
         interfaces.append(&mut oauth_rpc.interfaces);
-        let rpc = HostRpc {
+        let rpc = HostRpc::new(
             interfaces,
-            dispatch: Some(Arc::new(move |call, packet| {
+            Some(Arc::new(move |call, packet| {
                 match reverse_route(call.options.interface_id, &oauth_rpc, &rt) {
                     Ok(HostRpc {
                         dispatch: Some(d), ..
@@ -95,7 +95,7 @@ impl Offers {
                     _ => Box::pin(async { Reply::new(STATUS_UNAVAILABLE, vec![]) }),
                 }
             })),
-        };
+        );
         Self {
             runtime,
             oauth,

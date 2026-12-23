@@ -1,6 +1,6 @@
 //! Optional reverse RPC adapter. The normal runtime offer (including
 //! offline hosts) is unchanged until the backend attaches a bus explicitly.
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use hya_native_v3_wire::{
     dispatch::host::capability_directory as directory,
@@ -9,17 +9,43 @@ use hya_native_v3_wire::{
     wire::host::{
         DiscoverCapabilitiesRequest, DiscoverCapabilitiesResponse, InvokeCapabilityRequest,
         InvokeCapabilityResponse, InvokeNextRequest, OpenBusStreamRequest, OpenBusStreamResponse,
+        PreparedEvent,
     },
 };
 
 use super::{HOST_MESSAGE_BYTES, HostRpc, Incoming, Reply};
-use crate::tool_loader::v3::{Attachment, BUS_INTERFACE, BusContext, BusHost, Payload};
+use crate::tool_loader::v3::{
+    Attachment, BUS_INTERFACE, BusCallPort, BusContext, BusHost, Conduit, Payload,
+};
 
-struct Directory(Arc<dyn BusHost>);
+struct Directory {
+    bus: Arc<dyn BusHost>,
+    prepared_commit: Arc<Mutex<()>>,
+}
+
+struct DirectoryPort {
+    incoming: Incoming,
+    prepared_commit: Arc<Mutex<()>>,
+}
+
+impl BusCallPort for DirectoryPort {
+    fn mint_prepared_event(
+        &self,
+        out: &mut Packet<InvokeCapabilityResponse, Attachment>,
+        event: hya_domain::domain::Event,
+    ) -> Result<PreparedEvent, CallError> {
+        self.incoming
+            .mint_prepared_event(&self.prepared_commit, out, event)
+    }
+
+    fn open_bus_conduit(&self, cfg: ConduitConfig) -> Result<(ConduitHandle, Conduit), StatusCode> {
+        self.incoming.open_bus_conduit(cfg)
+    }
+}
 
 struct DirectoryCall {
     ctx: BusContext,
-    incoming: Incoming,
+    port: Arc<dyn BusCallPort>,
 }
 
 impl directory::Handler<DirectoryCall, Attachment> for Directory {
@@ -30,7 +56,7 @@ impl directory::Handler<DirectoryCall, Attachment> for Directory {
     ) -> Result<Packet<DiscoverCapabilitiesResponse, Attachment>, CallError> {
         call.ctx.check()?;
         Ok(Packet::new(
-            self.0.discover(call.ctx.clone(), req.message).await?,
+            self.bus.discover(call.ctx.clone(), req.message).await?,
         ))
     }
 
@@ -40,9 +66,10 @@ impl directory::Handler<DirectoryCall, Attachment> for Directory {
         req: Packet<InvokeCapabilityRequest, Attachment>,
     ) -> Result<Packet<InvokeCapabilityResponse, Attachment>, CallError> {
         call.ctx.check()?;
+        let port: Arc<dyn BusCallPort> = Arc::clone(&call.port);
         let reply = self
-            .0
-            .invoke_packet(call.ctx.clone(), &call.incoming, bus::unpack(req)?)
+            .bus
+            .invoke_packet(call.ctx.clone(), port, bus::unpack(req)?)
             .await?;
         bus::pack_packet(reply)
     }
@@ -53,9 +80,10 @@ impl directory::Handler<DirectoryCall, Attachment> for Directory {
         req: Packet<InvokeNextRequest, Attachment>,
     ) -> Result<Packet<InvokeCapabilityResponse, Attachment>, CallError> {
         call.ctx.check()?;
+        let port: Arc<dyn BusCallPort> = Arc::clone(&call.port);
         let reply = self
-            .0
-            .invoke_next(call.ctx.clone(), &call.incoming, bus::unpack(req)?)
+            .bus
+            .invoke_next(call.ctx.clone(), port, bus::unpack(req)?)
             .await?;
         bus::pack_packet(reply)
     }
@@ -66,9 +94,10 @@ impl directory::Handler<DirectoryCall, Attachment> for Directory {
         req: Packet<OpenBusStreamRequest, Attachment>,
     ) -> Result<Packet<OpenBusStreamResponse, Attachment>, CallError> {
         call.ctx.check()?;
+        let port: Arc<dyn BusCallPort> = Arc::clone(&call.port);
         Ok(Packet::new(
-            self.0
-                .open_stream(call.ctx.clone(), &call.incoming, req.message)
+            self.bus
+                .open_stream(call.ctx.clone(), port, req.message)
                 .await?,
         ))
     }
@@ -90,7 +119,10 @@ impl Directory {
         ctx.check()?;
         let child = DirectoryCall {
             ctx: ctx.clone(),
-            incoming: call.clone(),
+            port: Arc::new(DirectoryPort {
+                incoming: call.clone(),
+                prepared_commit: Arc::clone(&self.prepared_commit),
+            }),
         };
         let (revision, opts) = (call.grant_revision, call.options);
         let run = async move {
@@ -115,7 +147,10 @@ impl Directory {
 /// Add hya-bus to a single mounted host. Composing this adapter does not
 /// grant the interface to a plugin which did not negotiate it.
 pub fn with_bus(mut rpc: HostRpc, bus: Arc<dyn BusHost>) -> HostRpc {
-    let directory = Arc::new(Directory(bus));
+    let directory = Arc::new(Directory {
+        bus,
+        prepared_commit: Arc::clone(&rpc.prepared_commit),
+    });
     let fallback = rpc.dispatch.take();
     rpc.interfaces.retain(|&(_, id, _)| id != directory::ID);
     rpc.interfaces.push(BUS_INTERFACE);

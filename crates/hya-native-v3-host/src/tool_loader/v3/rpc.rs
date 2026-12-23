@@ -157,6 +157,23 @@ pub struct HostRpc {
     pub interfaces: Vec<(&'static str, u32, u32)>,
     /// Handler for granted interfaces.
     pub dispatch: Option<Arc<HostDispatch>>,
+    /// Per-generation prepared-event issuer shared across `SessionStore`,
+    /// `ExtensionRegistry`, and `CapabilityDirectory`.
+    pub(super) prepared_commit: Arc<Mutex<()>>,
+}
+
+impl HostRpc {
+    /// Create a new [`HostRpc`] with a fresh prepared-event commit issuer.
+    pub fn new(
+        interfaces: Vec<(&'static str, u32, u32)>,
+        dispatch: Option<Arc<HostDispatch>>,
+    ) -> Self {
+        Self {
+            interfaces,
+            dispatch,
+            prepared_commit: Arc::new(Mutex::new(())),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -460,13 +477,10 @@ impl Incoming {
         self.inner.handles.get(id)
     }
 
-    pub(crate) fn prepared_commit(&self) -> &Arc<Mutex<()>> {
-        &self.endpoint.prepared_commit
-    }
-
     /// Mint a one-shot [`PreparedEvent`] capability redeemable in `SessionStore.AppendBatch`.
-    pub fn mint_prepared_event<M>(
+    pub(super) fn mint_prepared_event<M>(
         &self,
+        prepared_commit: &Arc<Mutex<()>>,
         out: &mut Packet<M, super::Attachment>,
         event: hya_domain::domain::Event,
     ) -> Result<hya_native_v3_wire::wire::host::PreparedEvent, CallError> {
@@ -480,7 +494,7 @@ impl Incoming {
         let encoded = hya_native_v3_wire::codec::encode_event(out, &event)?;
         let ts = session.to_string();
         let grant = Prepared {
-            issuer: Arc::downgrade(self.prepared_commit()),
+            issuer: Arc::downgrade(prepared_commit),
             event,
         };
         let tok = self
@@ -496,7 +510,7 @@ impl Incoming {
     }
 
     /// Reserve a host-managed Slab conduit on this bundle generation for `OpenStream`.
-    pub fn open_bus_conduit(
+    pub(super) fn open_bus_conduit(
         &self,
         cfg: ffi::ConduitConfig,
     ) -> Result<(ffi::ConduitHandle, super::Conduit), ffi::StatusCode> {
@@ -630,7 +644,6 @@ pub(super) struct Inbound {
     pub(super) scopes: Scopes,
     drivers: Arc<driver_wait::Waiters>,
     pub(super) bus_drains: tokio_util::task::TaskTracker,
-    pub(super) prepared_commit: Arc<Mutex<()>>,
     bundle_id: Arc<str>,
     peer: OnceLock<ReversePeer>,
 }
@@ -654,7 +667,6 @@ impl Inbound {
             scopes: Arc::default(),
             drivers: Arc::default(),
             bus_drains: tokio_util::task::TaskTracker::new(),
-            prepared_commit: Arc::new(Mutex::new(())),
             peer: OnceLock::new(),
         }
     }

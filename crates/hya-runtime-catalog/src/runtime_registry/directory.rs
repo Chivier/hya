@@ -114,6 +114,12 @@ impl SnapshotDirectory {
             .map_or(&[], |s| &self.sources[s.index].hooks)
     }
 
+    pub(super) fn instance_of(&self, id: &str) -> u64 {
+        self.active
+            .get(id)
+            .map_or(0, |slot| self.sources[slot.index].instance)
+    }
+
     pub(super) fn is_caller(&self, id: &str, instance: u64) -> bool {
         instance != 0
             && self

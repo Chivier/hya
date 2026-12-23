@@ -75,12 +75,12 @@ fn incoming(method: u32, enc: u32) -> Incoming {
 #[tokio::test]
 async fn opt_in_preserves_legacy_dispatch_and_both_codecs() {
     let peer = Arc::new(Peer::default());
-    let base = HostRpc {
-        interfaces: vec![("legacy", 7, 1)],
-        dispatch: Some(Arc::new(|_, _| {
+    let base = HostRpc::new(
+        vec![("legacy", 7, 1)],
+        Some(Arc::new(|_, _| {
             Box::pin(async { Reply::status(STATUS_ABORTED) })
         })),
-    };
+    );
     let bus = with_bus(base, peer.clone());
     assert_eq!(bus.interfaces, [("legacy", 7, 1), BUS_INTERFACE]);
     let dispatch = bus.dispatch.unwrap();

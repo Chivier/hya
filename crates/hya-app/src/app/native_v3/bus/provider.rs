@@ -84,14 +84,10 @@ impl<G: Generation> Endpoint for Provider<G> {
             let generation = self.generation.upgrade().ok_or(Error::Unavailable)?;
             let lazy = generation.peer();
             let instance = &lazy.bus;
-            // Per-call-chain cycle guard + 16-hop cap (replaces cross-session physical waits).
             let mount_point = ctx
                 .mount_point
                 .clone()
                 .unwrap_or_else(|| format!("{}/{}", spec.namespace, spec.operation));
-            let _next_chain = ctx
-                .call_chain
-                .enter_hop(instance.id(), mount_point.clone())?;
             // Hot providers without a service have no START barrier. Avoid
             // registering two waiters for a load that has already completed.
             // Admission below still checks retirement, revocation and cancellation.

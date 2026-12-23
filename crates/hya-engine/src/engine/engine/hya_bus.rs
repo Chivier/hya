@@ -67,11 +67,7 @@ impl SessionEngine {
             .mount_point
             .clone()
             .unwrap_or_else(|| format!("{}/{}", exact.namespace, exact.operation));
-        let target_instance = binding
-            .mount_table()
-            .exclusive(&mount_point)
-            .and_then(|s| s.by_provider(&selected.provider))
-            .map_or(0, |(_, n)| n.instance_id);
+        let target_instance = binding.bus_instance(&selected.provider);
         // Record caller hop if root, then validate target hop against cycle & 16-hop cap.
         let chain = if ctx.call_chain.hops.is_empty() && ctx.caller_instance != 0 {
             ctx.call_chain
@@ -79,7 +75,11 @@ impl SessionEngine {
         } else {
             ctx.call_chain.clone()
         };
-        ctx.call_chain = chain.enter_hop(target_instance, mount_point.clone())?;
+        ctx.call_chain = if target_instance != 0 {
+            chain.enter_hop(target_instance, mount_point.clone())?
+        } else {
+            chain
+        };
         ctx.mount_point = Some(mount_point);
 
         let _handoff = self.scope_service_handoff(ctx.session, binding);
@@ -139,7 +139,11 @@ impl SessionEngine {
             |provider, _| allow(provider, exact),
         )?;
         let next_provider = next_node.provider_id.clone();
-        let next_instance = next_node.instance_id;
+        let next_instance = if next_node.instance_id != 0 {
+            next_node.instance_id
+        } else {
+            binding.bus_instance(&next_provider)
+        };
         let (selected, offer) = binding
             .resolve_bus(
                 &ctx.caller,
@@ -152,7 +156,9 @@ impl SessionEngine {
         if ctx.cancel.is_cancelled() || lease.cancellation().is_cancelled() {
             return Err(Error::Cancelled);
         }
-        ctx.call_chain = ctx.call_chain.enter_hop(next_instance, point.clone())?;
+        if next_instance != 0 {
+            ctx.call_chain = ctx.call_chain.enter_hop(next_instance, point.clone())?;
+        }
         ctx.stack_cursor = next_cursor;
         ctx.mount_point = Some(point);
         let _handoff = self.scope_service_handoff(ctx.session, binding);

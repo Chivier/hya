@@ -96,6 +96,11 @@ impl TurnBinding {
         )
     }
 
+    /// Return the native bus instance ID for an active bundle provider in this pinned snapshot, or `0`.
+    pub fn bus_instance(&self, provider: &str) -> u64 {
+        self.snapshot.directory.instance_of(provider)
+    }
+
     pub fn resolve_bus(
         &self,
         caller: &str,

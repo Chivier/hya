@@ -1,10 +1,12 @@
 //! Shared directory contract and per-call lifetime for both native transports.
 mod drain;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
 use hya_domain::domain::SessionId;
+use hya_native_v3_transport::{conduit::Conduit, payload::Attachment};
 use hya_native_v3_wire::{
     dispatch::host::capability_directory as directory,
     ffi::*,
@@ -12,11 +14,11 @@ use hya_native_v3_wire::{
     wire::host::{
         DiscoverCapabilitiesRequest, DiscoverCapabilitiesResponse, InvokeCapabilityRequest,
         InvokeCapabilityResponse, InvokeNextRequest, OpenBusStreamRequest, OpenBusStreamResponse,
+        PreparedEvent,
     },
 };
 use tokio_util::sync::CancellationToken;
 
-use super::Attachment;
 use super::scope::{CallOptions, apply_run, monotonic_ns};
 
 /// Negotiation offer for an opted-in host that will mount a bus dispatcher.
@@ -71,6 +73,19 @@ impl BusContext {
     }
 }
 
+/// Per-call host operations provided by the transport adapter to [`BusHost`].
+pub trait BusCallPort: Send + Sync {
+    /// Mint a one-shot [`PreparedEvent`] capability redeemable in `SessionStore.AppendBatch`.
+    fn mint_prepared_event(
+        &self,
+        out: &mut Packet<InvokeCapabilityResponse, Attachment>,
+        event: hya_domain::domain::Event,
+    ) -> Result<PreparedEvent, CallError>;
+
+    /// Reserve a host-managed Slab conduit on this bundle generation for `OpenStream`.
+    fn open_bus_conduit(&self, cfg: ConduitConfig) -> Result<(ConduitHandle, Conduit), StatusCode>;
+}
+
 /// Backend scoped to the authenticated caller. Its implementation owns
 /// policy, selection and activation. The loader only owns wire and lifetime.
 pub trait BusHost: Send + Sync {
@@ -88,11 +103,11 @@ pub trait BusHost: Send + Sync {
         request: InvokeCapabilityRequest,
     ) -> BoxFuture<'a, Result<InvokeCapabilityResponse, CallError>>;
 
-    /// Resolve with access to the incoming call for minting one-shot `PreparedEventCapability` handles.
+    /// Resolve with access to per-call host operations (e.g. minting one-shot `PreparedEventCapability`).
     fn invoke_packet<'a>(
         &'a self,
         ctx: BusContext,
-        _incoming: &super::Incoming,
+        _port: Arc<dyn BusCallPort>,
         request: InvokeCapabilityRequest,
     ) -> BoxFuture<'a, Result<Packet<InvokeCapabilityResponse, Attachment>, CallError>> {
         Box::pin(async move {
@@ -105,7 +120,7 @@ pub trait BusHost: Send + Sync {
     fn invoke_next<'a>(
         &'a self,
         _ctx: BusContext,
-        _incoming: &super::Incoming,
+        _port: Arc<dyn BusCallPort>,
         _request: InvokeNextRequest,
     ) -> BoxFuture<'a, Result<Packet<InvokeCapabilityResponse, Attachment>, CallError>> {
         Box::pin(async { Err(STATUS_UNIMPLEMENTED.into()) })
@@ -115,7 +130,7 @@ pub trait BusHost: Send + Sync {
     fn open_stream<'a>(
         &'a self,
         _ctx: BusContext,
-        _incoming: &super::Incoming,
+        _port: Arc<dyn BusCallPort>,
         _request: OpenBusStreamRequest,
     ) -> BoxFuture<'a, Result<OpenBusStreamResponse, CallError>> {
         Box::pin(async { Err(STATUS_UNIMPLEMENTED.into()) })

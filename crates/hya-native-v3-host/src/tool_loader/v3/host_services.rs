@@ -142,6 +142,7 @@ struct SessionStore {
     sessions: Arc<dyn ports::SessionRead>,
     commits: Arc<dyn ports::SessionCommit>,
     status: Arc<dyn ports::RuntimeStatus>,
+    prepared_commit: Arc<std::sync::Mutex<()>>,
 }
 struct BundleStorage {
     fences: Arc<Fences>,
@@ -197,6 +198,7 @@ impl ServedCatalogs {
 }
 struct ExtensionRegistry {
     prepared_api: Option<Arc<dyn PreparedApi>>,
+    prepared_commit: Arc<std::sync::Mutex<()>>,
     extensions: Arc<dyn ports::ExtensionDispatch>,
 }
 struct ToolHost;
@@ -269,12 +271,14 @@ pub fn runtime_host_rpc_with_ports(
         bundle: bundle.into(),
         claims: ports.claims,
     });
+    let prepared_commit = Arc::new(std::sync::Mutex::new(()));
     let svc = Arc::new(Services {
         session_store: SessionStore {
             fences: Arc::clone(&fences),
             sessions: Arc::clone(&ports.sessions),
             commits: Arc::clone(&ports.commits),
             status: Arc::clone(&ports.status),
+            prepared_commit: Arc::clone(&prepared_commit),
         },
         bundle_storage: BundleStorage {
             fences: Arc::clone(&fences),
@@ -306,6 +310,7 @@ pub fn runtime_host_rpc_with_ports(
         },
         extension_registry: ExtensionRegistry {
             prepared_api,
+            prepared_commit: Arc::clone(&prepared_commit),
             extensions: ports.extensions,
         },
         tool_host: ToolHost,
@@ -346,6 +351,7 @@ pub fn runtime_host_rpc_with_ports(
                         Reply::from(r)
                     })
                 })),
+                prepared_commit,
             }
         };
     }

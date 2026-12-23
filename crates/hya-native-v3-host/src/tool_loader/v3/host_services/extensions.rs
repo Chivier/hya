@@ -16,7 +16,7 @@ rpc_impl! { extension_registry for ExtensionRegistry {
                 let p::Event::Extension { bundle, session, .. } = &ev else { return Err(invalid("only extension events may be offered")); };
                 if bundle != target { return Err(err(STATUS_PERMISSION_DENIED, "peer offered an event outside its namespace")); }
                 let (enc, ts) = (encode_event(out, &ev)?, session.to_string());
-                let grant = Prepared { issuer: Arc::downgrade(c.prepared_commit()), event: ev };
+                let grant = Prepared { issuer: Arc::downgrade(&self.prepared_commit), event: ev };
                 let tok = c.export_handle(Arc::new(grant)).ok_or(STATUS_RESOURCE_EXHAUSTED)?;
                 out.message.prepared_events.push(h::PreparedEvent { event: Some(enc), capability: Some(w::PreparedEventCapability { token: tok.handle_id }), session: ts });
             }
