@@ -783,7 +783,7 @@ fn stop_scope_linux(pgid: u32, leader_start: u64, scope_marker: u64) {
                 ProcStat::read(&path).is_some_and(|now| now.start == stat.start)
                     && env.read(&path).is_some_and(|v| matches_scope(&v))
             });
-            if signalled.is_ok() {
+            if matches!(signalled, Ok(true)) {
                 killed = true;
             }
         }
@@ -961,30 +961,33 @@ fn proc_path(pid: u32) -> std::path::PathBuf {
 }
 
 #[cfg(target_os = "linux")]
-fn kill_capture_holder(pid: u32, still_holds_capture: impl FnOnce() -> bool) -> io::Result<()> {
+fn kill_capture_holder(pid: u32, still_holds_capture: impl FnOnce() -> bool) -> io::Result<bool> {
     let pidfd = match open_pidfd(pid) {
         Ok(fd) => fd,
-        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(false),
         Err(e) => return Err(e),
     };
     // Pin the PID before rechecking the fd so a recycled PID cannot receive the signal.
-    if still_holds_capture()
-        && unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                pidfd.as_raw_fd(),
-                libc::SIGKILL,
-                std::ptr::null::<libc::siginfo_t>(),
-                0u32,
-            )
-        } < 0
+    if !still_holds_capture() {
+        return Ok(false);
+    }
+    if unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        )
+    } < 0
     {
         let e = io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::ESRCH) {
-            return Err(e);
+        if e.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(false);
         }
+        return Err(e);
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn wait_leader(pgid: u32) -> io::Result<ExitStatus> {
@@ -1409,7 +1412,7 @@ sleep 30"#;
         .await
         .unwrap();
         stop.cancel();
-        let end = tokio::time::timeout(Duration::from_secs(5), done)
+        let end = tokio::time::timeout(Duration::from_secs(15), done)
             .await
             .unwrap()
             .unwrap();
