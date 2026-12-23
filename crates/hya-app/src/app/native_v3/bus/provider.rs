@@ -144,7 +144,7 @@ impl<G: Generation> Endpoint for Provider<G> {
                 return Err(Error::Denied);
             }
             BusContext {
-                session: ctx.session,
+                session: Some(ctx.session),
                 cancel: ctx.cancel.clone(),
                 deadline_mono_ns: ctx.deadline_mono_ns,
                 stack_cursor: ctx.stack_cursor as u32,

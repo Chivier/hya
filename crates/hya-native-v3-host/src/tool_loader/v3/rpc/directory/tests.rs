@@ -192,7 +192,7 @@ async fn parent_expiry_interrupts_a_running_child_without_extending_deadline() {
         ..Default::default()
     });
     let ctx = call.bus_context().unwrap();
-    assert_eq!(ctx.session, session);
+    assert_eq!(ctx.session, Some(session));
     assert_eq!(ctx.deadline_mono_ns, deadline);
     let task = tokio::spawn(dispatch(call, Payload::default()));
     tokio::time::timeout(Duration::from_secs(3), peer.entered.notified())
@@ -500,4 +500,51 @@ async fn malformed_or_unbudgeted_attachments_never_reach_the_provider() {
         }
         check_limits(enc, method, Peer::default(), req, false, None).await;
     }
+}
+
+#[tokio::test]
+async fn sessionless_mount_point_calls_succeed_while_unknown_tokens_fail() {
+    let peer = Arc::new(Peer::default());
+    let dispatch = with_bus(HostRpc::default(), peer.clone()).dispatch.unwrap();
+    let enc = ENCODING_PROTOBUF;
+    let discover_req = || {
+        encoded(
+            enc,
+            DiscoverCapabilitiesRequest {
+                mount_point: Some("hya.api/agent-channels".into()),
+                ..Default::default()
+            },
+        )
+    };
+    // context_token == 0 (Service::start / background worker) succeeds on mount_point.
+    let mut call = Incoming::for_test(call_opts(directory::ID, directory::DISCOVER.id.method, enc));
+    call.options.context_token = 0;
+    assert_eq!(dispatch(call, discover_req()).await.code, STATUS_OK);
+
+    // Live scope with session == None succeeds on mount_point.
+    let call = incoming(directory::DISCOVER.id.method, enc);
+    call.set_test_scope(Scope::default());
+    assert_eq!(dispatch(call, discover_req()).await.code, STATUS_OK);
+
+    // Unknown/forged non-zero token is still rejected even with mount_point.
+    let mut call = incoming(directory::DISCOVER.id.method, enc);
+    call.options.context_token = 999;
+    assert_eq!(
+        dispatch(call, discover_req()).await.code,
+        STATUS_PERMISSION_DENIED
+    );
+
+    // Invoke with mount_point (and exact == None) succeeds sessionless.
+    let invoke_req = encoded(
+        enc,
+        InvokeCapabilityRequest {
+            mount_point: Some("hya.api/multi-agent".into()),
+            payload: b"{}".to_vec(),
+            ..Default::default()
+        },
+    );
+    let mut call = Incoming::for_test(call_opts(directory::ID, directory::INVOKE.id.method, enc));
+    call.options.context_token = 0;
+    assert_eq!(dispatch(call, invoke_req).await.code, STATUS_OK);
+    assert_eq!(peer.received.load(Ordering::SeqCst), 3);
 }

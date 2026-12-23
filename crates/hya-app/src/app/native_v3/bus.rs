@@ -152,10 +152,23 @@ impl Directory {
             return Err(status(Error::Missing));
         }
         let engine = self.host.engine().map_err(|_| status(Error::Unavailable))?;
-        let binding = engine
-            .acquire_session_catalog(ctx.session)
-            .await
-            .map_err(|_| status(Error::Unavailable))?;
+        let binding = match ctx.session {
+            Some(session) => Some(
+                engine
+                    .acquire_session_catalog(session)
+                    .await
+                    .map_err(|_| status(Error::Unavailable))?,
+            ),
+            None => None,
+        };
+        let global_table = binding
+            .is_none()
+            .then(|| engine.runtime_registry().mount_table());
+        let mount_table = binding
+            .as_ref()
+            .map(|b| b.mount_table())
+            .or(global_table.as_deref())
+            .ok_or_else(|| status(Error::Unavailable))?;
 
         match &parsed {
             MountPoint::System {
@@ -164,7 +177,7 @@ impl Directory {
             } => {
                 let present = self
                     .host
-                    .has_hook(Some(ctx.session), target)
+                    .has_hook(ctx.session, target)
                     .await
                     .unwrap_or(false)
                     || engine.runtime_registry().declares_native_hook(target);
@@ -186,7 +199,7 @@ impl Directory {
                 kind: SystemMountKind::Api,
                 target,
             } => {
-                if let Some(stack) = binding.mount_table().exclusive(point) {
+                if let Some(stack) = mount_table.exclusive(point) {
                     if stack.status == MountStatus::Conflict {
                         return Err(status(Error::Conflict));
                     }
@@ -204,8 +217,11 @@ impl Directory {
                     }
                 }
                 // Fallback to published bundle API matching logical service name or bundle ID.
-                let found: Vec<String> = binding
-                    .published_bundle_apis()
+                let published = match &binding {
+                    Some(b) => b.published_bundle_apis(),
+                    None => engine.runtime_registry().published_bundle_apis(),
+                };
+                let found: Vec<String> = published
                     .into_iter()
                     .map(|p| p.bundle)
                     .filter(|b| {
@@ -221,57 +237,62 @@ impl Directory {
                     matches: found.into_iter().map(mount_match).collect(),
                 })
             }
-            _ => match binding.mount_table().get(point) {
-                Some(ResolvedMount::Exclusive(stack)) => {
-                    if stack.status == MountStatus::Conflict {
-                        return Err(status(Error::Conflict));
-                    }
-                    let matches: Vec<_> = stack
-                        .stack
-                        .iter()
-                        .filter(|n| preferred.is_none_or(|p| p == n.provider_id))
-                        .map(|n| mount_match(n.provider_id.clone()))
-                        .collect();
-                    if matches.is_empty() {
-                        return Err(status(Error::Missing));
-                    }
-                    Ok(h::DiscoverCapabilitiesResponse {
-                        matches,
-                        selected_index: Some(0),
-                    })
+            _ => {
+                if ctx.session.is_none() {
+                    return Err(STATUS_PERMISSION_DENIED.into());
                 }
-                Some(ResolvedMount::Pipeline(pipe)) => {
-                    let matches: Vec<_> = pipe
-                        .chain
-                        .iter()
-                        .filter(|n| preferred.is_none_or(|p| p == n.provider_id))
-                        .map(|n| mount_match(n.provider_id.clone()))
-                        .collect();
-                    if matches.is_empty() {
-                        return Err(status(Error::Missing));
+                match mount_table.get(point) {
+                    Some(ResolvedMount::Exclusive(stack)) => {
+                        if stack.status == MountStatus::Conflict {
+                            return Err(status(Error::Conflict));
+                        }
+                        let matches: Vec<_> = stack
+                            .stack
+                            .iter()
+                            .filter(|n| preferred.is_none_or(|p| p == n.provider_id))
+                            .map(|n| mount_match(n.provider_id.clone()))
+                            .collect();
+                        if matches.is_empty() {
+                            return Err(status(Error::Missing));
+                        }
+                        Ok(h::DiscoverCapabilitiesResponse {
+                            matches,
+                            selected_index: Some(0),
+                        })
                     }
-                    Ok(h::DiscoverCapabilitiesResponse {
-                        matches,
-                        selected_index: Some(0),
-                    })
-                }
-                Some(ResolvedMount::FanOut(fan)) => {
-                    let matches: Vec<_> = fan
-                        .providers
-                        .iter()
-                        .filter(|n| preferred.is_none_or(|p| p == n.provider_id))
-                        .map(|n| mount_match(n.provider_id.clone()))
-                        .collect();
-                    if matches.is_empty() {
-                        return Err(status(Error::Missing));
+                    Some(ResolvedMount::Pipeline(pipe)) => {
+                        let matches: Vec<_> = pipe
+                            .chain
+                            .iter()
+                            .filter(|n| preferred.is_none_or(|p| p == n.provider_id))
+                            .map(|n| mount_match(n.provider_id.clone()))
+                            .collect();
+                        if matches.is_empty() {
+                            return Err(status(Error::Missing));
+                        }
+                        Ok(h::DiscoverCapabilitiesResponse {
+                            matches,
+                            selected_index: Some(0),
+                        })
                     }
-                    Ok(h::DiscoverCapabilitiesResponse {
-                        matches,
-                        selected_index: Some(0),
-                    })
+                    Some(ResolvedMount::FanOut(fan)) => {
+                        let matches: Vec<_> = fan
+                            .providers
+                            .iter()
+                            .filter(|n| preferred.is_none_or(|p| p == n.provider_id))
+                            .map(|n| mount_match(n.provider_id.clone()))
+                            .collect();
+                        if matches.is_empty() {
+                            return Err(status(Error::Missing));
+                        }
+                        Ok(h::DiscoverCapabilitiesResponse {
+                            matches,
+                            selected_index: Some(0),
+                        })
+                    }
+                    None => Err(status(Error::Missing)),
                 }
-                None => Err(status(Error::Missing)),
-            },
+            }
         }
     }
 
@@ -294,12 +315,25 @@ impl Directory {
             return Err(status(Error::Denied));
         }
         let engine = self.host.engine().map_err(|_| status(Error::Unavailable))?;
-        let binding = engine
-            .acquire_session_catalog(ctx.session)
-            .await
-            .map_err(|_| status(Error::Unavailable))?;
+        let binding = match ctx.session {
+            Some(session) => Some(
+                engine
+                    .acquire_session_catalog(session)
+                    .await
+                    .map_err(|_| status(Error::Unavailable))?,
+            ),
+            None => None,
+        };
+        let global_table = binding
+            .is_none()
+            .then(|| engine.runtime_registry().mount_table());
+        let mount_table = binding
+            .as_ref()
+            .map(|b| b.mount_table())
+            .or(global_table.as_deref())
+            .ok_or_else(|| status(Error::Unavailable))?;
 
-        let provider = if let Some(stack) = binding.mount_table().exclusive(point) {
+        let provider = if let Some(stack) = mount_table.exclusive(point) {
             if stack.status == MountStatus::Conflict {
                 return Err(status(Error::Conflict));
             }
@@ -316,8 +350,11 @@ impl Directory {
                     .ok_or_else(|| status(Error::Missing))?
             }
         } else if stack_cursor == 0 {
-            binding
-                .published_bundle_apis()
+            let published = match &binding {
+                Some(b) => b.published_bundle_apis(),
+                None => engine.runtime_registry().published_bundle_apis(),
+            };
+            published
                 .into_iter()
                 .map(|p| p.bundle)
                 .find(|b| {
@@ -419,7 +456,7 @@ impl Directory {
             })?
         };
         let target_session = match req_json.session {
-            None => Some(ctx.session),
+            None => ctx.session,
             Some(None) => None,
             Some(Some(raw)) => Some(
                 raw.parse::<SessionId>()
@@ -473,16 +510,17 @@ impl BusHost for Directory {
                 .map(read_spec)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(status)?;
+            let session = ctx.session.ok_or(STATUS_PERMISSION_DENIED)?;
             let engine = self.host.engine().map_err(|_| status(Error::Unavailable))?;
             let policy = self.host.bus.policy.snapshot();
             let d = engine
                 .discover_bus(
-                    ctx.session,
+                    session,
                     id,
                     caller.bus.id(),
                     &accept,
                     req.preferred_provider.as_deref(),
-                    |provider, spec| policy.allows(id, provider, spec, ctx.session),
+                    |provider, spec| policy.allows(id, provider, spec, session),
                 )
                 .await
                 .map_err(status)?;
@@ -490,7 +528,7 @@ impl BusHost for Directory {
             let live = self.host.bus.policy.snapshot();
             if d.matches
                 .iter()
-                .any(|row| !live.allows(id, &row.provider, &row.spec, ctx.session))
+                .any(|row| !live.allows(id, &row.provider, &row.spec, session))
             {
                 return Err(status(Error::Missing));
             }
@@ -509,6 +547,7 @@ impl BusHost for Directory {
         Box::pin(self.host.on_host(async move {
             let caller = self.authorize(&ctx)?;
             let id = &caller.description.bundle_id;
+            let session = ctx.session.ok_or(STATUS_PERMISSION_DENIED)?;
             let exact = read_spec(req.exact.ok_or(STATUS_INVALID_ARGUMENT)?).map_err(status)?;
             let engine = self.host.engine().map_err(|_| status(Error::Unavailable))?;
             let policy = self.host.bus.policy.snapshot();
@@ -516,7 +555,7 @@ impl BusHost for Directory {
                 return Err(status(Error::Denied));
             }
             let mut call = bus::CallContext::new(
-                ctx.session,
+                session,
                 id.clone(),
                 caller.bus.id(),
                 ctx.deadline_mono_ns,
@@ -529,7 +568,7 @@ impl BusHost for Directory {
                 &exact,
                 req.preferred_provider.as_deref(),
                 req.payload,
-                |provider, spec| policy.allows(id, provider, spec, ctx.session),
+                |provider, spec| policy.allows(id, provider, spec, session),
             );
             tokio::pin!(invocation);
             let (who, payload) = tokio::select! {
@@ -658,9 +697,10 @@ impl BusHost for Directory {
             if policy.route_decision(id, &point, false) != RouteDecision::Allow {
                 return Err(status(Error::Denied));
             }
+            let session = ctx.session.ok_or(STATUS_PERMISSION_DENIED)?;
             let engine = self.host.engine().map_err(|_| status(Error::Unavailable))?;
             let binding = engine
-                .acquire_session_catalog(ctx.session)
+                .acquire_session_catalog(session)
                 .await
                 .map_err(|_| status(Error::Unavailable))?;
             let stack = binding

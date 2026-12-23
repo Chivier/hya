@@ -31,8 +31,9 @@ pub const BUS_INTERFACE: (&str, u32, u32) = (
 /// Session and lifetime minted by the caller's native generation.
 #[derive(Clone)]
 pub struct BusContext {
-    /// Session of the borrowing native call.
-    pub session: SessionId,
+    /// Session of the borrowing native call, or `None` for global/sessionless
+    /// `CapabilityDirectory (16@2)` system-mount calls (`hya.api/*`, `hya.hook/*`).
+    pub session: Option<SessionId>,
     /// The earlier of the parent's and request's deadlines, or zero.
     pub deadline_mono_ns: u64,
     /// Cancelled on reverse cancellation, expiry or parent completion.

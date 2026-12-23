@@ -181,14 +181,15 @@ fn has_library(bundle: &Bundle, cache_dir: Option<&std::path::Path>) -> bool {
 /// Stage and negotiate a v3 bundle's embedded library with a minimal host.
 pub fn load_bundle_v3(bundle: &Bundle) -> Result<LoadedV3, V3LoadError> {
     #[cfg(unix)]
-    return load_bundle_v3_with_host(
-        bundle,
-        runtime_host_rpc(
+    {
+        let mut rpc = runtime_host_rpc(
             &bundle.identity().id,
             Arc::new(crate::tool::host_runtime::NoHost),
             None,
-        ),
-    );
+        );
+        rpc.interfaces.push(BUS_INTERFACE);
+        load_bundle_v3_with_host(bundle, rpc)
+    }
     #[cfg(not(unix))]
     Err(V3LoadError {
         bundle: bundle.identity().id.clone(),

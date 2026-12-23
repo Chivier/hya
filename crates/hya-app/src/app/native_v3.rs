@@ -63,15 +63,14 @@ pub(super) fn load_read_only(
     source: &RuntimeBundle,
     host: impl crate::tool::host_runtime::ports::OfflineCatalogRead + 'static,
 ) -> Result<LoadedV3, V3LoadError> {
-    let loaded = crate::tool_loader::load_runtime_bundle_v3_with_host(
-        source,
-        crate::tool_loader::runtime_host_rpc_with_ports(
-            &source.bundle().identity().id,
-            offline_ports(host),
-            None,
-            None,
-        ),
-    )?;
+    let mut rpc = crate::tool_loader::runtime_host_rpc_with_ports(
+        &source.bundle().identity().id,
+        offline_ports(host),
+        None,
+        None,
+    );
+    rpc.interfaces.push(crate::tool_loader::BUS_INTERFACE);
+    let loaded = crate::tool_loader::load_runtime_bundle_v3_with_host(source, rpc)?;
     loaded.manage_services_externally();
     Ok(loaded)
 }

@@ -324,20 +324,41 @@ impl Incoming {
 
     /// A reverse hya-bus request borrows the scope of a live session call
     /// on this very endpoint. Neither the payload nor the plugin supplies its session.
+    #[cfg(test)]
     pub(super) fn bus_context(&self) -> Result<super::BusContext, CallError> {
+        self.bus_context_inner(false)
+    }
+
+    /// Build a [`BusContext`] for `CapabilityDirectory` dispatch.
+    ///
+    /// Unknown or expired non-zero `context_token`s are always rejected with
+    /// `STATUS_PERMISSION_DENIED`. Sessionless calls (`context_token == 0` or
+    /// a live scope with `session == None`) produce `BusContext { session: None, .. }`
+    /// so `16@2` system-mount calls (`hya.api/*`, `hya.hook/*`) work from
+    /// `Service::start()` and global handlers while exact-contract / session-scoped
+    /// methods still require `Some(session)`.
+    pub(super) fn bus_context_opt(&self) -> Result<super::BusContext, CallError> {
+        self.bus_context_inner(true)
+    }
+
+    fn bus_context_inner(&self, allow_sessionless: bool) -> Result<super::BusContext, CallError> {
         let token = self.options.context_token;
-        if token == 0 {
-            return Err(ffi::STATUS_PERMISSION_DENIED.into());
-        }
-        let (session, parent_deadline, cancel, stack_cursor, mount_point) = {
+        let (session, parent_deadline, cancel, stack_cursor, mount_point) = if token == 0 {
+            if !allow_sessionless {
+                return Err(ffi::STATUS_PERMISSION_DENIED.into());
+            }
+            (None, 0, CancellationToken::new(), 0, None)
+        } else {
             let mut scopes = lock(&self.endpoint.scopes);
             let scope = scopes
                 .get_mut(&token)
                 .ok_or(ffi::STATUS_PERMISSION_DENIED)?;
-            let session = scope.session.ok_or(ffi::STATUS_PERMISSION_DENIED)?;
+            if !allow_sessionless && scope.session.is_none() {
+                return Err(ffi::STATUS_PERMISSION_DENIED.into());
+            }
             let cancel = scope.bus_lifetime.get_or_insert_default().child_token();
             (
-                session,
+                scope.session,
                 scope.deadline_mono_ns,
                 cancel,
                 scope.stack_cursor,

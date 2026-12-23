@@ -682,6 +682,16 @@ pub(crate) async fn prepare_source(
         rt.capabilities
             .contains(&crate::bundle::PreparedNativeCapability::Providers)
     });
+    let eff_mounts = crate::bundle::effective_mounts(bundle);
+    #[cfg(all(unix, feature = "native-v3"))]
+    if let Some(host) = parts.host_runtime {
+        let consumes: std::collections::HashSet<String> = eff_mounts
+            .consumes
+            .iter()
+            .filter_map(|c| c.effective_point().ok().map(|p| p.canonical()))
+            .collect();
+        host.bus.policy.register_declared_consumes(id, consumes);
+    }
     #[cfg(all(unix, feature = "native-v3"))]
     let (native, mut bundle_providers, regs, native_hooks, native_apis, stateful) =
         if crate::tool_loader::is_v3_bundle(bundle) {
@@ -1035,7 +1045,6 @@ pub(crate) async fn prepare_source(
             owner._root = root_guard;
         }
     }
-    let eff_mounts = crate::bundle::effective_mounts(bundle);
     let mut mount_nodes: Vec<crate::engine::mount_table::MountNode> = eff_mounts
         .exports
         .iter()
@@ -1129,15 +1138,6 @@ pub(crate) async fn prepare_source(
             node.needs_start = offer.needs_start;
             mount_nodes.push(node);
         }
-    }
-    #[cfg(all(unix, feature = "native-v3"))]
-    if let Some(host) = parts.host_runtime {
-        let consumes: std::collections::HashSet<String> = eff_mounts
-            .consumes
-            .iter()
-            .filter_map(|c| c.effective_point().ok().map(|p| p.canonical()))
-            .collect();
-        host.bus.policy.register_declared_consumes(id, consumes);
     }
 
     let mut source = RuntimeSource::new(

@@ -55,6 +55,9 @@ impl directory::Handler<DirectoryCall, Attachment> for Directory {
         req: Packet<DiscoverCapabilitiesRequest, Attachment>,
     ) -> Result<Packet<DiscoverCapabilitiesResponse, Attachment>, CallError> {
         call.ctx.check()?;
+        if call.ctx.session.is_none() && req.message.mount_point.is_none() {
+            return Err(STATUS_PERMISSION_DENIED.into());
+        }
         Ok(Packet::new(
             self.bus.discover(call.ctx.clone(), req.message).await?,
         ))
@@ -66,6 +69,11 @@ impl directory::Handler<DirectoryCall, Attachment> for Directory {
         req: Packet<InvokeCapabilityRequest, Attachment>,
     ) -> Result<Packet<InvokeCapabilityResponse, Attachment>, CallError> {
         call.ctx.check()?;
+        if call.ctx.session.is_none()
+            && (req.message.exact.is_some() || req.message.mount_point.is_none())
+        {
+            return Err(STATUS_PERMISSION_DENIED.into());
+        }
         let port: Arc<dyn BusCallPort> = Arc::clone(&call.port);
         let reply = self
             .bus
@@ -80,6 +88,9 @@ impl directory::Handler<DirectoryCall, Attachment> for Directory {
         req: Packet<InvokeNextRequest, Attachment>,
     ) -> Result<Packet<InvokeCapabilityResponse, Attachment>, CallError> {
         call.ctx.check()?;
+        if call.ctx.session.is_none() {
+            return Err(STATUS_PERMISSION_DENIED.into());
+        }
         let port: Arc<dyn BusCallPort> = Arc::clone(&call.port);
         let reply = self
             .bus
@@ -94,6 +105,9 @@ impl directory::Handler<DirectoryCall, Attachment> for Directory {
         req: Packet<OpenBusStreamRequest, Attachment>,
     ) -> Result<Packet<OpenBusStreamResponse, Attachment>, CallError> {
         call.ctx.check()?;
+        if call.ctx.session.is_none() {
+            return Err(STATUS_PERMISSION_DENIED.into());
+        }
         let port: Arc<dyn BusCallPort> = Arc::clone(&call.port);
         Ok(Packet::new(
             self.bus
@@ -114,7 +128,7 @@ impl Directory {
         {
             return Err(STATUS_RESOURCE_EXHAUSTED.into());
         }
-        let ctx = call.bus_context()?;
+        let ctx = call.bus_context_opt()?;
         let _lifetime = ctx.cancel.clone().drop_guard();
         ctx.check()?;
         let child = DirectoryCall {

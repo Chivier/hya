@@ -63,7 +63,7 @@ async fn cancelling_one_reverse_call_preserves_sibling_borrowers() {
     first.inner.cancel();
     assert_eq!(a.check().unwrap_err().code, ffi::STATUS_CANCELLED);
     assert!(b.check().is_ok());
-    assert_eq!(b.session, session);
+    assert_eq!(b.session, Some(session));
     let mut parents = lock(&first.endpoint.scopes);
     let parent = parents.remove(&22).unwrap();
     parent.bus_lifetime.unwrap().cancel();
