@@ -1895,6 +1895,7 @@ impl Serialize for BundleWithoutDigest<'_> {
             tool_plane,
             profile,
             services,
+            mounts,
             digest: _,
             agents,
             tools,
@@ -1937,6 +1938,9 @@ impl Serialize for BundleWithoutDigest<'_> {
         }
         if let Some(v) = services {
             map.serialize_entry("services", v)?;
+        }
+        if let Some(v) = mounts {
+            map.serialize_entry("mounts", v)?;
         }
         // `serde_json` uses `preserve_order` (`IndexMap`), where `Map::remove("digest")`
         // performs `swap_remove`, moving the last serialized top-level field (`cli` if
@@ -2587,6 +2591,7 @@ mod tests {
         let minimal = Bundle {
             profile: None,
             services: None,
+            mounts: None,
             format_version: PREPARED_FORMAT_VERSION,
             identity: BundleIdentity {
                 id: "acme/minimal".into(),
@@ -2633,6 +2638,7 @@ mod tests {
         let mut full = Bundle {
             profile: None,
             services: None,
+            mounts: None,
             format_version: PREPARED_FORMAT_VERSION,
             identity: BundleIdentity {
                 id: "acme/full".into(),

@@ -811,6 +811,7 @@ fn prepare_bundle(
         services: m
             .services
             .filter(|s| s.run_in == PreparedServiceRunIn::Server),
+        mounts: None,
         format_version: PREPARED_FORMAT_VERSION,
         check: m.check.map(|c| PreparedCheck {
             command: c.command,
