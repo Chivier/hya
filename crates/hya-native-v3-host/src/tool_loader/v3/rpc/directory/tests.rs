@@ -331,6 +331,7 @@ async fn encoded_control_limits_apply_to_discover_and_invoke_in_both_directions(
                         spec: None,
                     }),
                     payload: vec![2],
+                    prepared_events: Vec::new(),
                 });
                 let expected =
                     (input <= MAX && output <= MAX).then(|| encoded(enc, response.clone()));
@@ -413,6 +414,7 @@ async fn invoke_payload_and_control_frame_cross_product() {
                                     spec: None,
                                 }),
                                 payload: vec![0xfe; if output <= MAX { output } else { 0 }],
+                                prepared_events: Vec::new(),
                             });
                         response.payload.resize(output, 0xfe);
                         let expected = (admit && reply_len <= HOST_MESSAGE_BYTES)

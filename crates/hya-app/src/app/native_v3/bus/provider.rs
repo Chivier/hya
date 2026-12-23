@@ -102,6 +102,8 @@ impl<G: Generation> Endpoint for Provider<G> {
                 handle: self.handle,
                 exact: Some(write_spec(spec.clone())),
                 payload,
+                mount_point: None,
+                stack_cursor: 0,
             })
             .map_err(|_| Error::Limit)?
             .encode(encoding)

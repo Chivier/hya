@@ -45,7 +45,7 @@ pub(crate) fn validate(d: &DescribeResponse, apis: bool) -> anyhow::Result<()> {
         anyhow::ensure!(
             apis && e.interface == INTERFACE
                 && e.interface_id == capability_provider::ID
-                && e.revision == capability_provider::REVISION
+                && (1..=capability_provider::REVISION).contains(&e.revision)
                 && e.handle != 0
                 && !e.name.trim().is_empty()
                 && names.insert(&e.name)

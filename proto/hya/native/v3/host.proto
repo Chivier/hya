@@ -1558,6 +1558,7 @@ message InteractionQuestionAnswer {
 // Session-scoped, single-target. Authority comes from the live context.
 service CapabilityDirectory {
   option (hya.native.v3.interface_id) = 16;
+  option (hya.native.v3.interface_revision) = 2;
 
   rpc Discover(DiscoverCapabilitiesRequest) returns (DiscoverCapabilitiesResponse) {
     option (hya.native.v3.method_id) = 1;
@@ -1566,12 +1567,23 @@ service CapabilityDirectory {
   rpc Invoke(InvokeCapabilityRequest) returns (InvokeCapabilityResponse) {
     option (hya.native.v3.method_id) = 2;
   }
+
+  rpc InvokeNext(InvokeNextRequest) returns (InvokeCapabilityResponse) {
+    option (hya.native.v3.method_id) = 3;
+    option (hya.native.v3.introduced_in) = 2;
+  }
+
+  rpc OpenStream(OpenBusStreamRequest) returns (OpenBusStreamResponse) {
+    option (hya.native.v3.method_id) = 4;
+    option (hya.native.v3.introduced_in) = 2;
+  }
 }
 
 message DiscoverCapabilitiesRequest {
-  // Nonempty, same namespace/operation/major, distinct revisions.
+  // Nonempty for contract discovery; may be empty when mount_point is set.
   repeated CapabilitySpec accept = 1;
   optional string preferred_provider = 2;
+  optional string mount_point = 3;
 }
 
 message CapabilityMatch {
@@ -1591,9 +1603,36 @@ message InvokeCapabilityRequest {
   CapabilitySpec exact = 1;
   optional string preferred_provider = 2;
   bytes payload = 3;
+  optional string mount_point = 4;
 }
 
 message InvokeCapabilityResponse {
   CapabilityMatch served_by = 1;
   bytes payload = 2;
+  repeated PreparedEvent prepared_events = 3;
+}
+
+// Delegate down the active ExclusiveStack from the current call's cursor.
+message InvokeNextRequest {
+  bytes payload = 1;
+  optional string mount_point = 2;
+}
+
+message OpenBusStreamRequest {
+  CapabilitySpec exact = 1;
+  optional string preferred_provider = 2;
+  optional string mount_point = 3;
+  DeliveryClass delivery_class = 4;
+  uint64 session_byte_cap = 5;
+  uint64 global_byte_cap = 6;
+  uint32 session_record_cap = 7;
+  uint32 global_record_cap = 8;
+  bytes metadata = 9;
+}
+
+message OpenBusStreamResponse {
+  CapabilityMatch served_by = 1;
+  ConduitRef send_conduit = 2;
+  ConduitRef recv_conduit = 3;
+  uint64 stream_id = 4;
 }

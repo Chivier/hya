@@ -241,6 +241,7 @@ fn hya_bus_execute_envelope_limit_precedes_contract_validation() {
             Packet::<_, Attachment>::new(ExecuteCapabilityResponse {
                 exact: Some(exact),
                 payload: vec![0xff; BINARY_MAX_PAYLOAD],
+                prepared_event_offers: Vec::new(),
             })
             .encode(enc)
             .unwrap()

@@ -71,6 +71,7 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Basic {
         Ok(Packet::new(ExecuteCapabilityResponse {
             exact: msg.exact,
             payload: text.trim().as_bytes().to_vec(),
+            prepared_event_offers: Vec::new(),
         }))
     }
 }

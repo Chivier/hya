@@ -116,6 +116,7 @@ unsafe extern "C" fn binary_step(
             } else {
                 Vec::new()
             },
+            mount_point: None,
         }
         .encode_to_vec();
         match data {
@@ -304,6 +305,7 @@ impl BusHost for Directory {
                 } else {
                     req.payload
                 },
+                prepared_events: Vec::new(),
             })
         })
     }

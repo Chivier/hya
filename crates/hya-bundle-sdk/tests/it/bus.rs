@@ -135,6 +135,7 @@ async fn exact_invoke_checks_identity_digest_and_payload() {
         Packet::new(InvokeCapabilityResponse {
             served_by: Some(matched(provider, revision)),
             payload: b"done".to_vec(),
+            prepared_events: Vec::new(),
         })
     };
     let mut digest = response("test/a", 1);

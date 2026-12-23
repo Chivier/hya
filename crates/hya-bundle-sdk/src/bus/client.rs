@@ -113,6 +113,7 @@ pub async fn discover(
             Packet::new(DiscoverCapabilitiesRequest {
                 accept: accept.to_vec(),
                 preferred_provider: preferred.map(str::to_owned),
+                mount_point: None,
             }),
         )
         .await?;
@@ -170,6 +171,7 @@ pub async fn invoke(
                 exact: Some(exact.clone()),
                 preferred_provider: preferred.map(str::to_owned),
                 payload,
+                mount_point: None,
             })?,
         )
         .await?;
