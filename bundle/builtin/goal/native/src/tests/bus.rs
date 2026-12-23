@@ -37,6 +37,7 @@ fn respond(host: &TestHost, provider: &str, payload: &[u8]) -> Result<(), CallEr
         Ok(Packet::new(h::InvokeCapabilityResponse {
             served_by: Some(target(provider)),
             payload: payload.to_vec(),
+            prepared_events: Vec::new(),
         })),
     )
 }
@@ -262,6 +263,7 @@ fn binary_response(host: &TestHost, payload: &[u8]) -> Result<(), CallError> {
         Ok(Packet::new(h::InvokeCapabilityResponse {
             served_by: Some(binary_target("test/binary")),
             payload: payload.to_vec(),
+            prepared_events: Vec::new(),
         })),
     )
 }
