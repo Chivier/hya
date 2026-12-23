@@ -11,3 +11,12 @@ runtime:
   capabilities: [providers]
   required_interfaces:
     - { interface_id: 203, min_revision: 2 }
+mounts:
+  exports:
+    - point: hya.provider/openai-chatgpt
+      topology: exclusive
+      mode: scoped
+      streams: true
+    - point: hya.oauth/chatgpt-plan
+      topology: exclusive
+      mode: scoped

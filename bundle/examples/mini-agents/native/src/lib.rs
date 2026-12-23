@@ -217,7 +217,7 @@ fn error(code: u32, message: String) -> CallError {
     }
 }
 
-hya_bus::export_native_bundle_v3!(MiniAgents, id = "example/mini-agents", version = "0.2.7");
+hya_bus::export_native_bundle_v3!(MiniAgents, id = "example/mini-agents", version = "0.2.8");
 
 #[cfg(test)]
 mod tests {

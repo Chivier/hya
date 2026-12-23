@@ -8,9 +8,77 @@ import sys
 import yaml
 
 
+SYSTEM_MOUNT_KINDS = {
+    "tool",
+    "hook",
+    "api",
+    "provider",
+    "oauth",
+    "uri",
+    "driver",
+    "reducer",
+    "rewriter",
+    "post_write",
+    "skill",
+    "agent",
+    "command",
+}
+MOUNT_TOPOLOGIES = {"exclusive", "pipeline", "fan_out"}
+MOUNT_MODES = {"pure", "scoped"}
+RESERVED_TOOL_MOUNTS = {"hya.tool/todo", "hya.tool/rewrite"}
+
+
 def require(ok, subject, message):
     if not ok:
         raise ValueError(f"{subject}: {message}")
+
+
+def validate_mount_point(subject, point):
+    require(isinstance(point, str) and "/" in point, subject, f"invalid mount point {point!r}")
+    prefix, _, target = point.partition("/")
+    require(bool(prefix) and bool(target), subject, f"empty segment in mount point {point!r}")
+    if prefix.startswith("hya."):
+        kind = prefix.removeprefix("hya.")
+        require(kind in SYSTEM_MOUNT_KINDS, subject, f"unknown system mount kind {kind!r} in {point!r}")
+    else:
+        require(prefix not in {"hya", "host"} and not prefix.startswith("host."),
+                subject, f"reserved mount prefix in {point!r}")
+
+
+def check_mounts(name, bundle, runtime):
+    for key in ("required_interfaces", "optional_interfaces"):
+        for iface in runtime.get(key, []):
+            require(iface.get("interface_id") != 7, name,
+                    f"deprecated ExtensionRegistry (interface_id: 7) forbidden in {key}")
+    mounts = bundle.get("mounts")
+    require(isinstance(mounts, dict), name, "active bundle must declare explicit mounts")
+    exports = mounts.get("exports")
+    require(isinstance(exports, list), name, "mounts.exports must be a list")
+    for entry in exports:
+        require(isinstance(entry, dict), name, "each mounts.exports entry must be a mapping")
+        point = entry.get("point")
+        validate_mount_point(name, point)
+        require(point not in RESERVED_TOOL_MOUNTS, name, f"reserved kernel tool mount {point!r}")
+        require(entry.get("topology") in MOUNT_TOPOLOGIES, name,
+                f"invalid mount topology {entry.get('topology')!r} on {point!r}")
+        require(entry.get("mode") in MOUNT_MODES, name,
+                f"invalid mount mode {entry.get('mode')!r} on {point!r}")
+    consumes = mounts.get("consumes", [])
+    require(isinstance(consumes, list), name, "mounts.consumes must be a list")
+    for entry in consumes:
+        require(isinstance(entry, dict), name, "each mounts.consumes entry must be a mapping")
+        has_point = "point" in entry
+        has_contract = "contract" in entry
+        require(has_point ^ has_contract, name, "mounts.consumes entry must specify point or contract")
+        if has_point:
+            validate_mount_point(name, entry["point"])
+        else:
+            contract = entry["contract"]
+            require(isinstance(contract, dict)
+                    and isinstance(contract.get("namespace"), str) and contract["namespace"]
+                    and isinstance(contract.get("operation"), str) and contract["operation"]
+                    and isinstance(contract.get("major"), int),
+                    name, f"invalid mounts.consumes contract {contract!r}")
 
 
 def native_authors():
@@ -59,6 +127,7 @@ def main(dist):
             continue
         require(bundle["schema_version"] == 2 and name not in expected, path, "invalid or duplicate bundle")
         runtime = bundle.get("runtime", {})
+        check_mounts(name, bundle, runtime)
         kind = runtime.get("kind", "static")
         files = [a["path"] for a in bundle.get("assets", [])]
         if kind == "native":

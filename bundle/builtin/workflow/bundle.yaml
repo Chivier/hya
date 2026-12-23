@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/workflow
-  version: "0.2.7"
+  version: "0.2.8"
   publisher: hya
 namespace: workflow
 runtime:
@@ -12,9 +12,9 @@ runtime:
     - { interface_id: 1, min_revision: 1 }
     - { interface_id: 6, min_revision: 1 }
     - { interface_id: 4, min_revision: 1 }
-    - { interface_id: 7, min_revision: 1 }
     - { interface_id: 10, min_revision: 1 }
     - { interface_id: 13, min_revision: 1 }
+    - { interface_id: 16, min_revision: 2 }
   crate_dir: native
   capabilities:
     - tools
@@ -156,3 +156,26 @@ tui:
     - tui.workspace.read
     - tui.bundle_api
     - tui.extension_state.read
+mounts:
+  exports:
+    - point: hya.tool/workflow
+      topology: exclusive
+      mode: scoped
+    - point: hya.api/workflow
+      topology: exclusive
+      mode: scoped
+    - point: hya.reducer/workflow
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/hya-pir-planner
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/hya-pir-implementer
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/hya-pir-reviewer
+      topology: exclusive
+      mode: pure
+  consumes:
+    - point: hya.api/multi-agent
+      optional: false

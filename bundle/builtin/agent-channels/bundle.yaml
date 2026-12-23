@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/agent-channels
-  version: "0.2.7"
+  version: "0.2.8"
   publisher: hya
 namespace: agent-channels
 runtime:
@@ -12,9 +12,9 @@ runtime:
     - { interface_id: 1, min_revision: 1 }
     - { interface_id: 6, min_revision: 1 }
     - { interface_id: 3, min_revision: 1 }
-    - { interface_id: 7, min_revision: 1 }
     - { interface_id: 2, min_revision: 1 }
     - { interface_id: 5, min_revision: 1 }
+    - { interface_id: 16, min_revision: 2 }
   crate_dir: native
   capabilities:
     - tools
@@ -45,3 +45,35 @@ tui:
     - tui.transcript.read
     - tui.bundle_api
     - tui.extension_state.read
+mounts:
+  exports:
+    - point: hya.tool/send
+      topology: exclusive
+      mode: scoped
+    - point: hya.tool/list_channel
+      topology: exclusive
+      mode: scoped
+    - point: hya.api/agent-channels
+      topology: exclusive
+      mode: scoped
+    - point: hya.uri/channel
+      topology: exclusive
+      mode: scoped
+    - point: hya.hook/tool.execute.after
+      topology: pipeline
+      mode: scoped
+    - point: hya.hook/turn.admit
+      topology: pipeline
+      mode: scoped
+    - point: hya.hook/headless.run
+      topology: pipeline
+      mode: scoped
+    - point: hya.hook/session.end
+      topology: fan_out
+      mode: scoped
+    - point: hya.reducer/agent-channels
+      topology: exclusive
+      mode: pure
+  consumes:
+    - point: hya.api/multi-agent
+      optional: true

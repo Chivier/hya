@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya-extra/scout
-  version: "0.1.0"
+  version: "0.1.1"
   publisher: hya-extra
 resources:
   mcp:
@@ -24,3 +24,8 @@ agents:
         - harness:tool/grep
         - harness:tool/glob
         - zvec-grep
+mounts:
+  exports:
+    - point: hya.agent/scout
+      topology: exclusive
+      mode: pure

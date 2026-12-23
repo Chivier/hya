@@ -36,6 +36,22 @@ fn respond(host: &TestHost, route: Contract, payload: Vec<u8>) -> Result<(), Cal
         Ok(Packet::new(h::InvokeCapabilityResponse {
             served_by: Some(provider(route, "test/a")),
             payload,
+            prepared_events: Vec::new(),
+        })),
+    )
+}
+
+fn script_hook(host: &TestHost, output: Value) -> Result<(), CallError> {
+    let payload = serde_json::to_vec(&json!({ "output": output })).unwrap();
+    host.script(
+        directory::INVOKE,
+        Ok(Packet::new(h::InvokeCapabilityResponse {
+            served_by: Some(h::CapabilityMatch {
+                provider: "test/hook".into(),
+                spec: None,
+            }),
+            payload,
+            prepared_events: Vec::new(),
         })),
     )
 }
@@ -43,8 +59,8 @@ fn respond(host: &TestHost, route: Contract, payload: Vec<u8>) -> Result<(), Cal
 #[test]
 fn directory_is_optional() {
     let desc = Loop::new().describe();
-    assert_eq!(desc.optional, [hya_bus::bus::requirement()]);
-    assert!(!desc.requires.contains(&hya_bus::bus::requirement()));
+    assert_eq!(desc.optional, [hya_bus::bus::requirement_v2()]);
+    assert!(!desc.requires.contains(&hya_bus::bus::requirement_v2()));
 }
 
 #[tokio::test]
@@ -56,7 +72,6 @@ async fn verify_and_plan_use_independent_contracts_and_rediscover() -> Result<()
     let verify = HookLoopVerifier::new(&ctx, session, stub.clone());
     let plan = HookLoopPlanner::new(&ctx, session, stub.clone());
     let token = CancellationToken::new();
-    host.hook(PLANNER_HOOK, json!({"directive":"legacy"}));
 
     let reply = contract::Verdict {
         score: 36,
@@ -94,6 +109,7 @@ async fn verify_and_plan_use_independent_contracts_and_rediscover() -> Result<()
     assert_eq!(step.change_note, "new");
 
     host.script(directory::DISCOVER, Err(STATUS_NOT_FOUND.into()))?;
+    script_hook(&host, json!({"directive":"legacy"}))?;
     assert_eq!(call().await?.directive, "legacy");
     assert_eq!(stub.v_calls.load(Ordering::Relaxed), 0);
     assert_eq!(stub.p_calls.load(Ordering::Relaxed), 0);
@@ -198,7 +214,6 @@ async fn size_limit_is_applied_after_selection_and_cancellation_precedes_work()
 #[tokio::test]
 async fn stop_consult_fails_open_without_replaying_a_hook() -> Result<(), CallError> {
     let host = TestHost::new(LOOP_BUNDLE_ID);
-    host.hook(SHOULD_STOP_HOOK, json!({"stop":true,"reason":"legacy"}));
     let ctx = host.context();
     let stop = RuntimeShouldStopHook::new(&ctx, SessionId::new());
     let call = || stop.should_stop("target", "evidence");
@@ -222,6 +237,7 @@ async fn stop_consult_fails_open_without_replaying_a_hook() -> Result<(), CallEr
     respond(&host, SHOULD_STOP, vec![2])?;
     assert_eq!(call().await, None);
     host.script(directory::DISCOVER, Err(STATUS_NOT_FOUND.into()))?;
+    script_hook(&host, json!({"stop":true,"reason":"legacy"}))?;
     assert_eq!(call().await.as_deref(), Some("legacy"));
     Ok(())
 }
@@ -236,10 +252,10 @@ async fn an_out_of_range_hook_score_is_not_a_verdict() -> Result<(), CallError> 
     let plan = HookLoopPlanner::new(&ctx, session, stub.clone());
     let token = CancellationToken::new();
     host.script(directory::DISCOVER, Err(STATUS_NOT_FOUND.into()))?;
-    host.hook(
-        VERIFIER_HOOK,
+    script_hook(
+        &host,
         json!({"score":150, "satisfied":false, "evidence_quality":"claim_only", "critical_gaps":["g"]}),
-    );
+    )?;
     let last = verify.grade("target", "record", &token).await?;
     assert_eq!(stub.v_calls.load(Ordering::Relaxed), 1);
     assert!(last.score <= 100);
@@ -271,20 +287,20 @@ async fn unavailable_discovery_keeps_the_legacy_path() -> Result<(), CallError> 
     let plan = HookLoopPlanner::new(&ctx, session, stub.clone());
     let stop = RuntimeShouldStopHook::new(&ctx, session);
     let token = CancellationToken::new();
-    host.hook(
-        VERIFIER_HOOK,
-        json!({"score":90, "satisfied":true, "evidence_quality":"verified", "critical_gaps":[]}),
-    );
-    host.hook(PLANNER_HOOK, json!({"directive":"legacy"}));
-    host.hook(SHOULD_STOP_HOOK, json!({"stop":true,"reason":"legacy"}));
 
     host.script(directory::DISCOVER, Err(STATUS_UNAVAILABLE.into()))?;
+    script_hook(
+        &host,
+        json!({"score":90, "satisfied":true, "evidence_quality":"verified", "critical_gaps":[]}),
+    )?;
     let last = verify.grade("target", "record", &token).await?;
     assert_eq!(last.score, 90);
     host.script(directory::DISCOVER, Err(STATUS_UNAVAILABLE.into()))?;
+    script_hook(&host, json!({"directive":"legacy"}))?;
     let step = plan.plan_next("target", &[], &last, "", &token).await?;
     assert_eq!(step.directive, "legacy");
     host.script(directory::DISCOVER, Err(STATUS_UNAVAILABLE.into()))?;
+    script_hook(&host, json!({"stop":true,"reason":"legacy"}))?;
     assert_eq!(
         stop.should_stop("target", "record").await.as_deref(),
         Some("legacy")

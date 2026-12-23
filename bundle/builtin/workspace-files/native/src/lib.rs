@@ -275,7 +275,7 @@ fn parse_directory(requested: Option<&str>) -> Result<&Path, WorkspaceError> {
     Ok(path)
 }
 
-hya_bus::export_native_bundle_v3!(WorkspaceApi, id = "hya/workspace-files", version = "0.2.7");
+hya_bus::export_native_bundle_v3!(WorkspaceApi, id = "hya/workspace-files", version = "0.2.8");
 
 #[cfg(test)]
 mod tests;

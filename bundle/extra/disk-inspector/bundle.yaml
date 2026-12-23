@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya-extra/disk-inspector
-  version: "0.1.1"
+  version: "0.1.2"
   publisher: hya-extra
 runtime:
   kind: js
@@ -29,3 +29,8 @@ apis:
     path: /info
     description: Disk inspector provider identity and implemented capabilities
     response_schema: schemas/info.json
+mounts:
+  exports:
+    - point: hya.api/disk-inspector
+      topology: exclusive
+      mode: scoped

@@ -65,25 +65,14 @@ impl BundleAuthor for Goal {
     fn describe(&self) -> DescribeResponse {
         DescribeResponse {
             concurrency: Concurrency::Concurrent as i32,
-            requires: [
-                "SessionStore",
-                "CatalogReader",
-                "TurnRunner",
-                "ModelCaller",
-                "ExtensionRegistry",
-            ]
-            .map(|name| hya_bus::wire::handshake::InterfaceRequirement {
-                interface: format!("hya.native.v3.host.{name}"),
-                min_revision: 1,
-                min_host_release: None,
-            })
-            .into(),
-            // The same manifest must also load when built with the pinned SDK.
-            optional: vec![hya_bus::wire::handshake::InterfaceRequirement {
-                interface: "hya.native.v3.host.CapabilityDirectory".into(),
-                min_revision: 1,
-                min_host_release: None,
-            }],
+            requires: ["SessionStore", "CatalogReader", "TurnRunner", "ModelCaller"]
+                .map(|name| hya_bus::wire::handshake::InterfaceRequirement {
+                    interface: format!("hya.native.v3.host.{name}"),
+                    min_revision: 1,
+                    min_host_release: None,
+                })
+                .into(),
+            optional: vec![hya_bus::bus::requirement_v2()],
             exports: vec![
                 Export {
                     interface: "hya.native.v3.bundle.Driver".into(),
@@ -168,7 +157,7 @@ impl BundleAuthor for Goal {
     }
 }
 
-hya_bus::export_native_bundle_v3!(Goal, id = "hya/goal", version = "0.2.7");
+hya_bus::export_native_bundle_v3!(Goal, id = "hya/goal", version = "0.2.8");
 
 #[cfg(test)]
 mod tests;

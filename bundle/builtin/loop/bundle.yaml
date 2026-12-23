@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/loop
-  version: "0.2.7"
+  version: "0.2.8"
   publisher: hya
 namespace: loop
 runtime:
@@ -13,10 +13,9 @@ runtime:
     - { interface_id: 6, min_revision: 1 }
     - { interface_id: 3, min_revision: 1 }
     - { interface_id: 4, min_revision: 1 }
-    - { interface_id: 7, min_revision: 1 }
     - { interface_id: 5, min_revision: 1 }
   optional_interfaces:
-    - { interface_id: 16, min_revision: 1 }
+    - { interface_id: 16, min_revision: 2 }
   crate_dir: native
   capabilities:
     - services
@@ -86,3 +85,33 @@ tui:
     - tui.action
     - tui.session.read
     - tui.bundle_api
+mounts:
+  exports:
+    - point: hya.driver/loop
+      topology: exclusive
+      mode: scoped
+    - point: hya.api/loop
+      topology: exclusive
+      mode: scoped
+    - point: hya.skill/loop-verifier-prompt
+      topology: exclusive
+      mode: pure
+    - point: hya.skill/loop-planner-prompt
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/hya-loop-verifier
+      topology: exclusive
+      mode: pure
+  consumes:
+    - contract: { namespace: loop/evaluation, operation: verifier, major: 1, min_revision: 1 }
+      optional: true
+    - contract: { namespace: loop/evaluation, operation: planner, major: 1, min_revision: 1 }
+      optional: true
+    - contract: { namespace: loop/evaluation, operation: should_stop, major: 1, min_revision: 1 }
+      optional: true
+    - point: hya.hook/hya/loop:verifier
+      optional: true
+    - point: hya.hook/hya/loop:planner
+      optional: true
+    - point: hya.hook/hya/loop:should_stop
+      optional: true

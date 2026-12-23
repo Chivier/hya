@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/workspace-files
-  version: "0.2.7"
+  version: "0.2.8"
   publisher: hya
 runtime:
   kind: native
@@ -12,3 +12,14 @@ runtime:
     - { interface_id: 6, min_revision: 1 }
   crate_dir: native
   capabilities: [apis, hooks]
+mounts:
+  exports:
+    - point: hya.api/workspace-files
+      topology: exclusive
+      mode: scoped
+    - point: hya.hook/permission.ask
+      topology: pipeline
+      mode: scoped
+    - point: hya.hook/chat.params
+      topology: pipeline
+      mode: scoped

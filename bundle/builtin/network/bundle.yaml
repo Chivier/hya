@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/network
-  version: "0.2.7"
+  version: "0.2.8"
   publisher: hya
 namespace: network
 runtime:
@@ -27,3 +27,14 @@ resources:
 assets:
   - id: config-example
     path: config.example.yml
+mounts:
+  exports:
+    - point: hya.tool/webfetch
+      topology: exclusive
+      mode: scoped
+    - point: hya.tool/websearch
+      topology: exclusive
+      mode: scoped
+    - point: hya.hook/tool.visibility
+      topology: pipeline
+      mode: scoped

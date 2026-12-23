@@ -43,7 +43,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 hya-bus-transport = { path = "crates/hya-bus-transport" }
 hya-bundle-native-v3 = { path = "crates/hya-bundle-native-v3" }
-hya-bus = { path = ".abi-sdk-v3/crates/hya-bus" }
+hya-bus = { version = "2.1", path = ".abi-sdk-v3/crates/hya-bus" }
 hya-bundle-loop-contract = { path = "shared/loop-contract" }
 hya-native-v3-wire = { path = ".abi-sdk-v3/crates/hya-native-v3-wire" }
 hya-bundle-goal-evaluation = { path = "shared/goal-evaluation" }

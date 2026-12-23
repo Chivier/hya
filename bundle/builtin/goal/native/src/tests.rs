@@ -115,9 +115,15 @@ async fn goal_driver_runs_the_host_turn_then_judges_the_transcript() -> Result<(
     use hya_bus::{Packet, SessionId};
 
     let host = TestHost::new(BUNDLE_ID);
+    // `prepare` probes `hya.hook/hya/goal:evaluate` via `CapabilityDirectory::Discover`,
+    // and `via_bus::evaluate` probes the `hya.goal/evaluate` contract.
+    host.script(
+        capability_directory::DISCOVER,
+        Err(hya_bus::status::STATUS_NOT_FOUND.into()),
+    )?;
     #[cfg(hya_bus)]
     host.script(
-        hya_bus::dispatch::host::capability_directory::DISCOVER,
+        capability_directory::DISCOVER,
         Err(hya_bus::status::STATUS_NOT_FOUND.into()),
     )?;
     let session = SessionId::new().to_string();
@@ -175,7 +181,7 @@ async fn goal_driver_runs_the_host_turn_then_judges_the_transcript() -> Result<(
     Ok(())
 }
 
-use hya_bus::dispatch::host::{extension_registry, model_caller, session_store, turn_runner};
+use hya_bus::dispatch::host::{capability_directory, model_caller, session_store, turn_runner};
 use hya_bus::test_host::TestHost;
 use hya_bus::wire::{self as w, host as h};
 use hya_bus::{Packet, SessionId};
@@ -222,14 +228,26 @@ fn model_reply(host: &TestHost, text: &str) -> Result<(), CallError> {
     )
 }
 
+fn script_hook_reply(host: &TestHost, output: serde_json::Value) -> Result<(), CallError> {
+    let payload = serde_json::to_vec(&json!({ "output": output })).unwrap();
+    host.script(
+        capability_directory::INVOKE,
+        Ok(Packet::new(h::InvokeCapabilityResponse {
+            served_by: Some(h::CapabilityMatch {
+                provider: "test/hook".into(),
+                spec: None,
+            }),
+            payload,
+            prepared_events: Vec::new(),
+        })),
+    )
+}
+
 #[tokio::test]
 async fn plugin_evaluator_hook_outranks_model_and_falls_back_on_malformed_or_error()
 -> Result<(), CallError> {
     let host = TestHost::new(BUNDLE_ID);
-    host.hook(
-        EVALUATE_HOOK,
-        json!({"met": true, "reason": "hook evidence"}),
-    );
+    script_hook_reply(&host, json!({"met": true, "reason": "hook evidence"}))?;
     model_reply(&host, r#"{"met":true,"reason":"model evidence"}"#)?;
     let context = host.context();
     let evaluator = PluginGoalEvaluator::new(&context, None)
@@ -243,7 +261,7 @@ async fn plugin_evaluator_hook_outranks_model_and_falls_back_on_malformed_or_err
         "hook evidence"
     );
 
-    host.hook(EVALUATE_HOOK, json!({"met":"not a boolean"}));
+    script_hook_reply(&host, json!({"met":"not a boolean"}))?;
     assert_eq!(
         evaluator
             .evaluate("goal", "evidence", &cancel)
@@ -252,10 +270,7 @@ async fn plugin_evaluator_hook_outranks_model_and_falls_back_on_malformed_or_err
         "model evidence"
     );
 
-    host.script(
-        extension_registry::INVOKE_HOOK,
-        Err(STATUS_UNAVAILABLE.into()),
-    )?;
+    host.script(capability_directory::INVOKE, Err(STATUS_UNAVAILABLE.into()))?;
     model_reply(&host, r#"{"met":false,"reason":"no evidence"}"#)?;
     assert_eq!(
         evaluator.evaluate("goal", "evidence", &cancel).await?,
@@ -271,14 +286,8 @@ async fn plugin_evaluator_hook_outranks_model_and_falls_back_on_malformed_or_err
 async fn plugin_errors_without_a_fallback_are_not_success_and_cancellation_propagates()
 -> Result<(), CallError> {
     let host = TestHost::new(BUNDLE_ID);
-    host.script(
-        extension_registry::INVOKE_HOOK,
-        Err(STATUS_UNAVAILABLE.into()),
-    )?;
-    host.script(
-        extension_registry::INVOKE_HOOK,
-        Err(STATUS_CANCELLED.into()),
-    )?;
+    host.script(capability_directory::INVOKE, Err(STATUS_UNAVAILABLE.into()))?;
+    host.script(capability_directory::INVOKE, Err(STATUS_CANCELLED.into()))?;
     let context = host.context();
     let evaluator = PluginGoalEvaluator::new(&context, None);
     let cancel = CancellationToken::new();

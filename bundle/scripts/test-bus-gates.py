@@ -29,18 +29,47 @@ class SdkGate(unittest.TestCase):
         self.write_manifest(3, ["binary_driver"])
         prepare(self.sdk)
         self.assertTrue((self.facade / "legacy.rs").exists())
+        self.assertIn('version = "2.1.0"', (self.facade / "Cargo.toml").read_text())
+        # Compatibility shim is idempotent and never satisfies release.
+        before = (self.facade / "Cargo.toml").read_text()
+        prepare(self.sdk)
+        self.assertEqual((self.facade / "Cargo.toml").read_text(), before)
+        with self.assertRaises(ValueError):
+            prepare(self.sdk, require_release=True)
+
+    def test_experimental_layout_three_with_facade_stays_out_of_releases(self):
+        self.write_manifest(3, ["binary_driver", "json_driver"])
+        (self.facade / "src").mkdir(parents=True)
+        (self.facade / "src/lib.rs").touch()
+        (self.facade / "Cargo.toml").touch()
+        prepare(self.sdk)
+        self.assertFalse((self.facade / "legacy.rs").exists())
         with self.assertRaises(ValueError):
             prepare(self.sdk, require_release=True)
 
     def test_release_needs_the_real_facade_and_feature_list(self):
-        self.write_manifest(4, ["binary_driver"])
+        needed = [
+            "binary_driver",
+            "json_driver",
+            "bus_attachments",
+            "unified_mounts",
+            "invoke_next",
+            "bus_streams",
+            "scoped_bus",
+        ]
+        self.write_manifest(4, needed)
         with self.assertRaises(ValueError):
             prepare(self.sdk, require_release=True)
         (self.facade / "src").mkdir(parents=True)
         (self.facade / "src/lib.rs").touch()
         (self.facade / "Cargo.toml").touch()
         prepare(self.sdk, require_release=True)
-        for layout, features in [(3, ["binary_driver"]), (4, []), (4, "binary_driver")]:
+        for layout, features in [(3, needed), (4, []), (4, ["binary_driver", "json_driver"]),
+                                 (4, ["binary_driver", "json_driver", "bus_attachments"]),
+                                 (4, [f for f in needed if f != "unified_mounts"]),
+                                 (4, [f for f in needed if f != "scoped_bus"]),
+                                 (4, " ".join(needed)),
+                                 (4, [*needed, {}])]:
             with self.subTest(layout=layout, features=features):
                 self.write_manifest(layout, features)
                 prepare(self.sdk)

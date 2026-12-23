@@ -2,6 +2,14 @@
 // verify their asset lists independently of the source checkout.
 import { strict as assert } from "node:assert";
 import { join, resolve } from "node:path";
+import {
+  ProcessBus,
+  declareMounts,
+  mountOffer,
+  streamClose,
+  streamCredit,
+  streamFrame,
+} from "./process";
 
 const unpacked = Bun.argv[2];
 const entries = [
@@ -37,6 +45,7 @@ for (const [name, ...argv] of entries) {
   assert.equal(replies[0].id, "start");
   assert.equal(replies[0].result.protocol_version, 1);
   assert.equal(replies[0].result.plugin.id, name);
+  assert.ok(Array.isArray(replies[0].result.mounts) && replies[0].result.mounts.length > 0, `${name} missing mounts`);
   assert.deepEqual(replies[1], { jsonrpc: "2.0", id: 2, result: {} });
   console.log(name, "PASS");
 }
@@ -69,3 +78,81 @@ assert.equal(call.method, "host/capability");
 assert.equal(failed.id, "usage");
 assert.deepEqual(failed.result, { status: 500, body: { error: "Malformed host response" } });
 console.log("malformed reverse response PASS");
+
+// Exercise ProcessBus v2 mounts helper, invoke, invokeNext, and credit-windowed streaming.
+async function exerciseBusV2(): Promise<void> {
+  const mounts = declareMounts([
+    mountOffer("hya.tool/example", { topology: "exclusive", mode: "scoped", supports_stream: true }),
+  ]);
+  assert.deepEqual(mounts, [{
+    point: "hya.tool/example",
+    topology: "exclusive",
+    mode: "scoped",
+    supports_stream: true,
+  }]);
+
+  const sent: Record<string, unknown>[] = [];
+  const bus = new ProcessBus({
+    write: (frame) => { sent.push(frame as Record<string, unknown>); },
+    flush: async (frame) => { sent.push(frame as Record<string, unknown>); },
+    defaultStreamCredit: 2,
+  });
+
+  const invokePromise = bus.invoke({ mount_point: "hya.api/workspace-files", payload: { ok: true } });
+  const invokeFrame = sent.shift()!;
+  assert.equal(invokeFrame.method, "bus/invoke");
+  assert.equal(
+    bus.dispatchBusFrame({
+      jsonrpc: "2.0",
+      id: invokeFrame.id,
+      result: { served_by: { provider: "hya/workspace-files" }, payload: { ok: 1 } },
+    }),
+    true,
+  );
+  assert.deepEqual(await invokePromise, { served_by: { provider: "hya/workspace-files" }, payload: { ok: 1 } });
+
+  const nextPromise = bus.invokeNext({ mount_point: "hya.tool/read", payload: { path: "README.md" } });
+  const nextFrame = sent.shift()!;
+  assert.equal(nextFrame.method, "bus/invoke_next");
+  assert.equal(
+    bus.dispatchBusFrame({
+      jsonrpc: "2.0",
+      id: nextFrame.id,
+      result: { served_by: { provider: "builtin" }, payload: { text: "hi" } },
+    }),
+    true,
+  );
+  assert.deepEqual(await nextPromise, { served_by: { provider: "builtin" }, payload: { text: "hi" } });
+
+  const openPromise = bus.openStream({ mount_point: "hya.api/workspace-files", initial_credit: 2 });
+  const openFrame = sent.shift()!;
+  assert.equal(openFrame.method, "bus/stream_open");
+  const openParams = openFrame.params as { stream_id: string };
+  bus.dispatchBusFrame({
+    jsonrpc: "2.0",
+    id: openFrame.id,
+    result: { stream_id: openParams.stream_id, initial_credit: 1 },
+  });
+  const stream = await openPromise;
+  await stream.sendFrame({ chunk: 1 });
+  assert.equal(stream.peerCredit, 0);
+  const blockedSend = stream.sendFrame({ chunk: 2 });
+  assert.equal(sent.length, 1);
+  bus.dispatchBusFrame(streamCredit(openParams.stream_id, 1));
+  await blockedSend;
+  assert.equal(sent.length, 2);
+
+  const iter = stream[Symbol.asyncIterator]();
+  bus.dispatchBusFrame(streamFrame(openParams.stream_id, 1, { reply: "a" }));
+  const first = await iter.next();
+  assert.equal(first.done, false);
+  assert.deepEqual(first.value.payload, { reply: "a" });
+  assert.ok(sent.some((frame) => frame.method === "bus/stream_credit"), "expected credit replenishment");
+  bus.dispatchBusFrame(streamClose(openParams.stream_id));
+  const ended = await iter.next();
+  assert.equal(ended.done, true);
+  bus.close();
+  console.log("ProcessBus v2 invoke/invokeNext/stream PASS");
+}
+
+await exerciseBusV2();

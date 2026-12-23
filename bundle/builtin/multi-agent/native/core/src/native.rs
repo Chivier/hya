@@ -191,7 +191,6 @@ impl BundleAuthor for MultiAgent {
                 ("ModelCaller", 1),
                 ("EventBus", 1),
                 ("CatalogReader", 1),
-                ("ExtensionRegistry", 1),
                 ("DeadlineService", 1),
                 ("StreamGovernor", 1),
                 ("ToolHost", 2),
@@ -201,7 +200,9 @@ impl BundleAuthor for MultiAgent {
                 min_revision,
                 min_host_release: None,
             })
-            .into(),
+            .into_iter()
+            .chain([hya_bus::bus::requirement_v2()])
+            .collect(),
             exports: [
                 (
                     "Service",

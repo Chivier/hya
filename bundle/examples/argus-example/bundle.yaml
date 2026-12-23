@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/argus-example
-  version: "0.1.0"
+  version: "0.1.1"
   publisher: hya
 assets:
   - { id: argus, path: workflows/argus.hya.md }
@@ -37,3 +37,35 @@ agents:
   - id: argus-final-verifier
     role: subagent
     prompt: prompts/final-verifier.md
+mounts:
+  exports:
+    - point: hya.agent/argus-investigator
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/argus-planner
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/argus-implementer
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/argus-test-engineer
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/argus-architecture-reviewer
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/argus-quality-reviewer
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/argus-synthesizer
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/argus-behavior-verifier
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/argus-scope-verifier
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/argus-final-verifier
+      topology: exclusive
+      mode: pure

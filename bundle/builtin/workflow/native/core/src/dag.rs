@@ -1158,7 +1158,7 @@ pub(crate) mod members {
     use serde_json::{Value, json};
     use tokio_util::sync::CancellationToken;
 
-    const MULTI_AGENT: &str = "hya/multi-agent";
+    const MULTI_AGENT: &str = "hya.api/multi-agent";
 
     /// A parked member `POST /members/spawn` created under the lead.
     #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]

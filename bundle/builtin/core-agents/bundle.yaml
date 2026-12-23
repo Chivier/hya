@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/core-agents
-  version: "0.1.1"
+  version: "0.1.2"
   publisher: hya
 tool_plane: full
 default_agent: hya-main
@@ -16,3 +16,11 @@ agents:
     role: subagent
     prompt: prompts/hya-title.md
     private: true
+mounts:
+  exports:
+    - point: hya.agent/hya-main
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/hya-title
+      topology: exclusive
+      mode: pure

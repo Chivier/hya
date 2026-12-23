@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya-extra/zvec-grep
-  version: "0.1.0"
+  version: "0.1.1"
   publisher: hya-extra
 resources:
   mcp:
@@ -11,3 +11,8 @@ resources:
   skills:
     - id: zvec-grep
       path: resources/skills/zvec-grep/SKILL.md
+mounts:
+  exports:
+    - point: hya.skill/zvec-grep
+      topology: exclusive
+      mode: pure
