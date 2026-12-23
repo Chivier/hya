@@ -119,4 +119,77 @@ impl TurnBinding {
             id != caller && trusted(id) && allow(id, s)
         })
     }
+
+    /// Resolve an `ExclusiveStack` mount point (e.g. `hya.api/workspace-files` or `<ns>/<op>`)
+    /// from the pinned session snapshot, returning `(stack_cursor, node)`.
+    pub fn resolve_mount_point(
+        &self,
+        caller: &str,
+        caller_instance: u64,
+        point: &str,
+        preferred: Option<&str>,
+        allow: impl Fn(&str, &str) -> bool,
+    ) -> Result<(usize, &crate::mount_table::MountNode), Error> {
+        let dir = &self.snapshot.directory;
+        let trusted = |id: &str| {
+            self.project_bundle_dirs()
+                .get(id)
+                .is_none_or(|p| self.allows_bundle_dir(p))
+        };
+        if !dir.is_caller(caller, caller_instance) || !trusted(caller) {
+            return Err(Error::Denied);
+        }
+        let stack = self
+            .snapshot
+            .mount_table
+            .exclusive(point)
+            .ok_or(Error::Missing)?;
+        if stack.status == crate::mount_table::MountStatus::Conflict {
+            return Err(Error::Conflict);
+        }
+        let (cursor, node) = match preferred {
+            Some(provider) => stack.by_provider(provider).ok_or(Error::Missing)?,
+            None => (0, stack.active().ok_or(Error::Missing)?),
+        };
+        if node.provider_id == caller
+            || !trusted(&node.provider_id)
+            || !allow(&node.provider_id, point)
+        {
+            return Err(Error::Denied);
+        }
+        Ok((cursor, node))
+    }
+
+    /// Advance `stack_cursor` by one along the pinned `ExclusiveStack` for `bus::invoke_next`.
+    ///
+    /// Returns `Error::Missing` when already at the bottom of the stack.
+    pub fn resolve_mount_next(
+        &self,
+        caller: &str,
+        caller_instance: u64,
+        point: &str,
+        current_cursor: usize,
+        allow: impl Fn(&str, &str) -> bool,
+    ) -> Result<(usize, &crate::mount_table::MountNode), Error> {
+        let dir = &self.snapshot.directory;
+        let trusted = |id: &str| {
+            self.project_bundle_dirs()
+                .get(id)
+                .is_none_or(|p| self.allows_bundle_dir(p))
+        };
+        if !dir.is_caller(caller, caller_instance) || !trusted(caller) {
+            return Err(Error::Denied);
+        }
+        let stack = self
+            .snapshot
+            .mount_table
+            .exclusive(point)
+            .ok_or(Error::Missing)?;
+        let next_cursor = current_cursor.checked_add(1).ok_or(Error::Missing)?;
+        let node = stack.next_after(current_cursor).ok_or(Error::Missing)?;
+        if !trusted(&node.provider_id) || !allow(&node.provider_id, point) {
+            return Err(Error::Denied);
+        }
+        Ok((next_cursor, node))
+    }
 }

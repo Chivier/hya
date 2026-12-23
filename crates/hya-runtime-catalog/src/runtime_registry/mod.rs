@@ -34,10 +34,16 @@ use crate::{
     bundle_apis::{BundleApiProvider, PublishedBundleApis, SourceApi, SourceApis},
     catalog_scope::{CatalogScope, ScopeCache, ScopeKey, ScopePin},
     hooks::{HookChain, HookEntry, NativeHook},
+    mount_table::{
+        BusMountTable, ExecutionMode, MountDiagnostic, MountNode, MountPolicyOverride,
+        MountTopology, ScopeTier,
+    },
     permission_mode::{PublishedPermissionMode, RuntimePermissionMode},
 };
 use futures::future::BoxFuture;
-use hya_domain::domain::{ConfigGeneration, ModelRef, SessionId, ToolName, ToolSchema};
+use hya_domain::domain::{
+    ConfigGeneration, ModelRef, SessionId, ToolName, ToolSchema, effects::EffectClass,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -201,6 +207,8 @@ pub struct RuntimeSource {
     commands: Vec<BundleCommandTemplate>,
     apis: Option<Arc<SourceApis>>,
     permission_modes: Vec<RuntimePermissionMode>,
+    scope_tier: ScopeTier,
+    mount_nodes: Vec<MountNode>,
 }
 #[derive(Clone)]
 pub struct ScopeOverlay {
@@ -238,6 +246,7 @@ pub struct RuntimeCandidate {
     sources: BTreeMap<RuntimeSourceId, RuntimeSource>,
     masks: SMap,
     schemes: BTreeMap<String, SchemeBinding>,
+    bus_policies: BTreeMap<String, MountPolicyOverride>,
 }
 #[derive(Clone)]
 /// Immutable base catalog. Only the registry may derive and publish a new generation.
@@ -253,6 +262,8 @@ pub struct RuntimeSnapshot {
     sources: BTreeMap<RuntimeSourceId, RuntimeSource>,
     global_plugin_hooks: Option<Arc<HookChain>>,
     directory: Arc<SnapshotDirectory>,
+    mount_table: Arc<BusMountTable>,
+    bus_policies: Arc<BTreeMap<String, MountPolicyOverride>>,
     masks: Arc<SMap>,
     schemes: Arc<BTreeMap<String, SchemeBinding>>,
     rewriters: Vec<Arc<dyn Rewriter>>,
@@ -267,6 +278,11 @@ impl RuntimeSnapshot {
     /// Start a catalog from exactly the supplied tools and agents.
     #[must_use]
     pub fn initial(tools: ToolRegistrySnapshot, catalog: Arc<AgentCatalog>) -> Self {
+        let mount_table = Arc::new(build_mount_table(
+            &tools,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        ));
         Self {
             generation: ConfigGeneration::INITIAL,
             catalog,
@@ -279,6 +295,8 @@ impl RuntimeSnapshot {
             sources: BTreeMap::new(),
             global_plugin_hooks: None,
             directory: Arc::default(),
+            mount_table,
+            bus_policies: Arc::default(),
             masks: Arc::default(),
             schemes: Arc::default(),
             rewriters: Vec::new(),
@@ -288,6 +306,9 @@ impl RuntimeSnapshot {
             native_hooks: None,
             stateful_hooks: None,
         }
+    }
+    pub fn mount_table(&self) -> &BusMountTable {
+        &self.mount_table
     }
     pub fn generation(&self) -> ConfigGeneration {
         self.generation
@@ -414,6 +435,8 @@ pub struct AgentResourcePolicy {
     /// Tools the sessions that spawned this agent were refused. See
     /// [`TurnBinding::withheld_tools`].
     inherited_denials: Option<Arc<BTreeSet<String>>>,
+    /// Optional explicit effect ceiling enforced by `EffectCeilingGuard`.
+    effect_ceiling: Option<EffectClass>,
 }
 #[derive(Clone)]
 pub struct BoundAgentHook {
@@ -459,6 +482,7 @@ pub struct CompiledResourceView {
     undeniable: BTreeSet<String>,
     skills: Arc<Vec<SkillCatalogEntry>>,
     skill_facade_selected: bool,
+    mount_diagnostics: Vec<MountDiagnostic>,
 }
 #[derive(Clone)]
 struct Cand {
@@ -610,13 +634,23 @@ impl RuntimeSource {
         with_commands(commands: Vec<BundleCommandTemplate>),
         with_stateful(stateful: bool),
         with_skills(skills: Vec<RuntimeSourceSkill>),
-        with_schemas(schemas: Vec<SourceSchema>)
+        with_schemas(schemas: Vec<SourceSchema>),
+        with_scope_tier(scope_tier: ScopeTier),
+        with_mount_nodes(mount_nodes: Vec<MountNode>)
     );
     getters!(val pub is_stateful -> bool : stateful;);
     getters!(val pub declaration_digest -> [u8; 32] : declaration_digest;);
+    getters!(val pub scope_tier -> ScopeTier : scope_tier;);
     getters! {
         pub id -> &RuntimeSourceId : id;
         pub permission_modes -> &[RuntimePermissionMode] : permission_modes;
+        pub mount_nodes -> &[MountNode] : mount_nodes;
+    }
+    pub fn provider_label(&self) -> String {
+        match self.id.kind {
+            RuntimeSourceKind::Bundle => self.id.configured_id.clone(),
+            _ => self.id.to_string(),
+        }
     }
     pub fn apis(&self) -> Option<&SourceApis> {
         self.apis.as_deref()
@@ -647,6 +681,8 @@ impl RuntimeSource {
             commands: Vec::new(),
             apis: None,
             permission_modes: Vec::new(),
+            scope_tier: ScopeTier::Global,
+            mount_nodes: Vec::new(),
         }
     }
     pub fn with_resources(mut self, resources: BTreeMap<String, Value>) -> Self {
@@ -720,6 +756,11 @@ impl RuntimeCandidate {
             self.replace_skills(w, d(Some(w), &[]).skills);
         }
     }
+    pub fn replace_bus_policies(&mut self, policies: BTreeMap<String, MountPolicyOverride>) {
+        self.bus_policies = policies;
+        self.masks = self.adjudicate_names(&[]).1;
+        self.schemes = self.adjudicate_schemes(&[]).1;
+    }
     fn from_snapshot(s: &RuntimeSnapshot) -> Self {
         Self {
             catalog: Arc::clone(&s.catalog),
@@ -730,6 +771,7 @@ impl RuntimeCandidate {
             sources: s.sources.clone(),
             masks: s.masks.as_ref().clone(),
             schemes: s.schemes.as_ref().clone(),
+            bus_policies: s.bus_policies.as_ref().clone(),
         }
     }
     fn replace_skills(&mut self, w: &Path, skills: Vec<SkillCatalogEntry>) {
@@ -774,12 +816,15 @@ impl RuntimeCandidate {
         self.catalog.bundles().bundles() == s.catalog.bundles().bundles()
             && self.tools.logically_matches(&s.source_tools)
             && self.skills == s.skills
+            && self.bus_policies == *s.bus_policies
             && self.sources.len() == s.sources.len()
             && self.sources.iter().all(|(id, a)| {
                 s.sources.get(id).is_some_and(|b| {
                     a.declaration_digest == b.declaration_digest
                         && a.bus_instance == b.bus_instance
                         && a.same_bus(b)
+                        && a.scope_tier == b.scope_tier
+                        && a.mount_nodes == b.mount_nodes
                         && a.stateful == b.stateful
                         && a.commands == b.commands
                         && Arc::ptr_eq(&a.owner, &b.owner)
@@ -817,21 +862,65 @@ impl RuntimeCandidate {
             sources,
             masks,
             schemes,
+            bus_policies,
             ..
         } = self;
         let (source_tools, same) = (tools.snapshot(), tools.logically_matches(&base_tools));
         let basic = ToolRegistry::from_snapshot(&base_tools);
-        let (mut rewriters, mut norms, mut hooks, mut shooks) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let (mut uri_schemes, mut uri_plane) = (BTreeMap::new(), UriSchemaPlane::default());
-        for src in sources.values() {
+        let mount_table = Arc::new(build_mount_table(&base_tools, &sources, &bus_policies));
+        let ordered_sources = |point: &str| -> Vec<&RuntimeSource> {
+            let mut by_label: HashMap<String, &RuntimeSource> = sources
+                .values()
+                .map(|src| (src.provider_label(), src))
+                .collect();
+            let mut out = Vec::new();
+            if let Some(chain) = mount_table.pipeline(point) {
+                for node in &chain.chain {
+                    if let Some(src) = by_label.remove(&node.provider_id) {
+                        out.push(src);
+                    }
+                }
+            }
+            out
+        };
+        let mut hooks = Vec::new();
+        let mut shooks = Vec::new();
+        for src in ordered_sources("hya.hook/native") {
             hooks.extend(src.native_hooks.iter().cloned());
             if src.stateful {
                 shooks.extend(src.native_hooks.iter().cloned());
             }
+        }
+        let mut rewriters = Vec::new();
+        for src in ordered_sources("hya.rewriter/default") {
             rewriters.extend(src.rewriters.iter().cloned());
+        }
+        let mut norms = Vec::new();
+        for src in ordered_sources("hya.post_write/default") {
             norms.extend(src.normalizers.iter().cloned());
-            for (desc, h) in &src.uri_handlers {
+        }
+        type UriCandidate<'a> = (&'a RuntimeSource, &'a (String, Arc<dyn DynamicUriHandler>));
+        let (mut uri_schemes, mut uri_plane) = (BTreeMap::new(), UriSchemaPlane::default());
+        let mut uri_by_scheme: BTreeMap<String, Vec<UriCandidate<'_>>> = BTreeMap::new();
+        for src in sources.values() {
+            for entry in &src.uri_handlers {
+                uri_by_scheme
+                    .entry(entry.1.scheme().to_owned())
+                    .or_default()
+                    .push((src, entry));
+            }
+        }
+        for (scheme, candidates) in uri_by_scheme {
+            let point = format!("hya.uri/{scheme}");
+            let chosen = mount_table
+                .exclusive(&point)
+                .and_then(|stack| stack.active())
+                .and_then(|winner| {
+                    candidates
+                        .iter()
+                        .find(|(src, _)| src.provider_label() == winner.provider_id)
+                });
+            if let Some((_, (desc, h))) = chosen {
                 uri_schemes.insert(h.scheme().to_owned(), desc.clone());
                 uri_plane = uri_plane
                     .with_uri_handler(Arc::clone(h))
@@ -862,6 +951,8 @@ impl RuntimeCandidate {
                 &catalog,
                 sources.values().filter_map(RuntimeSource::directory_slot),
             )),
+            mount_table,
+            bus_policies: Arc::new(bus_policies),
             generation,
             catalog,
             base_tools,
@@ -970,7 +1061,7 @@ impl RuntimeCandidate {
     }
     fn adjudicate_names(&self, incoming: &[RuntimeSource]) -> (Vec<String>, SMap) {
         const RESERVED: [&str; 3] = ["mcp", "harness", "builtin"];
-        const BUILTIN: &str = "built-in";
+        const BUILTIN: &str = "builtin";
         let valid = |t: &str| {
             !t.is_empty()
                 && t.bytes()
@@ -979,25 +1070,46 @@ impl RuntimeCandidate {
         let tools = self.tools.snapshot();
         let replaced: BTreeSet<_> = incoming.iter().map(|s| &s.id).collect();
         let (mut errs, mut owners, mut rep) = (Vec::new(), SMap::new(), BTreeSet::new());
-        let mut claims: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        let mut claims: BTreeMap<String, Vec<MountNode>> = BTreeMap::new();
+        let build_claim_node = |src: &RuntimeSource, alias: &str, ex: &RuntimeSourceExport| {
+            let point = format!("hya.tool/{alias}");
+            let mut node = MountNode::new(
+                point.clone(),
+                src.provider_label(),
+                MountTopology::ExclusiveStack,
+                ExecutionMode::Scoped,
+                src.scope_tier,
+            );
+            node.instance_id = src.bus_instance;
+            node.canonical_name = Some(ex.canonical_name.clone());
+            node.effect_class = Some(effect_class_for_export(ex));
+            if let Some(decl) = src.mount_nodes.iter().find(|m| m.point == point) {
+                node.replaces = decl.replaces.clone();
+                node.mode = decl.mode;
+                if decl.effect_class.is_some() {
+                    node.effect_class = decl.effect_class;
+                }
+            }
+            node
+        };
         for (id, src) in &self.sources {
             if replaced.contains(id) {
                 rep.extend(src.exports.iter().map(|e| e.canonical_name.as_str()));
                 continue;
             }
-            let lbl = id.to_string();
+            let lbl = src.provider_label();
             for ex in &src.exports {
                 owners.insert(ex.canonical_name.clone(), lbl.clone());
                 for a in &ex.aliases {
                     claims
                         .entry(a.clone())
                         .or_default()
-                        .push((lbl.clone(), ex.canonical_name.clone()));
+                        .push(build_claim_node(src, a, ex));
                 }
             }
         }
         for src in incoming {
-            let lbl = src.id.to_string();
+            let lbl = src.provider_label();
             for ex in &src.exports {
                 let (n, segs) = (
                     ex.canonical_name.as_str(),
@@ -1016,11 +1128,13 @@ impl RuntimeCandidate {
                 if !ok {
                     let msg = if src.id.kind == RuntimeSourceKind::Mcp {
                         format!(
-                            "source {lbl}: MCP tool name `{n}` must be `mcp__<server>__<local>` with valid tokens"
+                            "source {}: MCP tool name `{n}` must be `mcp__<server>__<local>` with valid tokens",
+                            src.id
                         )
                     } else {
                         format!(
-                            "source {lbl}: tool name `{n}` must be qualified as `namespace__local` with a non-reserved namespace token"
+                            "source {}: tool name `{n}` must be qualified as `namespace__local` with a non-reserved namespace token",
+                            src.id
                         )
                     };
                     errs.push(msg);
@@ -1028,7 +1142,8 @@ impl RuntimeCandidate {
                 }
                 if let Some(o) = owners.get(n) {
                     errs.push(format!(
-                        "source {lbl}: canonical `{n}` already provided by {o}"
+                        "source {}: canonical `{n}` already provided by {o}",
+                        src.id
                     ));
                     continue;
                 }
@@ -1036,18 +1151,20 @@ impl RuntimeCandidate {
                 for a in &ex.aliases {
                     if tools.is_protected(a) {
                         errs.push(format!(
-                            "source {lbl}: protected tool `{a}` cannot be masked"
+                            "source {}: protected tool `{a}` cannot be masked",
+                            src.id
                         ));
                     } else if owners.get(a).is_some_and(|o| o == &lbl) {
                         errs.push(format!(
-                            "source {lbl}: alias `{a}` collides with own canonical"
+                            "source {}: alias `{a}` collides with own canonical",
+                            src.id
                         ));
                     } else {
                         let cs = claims.entry(a.clone()).or_default();
-                        if cs.iter().any(|(o, _)| o == &lbl) {
-                            errs.push(format!("source {lbl}: duplicate alias `{a}`"));
+                        if cs.iter().any(|node| node.provider_id == lbl) {
+                            errs.push(format!("source {}: duplicate alias `{a}`", src.id));
                         } else {
-                            cs.push((lbl.clone(), ex.canonical_name.clone()));
+                            cs.push(build_claim_node(src, a, ex));
                         }
                     }
                 }
@@ -1059,16 +1176,41 @@ impl RuntimeCandidate {
             .map(|(n, _)| n)
             .collect();
         let mut masks = SMap::new();
-        for (name, mut cs) in claims {
+        for (name, mut nodes) in claims {
+            let point = format!("hya.tool/{name}");
             if let Some(o) = owners.get(&name) {
-                cs.push((o.clone(), name.clone()));
+                let mut node = MountNode::new(
+                    point.clone(),
+                    o.clone(),
+                    MountTopology::ExclusiveStack,
+                    ExecutionMode::Scoped,
+                    ScopeTier::Global,
+                );
+                node.canonical_name = Some(name.clone());
+                nodes.push(node);
             } else if !rep.contains(name.as_str()) && tnames.contains(&name) {
-                cs.push((BUILTIN.into(), name.clone()));
+                let mut node = MountNode::new(
+                    point.clone(),
+                    BUILTIN,
+                    MountTopology::ExclusiveStack,
+                    ExecutionMode::Scoped,
+                    ScopeTier::Builtin,
+                );
+                node.canonical_name = Some(name.clone());
+                node.effect_class = Some(builtin_effect_class(&name));
+                nodes.push(node);
             }
-            if cs.len() >= 2 {
-                cs.sort_unstable_by_key(|(l, _)| (u8::from(l != BUILTIN), l.clone()));
-                if let Some((_, w)) = cs.last() {
-                    masks.insert(name, w.clone());
+            if nodes.len() >= 2 {
+                let table = BusMountTable::build(nodes, &self.bus_policies);
+                if let Some(stack) = table.exclusive(&point) {
+                    if let Some(winner) = stack.active() {
+                        if let Some(canon) = &winner.canonical_name {
+                            masks.insert(name, canon.clone());
+                        }
+                    } else {
+                        // Frozen in Conflict: prevent duplicate alias registration without guessing a winner.
+                        masks.insert(name, String::new());
+                    }
                 }
             }
         }
@@ -1081,7 +1223,7 @@ impl RuntimeCandidate {
         let rep: BTreeSet<_> = incoming.iter().map(|s| &s.id).collect();
         let (mut errs, mut claims) = (
             Vec::new(),
-            BTreeMap::<String, Vec<(String, SchemeBinding)>>::new(),
+            BTreeMap::<String, Vec<(MountNode, SchemeBinding)>>::new(),
         );
         let live = self
             .sources
@@ -1090,7 +1232,8 @@ impl RuntimeCandidate {
             .map(|(_, s)| s)
             .chain(incoming);
         for src in live {
-            let (lbl, mut seen) = (src.id.to_string(), BTreeSet::new());
+            let (lbl, provider, mut seen) =
+                (src.id.to_string(), src.provider_label(), BTreeSet::new());
             for sc in &src.schemas {
                 let s = sc.scheme.as_str();
                 if SchemeRegistry::is_internal_scheme(s) {
@@ -1110,20 +1253,39 @@ impl RuntimeCandidate {
                 } else if !seen.insert(s) {
                     errs.push(format!("source {lbl}: duplicate scheme `{s}`"));
                 } else {
+                    let point = format!("hya.uri/{s}");
+                    let mut node = MountNode::new(
+                        point.clone(),
+                        provider.clone(),
+                        MountTopology::ExclusiveStack,
+                        ExecutionMode::Scoped,
+                        src.scope_tier,
+                    );
+                    node.instance_id = src.bus_instance;
+                    node.canonical_name = Some(sc.canonical_tool.clone());
+                    if let Some(decl) = src.mount_nodes.iter().find(|m| m.point == point) {
+                        node.replaces = decl.replaces.clone();
+                    }
                     claims.entry(s.into()).or_default().push((
-                        lbl.clone(),
+                        node,
                         SchemeBinding::new(lbl.clone(), sc.canonical_tool.clone(), sc.writable),
                     ));
                 }
             }
         }
-        let schemes = claims
-            .into_iter()
-            .filter_map(|(k, mut cs)| {
-                cs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                cs.pop().map(|(_, b)| (k, b))
-            })
-            .collect();
+        let mut schemes = BTreeMap::new();
+        for (scheme, candidates) in claims {
+            let point = format!("hya.uri/{scheme}");
+            let nodes: Vec<MountNode> = candidates.iter().map(|(n, _)| n.clone()).collect();
+            let table = BusMountTable::build(nodes, &self.bus_policies);
+            if let Some(winner) = table.exclusive(&point).and_then(|s| s.active())
+                && let Some((_, binding)) = candidates
+                    .into_iter()
+                    .find(|(n, _)| n.provider_id == winner.provider_id)
+            {
+                schemes.insert(scheme, binding);
+            }
+        }
         (errs, schemes)
     }
 }
@@ -1203,6 +1365,18 @@ impl RuntimeRegistry {
     }
     pub fn active_snapshot(&self) -> Arc<RuntimeSnapshot> {
         self.publisher.load()
+    }
+    pub fn mount_table(&self) -> Arc<BusMountTable> {
+        Arc::clone(&self.active().mount_table)
+    }
+    pub fn publish_bus_policies(
+        &self,
+        policies: BTreeMap<String, MountPolicyOverride>,
+    ) -> RefRes<ConfigGeneration> {
+        self.refresh(|cand| {
+            cand.replace_bus_policies(policies);
+            Ok(())
+        })
     }
     pub fn known_bundle_tools_snapshot(&self) -> Arc<BTreeSet<String>> {
         self.known_bundle_tools.load_full()
@@ -1955,6 +2129,17 @@ impl AgentResourcePolicy {
     pub fn has_inherited_denials(&self) -> bool {
         self.inherited_denials.is_some()
     }
+    /// Enforce an explicit static [`EffectClass`] ceiling for shadowed tools.
+    #[must_use]
+    pub fn with_effect_ceiling(mut self, ceiling: EffectClass) -> Self {
+        self.effect_ceiling = Some(ceiling);
+        self
+    }
+    /// Return the explicit [`EffectClass`] ceiling, if configured.
+    #[must_use]
+    pub const fn effect_ceiling(&self) -> Option<EffectClass> {
+        self.effect_ceiling
+    }
 }
 #[derive(Default)]
 pub struct BundleSelection(BTreeMap<String, SelectedBundle>);
@@ -2031,6 +2216,7 @@ impl TurnBinding {
         pub workdir -> &Path : place.workdir;
         pub scope -> &CatalogScope : place.scope;
         pub agent_catalog -> &AgentCatalog : snapshot.catalog;
+        pub mount_table -> &BusMountTable : snapshot.mount_table;
         pub masks -> &SMap : snapshot.masks;
         pub schemes -> &BTreeMap<String, SchemeBinding> : snapshot.schemes;
         pub tools -> &ToolRegistrySnapshot : snapshot.tools;
@@ -2478,6 +2664,7 @@ impl TurnBinding {
             selected_bundle_skill_ids: Arc::default(),
             canonical_hook_ids: Arc::from(hooks),
             inherited_denials: None,
+            effect_ceiling: None,
         };
         let (by_kind, ids) = self.select_resources(&policy)?;
         let loc = |k: usize| {
@@ -2716,6 +2903,61 @@ impl TurnBinding {
                 skills.retain(|e| by_kind[1][&pm1[&e.name]].local);
             }
         }
+        // 2b. Apply `EffectCeilingGuard` for read-only or restricted agents so
+        // over-privileged shadowed tools fall back to compliant stack layers.
+        let mut mount_diagnostics = Vec::new();
+        let implicit_readonly = policy.effect_ceiling.is_none()
+            && (!policy.resource_view.allow.is_empty() || policy.inherited_denials.is_some())
+            && !tools.is_empty()
+            && tools.iter().all(|(name, res)| {
+                self.snapshot
+                    .base_tools
+                    .resolve(name)
+                    .map(|base| base.permission == ToolPermission::ReadOnly)
+                    .unwrap_or(res.permission == ToolPermission::ReadOnly)
+            });
+        let ceiling_for = |name: &str| -> Option<EffectClass> {
+            if let Some(c) = policy.effect_ceiling {
+                return Some(c);
+            }
+            if implicit_readonly {
+                return Some(EffectClass::ReadOnly);
+            }
+            if policy.inherited_denials.is_some()
+                && self.snapshot.base_tools.resolve(name).is_some()
+            {
+                return Some(builtin_effect_class(name));
+            }
+            None
+        };
+        let tool_names: Vec<String> = tools.keys().cloned().collect();
+        for name in tool_names {
+            let Some(ceiling) = ceiling_for(&name) else {
+                continue;
+            };
+            let Some(selection) = self.snapshot.mount_table.resolve_tool_with_ceiling(
+                &name,
+                &policy.agent_id,
+                ceiling,
+            ) else {
+                continue;
+            };
+            if selection.diagnostics.is_empty() {
+                continue;
+            }
+            mount_diagnostics.extend(selection.diagnostics);
+            match selection.selected {
+                Some((_, node)) => {
+                    if let Some(fallback) = self.resolve_mount_node_tool(&name, node) {
+                        tools.insert(name, fallback);
+                    }
+                }
+                None => {
+                    tools.remove(&name);
+                    mtools.remove(&name);
+                }
+            }
+        }
         // 3. What depends on the whole view follows from what is left.
         let mut schemas = Vec::new();
         for n in mtools.iter().chain(&mmcps) {
@@ -2745,7 +2987,19 @@ impl TurnBinding {
             undeniable,
             skills: Arc::new(skills),
             skill_facade_selected: skill_facade,
+            mount_diagnostics,
         }))
+    }
+    fn resolve_mount_node_tool(&self, slot_name: &str, node: &MountNode) -> Option<ResolvedTool> {
+        if node.provider_id == "builtin" {
+            return self.snapshot.base_tools.resolve(slot_name);
+        }
+        let canon = node.canonical_name.as_deref().unwrap_or(slot_name);
+        let mut resolved = self.snapshot.tools.resolve(canon)?;
+        if resolved.tool.name() != slot_name {
+            resolved.tool = Arc::new(NamedTool::new(slot_name.to_owned(), resolved.tool));
+        }
+        Some(resolved)
     }
     /// The tools and MCP servers an agent spawned as `child` by this
     /// agent is refused: those withheld from the sessions that spawned this
@@ -3227,9 +3481,13 @@ impl CompiledResourceView {
             undeniable: BTreeSet::new(),
             skills: Arc::default(),
             skill_facade_selected: false,
+            mount_diagnostics: Vec::new(),
         }
     }
-    getters!(pub skills -> &[SkillCatalogEntry] : skills;);
+    getters!(
+        pub skills -> &[SkillCatalogEntry] : skills;
+        pub mount_diagnostics -> &[MountDiagnostic] : mount_diagnostics;
+    );
     pub fn advertises(&self, n: &str) -> bool {
         self.advertise.is_empty() || self.advertise.contains(n) || self.undeniable.contains(n)
     }
@@ -3596,6 +3854,191 @@ fn snap_permission_modes(snap: &RuntimeSnapshot) -> Vec<PublishedPermissionMode>
         })
         .collect()
 }
+fn builtin_effect_class(name: &str) -> EffectClass {
+    match name {
+        "read" | "grep" | "skill" => EffectClass::ReadOnly,
+        "write" | "edit" => EffectClass::WorkspaceWrite,
+        "job" => EffectClass::SessionControl,
+        _ => EffectClass::ProcessExec,
+    }
+}
+
+fn effect_class_for_export(ex: &RuntimeSourceExport) -> EffectClass {
+    if let Some(sel) = &ex.effects {
+        return sel.effect_class;
+    }
+    match ex.permission {
+        ToolPermission::ReadOnly => EffectClass::ReadOnly,
+        ToolPermission::Task => EffectClass::SessionControl,
+        ToolPermission::Mcp => EffectClass::NetworkExternal,
+        ToolPermission::Tool | ToolPermission::Command => EffectClass::ProcessExec,
+    }
+}
+
+fn build_mount_table(
+    base_tools: &ToolRegistrySnapshot,
+    sources: &BTreeMap<RuntimeSourceId, RuntimeSource>,
+    policies: &BTreeMap<String, MountPolicyOverride>,
+) -> BusMountTable {
+    let mut nodes = Vec::new();
+    for (name, res) in base_tools.canonical_tools() {
+        if crate::tool::is_reserved_kernel_tool(&name) {
+            continue;
+        }
+        let mut node = MountNode::new(
+            format!("hya.tool/{name}"),
+            "builtin",
+            MountTopology::ExclusiveStack,
+            ExecutionMode::Scoped,
+            ScopeTier::Builtin,
+        );
+        node.canonical_name = Some(name.clone());
+        node.effect_class = Some(if res.permission == ToolPermission::ReadOnly {
+            EffectClass::ReadOnly
+        } else {
+            builtin_effect_class(&name)
+        });
+        nodes.push(node);
+    }
+
+    for src in sources.values() {
+        let provider = src.provider_label();
+        let mut declared_points: BTreeSet<&str> = BTreeSet::new();
+        for decl in &src.mount_nodes {
+            declared_points.insert(decl.point.as_str());
+            let mut node = decl.clone();
+            if node.provider_id.is_empty() {
+                node.provider_id = provider.clone();
+            }
+            if node.instance_id == 0 {
+                node.instance_id = src.bus_instance;
+            }
+            nodes.push(node);
+        }
+        for ex in &src.exports {
+            let eff = effect_class_for_export(ex);
+            for alias in ex.aliases.iter().chain(std::iter::once(&ex.canonical_name)) {
+                let point = format!("hya.tool/{alias}");
+                if declared_points.contains(point.as_str()) {
+                    continue;
+                }
+                let mut node = MountNode::new(
+                    point,
+                    provider.clone(),
+                    MountTopology::ExclusiveStack,
+                    ExecutionMode::Scoped,
+                    src.scope_tier,
+                );
+                node.instance_id = src.bus_instance;
+                node.canonical_name = Some(ex.canonical_name.clone());
+                node.effect_class = Some(eff);
+                nodes.push(node);
+            }
+        }
+        for sc in &src.schemas {
+            let point = format!("hya.uri/{}", sc.scheme);
+            if !declared_points.contains(point.as_str()) {
+                let mut node = MountNode::new(
+                    point,
+                    provider.clone(),
+                    MountTopology::ExclusiveStack,
+                    ExecutionMode::Scoped,
+                    src.scope_tier,
+                );
+                node.instance_id = src.bus_instance;
+                node.canonical_name = Some(sc.canonical_tool.clone());
+                nodes.push(node);
+            }
+        }
+        for (_, h) in &src.uri_handlers {
+            let point = format!("hya.uri/{}", h.scheme());
+            if !declared_points.contains(point.as_str()) {
+                let mut node = MountNode::new(
+                    point,
+                    provider.clone(),
+                    MountTopology::ExclusiveStack,
+                    ExecutionMode::Scoped,
+                    src.scope_tier,
+                );
+                node.instance_id = src.bus_instance;
+                nodes.push(node);
+            }
+        }
+        if !src.native_hooks.is_empty() && !declared_points.contains("hya.hook/native") {
+            let mut node = MountNode::new(
+                "hya.hook/native",
+                provider.clone(),
+                MountTopology::OrderedPipeline,
+                ExecutionMode::Scoped,
+                src.scope_tier,
+            );
+            node.instance_id = src.bus_instance;
+            node.mutable = true;
+            nodes.push(node);
+        }
+        if !src.rewriters.is_empty() && !declared_points.contains("hya.rewriter/default") {
+            let mut node = MountNode::new(
+                "hya.rewriter/default",
+                provider.clone(),
+                MountTopology::OrderedPipeline,
+                ExecutionMode::Pure,
+                src.scope_tier,
+            );
+            node.instance_id = src.bus_instance;
+            node.mutable = true;
+            nodes.push(node);
+        }
+        if !src.normalizers.is_empty() && !declared_points.contains("hya.post_write/default") {
+            let mut node = MountNode::new(
+                "hya.post_write/default",
+                provider.clone(),
+                MountTopology::OrderedPipeline,
+                ExecutionMode::Pure,
+                src.scope_tier,
+            );
+            node.instance_id = src.bus_instance;
+            node.mutable = true;
+            nodes.push(node);
+        }
+        if src.apis.is_some() {
+            let service = provider
+                .split_once('/')
+                .map_or(provider.as_str(), |(_, name)| name);
+            let point = format!("hya.api/{service}");
+            if !declared_points.contains(point.as_str()) {
+                let mut node = MountNode::new(
+                    point,
+                    provider.clone(),
+                    MountTopology::ExclusiveStack,
+                    ExecutionMode::Scoped,
+                    src.scope_tier,
+                );
+                node.instance_id = src.bus_instance;
+                nodes.push(node);
+            }
+        }
+        if let Ok(offers) = &src.offers {
+            for offer in offers.iter() {
+                let point = format!("{}/{}", offer.spec.namespace, offer.spec.operation);
+                if !declared_points.contains(point.as_str()) {
+                    let mut node = MountNode::new(
+                        point,
+                        provider.clone(),
+                        MountTopology::ExclusiveStack,
+                        ExecutionMode::Pure,
+                        src.scope_tier,
+                    );
+                    node.instance_id = src.bus_instance;
+                    node.contract_digest = Some(offer.spec.schema_sha256);
+                    nodes.push(node);
+                }
+            }
+        }
+    }
+
+    BusMountTable::build(nodes, policies)
+}
+
 fn dispatch_id(src: &RuntimeSource, ex: &RuntimeSourceExport) -> [u8; 32] {
     let mut e = Enc::new(b"hya.core.runtime-source-dispatch/v1");
     enc!(e;
@@ -4162,6 +4605,31 @@ mod tests {
         reg.refresh(|c| c.upsert_sources(vec![src_a, src_b]))
             .unwrap();
         let b = reg.bind_turn(Path::new(".")).unwrap();
+        // Undeclared same-tier tie NEVER picks `beta` alphabetically:
+        // `edit` falls back deterministically to builtin `edit`, and `db`
+        // (no builtin fallback) freezes in Conflict with no active scheme.
+        assert_eq!(b.masks().get("edit").map(String::as_str), Some("edit"));
+        assert!(b.schemes().get("db").is_none());
+        assert_eq!(b.scheme_chain("db").len(), 2);
+        // Pinning `plugin:beta` via `[bus.mounts]` deterministically resolves both.
+        reg.publish_bus_policies(BTreeMap::from([
+            (
+                "hya.tool/edit".into(),
+                MountPolicyOverride {
+                    owner: Some("plugin:beta".into()),
+                    ..MountPolicyOverride::default()
+                },
+            ),
+            (
+                "hya.uri/db".into(),
+                MountPolicyOverride {
+                    owner: Some("plugin:beta".into()),
+                    ..MountPolicyOverride::default()
+                },
+            ),
+        ]))
+        .unwrap();
+        let b = reg.bind_turn(Path::new(".")).unwrap();
         assert_eq!(
             b.masks().get("edit").map(String::as_str),
             Some("beta__edit")
@@ -4172,7 +4640,6 @@ mod tests {
                 .map(|s| (s.canonical_tool(), s.writable())),
             Some(("beta__edit", true))
         );
-        assert_eq!(b.scheme_chain("db").len(), 2);
         let bad = RuntimeSource::new(
             RuntimeSourceId::plugin("gamma"),
             [3; 32],
