@@ -41,6 +41,7 @@ pub use hya_native_v3_host::tool_loader;
 mod acp;
 mod admin;
 mod bundle_cli;
+mod bus_cli;
 mod cli_args;
 mod cli_io;
 mod daemon;
@@ -187,6 +188,7 @@ fn uses_single_rt(cli: &Cli) -> bool {
         None | Some(
             Command::Attach(_)
                 | Command::Permissions { .. }
+                | Command::Bus { .. }
                 | Command::Config { .. }
                 | Command::Auth { .. }
                 | Command::Provider { .. }
@@ -544,6 +546,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
             admin::cmd_session(resolve_default_db(cli.db.as_deref())?, command).await
         }
         Some(Command::Agent { command }) => admin::cmd_agent(command, &rt_flags()).await,
+        Some(Command::Bus { command }) => bus_cli::cmd_bus(command, &db()?, &rt_flags()).await,
         Some(Command::Bundle { command }) => {
             let sel = app::builtin_selection_for(cli.bare, cli.bundles.as_deref())?;
             bundle_tooling::cli::dispatch::run_with_selection(
