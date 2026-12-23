@@ -961,7 +961,7 @@ export type ToolExecuteAfterParams = {
   readonly matcher?: string | null
   readonly registration_id?: string | null
   readonly notices?: boolean | null
-  readonly running_jobs?: readonly string[] | null
+  readonly running_jobs?: ReadonlyArray<string> | null
 }
 
 export type ToolExecuteBeforeParams = {
