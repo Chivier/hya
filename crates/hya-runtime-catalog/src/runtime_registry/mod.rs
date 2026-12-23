@@ -2916,45 +2916,33 @@ impl TurnBinding {
                     .map(|base| base.permission == ToolPermission::ReadOnly)
                     .unwrap_or(res.permission == ToolPermission::ReadOnly)
             });
-        let ceiling_for = |name: &str| -> Option<EffectClass> {
-            if let Some(c) = policy.effect_ceiling {
-                return Some(c);
-            }
-            if implicit_readonly {
-                return Some(EffectClass::ReadOnly);
-            }
-            if policy.inherited_denials.is_some()
-                && self.snapshot.base_tools.resolve(name).is_some()
-            {
-                return Some(builtin_effect_class(name));
-            }
-            None
-        };
-        let tool_names: Vec<String> = tools.keys().cloned().collect();
-        for name in tool_names {
-            let Some(ceiling) = ceiling_for(&name) else {
-                continue;
-            };
-            let Some(selection) = self.snapshot.mount_table.resolve_tool_with_ceiling(
-                &name,
-                &policy.agent_id,
-                ceiling,
-            ) else {
-                continue;
-            };
-            if selection.diagnostics.is_empty() {
-                continue;
-            }
-            mount_diagnostics.extend(selection.diagnostics);
-            match selection.selected {
-                Some((_, node)) => {
-                    if let Some(fallback) = self.resolve_mount_node_tool(&name, node) {
-                        tools.insert(name, fallback);
-                    }
+        if let Some(ceiling) = policy
+            .effect_ceiling
+            .or_else(|| implicit_readonly.then_some(EffectClass::ReadOnly))
+        {
+            let tool_names: Vec<String> = tools.keys().cloned().collect();
+            for name in tool_names {
+                let Some(selection) = self.snapshot.mount_table.resolve_tool_with_ceiling(
+                    &name,
+                    &policy.agent_id,
+                    ceiling,
+                ) else {
+                    continue;
+                };
+                if selection.diagnostics.is_empty() {
+                    continue;
                 }
-                None => {
-                    tools.remove(&name);
-                    mtools.remove(&name);
+                mount_diagnostics.extend(selection.diagnostics);
+                match selection.selected {
+                    Some((_, node)) => {
+                        if let Some(fallback) = self.resolve_mount_node_tool(&name, node) {
+                            tools.insert(name, fallback);
+                        }
+                    }
+                    None => {
+                        tools.remove(&name);
+                        mtools.remove(&name);
+                    }
                 }
             }
         }

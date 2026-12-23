@@ -3541,7 +3541,8 @@ fn runtime_registry_plugin_hook_order_and_schema_claims() {
     );
     assert!(hb.bundle_hooks_for_agent("missing-agent").is_empty());
 
-    // Part B & C: Scheme competition (greater source id wins) + grouped SchemaConflicts error.
+    // Part B & C: Scheme competition (undeclared same-tier tie freezes to Conflict;
+    // explicit bus policy resolves ownership) + grouped SchemaConflicts error.
     let ssrc = |id, tool: Option<&str>, schemas| {
         let exports = tool
             .map(|t| {
@@ -3582,10 +3583,13 @@ fn runtime_registry_plugin_hook_order_and_schema_claims() {
     })
     .unwrap();
     let sb = sreg.bind_turn(dir.path()).unwrap();
-    let w = sb.schemes().get("db").unwrap();
+    // Undeclared same-tier scheme tie must NOT silently pick the alphabetically last source.
+    assert!(sb.schemes().get("db").is_none());
     assert_eq!(
-        (w.owner(), w.canonical_tool(), w.writable()),
-        ("plugin:zzz-src", "zzz__query", true)
+        sb.mount_table()
+            .exclusive("hya.uri/db")
+            .map(|stack| stack.status),
+        Some(hya_backend::engine::mount_table::MountStatus::Conflict)
     );
     assert_eq!(
         sb.scheme_chain("db"),
@@ -3593,6 +3597,21 @@ fn runtime_registry_plugin_hook_order_and_schema_claims() {
             ("plugin:aaa-src".into(), "aaa__query".into()),
             ("plugin:zzz-src".into(), "zzz__query".into())
         ]
+    );
+    // Explicit bus mount policy pins ownership deterministically.
+    sreg.publish_bus_policies(BTreeMap::from([(
+        "hya.uri/db".into(),
+        hya_backend::engine::mount_table::MountPolicyOverride {
+            owner: Some("plugin:zzz-src".into()),
+            ..Default::default()
+        },
+    )]))
+    .unwrap();
+    let sb = sreg.bind_turn(dir.path()).unwrap();
+    let w = sb.schemes().get("db").unwrap();
+    assert_eq!(
+        (w.owner(), w.canonical_tool(), w.writable()),
+        ("plugin:zzz-src", "zzz__query", true)
     );
 
     let Err(RuntimeRefreshError::SchemaConflicts(report)) = sreg.refresh(|c| {
