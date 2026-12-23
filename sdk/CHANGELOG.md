@@ -1,3 +1,21 @@
+# 2.2.0 (minor)
+
+Adds bus control and logical API calls to the `hya.v2` protocol and the Rust
+client. Native ABI v3, `hya-bus`, `hya-bundle-sdk` and the TUI SDK are unchanged
+from 2.1.0, and no migration is needed. The new calls need a daemon that serves
+`hya.v2.Bus`; an older one answers them with 404 or `UNIMPLEMENTED`.
+
+New in this release:
+
+- `Bus.ListMounts`, `InspectMount`, `ListConflicts` and `UpdateMountPolicy`
+  (`/v2/bus/mounts`, `/v2/bus/conflicts`, `/v2/bus/policy`) read the resolved
+  mount table and edit its `[bus.mounts]` policy. The Rust client adds
+  `Sdk::list_bus_mounts`, `inspect_bus_mount`, `list_bus_conflicts` and
+  `update_bus_mount_policy`, with matching `Client` methods.
+- `Bus.InvokeGlobalLogicalApi` and `InvokeSessionLogicalApi`
+  (`/v2/bus/apis/{service}/{path}`, `/v2/sessions/{session}/bus/apis/...`) call
+  the active owner of `hya.api/<service>` without naming its bundle.
+
 # 2.1.0 (minor)
 
 Adds unified `hya-bus` dynamic mount declarations, `ExclusiveStack` delegation
