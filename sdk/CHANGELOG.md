@@ -1,3 +1,28 @@
+# 2.1.0 (minor)
+
+Adds unified `hya-bus` dynamic mount declarations, `ExclusiveStack` delegation
+(`invoke_next`), bidirectional Slab Conduit bus streams (`open_stream`), and
+scoped prepared event minting across Native ABI v3 revision 2. Existing bundles
+built with `2.0.0` continue loading without recompilation.
+
+New in this release:
+
+- `DescribeResponse.mount_offers` (field 14) and `bus::mount` / `MountBuilder`
+  let bundles advertise `hya.<kind>/<target>` and `<namespace>/<operation>`
+  mounts with explicit `ExclusiveStack`, `OrderedPipeline`, or `FanOut`
+  topologies, `Pure` or `Scoped` execution modes, `replaces`, `before`/`after`
+  ordering, and streaming support.
+- `CapabilityDirectory` `16@2` adds `mount_point` on `Discover` and `Invoke`,
+  `prepared_events` on `InvokeCapabilityResponse`, `InvokeNext` (method 3), and
+  `OpenStream` (method 4). The SDK adds `bus::requirement_v2`,
+  `bus::available_v2`, `bus::discover_point`, `bus::invoke_point`,
+  `bus::invoke_point_on`, `bus::invoke_next`, `bus::open_stream`, `BusStream`,
+  `StreamTarget`, and `PreparedEventGrant`.
+- `CapabilityProvider` `112@2` adds `mount_point`, `stack_cursor`, and
+  `prepared_event_offers` on `Execute`, plus `OpenStream` (method 2).
+- Layout 4 `abi-manifest.json` `sdk_features` now advertises
+  `"unified_mounts"`, `"invoke_next"`, `"bus_streams"`, and `"scoped_bus"`.
+
 # 2.0.0 (major)
 
 Adds turn steering to the `hya.v2` protocol and the Rust client. The release is

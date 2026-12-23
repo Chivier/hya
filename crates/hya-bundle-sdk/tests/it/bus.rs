@@ -241,3 +241,134 @@ async fn watch_cancellation_preempts_the_next_recheck() {
     assert_eq!(result.unwrap_err().code, STATUS_CANCELLED);
     assert_eq!(watch.next_change().await.unwrap_err().code, STATUS_CLOSED);
 }
+
+#[test]
+fn mount_builder_declares_unified_mounts_and_deduplicates_provider_export() {
+    let mut desc = DescribeResponse::default();
+    bus::mount(
+        &mut desc,
+        bus::MountBuilder::exclusive("hya.api/demo", 7)
+            .scoped_mode()
+            .replaces(["other/demo"])
+            .with_streams(),
+    );
+    bus::mount(
+        &mut desc,
+        bus::MountBuilder::exclusive("demo.eval/verify", 7)
+            .pure_mode()
+            .contract(spec(2)),
+    );
+    assert_eq!(desc.exports.len(), 1);
+    assert_eq!(desc.exports[0].interface_id, 112);
+    assert_eq!(desc.exports[0].revision, 2);
+    assert_eq!(desc.mount_offers.len(), 2);
+    assert_eq!(desc.mount_offers[0].point, "hya.api/demo");
+    assert!(desc.mount_offers[0].supports_stream);
+    assert_eq!(desc.mount_offers[0].replaces, vec!["other/demo"]);
+    assert_eq!(desc.mount_offers[1].point, "demo.eval/verify");
+    assert_eq!(desc.capability_offers.len(), 1);
+    assert_eq!(bus::requirement_v2().min_revision, 2);
+}
+
+#[tokio::test]
+async fn mount_point_invoke_next_and_open_stream_round_trip() {
+    use hya_bundle_sdk::conduit::{
+        BUNDLE_TO_HOST, CONDUIT_RECORD_DATA, ConduitConfig, DELIVERY_LOSSLESS_ORDERED,
+        HOST_TO_BUNDLE,
+    };
+    use hya_bundle_sdk::wire::{ConduitRef, PreparedEventCapability};
+    use hya_bundle_sdk::{Event, SessionId, conversion::encode_event};
+
+    let host = TestHost::new("example/client");
+    let ctx = host.context();
+    assert!(bus::available_v2(&ctx));
+
+    let session = SessionId::new();
+    let mut pkt = Packet::new(InvokeCapabilityResponse {
+        served_by: Some(CapabilityMatch {
+            provider: "acme/service".into(),
+            spec: None,
+        }),
+        payload: b"ok".to_vec(),
+        prepared_events: Vec::new(),
+    });
+    let ev = Event::Extension {
+        session,
+        bundle: "acme/service".into(),
+        kind: "note".into(),
+        payload: serde_json::json!({"k": 1}),
+    };
+    let wire_ev = encode_event(&mut pkt, &ev).unwrap();
+    pkt.message.prepared_events.push(PreparedEvent {
+        event: Some(wire_ev),
+        capability: Some(PreparedEventCapability { token: 99 }),
+        session: session.to_string(),
+    });
+    host.script(dir::INVOKE, Ok(pkt)).unwrap();
+    let reply = bus::invoke_point(&ctx, "hya.api/service", b"req".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(reply.served_by.provider, "acme/service");
+    assert_eq!(reply.payload, b"ok");
+    assert_eq!(reply.prepared_events.len(), 1);
+    assert_eq!(reply.prepared_events[0].capability.token, 99);
+    assert_eq!(reply.prepared_events[0].event, ev);
+
+    host.script(
+        dir::INVOKE_NEXT,
+        Ok(Packet::new(InvokeCapabilityResponse {
+            served_by: Some(CapabilityMatch {
+                provider: "builtin".into(),
+                spec: None,
+            }),
+            payload: b"fallback".to_vec(),
+            prepared_events: Vec::new(),
+        })),
+    )
+    .unwrap();
+    let next = bus::invoke_next(&ctx, b"req".to_vec()).await.unwrap();
+    assert_eq!(next.served_by.provider, "builtin");
+    assert_eq!(next.payload, b"fallback");
+
+    let mk_cfg = |direction| ConduitConfig {
+        direction,
+        delivery_class: DELIVERY_LOSSLESS_ORDERED,
+        record_kind: CONDUIT_RECORD_DATA,
+        session_byte_cap: 1024,
+        global_byte_cap: 4096,
+        session_record_cap: 8,
+        global_record_cap: 32,
+    };
+    let send_c = host.open_conduit(mk_cfg(BUNDLE_TO_HOST)).unwrap();
+    let recv_c = host.open_conduit(mk_cfg(HOST_TO_BUNDLE)).unwrap();
+    host.script(
+        dir::OPEN_STREAM,
+        Ok(Packet::new(OpenBusStreamResponse {
+            served_by: Some(CapabilityMatch {
+                provider: "acme/stream".into(),
+                spec: None,
+            }),
+            send_conduit: Some(ConduitRef {
+                id: send_c.id(),
+                conduit_cap: 1024,
+                max_record_bytes: 512,
+            }),
+            recv_conduit: Some(ConduitRef {
+                id: recv_c.id(),
+                conduit_cap: 1024,
+                max_record_bytes: 512,
+            }),
+            stream_id: 42,
+        })),
+    )
+    .unwrap();
+    let stream = bus::open_stream(
+        &ctx,
+        bus::StreamTarget::Point("hya.api/stream"),
+        mk_cfg(BUNDLE_TO_HOST),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stream.stream_id(), 42);
+    assert_eq!(stream.served_by().provider, "acme/stream");
+}

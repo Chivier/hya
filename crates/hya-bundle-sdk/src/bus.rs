@@ -18,14 +18,25 @@
 //! errors. Use [push_json_string] to quote UTF-8 fields in a reusable buffer.
 mod client;
 mod drivers;
+mod mount;
+mod stream;
 mod watch;
 pub use crate::dispatch::bundle::capability_provider as provider;
 pub use crate::driver_route::{BinaryBegin, BinaryFinish, JsonBegin, JsonFinish};
 pub use crate::wire::CapabilitySpec as Spec;
-pub use crate::wire::bundle::{ExecuteCapabilityRequest, ExecuteCapabilityResponse};
+pub use crate::wire::bundle::{
+    AcceptBusStreamRequest, AcceptBusStreamResponse, ExecuteCapabilityRequest,
+    ExecuteCapabilityResponse,
+};
+pub use crate::wire::handshake::MountOffer;
+pub use crate::wire::host::{InvokeNextRequest, OpenBusStreamRequest, OpenBusStreamResponse};
 pub use client::{
-    Discovery, MAX_PAYLOAD, Match, Reply, available, discover, invoke, offer, requirement,
+    Discovery, MAX_PAYLOAD, Match, PreparedEventGrant, Reply, available, available_v2, discover,
+    discover_point, invoke, invoke_next, invoke_point, invoke_point_on, offer, requirement,
+    requirement_v2,
 };
 pub use drivers::push_json_string;
 pub use hya_native_v3_wire::bundle_runtime::JsonArgs;
+pub use mount::{MountBuilder, mount};
+pub use stream::{BusStream, StreamTarget, open_stream, open_stream_with_metadata};
 pub use watch::{Availability, Watch, watch};
