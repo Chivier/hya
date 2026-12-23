@@ -208,11 +208,17 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         )?);
     }
     #[cfg(all(unix, feature = "native-v3"))]
-    if !options.pure
-        && matches!(options.process_kind, HostProcessKind::Cli)
-        && let Some(path) = driver_policy
     {
-        app_host_runtime = app_host_runtime.with_bus_policy(Some(path));
+        if !options.pure
+            && matches!(options.process_kind, HostProcessKind::Cli)
+            && let Some(path) = driver_policy
+        {
+            app_host_runtime = app_host_runtime.with_bus_policy(Some(path));
+        }
+        app_host_runtime
+            .bus
+            .policy
+            .apply_config(settings.bus_config().clone());
     }
     #[cfg(not(all(unix, feature = "native-v3")))]
     let _ = driver_policy;
@@ -242,6 +248,31 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         rt_reg
     };
     let runtime = Arc::new(rt_reg.with_pure_skills(options.pure));
+    {
+        #[cfg(all(unix, feature = "native-v3"))]
+        let mount_policies = app_host_runtime.bus.policy.snapshot().mount_policies();
+        #[cfg(not(all(unix, feature = "native-v3")))]
+        let mount_policies: std::collections::BTreeMap<_, _> = settings
+            .bus_config()
+            .mounts
+            .iter()
+            .map(|(point, file)| {
+                (
+                    point.clone(),
+                    crate::engine::mount_table::MountPolicyOverride {
+                        admin_owner: None,
+                        owner: file.owner.clone(),
+                        priority: file.priority.clone(),
+                        order: file.order.clone(),
+                        disable: file.disable.iter().cloned().collect(),
+                    },
+                )
+            })
+            .collect();
+        if !mount_policies.is_empty() {
+            runtime.publish_bus_policies(mount_policies)?;
+        }
+    }
     let reconciler =
         Arc::new(RuntimeReconciler::new(runtime.clone()).with_io_tasks(lifecycle.io_tasks.clone()));
     let mcp_control = Arc::new(RuntimeMcpControl::new(reconciler.clone()));

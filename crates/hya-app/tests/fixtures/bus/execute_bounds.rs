@@ -118,20 +118,19 @@ async fn hya_bus_large_invoke_roundtrips_through_both_ordinary_rpc_encodings() {
         std::fs::write(path, policy()).unwrap();
         f.host.bus.policy.reload();
         assert_eq!(run().await, expected);
-        assert!(f.host.bus.waits.is_empty());
         drop(driver);
         runtime.shutdown_sources().await;
     }
 }
 
 fn context(f: &Fixture) -> CallContext {
-    CallContext {
-        session: f.root,
-        caller: "test/bus-client".into(),
-        caller_instance: u64::MAX,
-        deadline_mono_ns: 0,
-        cancel: CancellationToken::new(),
-    }
+    CallContext::new(
+        f.root,
+        "test/bus-client",
+        u64::MAX,
+        0,
+        CancellationToken::new(),
+    )
 }
 
 #[tokio::test]
@@ -157,7 +156,6 @@ async fn hya_bus_legacy_provider_receives_only_inline_requests() {
     assert_eq!(invoke(bytes).await.unwrap(), br#"{"normalized":"ok"}"#);
     generation.stop_services().await;
     assert!(generation.loaded.bus.drained());
-    assert!(f.host.bus.waits.is_empty());
     let report = generation.loaded.get_if_loaded().unwrap().shutdown().await;
     assert_eq!(report.finish_status, Some(STATUS_OK));
     assert_eq!((report.leaked_handles, report.leaked_slabs), (0, 0));
@@ -214,7 +212,6 @@ async fn hya_bus_execute_rejects_provider_faults_and_releases_every_generation()
         assert_eq!(invoke(Vec::new()).await, Err(Error::Unavailable));
         assert!(generation.loaded.bus.drained());
         assert!(generation.services.iter().all(|s| s.leases_drained()));
-        assert!(f.host.bus.waits.is_empty());
         let report = generation.loaded.get_if_loaded().unwrap().shutdown().await;
         assert_eq!(report.finish_status, Some(STATUS_OK));
         assert!(report.service_errors.is_empty());

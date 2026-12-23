@@ -66,6 +66,7 @@ getters!(EngineSettings {
     pub permission_preset -> Option<&str> : |s| s.file.permission_preset.as_deref();
     pub(crate) resolved_config_file -> PathBuf : |s| s.config_file.clone().unwrap_or_else(active_config_path);
     pub builtin_bundles -> &BuiltinBundleSelection : |s| &s.file.bundles.builtin;
+    pub bus_config -> &super::BusConfigFile : |s| &s.file.bus;
     pub bundle_session_idle -> Duration : |s| Duration::from_secs(s.file.bundles.session_idle_secs);
     pub reasoning -> Option<ReasoningEffort> : |s| s.file.reasoning.as_deref().and_then(ReasoningEffort::parse);
     pub code_mode -> CodeMode : |s| s.file.tools.as_ref().map_or_else(CodeMode::default, |t| t.code.mode);

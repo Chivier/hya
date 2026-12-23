@@ -34,17 +34,17 @@ async fn deferred(catalog: &PreparedCatalog, outcome: Outcome) {
     let mut cancels = Vec::new();
     for i in 0..32 {
         let cancel = CancellationToken::new();
-        let ctx = CallContext {
-            session: f.root,
-            caller: "test/bus-client".into(),
-            caller_instance: u64::MAX - i,
-            deadline_mono_ns: if matches!(outcome, Outcome::Expired) {
+        let ctx = CallContext::new(
+            f.root,
+            "test/bus-client",
+            u64::MAX - i,
+            if matches!(outcome, Outcome::Expired) {
                 1
             } else {
                 0
             },
-            cancel: cancel.clone(),
-        };
+            cancel.clone(),
+        );
         let bytes = br#"{"text":"  ready ","locale":"en"}"#.to_vec();
         let mut call = offer.endpoint.execute(ctx, &offer.spec, bytes);
         assert!(futures::poll!(&mut call).is_pending());

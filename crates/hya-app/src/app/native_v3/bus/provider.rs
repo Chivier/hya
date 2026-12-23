@@ -5,6 +5,7 @@ use crate::app::host_runtime::bus::Access;
 use crate::app::native_generation::bus::{read_spec, write_spec};
 use crate::app::native_rpc::{LazyLoaded, Peer};
 use crate::engine::hya_bus::{self as bus, CallContext, Endpoint, Error, Offer, Spec};
+use crate::engine::mount_table::ExecutionMode;
 use crate::tool_loader::{BusContext, CallOptions, HOST_MESSAGE_BYTES};
 use futures::future::BoxFuture;
 use hya_native_v3_wire::{
@@ -25,6 +26,7 @@ struct Provider<G> {
     generation: Weak<G>,
     access: Arc<Access>,
     handle: u64,
+    mode: ExecutionMode,
 }
 
 pub(crate) fn offers<G: Generation>(
@@ -41,19 +43,34 @@ pub(crate) fn offers<G: Generation>(
     {
         return Ok(vec![]);
     }
-    desc.capability_offers
-        .iter()
-        .map(|row| {
-            Ok(Offer {
-                spec: read_spec(row.spec.clone().ok_or(Error::Invalid)?)?,
-                endpoint: Arc::new(Provider {
-                    generation: Arc::downgrade(generation),
-                    access: host.bus.clone(),
-                    handle: row.handle,
-                }),
-            })
-        })
-        .collect()
+    let mut out = Vec::with_capacity(desc.capability_offers.len() + desc.mount_offers.len());
+    for row in &desc.capability_offers {
+        out.push(Offer {
+            spec: read_spec(row.spec.clone().ok_or(Error::Invalid)?)?,
+            endpoint: Arc::new(Provider {
+                generation: Arc::downgrade(generation),
+                access: host.bus.clone(),
+                handle: row.handle,
+                mode: ExecutionMode::Pure,
+            }),
+        });
+    }
+    for row in &desc.mount_offers {
+        let Some(raw_spec) = row.spec.clone() else {
+            continue;
+        };
+        let mode = ExecutionMode::from_proto_u32(row.mode).unwrap_or(ExecutionMode::Scoped);
+        out.push(Offer {
+            spec: read_spec(raw_spec)?,
+            endpoint: Arc::new(Provider {
+                generation: Arc::downgrade(generation),
+                access: host.bus.clone(),
+                handle: row.handle,
+                mode,
+            }),
+        });
+    }
+    Ok(out)
 }
 
 impl<G: Generation> Endpoint for Provider<G> {
@@ -67,10 +84,14 @@ impl<G: Generation> Endpoint for Provider<G> {
             let generation = self.generation.upgrade().ok_or(Error::Unavailable)?;
             let lazy = generation.peer();
             let instance = &lazy.bus;
-            let _edge = self
-                .access
-                .waits
-                .enter(ctx.caller_instance, instance.id())?;
+            // Per-call-chain cycle guard + 16-hop cap (replaces cross-session physical waits).
+            let mount_point = ctx
+                .mount_point
+                .clone()
+                .unwrap_or_else(|| format!("{}/{}", spec.namespace, spec.operation));
+            let _next_chain = ctx
+                .call_chain
+                .enter_hop(instance.id(), mount_point.clone())?;
             // Hot providers without a service have no START barrier. Avoid
             // registering two waiters for a load that has already completed.
             // Admission below still checks retirement, revocation and cancellation.
@@ -102,8 +123,8 @@ impl<G: Generation> Endpoint for Provider<G> {
                 handle: self.handle,
                 exact: Some(write_spec(spec.clone())),
                 payload,
-                mount_point: None,
-                stack_cursor: 0,
+                mount_point: ctx.mount_point.clone(),
+                stack_cursor: ctx.stack_cursor as u32,
             })
             .map_err(|_| Error::Limit)?
             .encode(encoding)
@@ -130,6 +151,8 @@ impl<G: Generation> Endpoint for Provider<G> {
                 session: ctx.session,
                 cancel: ctx.cancel.clone(),
                 deadline_mono_ns: ctx.deadline_mono_ns,
+                stack_cursor: ctx.stack_cursor as u32,
+                mount_point: Some(mount_point.clone()),
             }
             .check()
             .map_err(|e| {
@@ -139,9 +162,21 @@ impl<G: Generation> Endpoint for Provider<G> {
                     Error::Deadline
                 }
             })?;
-            let call = client
-                .invoke_for_session(ctx.session, opts, packet, None)
-                .map_err(|_| Error::Unavailable)?;
+            let call = match self.mode {
+                ExecutionMode::Pure => client
+                    .invoke_for_session(ctx.session, opts, packet, None)
+                    .map_err(|_| Error::Unavailable)?,
+                ExecutionMode::Scoped => client
+                    .invoke_scoped_capability(
+                        ctx.session,
+                        opts,
+                        packet,
+                        None,
+                        ctx.stack_cursor as u32,
+                        Some(mount_point),
+                    )
+                    .map_err(|_| Error::Unavailable)?,
+            };
             let reply = Peer::wait_with(&client, call, Some(&ctx.cancel)).await;
             let response = Peer::decode_reply_raw(encoding, method, reply)
                 .and_then(transport::unpack)

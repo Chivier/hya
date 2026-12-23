@@ -1,21 +1,39 @@
-//! The administrator admits concrete consumer/provider pairs. Publication alone
-//! never grants access. A reload replaces the whole immutable rule set.
-use std::collections::{HashMap, HashSet};
+//! Unified bus access & mount policy combining:
+//! 1. Administrator environment lock (`$HYA_BUS_POLICY`, highest precedence, fail-closed if set and invalid)
+//! 2. Layered `[bus]` configuration (`config.toml` -> `profiles/*.toml` -> trusted `.hya/config.toml`)
+//! 3. Trusted-scope default-allow for pre-declared `mounts.consumes` (undeclared probing denied unless allowed)
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use arc_swap::ArcSwap;
 use serde::Deserialize;
 
+use crate::app::config::{BusConfigFile, BusRouteAction, BusRouteRuleFile};
 use crate::engine::hya_bus::Spec;
+use crate::engine::mount_table::MountPolicyOverride;
 use hya_domain::domain::SessionId;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct File {
+struct AdminPolicyFile {
     #[serde(default)]
     discover_only: bool,
+    #[serde(default)]
     rules: Vec<Rule>,
+    #[serde(default)]
+    mounts: BTreeMap<String, AdminMountLock>,
+    #[serde(default)]
+    routes: Vec<BusRouteRuleFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminMountLock {
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    disable: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -36,6 +54,14 @@ type SessionGrants = HashMap<Spec, HashSet<Option<SessionId>>>;
 type Providers = HashMap<String, SessionGrants>;
 
 const MAX_POLICY_BYTES: u64 = 1024 * 1024;
+
+/// Authorization decision for a bus route check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum RouteDecision {
+    Allow,
+    DiscoverOnly,
+    Deny,
+}
 
 fn read_policy(path: &Path) -> anyhow::Result<Vec<u8>> {
     let mut options = std::fs::OpenOptions::new();
@@ -65,15 +91,36 @@ fn read_policy(path: &Path) -> anyhow::Result<Vec<u8>> {
 #[derive(Default)]
 pub(in crate::app) struct Rules {
     pub(in crate::app) discover_only: bool,
+    /// True when `$HYA_BUS_POLICY` is set and failed to parse/load (fail closed).
+    admin_failed_closed: bool,
+    /// True when `$HYA_BUS_POLICY` is explicitly configured (enforces admin rule list).
+    admin_active: bool,
     grants: HashMap<String, Providers>,
+    admin_routes: Vec<BusRouteRuleFile>,
+    admin_mounts: BTreeMap<String, (Option<String>, BTreeSet<String>)>,
+    config_routes: Vec<BusRouteRuleFile>,
+    config_mounts: BTreeMap<String, MountPolicyOverride>,
+    /// Pre-declared `mounts.consumes` per caller bundle ID (mount points or `<ns>/<op>`).
+    declared_consumes: HashMap<String, HashSet<String>>,
 }
 
 impl Rules {
-    fn parse(bytes: &[u8]) -> anyhow::Result<Self> {
-        let file: File = serde_json::from_slice(bytes)?;
+    fn parse_admin(bytes: &[u8]) -> anyhow::Result<Self> {
+        let file: AdminPolicyFile = serde_json::from_slice(bytes)?;
         let mut rules = Self {
             discover_only: file.discover_only,
+            admin_failed_closed: false,
+            admin_active: true,
             grants: HashMap::new(),
+            admin_routes: file.routes,
+            admin_mounts: file
+                .mounts
+                .into_iter()
+                .map(|(point, lock)| (point, (lock.owner, lock.disable.into_iter().collect())))
+                .collect(),
+            config_routes: Vec::new(),
+            config_mounts: BTreeMap::new(),
+            declared_consumes: HashMap::new(),
         };
         for rule in file.rules {
             let mut digest = [0; 32];
@@ -106,6 +153,81 @@ impl Rules {
         Ok(rules)
     }
 
+    fn route_match(
+        rules: &[BusRouteRuleFile],
+        caller: &str,
+        target: &str,
+    ) -> Option<BusRouteAction> {
+        // Last matching rule wins; explicit Deny always pierces if any deny matches.
+        let mut matched = None;
+        for rule in rules {
+            let caller_ok = rule.caller == "*" || rule.caller == caller;
+            let target_ok = rule.target == "*" || rule.target == target;
+            if caller_ok && target_ok {
+                if rule.action == BusRouteAction::Deny {
+                    return Some(BusRouteAction::Deny);
+                }
+                matched = Some(rule.action);
+            }
+        }
+        matched
+    }
+
+    /// Evaluate live route decision for a mount point or contract target.
+    ///
+    /// Live `deny` rules (from `$HYA_BUS_POLICY` or `[bus.routes]`) pierce
+    /// immediately on every dispatch.
+    pub(in crate::app) fn route_decision(
+        &self,
+        caller: &str,
+        target_point: &str,
+        declared_consume: bool,
+    ) -> RouteDecision {
+        if self.admin_failed_closed {
+            return RouteDecision::Deny;
+        }
+        if let Some(action) = Self::route_match(&self.admin_routes, caller, target_point) {
+            return match action {
+                BusRouteAction::Allow => {
+                    if self.discover_only {
+                        RouteDecision::DiscoverOnly
+                    } else {
+                        RouteDecision::Allow
+                    }
+                }
+                BusRouteAction::DiscoverOnly => RouteDecision::DiscoverOnly,
+                BusRouteAction::Deny => RouteDecision::Deny,
+            };
+        }
+        if let Some(action) = Self::route_match(&self.config_routes, caller, target_point) {
+            return match action {
+                BusRouteAction::Allow => {
+                    if self.discover_only {
+                        RouteDecision::DiscoverOnly
+                    } else {
+                        RouteDecision::Allow
+                    }
+                }
+                BusRouteAction::DiscoverOnly => RouteDecision::DiscoverOnly,
+                BusRouteAction::Deny => RouteDecision::Deny,
+            };
+        }
+        let predeclared = declared_consume
+            || self
+                .declared_consumes
+                .get(caller)
+                .is_some_and(|targets| targets.contains(target_point));
+        if predeclared && !self.admin_active {
+            if self.discover_only {
+                RouteDecision::DiscoverOnly
+            } else {
+                RouteDecision::Allow
+            }
+        } else {
+            RouteDecision::Deny
+        }
+    }
+
     pub(in crate::app) fn allows(
         &self,
         caller: &str,
@@ -113,26 +235,74 @@ impl Rules {
         spec: &Spec,
         session: SessionId,
     ) -> bool {
-        self.grants
+        if self.admin_failed_closed {
+            return false;
+        }
+        let target = format!("{}/{}", spec.namespace, spec.operation);
+        // Live deny rules pierce immediately even when an explicit grant exists.
+        if matches!(
+            Self::route_match(&self.admin_routes, caller, &target),
+            Some(BusRouteAction::Deny)
+        ) || matches!(
+            Self::route_match(&self.config_routes, caller, &target),
+            Some(BusRouteAction::Deny)
+        ) {
+            return false;
+        }
+        if self
+            .grants
             .get(caller)
             .and_then(|providers| providers.get(provider))
             .and_then(|specs| specs.get(spec))
             .is_some_and(|sessions| sessions.contains(&None) || sessions.contains(&Some(session)))
+        {
+            return true;
+        }
+        if self.admin_active {
+            // When an explicit `$HYA_BUS_POLICY` admin file is present, allow
+            // only what admin rules/routes explicitly authorize.
+            return matches!(
+                Self::route_match(&self.admin_routes, caller, &target),
+                Some(BusRouteAction::Allow | BusRouteAction::DiscoverOnly)
+            );
+        }
+        matches!(
+            self.route_decision(caller, &target, false),
+            RouteDecision::Allow | RouteDecision::DiscoverOnly
+        )
+    }
+
+    /// Build effective `BusMountTable` policy overrides combining `[bus.mounts]`
+    /// with highest-precedence `$HYA_BUS_POLICY` admin locks.
+    pub(in crate::app) fn mount_policies(&self) -> BTreeMap<String, MountPolicyOverride> {
+        let mut merged = self.config_mounts.clone();
+        for (point, (admin_owner, admin_disable)) in &self.admin_mounts {
+            let entry = merged.entry(point.clone()).or_default();
+            if admin_owner.is_some() {
+                entry.admin_owner = admin_owner.clone();
+            }
+            entry.disable.extend(admin_disable.iter().cloned());
+        }
+        merged
     }
 }
 
 pub(in crate::app) struct Policy {
     path: Option<PathBuf>,
+    config: std::sync::Mutex<BusConfigFile>,
+    consumes: std::sync::Mutex<HashMap<String, HashSet<String>>>,
     rules: ArcSwap<Rules>,
 }
 
 impl Policy {
+    /// Unified `hya-bus` is always offered to runtime bundles.
     pub(in crate::app) fn enabled(&self) -> bool {
-        self.path.as_ref().is_some_and(|p| p.is_absolute())
+        true
     }
 
+    /// Always true for runtime hosts: `CapabilityDirectory (16@2)` is always-on.
     pub(in crate::app) fn configured() -> bool {
-        std::env::var_os("HYA_BUS_POLICY").is_some_and(|s| std::path::Path::new(&s).is_absolute())
+        true
     }
 
     pub(in crate::app) fn from_env() -> Self {
@@ -145,23 +315,101 @@ impl Policy {
     pub(in crate::app) fn from_path(path: Option<PathBuf>) -> Self {
         let policy = Self {
             path,
+            config: std::sync::Mutex::default(),
+            consumes: std::sync::Mutex::default(),
             rules: ArcSwap::default(),
         };
         policy.reload();
         policy
     }
 
+    /// Apply merged `[bus]` config from `config.toml`/profiles/project layers
+    /// and rebuild the live policy snapshot without dropping `$HYA_BUS_POLICY` locks.
+    pub(in crate::app) fn apply_config(&self, config: BusConfigFile) {
+        *self
+            .config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
+        self.reload();
+    }
+
+    /// Register pre-declared `mounts.consumes` targets for all trusted callers.
+    #[allow(dead_code)]
+    pub(in crate::app) fn set_declared_consumes(&self, consumes: HashMap<String, HashSet<String>>) {
+        *self
+            .consumes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = consumes;
+        self.reload();
+    }
+
+    /// Update pre-declared `mounts.consumes` targets for a single loaded bundle.
+    pub(in crate::app) fn register_declared_consumes(
+        &self,
+        caller: &str,
+        targets: HashSet<String>,
+    ) {
+        let mut map = self
+            .consumes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if targets.is_empty() {
+            map.remove(caller);
+        } else {
+            map.insert(caller.to_owned(), targets);
+        }
+        drop(map);
+        self.reload();
+    }
+
     pub(in crate::app) fn reload(&self) {
-        let Some(path) = &self.path else { return };
-        let parsed = (|| -> anyhow::Result<Rules> {
-            anyhow::ensure!(path.is_absolute(), "expected an absolute policy path");
-            let bytes = read_policy(path)?;
-            Rules::parse(&bytes)
-        })();
-        let rules = parsed.unwrap_or_else(|_| {
-            tracing::warn!("invalid or unreadable HYA_BUS_POLICY, all hya-bus routes disabled");
-            Rules::default()
-        });
+        let mut rules = match &self.path {
+            Some(path) => {
+                let parsed = (|| -> anyhow::Result<Rules> {
+                    anyhow::ensure!(path.is_absolute(), "expected an absolute policy path");
+                    let bytes = read_policy(path)?;
+                    Rules::parse_admin(&bytes)
+                })();
+                parsed.unwrap_or_else(|_| {
+                    tracing::warn!(
+                        "invalid or unreadable HYA_BUS_POLICY, all hya-bus routes disabled"
+                    );
+                    Rules {
+                        admin_failed_closed: true,
+                        admin_active: true,
+                        ..Rules::default()
+                    }
+                })
+            }
+            None => Rules::default(),
+        };
+        let cfg = self
+            .config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        rules.config_routes = cfg.routes;
+        rules.config_mounts = cfg
+            .mounts
+            .into_iter()
+            .map(|(point, file)| {
+                (
+                    point,
+                    MountPolicyOverride {
+                        admin_owner: None,
+                        owner: file.owner,
+                        priority: file.priority,
+                        order: file.order,
+                        disable: file.disable.into_iter().collect(),
+                    },
+                )
+            })
+            .collect();
+        rules.declared_consumes = self
+            .consumes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         self.rules.store(rules.into());
     }
 
@@ -173,6 +421,7 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::config::BusMountPolicyFile;
     use serde_json::json;
 
     #[test]
@@ -189,10 +438,7 @@ mod tests {
         let rule = json!({"caller":"demo/client","provider":"demo/server","namespace":spec.namespace,
             "operation":spec.operation,"major":1,"revision":2,"schema_sha256":hex::encode(spec.schema_sha256),
             "session":session});
-        let policy = Policy {
-            path: Some(file.path().to_owned()),
-            rules: ArcSwap::default(),
-        };
+        let policy = Policy::from_path(Some(file.path().to_owned()));
         std::fs::write(file.path(), json!({"rules":[rule]}).to_string())?;
         policy.reload();
         let initial = policy.snapshot();
@@ -218,6 +464,60 @@ mod tests {
     }
 
     #[test]
+    fn predeclared_consumes_allowed_by_default_and_live_deny_pierces() {
+        let policy = Policy::from_path(None);
+        policy.set_declared_consumes(HashMap::from([(
+            "hya/multi-agent".into(),
+            HashSet::from(["hya.api/agent-channels".into()]),
+        )]));
+        let snap = policy.snapshot();
+        assert_eq!(
+            snap.route_decision("hya/multi-agent", "hya.api/agent-channels", false),
+            RouteDecision::Allow
+        );
+        // Undeclared probing is denied by default.
+        assert_eq!(
+            snap.route_decision("hya/multi-agent", "hya.api/workspace-files", false),
+            RouteDecision::Deny
+        );
+        // Live deny rule pierces immediately even for predeclared consumes.
+        policy.apply_config(BusConfigFile {
+            mounts: BTreeMap::from([(
+                "hya.tool/read".into(),
+                BusMountPolicyFile {
+                    owner: Some("acme/read".into()),
+                    ..BusMountPolicyFile::default()
+                },
+            )]),
+            routes: vec![
+                BusRouteRuleFile {
+                    caller: "hya/multi-agent".into(),
+                    target: "hya.api/agent-channels".into(),
+                    action: BusRouteAction::Deny,
+                },
+                BusRouteRuleFile {
+                    caller: "acme/inspector".into(),
+                    target: "hya.api/workspace-files".into(),
+                    action: BusRouteAction::Allow,
+                },
+            ],
+        });
+        let snap2 = policy.snapshot();
+        assert_eq!(
+            snap2.route_decision("hya/multi-agent", "hya.api/agent-channels", true),
+            RouteDecision::Deny
+        );
+        assert_eq!(
+            snap2.route_decision("acme/inspector", "hya.api/workspace-files", false),
+            RouteDecision::Allow
+        );
+        assert_eq!(
+            snap2.mount_policies()["hya.tool/read"].owner.as_deref(),
+            Some("acme/read")
+        );
+    }
+
+    #[test]
     fn policy_rejects_non_regular_and_oversized_files() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let oversized = dir.path().join("oversized.json");
@@ -227,11 +527,7 @@ mod tests {
         file.set_len(MAX_POLICY_BYTES + 1)?;
         assert!(read_policy(&oversized).is_err());
         drop(file);
-        let policy = Policy {
-            path: Some(oversized),
-            rules: ArcSwap::default(),
-        };
-        policy.reload();
+        let policy = Policy::from_path(Some(oversized));
         assert!(policy.snapshot().grants.is_empty());
 
         #[cfg(unix)]
@@ -241,11 +537,7 @@ mod tests {
             let raw = std::ffi::CString::new(fifo.as_os_str().as_bytes())?;
             // SAFETY: mkfifo reads the NUL-terminated path provided above.
             assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
-            let policy = Policy {
-                path: Some(fifo),
-                rules: ArcSwap::default(),
-            };
-            policy.reload();
+            let policy = Policy::from_path(Some(fifo));
             assert!(policy.snapshot().grants.is_empty());
         }
         Ok(())

@@ -36,6 +36,7 @@ toml_structs! {
         pub permission_preset: Option<String>, pub tools: Option<toml::Table>, pub context: Option<toml::Table>,
         pub provider_retry: Option<toml::Table>, pub projection_cache_budget_bytes: Option<NonZeroUsize>,
         pub catalog_scopes: Option<toml::Table>,
+        pub bus: Option<toml::Table>,
     }
 }
 

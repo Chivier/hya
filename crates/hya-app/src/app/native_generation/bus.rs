@@ -32,7 +32,10 @@ const INTERFACE: &str = "hya.native.v3.bundle.CapabilityProvider";
 
 pub(crate) fn validate(d: &DescribeResponse, apis: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
-        d.capability_offers.len() <= bus::MAX_OFFERS,
+        d.capability_offers
+            .len()
+            .saturating_add(d.mount_offers.len())
+            <= bus::MAX_OFFERS * 2,
         "too many hya-bus offers"
     );
     let mut exported = HashSet::new();
@@ -68,6 +71,28 @@ pub(crate) fn validate(d: &DescribeResponse, apis: bool) -> anyhow::Result<()> {
             "invalid or repeated hya-bus contract"
         );
         declared.insert(row.handle);
+    }
+    for row in &d.mount_offers {
+        use hya_domain::domain::bus_mount::{ExecutionMode, MountPoint, MountTopology};
+        let point = MountPoint::parse(&row.point)
+            .map_err(|e| anyhow::anyhow!("invalid mount offer point: {e}"))?;
+        anyhow::ensure!(
+            MountTopology::from_proto_u32(row.topology).is_some()
+                && ExecutionMode::from_proto_u32(row.mode).is_some()
+                && (!row.needs_start || has_service),
+            "invalid hya-bus mount offer `{point}`"
+        );
+        if let Some(raw_spec) = &row.spec {
+            let spec = read_spec(raw_spec.clone())?;
+            anyhow::ensure!(
+                exported.contains(&row.handle)
+                    && keys.insert((spec.namespace, spec.operation, spec.major, spec.revision)),
+                "invalid or repeated hya-bus mount contract `{point}`"
+            );
+            declared.insert(row.handle);
+        } else if exported.contains(&row.handle) {
+            declared.insert(row.handle);
+        }
     }
     anyhow::ensure!(exported == declared, "hya-bus export is missing a contract");
     Ok(())

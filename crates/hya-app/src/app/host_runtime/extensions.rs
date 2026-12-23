@@ -65,7 +65,7 @@ impl AppHostRuntime {
         .await
     }
 
-    pub(super) async fn invoke_api_with_offers(
+    pub(in crate::app) async fn invoke_api_with_offers(
         &self,
         c: BundleApiInvocation,
     ) -> Result<(BundleApiResult, Vec<Event>), HostError> {

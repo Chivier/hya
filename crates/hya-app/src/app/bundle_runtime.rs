@@ -1035,6 +1035,111 @@ pub(crate) async fn prepare_source(
             owner._root = root_guard;
         }
     }
+    let eff_mounts = crate::bundle::effective_mounts(bundle);
+    let mut mount_nodes: Vec<crate::engine::mount_table::MountNode> = eff_mounts
+        .exports
+        .iter()
+        .map(|decl| {
+            let mut node = crate::engine::mount_table::MountNode::new(
+                decl.point.canonical(),
+                id,
+                decl.topology,
+                decl.mode,
+                crate::engine::mount_table::ScopeTier::Global,
+            );
+            node.replaces = decl.replaces.clone();
+            node.before = decl.before.clone();
+            node.after = decl.after.clone();
+            node.mutable =
+                decl.topology == crate::engine::mount_table::MountTopology::OrderedPipeline;
+            node.supports_stream = decl.streams;
+            if let Some(hex_sha) = decl.schema_sha256.as_deref().or_else(|| {
+                decl.contract
+                    .as_ref()
+                    .and_then(|c| c.schema_sha256.as_deref())
+            }) {
+                let mut digest = [0u8; 32];
+                if hex::decode_to_slice(hex_sha, &mut digest).is_ok() {
+                    node.contract_digest = Some(digest);
+                }
+            }
+            node
+        })
+        .collect();
+    if let Some(plugin) = &owner.plugin {
+        for conn in plugin.plugins() {
+            for offer in &conn.contributions().mounts {
+                let point = offer.point.canonical();
+                if let Some(existing) = mount_nodes.iter_mut().find(|n| n.point == point) {
+                    existing.supports_stream |= offer.supports_stream;
+                    continue;
+                }
+                let topology = offer
+                    .topology
+                    .unwrap_or_else(|| offer.point.default_topology());
+                let mode = offer.mode.unwrap_or_else(|| offer.point.default_mode());
+                let mut node = crate::engine::mount_table::MountNode::new(
+                    point,
+                    id,
+                    topology,
+                    mode,
+                    crate::engine::mount_table::ScopeTier::Global,
+                );
+                node.replaces = offer.replaces.clone();
+                node.before = offer.before.clone();
+                node.after = offer.after.clone();
+                node.mutable =
+                    topology == crate::engine::mount_table::MountTopology::OrderedPipeline;
+                node.supports_stream = offer.supports_stream;
+                mount_nodes.push(node);
+            }
+        }
+    }
+    #[cfg(all(unix, feature = "native-v3"))]
+    if let Some(n) = &native {
+        let inst = n.loaded.bus.id();
+        for node in &mut mount_nodes {
+            node.instance_id = inst;
+        }
+        for offer in &n.loaded.description.mount_offers {
+            let topology =
+                crate::engine::mount_table::MountTopology::from_proto_u32(offer.topology)
+                    .unwrap_or(crate::engine::mount_table::MountTopology::ExclusiveStack);
+            let mode = crate::engine::mount_table::ExecutionMode::from_proto_u32(offer.mode)
+                .unwrap_or(crate::engine::mount_table::ExecutionMode::Scoped);
+            if let Some(existing) = mount_nodes.iter_mut().find(|m| m.point == offer.point) {
+                existing.supports_stream |= offer.supports_stream;
+                existing.needs_start |= offer.needs_start;
+                existing.mode = mode;
+                continue;
+            }
+            let mut node = crate::engine::mount_table::MountNode::new(
+                offer.point.clone(),
+                id,
+                topology,
+                mode,
+                crate::engine::mount_table::ScopeTier::Global,
+            );
+            node.instance_id = inst;
+            node.replaces = offer.replaces.clone();
+            node.before = offer.before.clone();
+            node.after = offer.after.clone();
+            node.mutable = topology == crate::engine::mount_table::MountTopology::OrderedPipeline;
+            node.supports_stream = offer.supports_stream;
+            node.needs_start = offer.needs_start;
+            mount_nodes.push(node);
+        }
+    }
+    #[cfg(all(unix, feature = "native-v3"))]
+    if let Some(host) = parts.host_runtime {
+        let consumes: std::collections::HashSet<String> = eff_mounts
+            .consumes
+            .iter()
+            .filter_map(|c| c.effective_point().ok().map(|p| p.canonical()))
+            .collect();
+        host.bus.policy.register_declared_consumes(id, consumes);
+    }
+
     let mut source = RuntimeSource::new(
         RuntimeSourceId::bundle(id),
         decl.finalize().into(),
@@ -1045,7 +1150,8 @@ pub(crate) async fn prepare_source(
     .with_resources(resources)
     .with_schemas(claims)
     .with_stateful(stateful)
-    .with_commands(commands);
+    .with_commands(commands)
+    .with_mount_nodes(mount_nodes);
     let publishes_modes = hooks.is_some();
     #[cfg(all(unix, feature = "native-v3"))]
     let publishes_modes = publishes_modes || !native_hooks.is_empty();
@@ -1058,7 +1164,8 @@ pub(crate) async fn prepare_source(
             source = source.with_bus_instance(n.loaded.bus.id());
         }
         if let (Some(n), Some(host)) = (&native, parts.host_runtime)
-            && !n.loaded.description.capability_offers.is_empty()
+            && (!n.loaded.description.capability_offers.is_empty()
+                || !n.loaded.description.mount_offers.is_empty())
             && host.bus_enabled()
         {
             let offers = crate::app::native_v3::bus::offers(n, host)
