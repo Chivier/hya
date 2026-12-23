@@ -1411,7 +1411,7 @@ export function createController({ client, store, directory, remote: startedRemo
   const actions: AppActions = {
     reviewPending, refresh, refreshMessages, openSession, newSession, scheduleRefresh, sessionUsed: (id: string) => keeper.used(id), openHelp, openEditor, switchProject, refreshProjects, deleteSession, openPicker, quit, structure,
     newTemporarySession: (a, m) => newSession(a, m, { temporary: true }), openProviders: () => views.open("providers"), openDiff: () => views.open("diff"), openMcp: () => views.open("mcp"),
-    openBundles: () => views.open("bundles"), openRules: () => views.open("rules"), openAgents: () => views.open("agents"), openSkills: (f) => views.open("skills", f), openProjectOverlay,
+    openBundles: () => views.open("bundles"), openBus: (f) => views.open("bus", f), openRules: () => views.open("rules"), openAgents: () => views.open("agents"), openSkills: (f) => views.open("skills", f), openProjectOverlay,
     projectTrust: (a) => trust.command(activeProject(store.state)?.roots[0] ?? client.directory, a), copyText: (t) => terminal?.copy(t) ?? false,
     undo: () => revert.undo(), redo: () => revert.redo(), fork: () => revert.fork(), reconnect: () => backend.reconnectNow(), disconnectRemote: () => backend.disconnectRemote(),
     connectRemote: async (args) => { const { link, flags } = parseConnectRemote(args); if (link === undefined) { secret.clear(); secretFlags = flags; store.set("secretEntry", { title: "Relay link", length: 0, hint: secretEntryHint }); status("") } else await backend.connectRemote(link, flags) },

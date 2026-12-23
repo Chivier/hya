@@ -1,0 +1,241 @@
+import type { BusDiagnostic, BusMountCandidate, BusMountConflict, BusMountEntry, BusRouteRule } from "../client"
+import { matchesFilter, plural, viewCell } from "./model"
+
+export const busTopologyLabel = (topology?: string): string => {
+  const short = (topology ?? "").replace(/^BUS_MOUNT_TOPOLOGY_/, "")
+  return ({
+    EXCLUSIVE_STACK: "exclusive",
+    ORDERED_PIPELINE: "pipeline",
+    FAN_OUT: "fan-out",
+  }[short]) ?? (short ? short.toLowerCase().replace(/_/g, "-") : "—")
+}
+
+export const busStatusLabel = (status?: string): string => {
+  const short = (status ?? "").replace(/^BUS_MOUNT_STATUS_/, "")
+  return ({
+    ACTIVE: "active",
+    FALLBACK: "fallback",
+    CONFLICT: "CONFLICT",
+    EMPTY: "empty",
+  }[short]) ?? (short ? short.toLowerCase() : "active")
+}
+
+export const busTierLabel = (tier?: string): string => {
+  const short = (tier ?? "").replace(/^BUS_SCOPE_TIER_/, "")
+  return ({
+    BUILTIN: "builtin",
+    GLOBAL: "global",
+    PROFILE: "profile",
+    PROJECT: "project",
+    SESSION: "session",
+    POLICY_PIN: "pin",
+    ADMIN_ENV_LOCK: "admin-lock",
+  }[short]) ?? (short ? short.toLowerCase().replace(/_/g, "-") : "—")
+}
+
+export const busModeLabel = (mode?: string): string => {
+  const short = (mode ?? "").replace(/^BUS_EXECUTION_MODE_/, "")
+  return ({
+    PURE: "pure",
+    SCOPED: "scoped",
+  }[short]) ?? (short ? short.toLowerCase() : "—")
+}
+
+export const busRouteActionLabel = (action?: string): string => {
+  const short = (action ?? "").replace(/^BUS_ROUTE_ACTION_/, "")
+  return ({
+    ALLOW: "allow",
+    DENY: "deny",
+    DISCOVER_ONLY: "discover-only",
+  }[short]) ?? (short ? short.toLowerCase().replace(/_/g, "-") : "—")
+}
+
+export const busDomainOf = (mount: BusMountEntry): string => {
+  if (mount.domain) return mount.domain
+  const slash = mount.point.indexOf("/")
+  return slash > 0 ? mount.point.slice(0, slash) : "other"
+}
+
+export const busTargetOf = (mount: BusMountEntry): string => {
+  const slash = mount.point.indexOf("/")
+  return slash >= 0 ? mount.point.slice(slash + 1) : mount.point
+}
+
+export const isBusMountConflicted = (mount: BusMountEntry): boolean => {
+  const status = busStatusLabel(mount.status)
+  return status === "CONFLICT" || status === "fallback" || (mount.conflictingProviders?.length ?? 0) > 0
+}
+
+export const busConflictBanner = (conflicts: readonly BusMountConflict[]): string | undefined => {
+  if (!conflicts.length) return undefined
+  const frozen = conflicts.filter((c) => busStatusLabel(c.status) === "CONFLICT").length
+  const fallback = conflicts.length - frozen
+  const detail = [
+    frozen ? `${frozen} frozen` : "",
+    fallback ? `${fallback} fallback` : "",
+  ].filter(Boolean).join(", ")
+  return `⚠ ${plural(conflicts.length, "mount conflict")}${detail ? ` (${detail})` : ""} · c filters conflicts · Enter inspects · p pins owner`
+}
+
+export type BusTreeLine =
+  | { kind: "divider"; domain: string; title: string }
+  | { kind: "mount"; mount: BusMountEntry }
+
+export function busMountLinesGrouped(
+  mounts: readonly BusMountEntry[],
+  filter: string,
+  conflictsOnly = false,
+): BusTreeLine[] {
+  const kept = mounts.filter((m) => {
+    if (conflictsOnly && !isBusMountConflicted(m)) return false
+    if (!filter) return true
+    const candidates = (m.candidates ?? []).map((c) => `${c.providerId} ${c.runtimeKind ?? ""} ${c.effectClass ?? ""}`).join("\n")
+    return matchesFilter(
+      `${m.point}\n${busDomainOf(m)}\n${m.kind ?? ""}\n${busTopologyLabel(m.topology)}\n${busStatusLabel(m.status)}\n${m.activeOwner ?? ""}\n${m.pinnedOwner ?? ""}\n${(m.pipelineOrder ?? []).join(" ")}\n${candidates}`,
+      filter,
+    )
+  })
+  const groups = new Map<string, BusMountEntry[]>()
+  for (const mount of kept) {
+    const domain = busDomainOf(mount)
+    const list = groups.get(domain) ?? []
+    list.push(mount)
+    groups.set(domain, list)
+  }
+  const domains = [...groups.keys()].sort((a, b) => {
+    const aSys = a.startsWith("hya.") ? 0 : 1
+    const bSys = b.startsWith("hya.") ? 0 : 1
+    return aSys - bSys || a.localeCompare(b)
+  })
+  const out: BusTreeLine[] = []
+  for (const domain of domains) {
+    const rows = groups.get(domain)!.sort((a, b) => a.point.localeCompare(b.point))
+    const conflictCount = rows.filter(isBusMountConflicted).length
+    const title = `${domain} (${rows.length}${conflictCount ? ` · ${conflictCount} conflict${conflictCount === 1 ? "" : "s"}` : ""})`
+    out.push({ kind: "divider", domain, title })
+    for (const mount of rows) out.push({ kind: "mount", mount })
+  }
+  return out
+}
+
+export function busMountSummary(mount: BusMountEntry): string {
+  const topology = busTopologyLabel(mount.topology)
+  const candidates = mount.candidates ?? []
+  if (topology === "pipeline") {
+    const chain = mount.pipelineOrder?.length
+      ? mount.pipelineOrder
+      : candidates.filter((c) => !c.disabled).map((c) => c.providerId)
+    return chain.length ? chain.join(" → ") : "—"
+  }
+  if (topology === "fan-out") {
+    const subs = candidates.filter((c) => !c.disabled).map((c) => c.providerId)
+    return subs.length ? `${plural(subs.length, "subscriber")}: ${subs.join(", ")}` : "0 subscribers"
+  }
+  const owner = mount.activeOwner || candidates.find((c) => c.active)?.providerId || "—"
+  const shadowed = candidates.filter((c) => c.shadowed && !c.disabled).length
+  const parts = [owner]
+  if (mount.pinnedOwner) parts.push("[pinned]")
+  if (shadowed > 0) parts.push(`(+${shadowed} shadowed)`)
+  if (mount.conflictingProviders?.length) parts.push(`tie: ${mount.conflictingProviders.join(" vs ")}`)
+  return parts.join(" ")
+}
+
+export function busMountRowText(mount: BusMountEntry, width: number): string {
+  const nameWidth = Math.max(16, Math.min(30, Math.floor(width * 0.3)))
+  const target = busTargetOf(mount)
+  const topology = busTopologyLabel(mount.topology)
+  const status = busStatusLabel(mount.status)
+  const summary = busMountSummary(mount)
+  return `${viewCell(target, nameWidth)} ${viewCell(topology, 10)} ${viewCell(status, 9)} ${summary}`.trimEnd()
+}
+
+export interface BusCandidateRow {
+  id: string
+  index: number
+  candidate: BusMountCandidate
+  role: "ACTIVE" | "SHADOWED" | "CONFLICT" | "DISABLED" | "MEMBER"
+}
+
+export function busCandidateRows(mount: BusMountEntry | undefined): BusCandidateRow[] {
+  if (!mount) return []
+  const topology = busTopologyLabel(mount.topology)
+  const conflictSet = new Set(mount.conflictingProviders ?? [])
+  return (mount.candidates ?? []).map((candidate, index) => {
+    const role: BusCandidateRow["role"] = candidate.disabled
+      ? "DISABLED"
+      : conflictSet.has(candidate.providerId) && !candidate.active
+        ? "CONFLICT"
+        : candidate.active
+          ? (topology === "exclusive" ? "ACTIVE" : "MEMBER")
+          : candidate.shadowed
+            ? "SHADOWED"
+            : "MEMBER"
+    return { id: candidate.providerId, index, candidate, role }
+  })
+}
+
+export function busCandidateRowText(row: BusCandidateRow, mount: BusMountEntry, width: number): string {
+  const c = row.candidate
+  const rank = `#${row.index + 1}`
+  const pin = mount.pinnedOwner === c.providerId ? "★" : " "
+  const roleTag = `[${row.role}]`
+  const meta = [
+    c.runtimeKind || "—",
+    busTierLabel(c.tier),
+    busModeLabel(c.mode),
+    c.effectClass || "",
+    c.lazy ? "lazy" : (c.instanceId ? `inst:${c.instanceId.slice(0, 8)}` : "ready"),
+    c.replaces?.length ? `replaces:${c.replaces.join(",")}` : "",
+    c.before?.length ? `before:${c.before.join(",")}` : "",
+    c.after?.length ? `after:${c.after.join(",")}` : "",
+  ].filter(Boolean).join(" · ")
+  const providerWidth = Math.max(18, Math.min(28, Math.floor(width * 0.28)))
+  return `${viewCell(rank, 3)} ${pin} ${viewCell(c.providerId, providerWidth)} ${viewCell(roleTag, 11)} ${meta}`.trimEnd()
+}
+
+export function busDetailHeaderLines(
+  mount: BusMountEntry,
+  conflicts: readonly BusMountConflict[],
+  diagnostics: readonly BusDiagnostic[],
+  routes: readonly BusRouteRule[],
+): string[] {
+  const lines: string[] = [
+    `${mount.point} · ${busTopologyLabel(mount.topology)} · ${busStatusLabel(mount.status)}${mount.activeOwner ? ` · owner ${mount.activeOwner}` : ""}${mount.pinnedOwner ? ` · pinned ${mount.pinnedOwner}` : ""}`,
+  ]
+  if (mount.pipelineOrder?.length) {
+    lines.push(`Pipeline order: ${mount.pipelineOrder.join(" → ")}`)
+  }
+  const matchedConflicts = conflicts.filter((c) => c.point === mount.point)
+  if (mount.conflictReason) {
+    lines.push(`⚠ Conflict: ${mount.conflictReason}`)
+  } else if (matchedConflicts.length) {
+    for (const c of matchedConflicts) {
+      lines.push(`⚠ Conflict (${busTierLabel(c.tier)}): ${(c.candidates ?? []).join(" vs ")}${c.fallbackOwner ? ` · fallback ${c.fallbackOwner}` : " · frozen"}${c.reason ? ` · ${c.reason}` : ""}`)
+    }
+  }
+  for (const d of diagnostics.filter((x) => x.point === mount.point)) {
+    lines.push(`! ${d.code || "diagnostic"}: ${d.message || ""}`)
+  }
+  for (const note of mount.diagnostics ?? []) {
+    lines.push(`! ${note}`)
+  }
+  const matchedRoutes = routes.filter((r) => r.target === mount.point || r.target === "*" || (r.target.endsWith("/*") && mount.point.startsWith(r.target.slice(0, -1))))
+  if (matchedRoutes.length) {
+    lines.push(`Routes: ${matchedRoutes.map((r) => `${r.caller} → ${busRouteActionLabel(r.action)} (${r.source || "config"})`).join(" · ")}`)
+  }
+  return lines
+}
+
+export function busPinTarget(mount: BusMountEntry | undefined, selectedCandidate?: string): { point: string; owner: string } | undefined {
+  if (!mount) return undefined
+  if (busTopologyLabel(mount.topology) !== "exclusive") return undefined
+  const candidates = (mount.candidates ?? []).filter((c) => !c.disabled)
+  if (!candidates.length) return undefined
+  if (selectedCandidate && candidates.some((c) => c.providerId === selectedCandidate)) {
+    return { point: mount.point, owner: selectedCandidate }
+  }
+  const conflictCandidate = (mount.conflictingProviders ?? []).find((id) => candidates.some((c) => c.providerId === id))
+  if (conflictCandidate) return { point: mount.point, owner: conflictCandidate }
+  const preferred = candidates.find((c) => c.providerId !== mount.pinnedOwner) ?? candidates[0]!
+  return { point: mount.point, owner: preferred.providerId }
+}

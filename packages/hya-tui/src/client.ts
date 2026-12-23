@@ -35,6 +35,21 @@ export type SessionGrant = { id: string; session: string; toolOrEffect: string; 
 export type ModelSummary = { id: string; displayName?: string; auth?: string; providerId?: string; modelId?: string; contextLimit?: string; outputLimit?: string; reasoning?: boolean; reasoningVariants?: string[]; reasoningDefault?: string; imageInput?: boolean; source?: string }
 export type ProviderSummary = { id: string; name?: string; auth?: string; result?: string; kind?: string; baseUrl?: string; keySource?: string; modelCount?: number }
 export type BundleSummary = { id: string; version?: string; publisher?: string; scope?: string; kind?: string; state?: string; enabled?: boolean; removable?: boolean; description?: string; preparedDigest?: string; error?: string; components?: { agents?: string[]; skills?: string[]; tools?: string[]; mcpServers?: string[]; permissionModes?: string[]; apis?: string[]; hooks?: number; tui?: boolean; tuiPermissions?: string[] } }
+export type BusMountTopology = "BUS_MOUNT_TOPOLOGY_UNSPECIFIED" | "BUS_MOUNT_TOPOLOGY_EXCLUSIVE_STACK" | "BUS_MOUNT_TOPOLOGY_ORDERED_PIPELINE" | "BUS_MOUNT_TOPOLOGY_FAN_OUT"
+export type BusExecutionMode = "BUS_EXECUTION_MODE_UNSPECIFIED" | "BUS_EXECUTION_MODE_PURE" | "BUS_EXECUTION_MODE_SCOPED"
+export type BusMountStatus = "BUS_MOUNT_STATUS_UNSPECIFIED" | "BUS_MOUNT_STATUS_ACTIVE" | "BUS_MOUNT_STATUS_FALLBACK" | "BUS_MOUNT_STATUS_CONFLICT" | "BUS_MOUNT_STATUS_EMPTY"
+export type BusScopeTier = "BUS_SCOPE_TIER_UNSPECIFIED" | "BUS_SCOPE_TIER_BUILTIN" | "BUS_SCOPE_TIER_GLOBAL" | "BUS_SCOPE_TIER_PROFILE" | "BUS_SCOPE_TIER_PROJECT" | "BUS_SCOPE_TIER_SESSION" | "BUS_SCOPE_TIER_POLICY_PIN" | "BUS_SCOPE_TIER_ADMIN_ENV_LOCK"
+export type BusRouteAction = "BUS_ROUTE_ACTION_UNSPECIFIED" | "BUS_ROUTE_ACTION_ALLOW" | "BUS_ROUTE_ACTION_DENY" | "BUS_ROUTE_ACTION_DISCOVER_ONLY"
+export type BusMountCandidate = { providerId: string; runtimeKind?: string; tier?: BusScopeTier | string; mode?: BusExecutionMode | string; effectClass?: string; active?: boolean; shadowed?: boolean; disabled?: boolean; lazy?: boolean; instanceId?: string; priority?: number; replaces?: string[]; before?: string[]; after?: string[]; supportsStream?: boolean; contractMajor?: number; contractRevision?: number; schemaSha256?: string }
+export type BusMountEntry = { point: string; domain?: string; kind?: string; topology?: BusMountTopology | string; status?: BusMountStatus | string; activeOwner?: string; pinnedOwner?: string; candidates?: BusMountCandidate[]; pipelineOrder?: string[]; conflictingProviders?: string[]; conflictReason?: string; diagnostics?: string[] }
+export type BusMountConflict = { point: string; topology?: BusMountTopology | string; status?: BusMountStatus | string; tier?: BusScopeTier | string; candidates?: string[]; fallbackOwner?: string; reason?: string }
+export type BusDiagnostic = { point: string; code?: string; message?: string; providers?: string[] }
+export type BusRouteRule = { caller: string; target: string; action?: BusRouteAction | string; source?: string }
+export type ListBusMountsResponse = { mounts?: BusMountEntry[]; conflictCount?: number; generation?: string; routes?: BusRouteRule[]; diagnostics?: BusDiagnostic[] }
+export type InspectBusMountResponse = { mount?: BusMountEntry; routes?: BusRouteRule[]; conflicts?: BusMountConflict[]; diagnostics?: BusDiagnostic[] }
+export type ListBusConflictsResponse = { conflicts?: BusMountConflict[]; diagnostics?: BusDiagnostic[]; generation?: string }
+export type UpdateBusPolicyRequest = { directory?: string; project?: boolean; pinOwner?: { point: string; owner: string }; unpinOwner?: { point: string }; setOrder?: { point: string; order: string[] }; setPriority?: { point: string; priority: Record<string, number> }; setDisabled?: { point: string; disable: string[] }; upsertRoute?: { caller: string; target: string; action: BusRouteAction | string } }
+export type UpdateBusPolicyResponse = { applied?: boolean; configPath?: string; generation?: string; mount?: BusMountEntry; conflicts?: BusMountConflict[] }
 export type ProviderProtocol = { kind: string; description?: string; supportsOauth?: boolean }
 export type DiscoveryOutcome = { ok?: boolean; result?: string; errorMessage?: string; modelCount?: number }
 export type ProviderInfo = { summary?: ProviderSummary; models?: ModelSummary[]; supportsApiKey?: boolean; supportsOauth?: boolean }
@@ -230,6 +245,16 @@ export class HyaClient {
   refreshBundles = async (sig?: AbortSignal, session?: string) => { const r = await this.post<{ errors?: Array<{ bundleId: string; message: string }> }>("/v2/bundles:refresh", { directory: this.scope, session }, sig); if (r.errors?.length) throw new Error(r.errors.map((e) => `${e.bundleId}: ${e.message}`).join("; ")) }
   installBundle = async (path: string, project: boolean, sig?: AbortSignal) => { await this.post("/v2/bundles:install", { directory: this.scope, path, project }, sig) }; uninstallBundle = async (bundleId: string, project: boolean, sig?: AbortSignal) => { await this.post("/v2/bundles:uninstall", { directory: this.scope, bundleId, project }, sig) }
   setBundleEnabled = async (bundleId: string, enabled: boolean, sig?: AbortSignal) => { await this.post("/v2/bundles:set-enabled", { directory: this.scope, bundleId, enabled }, sig) }
+  listBusMounts = (o: { session?: string; kind?: string; conflictsOnly?: boolean } = {}, sig?: AbortSignal) => {
+    const q = [o.session ? `session=${enc(o.session)}` : "", o.kind ? `kind=${enc(o.kind)}` : "", o.conflictsOnly ? "conflictsOnly=true" : ""].filter(Boolean).join("&")
+    return this.get<ListBusMountsResponse>(this.scoped(`/v2/bus/mounts${q ? `?${q}` : ""}`), sig)
+  }
+  inspectBusMount = (point: string, session?: string, sig?: AbortSignal) =>
+    this.get<InspectBusMountResponse>(this.scoped(`/v2/bus/mounts/${enc(point)}${session ? `?session=${enc(session)}` : ""}`), sig)
+  listBusConflicts = (session?: string, sig?: AbortSignal) =>
+    this.get<ListBusConflictsResponse>(this.scoped(`/v2/bus/conflicts${session ? `?session=${enc(session)}` : ""}`), sig)
+  updateBusMountPolicy = (req: UpdateBusPolicyRequest, sig?: AbortSignal) =>
+    this.post<UpdateBusPolicyResponse>("/v2/bus/policy", { ...this.dirBody(), ...req }, sig)
   listCommands = async (s?: string) => (await this.listCommandCatalog(s)).commands; listCommandCatalog = async (s?: string): Promise<CommandListing> => { const { rows, diagnostics } = await this.catalogPages<CommandSummary>("/v2/commands", "commands", s); return { commands: rows, diagnostics } }
   listSkills = async (s?: string): Promise<SkillListing> => { const { rows, diagnostics } = await this.catalogPages<SkillSummary>("/v2/skills", "skills", s); return { skills: rows, diagnostics } }
   getVcsStatus = () => this.get<VcsStatus>(this.scoped("/v2/vcs")); getVcsDiff = async () => (await this.get<{ diff?: string }>(this.scoped("/v2/vcs/diff"))).diff ?? ""

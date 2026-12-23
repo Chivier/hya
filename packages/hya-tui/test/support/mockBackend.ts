@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import { minimumBackendVersion } from "../../frontend-version"
 import type {
-  AgentModelState, AgentSummary, Bootstrap, BundleSummary, CatalogDiagnostic, CommandSummary,
+  AgentModelState, AgentSummary, Bootstrap, BundleSummary, BusDiagnostic, BusMountConflict, BusMountEntry, BusRouteRule, CatalogDiagnostic, CommandSummary,
   FetchLike, HydrateTuiRequest, HydrateTuiResponse, Interaction, McpServerStatus, MessageInfo,
   ModelEffortPreference, ModelSummary, ProjectInfo, ProviderInfo, ProviderProtocol, ProviderSummary,
   ProviderTestResponse, SavedRule, SessionInfo, SkillDiagnostic, SkillSummary, StreamEvent,
@@ -33,6 +33,7 @@ export interface FakeBackendSeed {
   contextFiles?: NonNullable<Bootstrap["contextFiles"]>; permissionModes?: PermissionModeInfo[]
   todos?: Record<string, TodoItem[]>; mcpServers?: McpServerStatus[]; savedRules?: SavedRule[]
   agentModels?: AgentModelState[]; modelEffortPrefs?: ModelEffortPreference[]; bundles?: BundleSummary[]
+  busMounts?: BusMountEntry[]; busConflicts?: BusMountConflict[]; busDiagnostics?: BusDiagnostic[]; busRoutes?: BusRouteRule[]
   tuiExtensions?: unknown[]; bundleApi?: Record<string, BundleApiRoutes>; hydrate?: boolean
   workflowsUnavailable?: boolean; vcs?: VcsStatus; diff?: string; files?: Record<string, string | Uint8Array>
   autoReply?: string | ((text: string, sessionId: string) => string | { text: string; reasoning?: string; finish?: string })
@@ -195,6 +196,7 @@ export class FakeBackend {
   contextFiles: NonNullable<Bootstrap["contextFiles"]>; permissionModes: PermissionModeInfo[]
   todos = new Map<string, TodoItem[]>(); mcpServers: McpServerStatus[]; savedRules: SavedRule[]
   agentModels: AgentModelState[]; modelEffortPrefs: ModelEffortPreference[]; bundles: BundleSummary[]
+  busMounts: BusMountEntry[]; busConflicts: BusMountConflict[]; busDiagnostics: BusDiagnostic[]; busRoutes: BusRouteRule[]; busGeneration = "gen-1"
   tuiExtensions: unknown[]; workflowsUnavailable: boolean; vcs: VcsStatus; diff: string
   files = new Map<string, Uint8Array>(); calls: RecordedCall[] = []
   bundleApi = new Map<string, BundleApiRoutes>(); busy = new Map<string, string>()
@@ -248,6 +250,10 @@ export class FakeBackend {
     ])
     this.modelEffortPrefs = structuredClone(seed.modelEffortPrefs ?? [])
     this.bundles = structuredClone(seed.bundles ?? []); this.tuiExtensions = structuredClone(seed.tuiExtensions ?? [])
+    this.busMounts = structuredClone(seed.busMounts ?? [])
+    this.busConflicts = structuredClone(seed.busConflicts ?? [])
+    this.busDiagnostics = structuredClone(seed.busDiagnostics ?? [])
+    this.busRoutes = structuredClone(seed.busRoutes ?? [])
     this.workflowsUnavailable = seed.workflowsUnavailable === true
     this.vcs = structuredClone(seed.vcs ?? { branch: "main" }); this.diff = seed.diff ?? ""
     for (const [p, d] of Object.entries(seed.files ?? {})) this.files.set(p, typeof d === "string" ? enc.encode(d) : d)
@@ -606,6 +612,48 @@ export class FakeBackend {
       if (tail === "test" && method === "POST") return jsonResponse(this.seed.onTestProviderModel ? await this.seed.onTestProviderModel(id, String(body?.modelId ?? "")) : { ok: true, text: "hi", finishReason: "stop", latencyMs: 12 })
     }
     if (method === "GET" && path === "/v2/bundles") return jsonResponse({ bundles: this.bundles })
+    if (method === "GET" && path === "/v2/bus/mounts") {
+      const kind = url.searchParams.get("kind") ?? ""
+      const conflictsOnly = url.searchParams.get("conflictsOnly") === "true"
+      const mounts = this.busMounts.filter((mt) => (!kind || mt.kind === kind) && (!conflictsOnly || mt.status === "BUS_MOUNT_STATUS_CONFLICT" || mt.status === "BUS_MOUNT_STATUS_FALLBACK" || (mt.conflictingProviders?.length ?? 0) > 0))
+      return jsonResponse({ mounts, conflictCount: this.busConflicts.length, generation: this.busGeneration, routes: this.busRoutes, diagnostics: this.busDiagnostics })
+    }
+    if (method === "GET" && (m = /^\/v2\/bus\/mounts\/([^/]+)$/.exec(path))) {
+      const point = decodeURIComponent(m[1]!), mount = this.busMounts.find((mt) => mt.point === point)
+      if (!mount) return errorResponse(404, "not_found", `mount not found: ${point}`)
+      return jsonResponse({ mount, routes: this.busRoutes.filter((r) => r.target === point || r.target === "*"), conflicts: this.busConflicts.filter((c) => c.point === point), diagnostics: this.busDiagnostics.filter((d) => d.point === point) })
+    }
+    if (method === "GET" && path === "/v2/bus/conflicts") {
+      return jsonResponse({ conflicts: this.busConflicts, diagnostics: this.busDiagnostics, generation: this.busGeneration })
+    }
+    if (method === "POST" && path === "/v2/bus/policy") {
+      const pin = body?.pinOwner as { point?: string; owner?: string } | undefined
+      const unpin = body?.unpinOwner as { point?: string } | undefined
+      const genNum = Number(this.busGeneration.replace(/^gen-/, "")) || 1
+      this.busGeneration = `gen-${genNum + 1}`
+      let affected: BusMountEntry | undefined
+      if (pin?.point && pin?.owner) {
+        affected = this.busMounts.find((mt) => mt.point === pin.point)
+        if (!affected) return errorResponse(404, "not_found", `mount not found: ${pin.point}`)
+        affected.pinnedOwner = pin.owner
+        affected.activeOwner = pin.owner
+        affected.status = "BUS_MOUNT_STATUS_ACTIVE"
+        affected.conflictingProviders = []
+        affected.conflictReason = ""
+        affected.candidates = (affected.candidates ?? []).map((c) => ({ ...c, active: c.providerId === pin.owner, shadowed: c.providerId !== pin.owner && !c.disabled }))
+        this.busConflicts = this.busConflicts.filter((c) => c.point !== pin.point)
+      } else if (unpin?.point) {
+        affected = this.busMounts.find((mt) => mt.point === unpin.point)
+        if (!affected) return errorResponse(404, "not_found", `mount not found: ${unpin.point}`)
+        affected.pinnedOwner = ""
+        const top = (affected.candidates ?? []).find((c) => !c.disabled)
+        if (top) {
+          affected.activeOwner = top.providerId
+          affected.candidates = (affected.candidates ?? []).map((c) => ({ ...c, active: c.providerId === top.providerId, shadowed: c.providerId !== top.providerId && !c.disabled }))
+        }
+      }
+      return jsonResponse({ applied: true, configPath: body?.project ? `${this.directory}/.hya/config.toml` : "/config/config.toml", generation: this.busGeneration, ...(affected ? { mount: affected } : {}), conflicts: this.busConflicts })
+    }
     if (method === "POST" && path === "/v2/bundles:refresh") return jsonResponse({ bundles: this.bundles, errors: [] })
     if (method === "POST" && path === "/v2/bundles:install") {
       const id = String(body?.path ?? "").split("/").at(-1)?.replace(/\.hyabundle$/, "") || "user/bundle"
