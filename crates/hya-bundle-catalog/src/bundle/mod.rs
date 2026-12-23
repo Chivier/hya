@@ -10,10 +10,12 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub mod installed;
+pub mod mounts;
 mod native_payload;
 #[cfg(feature = "tool-descriptors")]
 mod tool_descriptor;
 pub use hya_domain::domain::bundle::*;
+pub use mounts::{BUILTIN_MOUNT_PEER, auto_project_mounts, effective_mounts, validate_mounts};
 #[cfg(feature = "tool-descriptors")]
 pub use tool_descriptor::{tool_descriptor_value, tool_effect_selector};
 
@@ -58,7 +60,8 @@ pub mod validation {
         PREPARED_FORMAT_VERSION, RESERVED_OVERRIDE_TOOLS, digest_bytes, is_bundle_identity,
         is_strictly_sorted, native_v3_hooks, normalize_js_entry, normalize_source_path,
         resource_order, set_bundle_digest, validate_apis, validate_cli, validate_hook_local_id,
-        validate_identity, validate_override_target, validate_overrides, validate_permission_modes,
+        validate_identity, validate_mounts, validate_override_target, validate_overrides,
+        validate_permission_modes,
         validate_process, validate_relations, validate_resource_views, validate_schemas,
         validate_tui,
     };
@@ -2109,6 +2112,11 @@ fn validate_decoded_catalog(
         if s.run_in == PreparedServiceRunIn::All {
             return Err(BundleError::NonCanonicalPreparedCatalog);
         }
+    }
+    if let Some(m) = b.mounts()
+        && validate_mounts(id, m)? != *m
+    {
+        return Err(BundleError::NonCanonicalPreparedCatalog);
     }
     let actual = match streamed {
         Some(digests) => digests.bundle,
