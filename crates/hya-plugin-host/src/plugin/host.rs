@@ -1201,6 +1201,7 @@ for line in sys.stdin:
                 skills: Vec::new(),
                 apis: Vec::new(),
                 providers: Vec::new(),
+                mounts: Vec::new(),
             },
         }
     }
