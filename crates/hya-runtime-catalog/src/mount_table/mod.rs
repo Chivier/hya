@@ -415,4 +415,26 @@ mod tests {
         );
         assert_eq!(resolved.diagnostics.len(), 1);
     }
+
+    #[test]
+    fn effect_ceilings_follow_the_domain_severity_order() {
+        use EffectClass::*;
+        let ordered = [
+            ReadOnly,
+            WorkspaceWrite,
+            ProcessExec,
+            NetworkExternal,
+            SessionControl,
+            Irreversible,
+        ];
+        for (rank, &ceiling) in ordered.iter().enumerate() {
+            for (actual_rank, &actual) in ordered.iter().enumerate() {
+                assert_eq!(
+                    effect_allowed(actual, ceiling),
+                    actual_rank <= rank,
+                    "{actual:?} under {ceiling:?}"
+                );
+            }
+        }
+    }
 }
