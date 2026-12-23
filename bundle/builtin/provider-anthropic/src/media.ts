@@ -8,10 +8,12 @@ export type ImageData =
   | { kind: "url"; url: string }
   | { kind: "base64"; mime: (typeof IMAGE_MIMES)[number]; payload: string };
 
-/** Normalize a model reference (`provider/model#variant`) to its bare upstream model id. */
+/** Normalize a model reference (`provider/model@preset#variant`) to its bare upstream model id. */
 export function bareModelId(model: string): string {
   const hashIdx = model.lastIndexOf("#");
-  const head = hashIdx !== -1 && hashIdx < model.length - 1 ? model.slice(0, hashIdx) : model;
+  const noVariant = hashIdx !== -1 && hashIdx < model.length - 1 ? model.slice(0, hashIdx) : model;
+  const atIdx = noVariant.indexOf("@");
+  const head = atIdx > 0 ? noVariant.slice(0, atIdx) : noVariant;
   const slashIdx = head.lastIndexOf("/");
   return slashIdx !== -1 ? head.slice(slashIdx + 1) : head;
 }
@@ -66,16 +68,13 @@ function nonEmptyString(obj: Record<string, unknown>, key: string): boolean {
   return typeof v === "string" && v.length > 0;
 }
 
-/** Exact port of `ReasoningReplayPolicy::SignedCurrentTurn::replays`. */
+/** Exact port of `ReasoningReplayPolicy::SignedCurrentTurn::replays` (full-history signed reasoning). */
 export function replaysSignedCurrentTurn(
-  turnStart: number | undefined,
-  messageIndex: number,
+  _turnStart: number | undefined,
+  _messageIndex: number,
   part: Part,
 ): boolean {
   if (part.type !== "reasoning" || !isRecord(part.provider_data)) {
-    return false;
-  }
-  if (turnStart === undefined || messageIndex <= turnStart) {
     return false;
   }
   const ty = part.provider_data.type;

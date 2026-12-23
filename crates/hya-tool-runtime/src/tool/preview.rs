@@ -25,6 +25,10 @@ pub struct Preview {
     intent: String,
 }
 
+pub const PREVIEW_THRESHOLD_BYTES: u64 = 8 * 1024;
+pub const PREVIEW_HEAD_BYTES: usize = 3 * 1024;
+pub const PREVIEW_TAIL_BYTES: usize = 5 * 1024;
+
 impl Preview {
     /// Leave room for subsequent calls. Use the existing calibrated estimator
     /// for output as well as the request, without sending user text to tools.
@@ -35,9 +39,10 @@ impl Preview {
         }
     }
 
-    /// Only offer selection if the same body will be searchable via read.
+    /// Only offer truncation + artifact handle if the body exceeds 8 KiB and
+    /// remains searchable via `read`.
     pub fn eligible(bytes: u64) -> bool {
-        bytes > 4096 && bytes <= MAX_FILE_URI_BODY
+        bytes > PREVIEW_THRESHOLD_BYTES && bytes <= MAX_FILE_URI_BODY
     }
 
     pub fn excerpt(&self, body: &str) -> String {

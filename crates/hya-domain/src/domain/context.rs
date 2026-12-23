@@ -76,6 +76,10 @@ pub fn bare_model_id(model: &ModelRef) -> &str {
         .rsplit_once('#')
         .filter(|(_, v)| !v.is_empty())
         .map_or(s, |(h, _)| h);
+    let head = head
+        .split_once('@')
+        .filter(|(h, _)| !h.is_empty())
+        .map_or(head, |(h, _)| h);
     head.rsplit_once('/').map_or(head, |(_, tail)| tail)
 }
 /// Whether two model references identify the same upstream model.
@@ -91,7 +95,7 @@ pub enum ReasoningReplayPolicy {
     None,
     /// Send only provider-native reasoning payloads.
     ProviderData,
-    /// Send signed current-turn reasoning text and metadata.
+    /// Send signed reasoning text and metadata across all turns.
     SignedCurrentTurn,
     /// Send `reasoning_content` text on every turn.
     ReasoningContent,
@@ -171,12 +175,12 @@ impl ReasoningReplayPolicy {
             Self::None => false,
             Self::ProviderData => true,
             Self::SignedCurrentTurn => {
-                turn_start.is_some_and(|s| idx > s)
-                    && match pdata_ty(d) {
-                        Some("thinking") => non_empty_str(d, "signature"),
-                        Some("redacted_thinking") => non_empty_str(d, "data"),
-                        _ => false,
-                    }
+                let _ = (turn_start, idx);
+                match pdata_ty(d) {
+                    Some("thinking") => non_empty_str(d, "signature"),
+                    Some("redacted_thinking") => non_empty_str(d, "data"),
+                    _ => false,
+                }
             }
             Self::ReasoningContent => pdata_ty(d) == Some(REASONING_CONTENT_TYPE),
             Self::GoogleThought => match pdata_ty(d) {

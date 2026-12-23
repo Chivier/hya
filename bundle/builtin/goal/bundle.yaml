@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/goal
-  version: "0.2.8"
+  version: "0.2.9"
   publisher: hya
 namespace: goal
 runtime:
@@ -20,6 +20,7 @@ runtime:
     - services
     - drivers
     - tools
+    - hooks
     - apis
 resources:
   tools:
@@ -80,6 +81,9 @@ mounts:
       mode: scoped
     - point: hya.tool/goal_complete
       topology: exclusive
+      mode: scoped
+    - point: hya.hook/tool.visibility
+      topology: pipeline
       mode: scoped
     - point: hya.skill/goal-contract
       topology: exclusive

@@ -836,7 +836,7 @@ impl ParsedProvider {
         ) -> Option<&'a RegistryModel> {
             r.get(pid, id)
                 .or_else(|| r.get(kind, id))
-                .or_else(|| r.get("deepseek", id))
+                .or_else(|| r.get_by_model_id(id))
         }
         [
             self.registry

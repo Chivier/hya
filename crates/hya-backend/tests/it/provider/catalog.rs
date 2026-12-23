@@ -111,6 +111,29 @@ fn catalog_snapshot_provider_and_core_unit_contracts() {
     let gm = reg.get("openai-compatible", "gpt-5").unwrap();
     assert_eq!(gm.name.as_deref(), Some("GPT 5"));
     assert!(gm.compat.headers.is_empty());
+    let emb = hya_backend::provider::registry::embedded_registry();
+    for preset_id in [
+        "deepseek/deepseek-v4.1-flash-1017@preset/dpsk-pin",
+        "deepseek/deepseek-v4.1-flash-1017@preset/dpsk-pin#max",
+        "deepseek-v4.1-flash",
+    ] {
+        let m = emb.get("openai-compatible", preset_id).or_else(|| emb.get_by_model_id(preset_id)).unwrap();
+        assert_eq!(m.limit.context, Some(1_048_576), "{preset_id}");
+        assert_eq!(m.compat.require_reasoning_replay, Some(true), "{preset_id}");
+    }
+    let harbor_http = hya_backend::provider::HttpProvider::new_openai_chat(
+        "harbor",
+        "http://127.0.0.1:9/v1",
+        None,
+        ["deepseek/deepseek-v4.1-flash-1017@preset/dpsk-pin".to_string()],
+    )
+    .unwrap();
+    let harbor_caps = hya_backend::provider::Provider::capabilities(
+        &harbor_http,
+        &ModelRef::new("harbor/deepseek/deepseek-v4.1-flash-1017@preset/dpsk-pin"),
+    )
+    .unwrap();
+    assert_eq!(harbor_caps.max_context, 1_048_576);
     let se = hya_backend::provider::stream_error::classify_error_frame(
         &json!({"type": "rate_limit_error", "message": "slow", "retry_after": 99}),
         &json!({}),

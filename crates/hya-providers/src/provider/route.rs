@@ -288,14 +288,26 @@ impl RouteModel {
         &self,
         kind: &str,
         model: &ModelRef,
+        reasoning: Option<ReasoningEffort>,
         headers: &mut BTreeMap<String, String>,
     ) -> ModelCompat {
         let reg = crate::provider::registry::embedded_registry();
-        let mut compat = reg
+        let reg_model = reg
             .get(kind, model.as_str())
-            .or_else(|| reg.get("deepseek", model.as_str()))
-            .map_or_else(ModelCompat::default, |m| m.compat.clone());
+            .or_else(|| reg.get_by_model_id(model.as_str()));
+        let mut compat = reg_model.map_or_else(ModelCompat::default, |m| m.compat.clone());
         compat.overlay(&self.metadata.compat);
+        if compat.require_reasoning_replay.is_none()
+            && compat.reasoning_field != Some(super::ReasoningField::None)
+            && reasoning != Some(ReasoningEffort::Off)
+            && !crate::provider::openai::is_openai_proprietary_chat_model(model.as_str())
+            && self
+                .reasoning_declared
+                .or_else(|| reg_model.and_then(|m| m.reasoning))
+                == Some(true)
+        {
+            compat.require_reasoning_replay = Some(true);
+        }
         let orig = std::mem::take(headers);
         *headers = compat.headers.clone();
         headers.extend(orig);
@@ -350,8 +362,15 @@ impl RouteModels {
             .collect();
     }
 
-    fn caps_for_model(&self, r: &RouteModel) -> Capabilities {
+    fn caps_for_model(&self, model_id: &str, r: &RouteModel) -> Capabilities {
         let limit = r.limit.as_ref();
+        let reg = crate::provider::registry::embedded_registry();
+        let reg_context = || {
+            reg.get(&self.id, model_id)
+                .or_else(|| reg.get_by_model_id(model_id))
+                .and_then(|m| m.limit.context)
+                .filter(|&n| n > 0)
+        };
         Capabilities {
             streaming_tool_calls: r.metadata.tools.unwrap_or(true),
             usage_reporting: true,
@@ -360,6 +379,7 @@ impl RouteModels {
             max_context: limit
                 .map(|l| l.context)
                 .filter(|&n| n > 0)
+                .or_else(reg_context)
                 .unwrap_or(200_000),
             max_output: limit.map_or(0, |l| l.output),
             image_input: r.image_input,
@@ -405,7 +425,7 @@ impl RouteModels {
         let Some((name, row)) = self.served(model) else {
             return (None, model.clone(), None, max_out, false);
         };
-        let caps = self.caps_for_model(row);
+        let caps = self.caps_for_model(name, row);
         let limit = (caps.max_output > 0).then_some(caps.max_output);
         let capped = limit.map_or(max_out, |l| Some(max_out.map_or(l, |m| m.min(l))));
         (
@@ -418,7 +438,8 @@ impl RouteModels {
     }
 
     pub(super) fn capabilities(&self, m: &ModelRef) -> Option<Capabilities> {
-        Some(self.caps_for_model(self.served(m)?.1))
+        let (name, row) = self.served(m)?;
+        Some(self.caps_for_model(name, row))
     }
 
     pub(super) fn reasoning_default(&self, m: &ModelRef) -> Option<ReasoningEffort> {
@@ -449,7 +470,7 @@ impl RouteModels {
         rows.into_iter()
             .map(|(id, row)| {
                 let r = &row.model;
-                let mut capabilities = self.caps_for_model(r);
+                let mut capabilities = self.caps_for_model(id, r);
                 capabilities.max_context = r.limit.as_ref().map_or(0, |l| l.context);
                 ProviderModel {
                     provider_id: self.id.clone(),

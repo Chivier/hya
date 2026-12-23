@@ -163,6 +163,15 @@ impl WorkflowCatalogRoots {
             user: workflow_user_dir(),
         }
     }
+
+    /// Return whether any `*.hya.md` Workflow file exists in project or user roots.
+    #[must_use]
+    pub fn has_filesystem_workflows(&self) -> bool {
+        self.project
+            .iter()
+            .chain(self.user.as_ref())
+            .any(|root| !discover_workflow_files_in_root(root).is_empty())
+    }
 }
 
 /// One immutable Workflow plus its exact identity and source owner.
@@ -254,7 +263,7 @@ fn filesystem_row(path: PathBuf, root: &Path, tier: &str) -> (String, SourceRow)
 }
 
 /// Whether a prepared bundle asset is a Workflow source.
-fn is_workflow_asset(asset: &PreparedResource) -> bool {
+pub(crate) fn is_workflow_asset(asset: &PreparedResource) -> bool {
     asset.source_path.starts_with("workflows/") && asset.source_path.ends_with(".hya.md")
 }
 

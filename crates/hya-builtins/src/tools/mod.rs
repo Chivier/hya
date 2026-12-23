@@ -624,7 +624,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
         let ctx = ToolCtx::new(dir.path().to_owned(), plane, CancellationToken::new());
-        for (size, blocked) in [(4096, false), (4097, false), (4097, true)] {
+        for (size, blocked) in [(8192, false), (8400, false), (8400, true)] {
             let body = "x".repeat(size);
             fs::write(dir.path().join("log"), &body).unwrap();
             if blocked {
@@ -638,12 +638,12 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            if size == 4096 || blocked {
+            if size == 8192 || blocked {
                 assert_eq!(out["output"], format!("{body}\n[exit code: 0]"));
                 assert!(out["metadata"].get("artifact").is_none());
             } else {
-                assert_eq!(out["metadata"]["originalBytes"], 4097);
-                assert_eq!(out["metadata"]["compressionStrategy"], "ranked");
+                assert_eq!(out["metadata"]["originalBytes"], 8400);
+                assert_eq!(out["metadata"]["compressionStrategy"], "head_tail");
             }
         }
     }
@@ -697,7 +697,7 @@ mod tests {
         let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
         let ctx = ToolCtx::new(dir.path().to_owned(), plane, CancellationToken::new());
         let mut ids = Vec::new();
-        for n in [200, 3000] {
+        for n in [400, 3000] {
             let body = (0..n)
                 .map(|i| {
                     if i == n / 2 {
@@ -723,11 +723,14 @@ mod tests {
                 .unwrap();
             let text = out["output"].as_str().unwrap();
             assert!(
-                text.contains("payment timeout") && text.ends_with("[exit code: 3]"),
+                text.starts_with("INFO job=0 payment completed\n")
+                    && text.contains(&format!("INFO job={} payment completed\n", n - 1))
+                    && text.ends_with("[exit code: 3]"),
                 "{text}"
             );
-            assert!(text.len() < 500);
+            assert!(text.len() < 9000);
             assert_eq!(out["exit_code"], 3);
+            assert_eq!(out["metadata"]["compressionStrategy"], "head_tail");
             let uri = out["metadata"]["artifact"].as_str().unwrap();
             ids.push(uri.strip_prefix("artifact://").unwrap().to_owned());
             let path = out["metadata"]["outputPath"].as_str().unwrap();

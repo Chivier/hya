@@ -2377,9 +2377,11 @@ fn reasoning_replay_estimation_matches_route_policies() {
 
     let anthropic = accounting
         .estimate_with_reasoning_policy(&messages, ReasoningReplayPolicy::SignedCurrentTurn);
-    let current_signed =
-        accounting.estimate(&[assistant_msg(vec![reasoning(&"c".repeat(400), true)], None)]);
-    assert_eq!(anthropic, none + current_signed);
+    let all_signed = accounting.estimate(&[
+        assistant_msg(vec![reasoning(&"o".repeat(400), true)], None),
+        assistant_msg(vec![reasoning(&"c".repeat(400), true)], None),
+    ]);
+    assert_eq!(anthropic, none + all_signed);
     assert!(accounting.estimate(&messages) > anthropic);
 
     let mut with_chat = fixture();

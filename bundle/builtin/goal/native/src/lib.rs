@@ -4,14 +4,14 @@ use std::sync::Arc;
 
 use hya_bundle_iteration_driver::session_runs::SessionRuns;
 use hya_bus::dispatch::bundle::{
-    bundle_api, driver as driver_api, service as service_api, tool as tool_api,
+    bundle_api, driver as driver_api, hook as hook_api, service as service_api, tool as tool_api,
 };
 use hya_bus::tools::Tools;
 use hya_bus::wire::handshake::{
     Concurrency, DescribeResponse, Export, Registration, registration::Descriptor,
 };
 use hya_bus::wire::{self as w, bundle as b};
-use hya_bus::{BundleAuthor, Router};
+use hya_bus::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
 /// Goal-mode iteration driver, safety caps, contract validation, and [`NativeGoalDriver`].
 pub mod driver;
 /// Independent goal evaluators ([`ModelGoalEvaluator`] and [`PluginGoalEvaluator`]).
@@ -39,6 +39,7 @@ pub use service::{BUNDLE_ID, GOAL_SERVICE_ID, GoalDriverService};
 const DRIVER_HANDLE: u64 = 1;
 const TOOL_HANDLE: u64 = 3;
 const API_HANDLE: u64 = 4;
+const HOOK_HANDLE: u64 = 5;
 
 struct Goal {
     service: GoalDriverService,
@@ -114,6 +115,18 @@ impl BundleAuthor for Goal {
                         ..Default::default()
                     })),
                 },
+                Registration {
+                    handle: HOOK_HANDLE,
+                    interface_id: hook_api::ID,
+                    descriptor: Some(Descriptor::Hook(b::HookRegistration {
+                        interests: vec![b::HookInterest {
+                            point: b::HookPoint::ToolVisibility as i32,
+                            mode: b::HookMode::Intercept as i32,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })),
+                },
             ],
             declared_points: vec![EVALUATE_HOOK.into()],
             ..Default::default()
@@ -134,6 +147,7 @@ impl BundleAuthor for Goal {
         #[cfg(hya_binary_driver)]
         evaluator::register_binary(router, DRIVER_HANDLE);
         Tools::register(router, |bundle| &bundle.tools);
+        hya_bus::register_interface!(router, hook_api);
         router.register(bundle_api::ID, |bundle, ctx, req, packet| {
             Box::pin(bundle_api::dispatch(
                 bundle.runs.as_ref(),
@@ -157,7 +171,35 @@ impl BundleAuthor for Goal {
     }
 }
 
-hya_bus::export_native_bundle_v3!(Goal, id = "hya/goal", version = "0.2.8");
+impl hook_api::Handler<CallContext<'_>, AttachmentData> for Goal {
+    async fn intercept(
+        &self,
+        _: &CallContext<'_>,
+        request: Packet<b::InterceptRequest, AttachmentData>,
+    ) -> Result<Packet<b::InterceptResponse, AttachmentData>, CallError> {
+        let mut reply = Packet::<b::InterceptResponse, AttachmentData>::default();
+        if let Some(b::intercept_request::Input::Visibility(input)) = &request.message.input
+            && input.candidate_tools.iter().any(|tool| tool == review::TOOL)
+        {
+            let active = request
+                .message
+                .session
+                .as_deref()
+                .is_some_and(|session| self.driver.goals.is_active(session));
+            if !active {
+                reply.message.outcome = Some(b::intercept_response::Outcome::Visibility(
+                    b::VisibilityOutcome {
+                        decision: b::VisibilityDecision::Hide as i32,
+                        tools: vec![review::TOOL.into()],
+                    },
+                ));
+            }
+        }
+        Ok(reply)
+    }
+}
+
+hya_bus::export_native_bundle_v3!(Goal, id = "hya/goal", version = "0.2.9");
 
 #[cfg(test)]
 mod tests;

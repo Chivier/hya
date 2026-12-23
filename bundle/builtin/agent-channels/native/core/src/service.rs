@@ -57,6 +57,20 @@ pub struct PreparedSteerNotice {
 pub struct AgentChannelsService;
 
 impl AgentChannelsService {
+    /// Whether `session`'s team root currently has any registered members or channels.
+    ///
+    /// # Errors
+    /// Propagates host session-store or projection decode errors.
+    pub async fn has_active_channels(
+        runtime: &CallContext<'_>,
+        session: SessionId,
+    ) -> Result<bool, CallError> {
+        let root = Self::team_root(runtime, session).await?;
+        let projection = crate::rpc::read_team(runtime, root).await?;
+        let team = team_projection(&projection)?;
+        Ok(!team.roster.is_empty() || !team.channels.is_empty())
+    }
+
     /// Resolve the team-root session by walking `parent` links.
     pub async fn team_root(
         runtime: &CallContext<'_>,

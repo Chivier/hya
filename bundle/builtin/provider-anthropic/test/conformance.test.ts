@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { AnthropicStreamDecoder, invalidToolArguments } from "../src/decoder";
-import { currentTurnStart, replaysSignedCurrentTurn } from "../src/media";
+import { bareModelId, currentTurnStart, replaysSignedCurrentTurn, sameModelId } from "../src/media";
 import {
   anthropicBudget,
   anthropicEffort,
@@ -666,7 +666,16 @@ describe("Anthropic conformance (ported from Rust conformance.rs)", () => {
     ).toThrow(/arguments/);
   });
 
-  test("encoder replays only signed reasoning in the current turn", () => {
+  test("encoder replays signed reasoning across all turns and strips preset suffixes in bareModelId", () => {
+    expect(bareModelId("deepseek/deepseek-v4.1-flash-1017@preset/dpsk-pin")).toBe(
+      "deepseek-v4.1-flash-1017",
+    );
+    expect(
+      sameModelId(
+        "openrouter/anthropic/claude-sonnet-4-6@preset/pin#high",
+        "anthropic/claude-sonnet-4-6@preset/pin",
+      ),
+    ).toBe(true);
     const user = (text: string): Message => ({
       role: "user",
       id: randomUUID(),
@@ -708,7 +717,7 @@ describe("Anthropic conformance (ported from Rust conformance.rs)", () => {
       .filter((b) => b.type === "thinking")
       .map((b) => b.thinking);
     expect(emitted).toEqual(counted);
-    expect(emitted).toEqual(["c".repeat(40)]);
+    expect(emitted).toEqual(["o".repeat(40), "c".repeat(40)]);
   });
 });
 

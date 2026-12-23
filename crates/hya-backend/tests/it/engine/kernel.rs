@@ -5593,11 +5593,14 @@ async fn ranked_bash_avoids_unnecessary_context_rewrite() {
             call("bash", json!({"command": "cat log; exit 3"})),
             text("done"),
         ])
-        .with_max_context(4_000),
+        .with_max_context(6_000),
     )
     .await;
-    let body =
-        "progress 1\n".repeat(3000) + "ERROR: payment timeout\n" + &"progress 2\n".repeat(3000);
+    let body = "HEAD: build started\n"
+        .to_owned()
+        + &"progress 1\n".repeat(3000)
+        + &"progress 2\n".repeat(3000)
+        + "TAIL: ERROR: payment timeout\n";
     std::fs::write(fx.dir.join("log"), &body).unwrap();
     fx.expect_stop("find payment timeout").await;
     let requests = fx.provider.requests();
@@ -5612,11 +5615,17 @@ async fn ranked_bash_avoids_unnecessary_context_rewrite() {
         })
         .unwrap();
     let visible = output["output"].as_str().unwrap();
-    assert!(visible.contains("ERROR: payment timeout") && visible.contains("artifact://"));
     assert!(
-        visible.ends_with("[exit code: 3]") && visible.len() < 500,
+        visible.starts_with("HEAD: build started\n")
+            && visible.contains("TAIL: ERROR: payment timeout\n")
+            && visible.contains("artifact://"),
         "{visible:?}"
     );
+    assert!(
+        visible.ends_with("[exit code: 3]") && visible.len() < 9000,
+        "{visible:?}"
+    );
+    assert_eq!(output["metadata"]["compressionStrategy"], "head_tail");
     assert_eq!(
         std::fs::read_to_string(output["metadata"]["outputPath"].as_str().unwrap()).unwrap(),
         body

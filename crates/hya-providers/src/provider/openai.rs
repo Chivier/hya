@@ -144,10 +144,41 @@ struct Function<'a> {
     arguments: String,
 }
 
+pub(super) fn is_openai_proprietary_chat_model(model: &str) -> bool {
+    let bare = hya_domain::domain::context::bare_model_id(&hya_domain::domain::ModelRef::new(model))
+        .to_ascii_lowercase();
+    if (bare.starts_with("gpt-") && !bare.starts_with("gpt-oss")) || bare.starts_with("chatgpt-") {
+        return true;
+    }
+    ["o1", "o3", "o4"].iter().any(|p| {
+        bare.strip_prefix(p)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-') || rest.starts_with('_'))
+    })
+}
+
+fn is_known_chat_reasoning_model(model: &str) -> bool {
+    let bare = hya_domain::domain::context::bare_model_id(&hya_domain::domain::ModelRef::new(model))
+        .to_ascii_lowercase();
+    [
+        "deepseek-",
+        "glm-5",
+        "glm-4.7",
+        "glm-z1",
+        "kimi-k2.5",
+        "kimi-k3",
+        "kimi-thinking",
+        "qwq",
+        "minimax-m2",
+        "muse",
+    ]
+    .iter()
+    .any(|p| bare.starts_with(p))
+}
+
 fn default_compat(req: &CompletionRequest) -> &'static ModelCompat {
     static DEFAULT: std::sync::OnceLock<ModelCompat> = std::sync::OnceLock::new();
     crate::provider::registry::embedded_registry()
-        .get("deepseek", req.model.as_str())
+        .get_by_model_id(req.model.as_str())
         .map_or_else(|| DEFAULT.get_or_init(ModelCompat::default), |m| &m.compat)
 }
 
@@ -168,11 +199,19 @@ fn chat_body<'a>(
 ) -> Result<ChatBody<'a>, ProviderError> {
     let images = ToolImages::new(&req.messages, images);
     let replays = |p: &Part| ReasoningReplayPolicy::ReasoningContent.replays(None, 0, p);
-    let thinking = compat.require_reasoning_replay.unwrap_or(false)
-        || req
-            .messages
-            .iter()
-            .any(|m| matches!(m, Message::Assistant { parts, .. } if parts.iter().any(replays)));
+    let replay_disabled = compat.require_reasoning_replay == Some(false)
+        || compat.reasoning_field == Some(ReasoningField::None);
+    let active_non_openai_reasoning = !is_openai_proprietary_chat_model(req.model.as_str())
+        && (req.reasoning.is_some_and(|e| e != ReasoningEffort::Off)
+            || (req.reasoning != Some(ReasoningEffort::Off)
+                && is_known_chat_reasoning_model(req.model.as_str())));
+    let thinking = !replay_disabled
+        && (compat.require_reasoning_replay.unwrap_or(false)
+            || active_non_openai_reasoning
+            || req
+                .messages
+                .iter()
+                .any(|m| matches!(m, Message::Assistant { parts, .. } if parts.iter().any(replays))));
     let r_field = if thinking {
         compat
             .reasoning_field

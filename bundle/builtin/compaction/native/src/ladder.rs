@@ -103,6 +103,9 @@ async fn plan(
     let mut evicted = Vec::new();
     let mut candidate = None;
     for (index, part) in stale_outputs(&messages, config.keep_recent, &previous) {
+        if tokens <= threshold {
+            break;
+        }
         let reply = match &usage_message {
             Some((last, reply)) if *last == index => reply,
             _ => {

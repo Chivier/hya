@@ -112,6 +112,73 @@ async fn visibility_hook_hides_ask_user_only_without_interaction() -> Result<(),
             !interactive
         );
     }
+
+    // Once configured with `lsp: false`, `lsp` is hidden, and `project_activity`
+    // is shown only on interactive sessions attached to a Project.
+    bundle.state.configure_from_value(&json!({"lsp": false}))?;
+    let headless = bundle
+        .intercept(
+            &host.context(),
+            Packet::new(b::InterceptRequest {
+                session: Some("s1".into()),
+                input: Some(b::intercept_request::Input::Visibility(
+                    b::ToolVisibilityInput {
+                        interactive: false,
+                        candidate_tools: vec![
+                            "read".into(),
+                            "ask_user".into(),
+                            "lsp".into(),
+                            "project_activity".into(),
+                        ],
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }),
+        )
+        .await?;
+    assert!(matches!(
+        headless.message.outcome,
+        Some(b::intercept_response::Outcome::Visibility(outcome))
+            if outcome.tools == ["ask_user", "lsp", "project_activity"]
+    ));
+
+    for (project, expected) in [(None, vec!["lsp", "project_activity"]), (Some("p1".into()), vec!["lsp"])] {
+        host.script(
+            session_store::SESSION_METADATA,
+            Ok(Packet::new(h::SessionMetadataResponse {
+                metadata: Some(h::SessionSummary {
+                    project,
+                    ..Default::default()
+                }),
+            })),
+        )?;
+        let resp = bundle
+            .intercept(
+                &host.context(),
+                Packet::new(b::InterceptRequest {
+                    session: Some("s1".into()),
+                    input: Some(b::intercept_request::Input::Visibility(
+                        b::ToolVisibilityInput {
+                            interactive: true,
+                            candidate_tools: vec![
+                                "read".into(),
+                                "lsp".into(),
+                                "project_activity".into(),
+                            ],
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        assert!(matches!(
+            resp.message.outcome,
+            Some(b::intercept_response::Outcome::Visibility(outcome))
+                if outcome.tools == expected
+        ));
+    }
     Ok(())
 }
 

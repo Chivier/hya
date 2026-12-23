@@ -1,6 +1,6 @@
 //! Global tool-output size guard for default and coding tool envelopes.
 
-use crate::tool::preview::Preview;
+use crate::tool::preview::{PREVIEW_HEAD_BYTES, PREVIEW_TAIL_BYTES, Preview};
 use crate::tool::uri::{ArtifactId, ArtifactStore};
 use crate::tool::{MAX_CODING_ATTACHMENT_BYTES as ATT, ToolResultPolicy};
 use hya_domain::domain::{Message, Part, ToolPartState, context::current_turn_start};
@@ -56,7 +56,10 @@ impl ModelResults {
                     return None;
                 }
                 let meta = output.get("metadata")?;
-                if meta.get("compressionStrategy")? != "ranked" {
+                if !matches!(
+                    meta.get("compressionStrategy").and_then(Value::as_str),
+                    Some("head_tail" | "ranked")
+                ) {
                     return None;
                 }
                 ArtifactId::parse(
@@ -80,25 +83,68 @@ tokio::task_local! { pub static RECENT_ARTIFACTS: Vec<ArtifactId>; }
 // (including Code Mode) and user-issued commands retain their contract.
 tokio::task_local! { pub static BASH_PREVIEW: Preview; }
 
+pub fn head_tail_preview(text: &str, artifact: &str, total_bytes: usize) -> Option<String> {
+    if text.len() <= PREVIEW_HEAD_BYTES + PREVIEW_TAIL_BYTES {
+        return None;
+    }
+    let mut h_end = text.floor_char_boundary(PREVIEW_HEAD_BYTES.min(text.len()));
+    if let Some(nl) = text[h_end / 2..h_end].rfind('\n') {
+        h_end = h_end / 2 + nl + 1;
+    }
+    let raw_t_start = text.len().saturating_sub(PREVIEW_TAIL_BYTES).max(h_end);
+    let mut t_start = text.ceil_char_boundary(raw_t_start);
+    let search_end = text.floor_char_boundary((t_start + PREVIEW_TAIL_BYTES / 2).min(text.len()));
+    if t_start < search_end
+        && let Some(nl) = text[t_start..search_end].find('\n')
+    {
+        t_start = t_start + nl + 1;
+    }
+    if t_start <= h_end || h_end + (text.len() - t_start) + 160 >= text.len() {
+        return None;
+    }
+    let head = &text[..h_end];
+    let tail = &text[t_start..];
+    let omitted = &text[h_end..t_start];
+    let omitted_bytes = omitted.len();
+    let omitted_lines = omitted.bytes().filter(|&b| b == b'\n').count();
+    let sep_before = if head.is_empty() || head.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let sep_after = if tail.is_empty() { "" } else { "\n" };
+    let lines_note = if omitted_lines > 0 {
+        format!(" ({omitted_lines} lines)")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{head}{sep_before}[… {omitted_bytes} bytes{lines_note} omitted from {total_bytes} bytes total. Full output: {artifact} — use `read` with `{artifact}` (offset/limit) or `{artifact}?search=words`.]{sep_after}{tail}"
+    ))
+}
+
 pub fn mcp_preview(
     o: &Value,
     store: &ArtifactStore,
     name: &str,
-    preview: &Preview,
+    _preview: &Preview,
 ) -> Option<Value> {
     let text = o.get("output")?.as_str()?;
-    let selected = preview.excerpt(text);
-    if selected.is_empty() || selected.len() + 160 >= text.len() {
+    if !Preview::eligible(text.len() as u64) {
+        return None;
+    }
+    let probe = head_tail_preview(text, "artifact://probe", text.len())?;
+    if probe.is_empty() {
         return None;
     }
     let artifact = store
         .store(name, "text/plain", text.as_bytes())
         .ok()?
         .handle();
-    let output = preview_text(&selected, &artifact, text.len());
+    let output = head_tail_preview(text, &artifact, text.len())?;
     Some(json!({"title": name, "output": output, "metadata": {
         "truncated": true, "artifact": artifact, "originalBytes": text.len(),
-        "returnedBytes": output.len(), "compressionStrategy": "ranked"
+        "returnedBytes": output.len(), "compressionStrategy": "head_tail"
     }}))
 }
 
@@ -471,8 +517,11 @@ mod tests {
             id: PartId::new(), call_id: ToolCallId::new(), name: ToolName::new("bash"),
             state: ToolPartState::Completed {
                 input: Value::Null,
-                output: if i == 6 {json!("evicted")} else {
-                    json!({"metadata":{"artifact":format!("artifact://{i}"),"compressionStrategy":"ranked"}})
+                output: if i == 6 {
+                    json!("evicted")
+                } else {
+                    let strat = if i % 2 == 0 { "head_tail" } else { "ranked" };
+                    json!({"metadata":{"artifact":format!("artifact://{i}"),"compressionStrategy":strat}})
                 },
                 time_ms: 1,
             }, provider_data: None,
@@ -507,16 +556,23 @@ mod tests {
             .map(|i| json!({"id":i,"status": if i == 271 {503} else {200}}))
             .collect::<Vec<_>>();
         let raw = Value::Array(rows).to_string();
+        assert!(raw.len() > 8192);
         let output = json!({"title":"","output":raw,"content":[{"type":"text","text":raw}]});
         let p = Preview::new(8192, "check service status".into());
         let summary = mcp_preview(&output, &store, "mcp__api__get", &p).unwrap();
+        assert_eq!(summary["metadata"]["compressionStrategy"], "head_tail");
         let uri = summary["metadata"]["artifact"].as_str().unwrap();
         let id = crate::tool::handle::ArtifactId::parse(uri.strip_prefix("artifact://").unwrap())
             .unwrap();
         assert_eq!(store.resolve(&id).unwrap(), raw);
         let text = summary["output"].as_str().unwrap();
-        assert!(text.contains("503") && text.contains(uri));
-        assert!(text.len() < 500);
+        assert!(
+            text.contains(r#"{"id":0,"status":200}"#)
+                && text.contains(r#"{"id":499,"status":200}"#)
+                && text.contains(uri),
+            "{text}"
+        );
+        assert!(text.len() < 9000);
     }
 
     #[test]

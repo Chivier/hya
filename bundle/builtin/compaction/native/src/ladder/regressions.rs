@@ -474,3 +474,21 @@ async fn lossy_notices_from_an_existing_transcript_are_idempotent() -> Result<()
     assert!(eviction(&round.plan(0).await?).is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn eviction_stops_as_soon_as_tokens_drop_within_threshold() -> Result<(), CallError> {
+    let parts = (0..4)
+        .map(|index| tool("read", format!("{} {index}", "old output ".repeat(220))))
+        .collect();
+    let mut round = Round::new(vec![assistant(parts)]);
+    round.context.pressure_used = Some(1_300);
+    round.context.pressure_threshold = Some(1_000);
+    round.read(0)?;
+    round.spill("only-oldest")?;
+    let events = round.plan(1).await?;
+    let evicted = required_eviction(&events);
+    assert_eq!(evicted.evicted_parts, 1);
+    assert!(evicted.tokens_after <= 1_000);
+    assert_eq!(events.len(), 2);
+    Ok(())
+}

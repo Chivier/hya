@@ -4,7 +4,7 @@ use super::arguments::{args, cap, check_cancel, ensure, resolve, workdir_normali
 use super::process_group::{BudgetGroup, CaptureSummary, GroupOutcome};
 use super::pty::Pty;
 use crate::tool::jobs;
-use crate::tool::output_cap::{BASH_PREVIEW, preview_text};
+use crate::tool::output_cap::{BASH_PREVIEW, head_tail_preview};
 use crate::tool::{Action, Resource, ToolCtx, ToolError, deadline, path::display_path};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -178,18 +178,13 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         }
         remaining => tokio::task::spawn_blocking(move || {
             let render = |bytes: &[u8]| {
-                let text = std::str::from_utf8(bytes).ok()?;
-                let selected = preview.as_ref()?.excerpt(text);
-                if selected.is_empty() || selected.len() + 160 >= text.len() {
-                    return None;
-                }
+                preview.as_ref()?;
+                let text = String::from_utf8_lossy(bytes);
+                head_tail_preview(&text, "artifact://probe", bytes.len())?;
                 let path = spill_output(bytes, &wd, len).ok()?;
                 let handle = format!("artifact://{}", path.file_name()?.to_str()?);
-                Some((
-                    preview_text(&selected, &handle, bytes.len()),
-                    Some(path),
-                    Some(handle),
-                ))
+                let truncated = head_tail_preview(&text, &handle, bytes.len())?;
+                Some((truncated, Some(path), Some(handle)))
             };
             match remaining {
                 Output::Inline(bytes) => {
@@ -233,7 +228,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
     if let Some(uri) = artifact {
         meta["artifact"] = json!(uri);
         meta["originalBytes"] = json!(len);
-        meta["compressionStrategy"] = json!("ranked");
+        meta["compressionStrategy"] = json!("head_tail");
     }
     let capture_stopped = matches!(outcome, GroupOutcome::CaptureLimit);
     let status = capped.then(|| {
