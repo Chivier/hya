@@ -1,0 +1,411 @@
+// hya API v2 — unified bus mount table, policy control, and logical API routing.
+syntax = "proto3";
+
+package hya.v2;
+
+import "google/protobuf/struct.proto";
+import "hya/v2/bundle_api.proto";
+
+// Control and invocation surface for the unified hya-bus mount table.
+// Every bundle runtime (native ABI v3, JS ProcessBus v2, static resources,
+// MCP servers, and host builtins) projects into one mount table addressed
+// by system mount points (`hya.<kind>/<target>`) or extension contracts
+// (`<namespace>/<operation>`).
+service Bus {
+  // List mounted points in the requested catalog scope (session scope, else
+  // directory scope, else global view), including active owners, shadowed
+  // stacks, pipeline order, routes, and diagnostics.
+  //
+  // hya.http: GET /v2/bus/mounts
+  rpc ListMounts(ListMountsRequest) returns (ListMountsResponse);
+
+  // Inspect one mount point in detail. Over HTTP `{point}` is percent-encoded
+  // as one path segment (for example `hya.tool%2Fread`).
+  //
+  // hya.http: GET /v2/bus/mounts/{point}
+  rpc InspectMount(InspectMountRequest) returns (InspectMountResponse);
+
+  // List unresolved same-tier mount conflicts and pipeline diagnostics in
+  // the requested scope.
+  //
+  // hya.http: GET /v2/bus/conflicts
+  rpc ListConflicts(ListConflictsRequest) returns (ListConflictsResponse);
+
+  // Update `[bus]` mount or route policy in user or project `config.toml`
+  // and trigger a live Tier-1 catalog reload.
+  //
+  // hya.http: POST /v2/bus/policy
+  rpc UpdateMountPolicy(UpdateMountPolicyRequest) returns (UpdateMountPolicyResponse);
+
+  // Invoke one global logical API mounted at `hya.api/<service>`. Routes to
+  // the active stack owner unless `?provider=<bundle_id>` explicitly selects
+  // a candidate in the stack.
+  //
+  // hya.http: ANY /v2/bus/apis/{service}/{path}
+  rpc InvokeGlobalLogicalApi(InvokeGlobalLogicalApiRequest) returns (BundleApiResponse);
+
+  // Invoke one session-scoped logical API mounted at `hya.api/<service>`.
+  // Routes to the session snapshot's active stack owner unless
+  // `?provider=<bundle_id>` explicitly selects a candidate in the stack.
+  //
+  // hya.http: ANY /v2/sessions/{session}/bus/apis/{service}/{path}
+  rpc InvokeSessionLogicalApi(InvokeSessionLogicalApiRequest) returns (BundleApiResponse);
+}
+
+// Multi-mount topology of a mount point.
+enum BusMountTopology {
+  // Unspecified topology.
+  BUS_MOUNT_TOPOLOGY_UNSPECIFIED = 0;
+  // Single active owner at the top of an active fallback stack (`invoke_next`).
+  BUS_MOUNT_TOPOLOGY_EXCLUSIVE_STACK = 1;
+  // Deterministic topologically ordered interception chain.
+  BUS_MOUNT_TOPOLOGY_ORDERED_PIPELINE = 2;
+  // Parallel one-to-many broadcast to all active subscribers.
+  BUS_MOUNT_TOPOLOGY_FAN_OUT = 3;
+}
+
+// Execution mode for calls dispatched through a mount point.
+enum BusExecutionMode {
+  // Unspecified execution mode.
+  BUS_EXECUTION_MODE_UNSPECIFIED = 0;
+  // Pure execution (`EXECUTE_ONLY`, synchronous fast path where supported).
+  BUS_EXECUTION_MODE_PURE = 1;
+  // Session-scoped execution with host callbacks and write-set fences.
+  BUS_EXECUTION_MODE_SCOPED = 2;
+}
+
+// Resolution state of a mount point.
+enum BusMountStatus {
+  // Unspecified status.
+  BUS_MOUNT_STATUS_UNSPECIFIED = 0;
+  // Resolved cleanly with no top-tier conflict.
+  BUS_MOUNT_STATUS_ACTIVE = 1;
+  // Undeclared same-tier conflict fell back deterministically to a lower tier.
+  BUS_MOUNT_STATUS_FALLBACK = 2;
+  // Undeclared conflict with no conflict-free lower tier; calls fail with
+  // `failed_precondition` until resolved by policy.
+  BUS_MOUNT_STATUS_CONFLICT = 3;
+  // No active candidate remains (for example all providers are disabled).
+  BUS_MOUNT_STATUS_EMPTY = 4;
+}
+
+// Precedence tier of a mount candidate.
+enum BusScopeTier {
+  // Unspecified tier.
+  BUS_SCOPE_TIER_UNSPECIFIED = 0;
+  // Host builtin fallback node.
+  BUS_SCOPE_TIER_BUILTIN = 1;
+  // User global installed bundle.
+  BUS_SCOPE_TIER_GLOBAL = 2;
+  // Active configuration profile override.
+  BUS_SCOPE_TIER_PROFILE = 3;
+  // Trusted project bundle (`.hya/bundles`).
+  BUS_SCOPE_TIER_PROJECT = 4;
+  // Session-level override.
+  BUS_SCOPE_TIER_SESSION = 5;
+  // Explicit user policy pin (`[bus.mounts]`).
+  BUS_SCOPE_TIER_POLICY_PIN = 6;
+  // Administrator environment lock (`$HYA_BUS_POLICY`).
+  BUS_SCOPE_TIER_ADMIN_ENV_LOCK = 7;
+}
+
+// Route rule authorization outcome.
+enum BusRouteAction {
+  // Unspecified action.
+  BUS_ROUTE_ACTION_UNSPECIFIED = 0;
+  // Allow cross-bundle discovery and invocation.
+  BUS_ROUTE_ACTION_ALLOW = 1;
+  // Deny discovery and invocation immediately.
+  BUS_ROUTE_ACTION_DENY = 2;
+  // Allow discovery metadata only; deny invocation.
+  BUS_ROUTE_ACTION_DISCOVER_ONLY = 3;
+}
+
+// One provider candidate attached to a mount point.
+message BusMountCandidate {
+  // Bundle identity id (for example `acme/semantic-read`) or `builtin`.
+  string provider_id = 1;
+  // Runtime backing this candidate: `builtin`, `native`, `process`, `static`, or `mcp`.
+  string runtime_kind = 2;
+  // Effective precedence tier.
+  BusScopeTier tier = 3;
+  // Execution mode declared by this candidate.
+  BusExecutionMode mode = 4;
+  // Maximum static effect class (for example `read_only`, `workspace_write`).
+  string effect_class = 5;
+  // Whether this candidate currently serves calls (stack top or active member).
+  bool active = 6;
+  // Whether this candidate is shadowed beneath an active stack owner.
+  bool shadowed = 7;
+  // Whether this candidate is disabled by policy or cycle isolation.
+  bool disabled = 8;
+  // Whether the provider runtime is still lazily unloaded.
+  bool lazy = 9;
+  // Physical runtime instance id when started; empty when lazy or virtual.
+  string instance_id = 10;
+  // Configured target-level priority override; zero when unset.
+  int32 priority = 11;
+  // Explicit `replaces` targets declared by this candidate.
+  repeated string replaces = 12;
+  // Explicit `before` pipeline peers declared by this candidate.
+  repeated string before = 13;
+  // Explicit `after` pipeline peers declared by this candidate.
+  repeated string after = 14;
+  // Whether this candidate supports streaming conduits.
+  bool supports_stream = 15;
+  // Custom contract major version (0 for system mounts).
+  uint32 contract_major = 16;
+  // Custom contract revision (0 for system mounts).
+  uint32 contract_revision = 17;
+  // Custom contract schema SHA-256 hex digest (empty for system mounts).
+  string schema_sha256 = 18;
+}
+
+// Resolved mount state for one mount point.
+message BusMountEntry {
+  // Canonical mount point (for example `hya.tool/read` or `loop.eval/verify`).
+  string point = 1;
+  // Domain prefix (for example `hya.tool`, `hya.api`, or custom namespace).
+  string domain = 2;
+  // System kind (`tool`, `hook`, `api`, `provider`, `oauth`, `uri`, `driver`,
+  // `reducer`, `rewriter`, `post_write`, `skill`, `agent`, `command`) or `contract`.
+  string kind = 3;
+  // Topology governing resolution for this mount point.
+  BusMountTopology topology = 4;
+  // Current resolution status.
+  BusMountStatus status = 5;
+  // Active owner provider id for `ExclusiveStack`; empty when frozen or non-exclusive.
+  string active_owner = 6;
+  // Explicitly pinned owner from policy; empty when unpinned.
+  string pinned_owner = 7;
+  // Candidates in resolved stack or pipeline order.
+  repeated BusMountCandidate candidates = 8;
+  // Resolved execution order for `OrderedPipeline` mounts.
+  repeated string pipeline_order = 9;
+  // Providers participating in an unresolved conflict, if any.
+  repeated string conflicting_providers = 10;
+  // Human-readable conflict explanation when `status` is `FALLBACK` or `CONFLICT`.
+  string conflict_reason = 11;
+  // Non-fatal diagnostic notes attached to this mount point.
+  repeated string diagnostics = 12;
+}
+
+// Structured unresolved mount conflict.
+message BusMountConflict {
+  // Conflicting mount point.
+  string point = 1;
+  // Topology of the conflicting mount point.
+  BusMountTopology topology = 2;
+  // Effective status (`FALLBACK` when a lower layer serves, else `CONFLICT`).
+  BusMountStatus status = 3;
+  // Scope tier where the undeclared tie occurred.
+  BusScopeTier tier = 4;
+  // Provider ids tied at the conflicting tier.
+  repeated string candidates = 5;
+  // Active lower-tier fallback owner if `status` is `FALLBACK`; empty when frozen.
+  string fallback_owner = 6;
+  // Human-readable explanation and remediation hint.
+  string reason = 7;
+}
+
+// Non-blocking diagnostic emitted by the mount table (such as `unlocked_pipeline_order`).
+message BusDiagnostic {
+  // Affected mount point.
+  string point = 1;
+  // Stable diagnostic code (for example `unlocked_pipeline_order`, `pipeline_cycle`,
+  // `replaces_cycle`, `effect_ceiling_downgrade`).
+  string code = 2;
+  // Human-readable diagnostic message.
+  string message = 3;
+  // Involved provider ids.
+  repeated string providers = 4;
+}
+
+// Effective cross-bundle route policy rule.
+message BusRouteRule {
+  // Caller bundle id or glob pattern.
+  string caller = 1;
+  // Target mount point or glob pattern.
+  string target = 2;
+  // Authorization decision.
+  BusRouteAction action = 3;
+  // Source layer: `manifest`, `config`, `profile`, `project`, or `admin_env`.
+  string source = 4;
+}
+
+message ListMountsRequest {
+  // Directory scope (absolute). Ignored when `session` is set.
+  string directory = 1;
+  // Inspect the snapshot bound to this session. Wins over `directory`.
+  string session = 2;
+  // Optional filter by mount kind (for example `tool`, `api`, `hook`, `contract`).
+  string kind = 3;
+  // When true, return only mount points with conflicts or fallback conflicts.
+  bool conflicts_only = 4;
+}
+
+message ListMountsResponse {
+  // Resolved mount entries sorted by mount point.
+  repeated BusMountEntry mounts = 1;
+  // Total number of unresolved conflicts in the scope.
+  uint32 conflict_count = 2;
+  // Catalog generation identifier for this view.
+  string generation = 3;
+  // Effective route rules in precedence order.
+  repeated BusRouteRule routes = 4;
+  // Non-fatal diagnostics across the scope.
+  repeated BusDiagnostic diagnostics = 5;
+}
+
+message InspectMountRequest {
+  // Canonical mount point (HTTP: one percent-encoded path segment).
+  string point = 1;
+  // Directory scope (absolute). Ignored when `session` is set.
+  string directory = 2;
+  // Inspect the snapshot bound to this session. Wins over `directory`.
+  string session = 3;
+}
+
+message InspectMountResponse {
+  // Detailed mount entry for the requested point.
+  BusMountEntry mount = 1;
+  // Route rules matching this mount point.
+  repeated BusRouteRule routes = 2;
+  // Conflicts associated with this mount point.
+  repeated BusMountConflict conflicts = 3;
+  // Diagnostics associated with this mount point.
+  repeated BusDiagnostic diagnostics = 4;
+}
+
+message ListConflictsRequest {
+  // Directory scope (absolute). Ignored when `session` is set.
+  string directory = 1;
+  // Inspect conflicts in this session's snapshot. Wins over `directory`.
+  string session = 2;
+}
+
+message ListConflictsResponse {
+  // Unresolved mount conflicts sorted by mount point.
+  repeated BusMountConflict conflicts = 1;
+  // Pipeline and guard diagnostics sorted by mount point.
+  repeated BusDiagnostic diagnostics = 2;
+  // Catalog generation identifier for this view.
+  string generation = 3;
+}
+
+// Pin an explicit owner at the top of an `ExclusiveStack` mount point.
+message PinOwnerAction {
+  // Canonical mount point.
+  string point = 1;
+  // Provider id (`bundle/id` or `builtin`) to pin as active owner.
+  string owner = 2;
+}
+
+// Remove an explicit owner pin from a mount point.
+message UnpinOwnerAction {
+  // Canonical mount point.
+  string point = 1;
+}
+
+// Set the explicit execution order of an `OrderedPipeline` mount point.
+message SetOrderAction {
+  // Canonical mount point.
+  string point = 1;
+  // Ordered list of provider ids.
+  repeated string order = 2;
+}
+
+// Set target-level priority overrides for candidates on a mount point.
+message SetPriorityAction {
+  // Canonical mount point.
+  string point = 1;
+  // Provider id to integer priority map.
+  map<string, int32> priority = 2;
+}
+
+// Set disabled providers for a mount point.
+message SetDisabledAction {
+  // Canonical mount point.
+  string point = 1;
+  // Provider ids to disable on this mount point.
+  repeated string disable = 2;
+}
+
+// Add or update a `[[bus.routes]]` rule.
+message UpsertRouteAction {
+  // Caller bundle id or pattern.
+  string caller = 1;
+  // Target mount point or pattern.
+  string target = 2;
+  // Route authorization action.
+  BusRouteAction action = 3;
+}
+
+message UpdateMountPolicyRequest {
+  // Directory scope (absolute), required when `project` is true.
+  string directory = 1;
+  // When true, write to `<directory>/.hya/config.toml`; otherwise user `config.toml`.
+  bool project = 2;
+  // Policy mutation to apply.
+  oneof action {
+    PinOwnerAction pin_owner = 3;
+    UnpinOwnerAction unpin_owner = 4;
+    SetOrderAction set_order = 5;
+    SetPriorityAction set_priority = 6;
+    SetDisabledAction set_disabled = 7;
+    UpsertRouteAction upsert_route = 8;
+  }
+}
+
+message UpdateMountPolicyResponse {
+  // Whether the policy update was written and reloaded.
+  bool applied = 1;
+  // Path of the `config.toml` file updated.
+  string config_path = 2;
+  // New catalog generation after live reload.
+  string generation = 3;
+  // Updated state of the affected mount point, when applicable.
+  BusMountEntry mount = 4;
+  // Remaining unresolved conflicts after reload.
+  repeated BusMountConflict conflicts = 5;
+}
+
+message InvokeGlobalLogicalApiRequest {
+  // Logical API service name corresponding to `hya.api/<service>`.
+  string service = 1;
+  // HTTP method: `GET`, `POST`, `PUT`, `PATCH`, or `DELETE`.
+  string method = 2;
+  // Request path below the service mount with a leading `/`.
+  string path = 3;
+  // Query parameters forwarded verbatim (excluding host `provider` override).
+  map<string, string> query = 4;
+  // JSON request body; absent for none (at most 512 KiB).
+  google.protobuf.Value body = 5;
+  // Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field.
+  optional bytes body_json = 6;
+  // Optional explicit provider bundle id (`?provider=<bundle_id>`) bypassing
+  // the stack top to address a shadowed candidate directly.
+  string provider = 7;
+  // Optional directory scope (absolute).
+  string directory = 8;
+}
+
+message InvokeSessionLogicalApiRequest {
+  // Session id the logical API is invoked for (must exist).
+  string session = 1;
+  // Logical API service name corresponding to `hya.api/<service>`.
+  string service = 2;
+  // HTTP method: `GET`, `POST`, `PUT`, `PATCH`, or `DELETE`.
+  string method = 3;
+  // Request path below the service mount with a leading `/`.
+  string path = 4;
+  // Query parameters forwarded verbatim (excluding host `provider` override).
+  map<string, string> query = 5;
+  // JSON request body; absent for none (at most 512 KiB).
+  google.protobuf.Value body = 6;
+  // Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field.
+  optional bytes body_json = 7;
+  // Optional explicit provider bundle id (`?provider=<bundle_id>`) bypassing
+  // the stack top to address a shadowed candidate directly.
+  string provider = 8;
+}
