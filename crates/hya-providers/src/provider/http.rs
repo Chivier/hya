@@ -485,7 +485,7 @@ impl HttpProvider {
             .resolve_model(model, req.max_output_tokens, |c| self.sends_tool_images(c));
         let mut headers = req.headers.clone();
         let mut compat = self
-            .apply_compat(&served_model, &mut headers, row)
+            .apply_compat(&served_model, reasoning, &mut headers, row)
             .unwrap_or_default();
         compat.headers.clear();
         let resolved = self.resolve_account(account_selector).await?;
