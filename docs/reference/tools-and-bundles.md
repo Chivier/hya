@@ -160,17 +160,23 @@ owner-only (`0700` directory, `0600` file) temporary file in the OS temporary di
 which Bash does not remove, and `metadata.logPath` points there.
 The environment variable `HYA_JOB_ID` holds the job id.
 
-- **Finite jobs.** A finite job stops when it exits, the model stops it, its explicit
-  `timeout` passes, or the run's time budget expires. A finite job started by a subagent
+- **Finite jobs.** A finite job finishes as soon as its main shell exits, without waiting
+  for background descendants to exit. It also stops when the model stops it, its explicit
+  `timeout` passes, or the run's time budget expires; if the shell already exited as a
+  stop or timeout raced, the real exit status is preserved. A finite job started by a subagent
   stops when that subagent's turn ends. After the lead's last turn, `hya exec` waits for its
   finite jobs and delivers completion notices as new turns. With `--time-budget` it stops
   waiting when the final window begins and stops any remaining finite jobs at exit.
+  On normal main-shell exit, lingering descendants are not killed immediately; instead they
+  are captured as residual processes (matching the job's process group or per-job capture
+  scope marker on Linux and macOS, excluding zombies) and reported separately.
 - **Services.** Use `{"command":"npm run dev","background":true,"service":true}` for a
   server or watcher that must stay running after `hya exec` exits. A service starts in
-  its own process session, can survive a subagent's turn, and is exempt from the run's
-  time budget and headless exit cleanup. `service: true` requires `background: true`
-  and rejects `tty: true` and `timeout`. Bash reports the flag as `metadata.service`.
-  Check readiness in a separate foreground call, for example by curling the server's port.
+  its own process session without ownership or capture scope markers, can survive a
+  subagent's turn, and is exempt from the run's time budget and headless exit cleanup.
+  `service: true` requires `background: true` and rejects `tty: true` and `timeout`. Bash
+  reports the flag as `metadata.service`. Check readiness in a separate foreground call,
+  for example by curling the server's port.
 - **Managed jobs.** A session can have up to 16 running jobs. Session archive and
   graceful `hya server` shutdown stop all tracked jobs, including services.
   When you delete a session, the server stops tracked jobs in that session and
@@ -188,12 +194,25 @@ The environment variable `HYA_JOB_ID` holds the job id.
   stdin, stdout, stderr, and controlling terminal, and its output, including the echo of
   typed input, goes to the job's output file. Without `tty`, a job's stdin is empty.
 - **Completion notice.** When a job ends on its own, the model gets one notice with the
-  job id, the exit code, the runtime, the output file, and the last 20 lines of output. If the
-  session is in a turn, the notice is appended to the next tool result. If the session is idle,
-  Hya starts a turn with the notice as its prompt, for the main session only. A job that was
-  stopped on request sends no notice.
-- **`job` tool.** `{"op":"list"}` shows every job of the session with its status, runtime,
-  service tag, and output file. `{"op":"wait","ids":["j1a2b3c"],"timeout":600}` blocks until
+  job id, the exit code, the runtime, the output file, and the last 20 lines of output.
+  When the OS out-of-memory (OOM) killer terminated the job or a child process belonging
+  to it, the notice includes `Cause: terminated by OS out-of-memory (OOM) killer` and
+  marks the status `(killed: out of memory)` while keeping the shell's exit code (for
+  example `137`). On Linux, Hya snapshots the job's deepest readable cgroup v2
+  (`memory.events` `oom_kill`) or cgroup v1 (`memory.oom_control` `oom_kill`) counter at
+  spawn (walking upward only when no deeper counter file is readable, avoiding
+  sibling-cgroup false positives) and re-checks it only when the shell exits with
+  `SIGKILL` (9) or code `137`, with a non-blocking `/dev/kmsg` fallback when readable; on
+  macOS, Hya checks `kqueue` `NOTE_EXIT_MEMORY` exit detail and preserves raw terminating
+  signals without misclassifying plain `kill -9` or `exit 137` as OOM. When live
+  processes belonging to the job remain after the main shell exits, the notice lists
+  them separately after `Last lines:` under `Residual processes still running:` with each
+  PID and command. If the session is in a turn, the notice is appended to the next tool
+  result. If the session is idle, Hya starts a turn with the notice as its prompt, for the
+  main session only. A job that was stopped on request sends no notice.
+- **`job` tool.** `{"op":"list"}` shows every job of the session with its status
+  (including OOM indication), runtime, service tag, output file, and any residual
+  processes. `{"op":"wait","ids":["j1a2b3c"],"timeout":600}` blocks until
   one of the jobs finishes or the timeout elapses. Without `ids` it watches running finite
   jobs, running services with a `notify` pattern, and jobs with pending notices. Explicit
   ids can include any of the session's jobs. The default wait is 300 seconds (at most
@@ -211,12 +230,17 @@ The environment variable `HYA_JOB_ID` holds the job id.
   them, and the session stream sends a `jobUpdated` event for each change. A job's exit
   `status` is `exited`, `stopped`, `timed_out`, `budget`, `shutdown`, or `lost`.
   `BackgroundJob.tty`, `BackgroundJob.notify`, and `BackgroundJob.service` record how the
-  job was started. For a service that survives headless exit the final event can be
+  job was started. On completion, `BackgroundJob.oom_killed`, `BackgroundJob.signal`, and
+  `BackgroundJob.residual_processes` (each with `pid` and `command`) record OOM detection,
+  raw terminating signal, and lingering processes captured when the main shell exited.
+  The same additive fields are recorded on `job_finished` events so replay reproduces the
+  projection exactly. For a service that survives headless exit the final event can be
   `job_started`. If another hya process resumes the session, it marks previously running
   jobs `lost`, meaning the process that supervised them is gone.
 - **TUI.** The default status bar shows how many background jobs are running (the `jobs`
   segment), and `/jobs` lists the session's jobs, tagging services, terminal jobs, and
-  `notify` patterns.
+  `notify` patterns, marking OOM-killed jobs, and listing residual processes with PID and
+  command.
 - **ACP.** Under `hya acp`, `session/prompt` stays open while a finite job runs and ends
   after the turn that reports it; cancelling the prompt stops the job. See
   [Background work in editors](../guide/editor-integration.md#background-work-and-the-end-of-a-prompt).

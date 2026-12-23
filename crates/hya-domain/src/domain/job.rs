@@ -15,6 +15,12 @@ str_enum! {
 
 pub_struct! {
     #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    ResidualProcess {
+        pid: u32,
+        command: String,
+    };
+
+    #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
     JobProjection {
         id: String, command: String, cwd: String, pgid: u32, output_path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")] call: Option<ToolCallId>,
@@ -22,6 +28,9 @@ pub_struct! {
         #[serde(default, skip_serializing_if = "Option::is_none")] finished_ms: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")] exit_code: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")] reason: Option<JobEndReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] signal: Option<i32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] oom_killed: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] residual_processes: Vec<ResidualProcess>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] notified: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] tty: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] service: bool,

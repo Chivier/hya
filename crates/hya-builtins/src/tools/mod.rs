@@ -13,6 +13,8 @@ mod darwin;
 mod grep;
 mod job;
 #[cfg(unix)]
+mod oom;
+#[cfg(unix)]
 pub mod process_group;
 #[cfg(unix)]
 mod process_identity;

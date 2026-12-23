@@ -1,9 +1,10 @@
 # 2.1.0 (minor)
 
 Adds unified `hya-bus` dynamic mount declarations, `ExclusiveStack` delegation
-(`invoke_next`), bidirectional Slab Conduit bus streams (`open_stream`), and
-scoped prepared event minting across Native ABI v3 revision 2. Existing bundles
-built with `2.0.0` continue loading without recompilation.
+(`invoke_next`), bidirectional Slab Conduit bus streams (`open_stream`),
+scoped prepared event minting across Native ABI v3 revision 2, and background
+job OOM-kill / residual-process reporting in `hya-domain` and `hya.v2`.
+Existing bundles built with `2.0.0` continue loading without recompilation.
 
 New in this release:
 
@@ -22,6 +23,10 @@ New in this release:
   `prepared_event_offers` on `Execute`, plus `OpenStream` (method 2).
 - Layout 4 `abi-manifest.json` `sdk_features` now advertises
   `"unified_mounts"`, `"invoke_next"`, `"bus_streams"`, and `"scoped_bus"`.
+- `hya_domain::domain::ResidualProcess` (`{ pid: u32, command: String }`) and
+  `hya.v2.ResidualProcess` represent live residual processes remaining after a
+  background job's main shell exits; `Event::JobFinished`, `JobProjection`, and
+  `hya.v2.BackgroundJob` add `oom_killed`, `signal`, and `residual_processes`.
 
 # 2.0.0 (major)
 

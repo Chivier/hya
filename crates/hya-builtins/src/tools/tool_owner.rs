@@ -224,6 +224,10 @@ pub(super) mod tracked {
     #[cfg(target_os = "linux")]
     impl EnvReader {
         pub(crate) fn read(&mut self, proc_pid: &Path) -> Option<Vec<u8>> {
+            self.read_file(proc_pid.join("environ"))
+        }
+
+        pub(crate) fn read_file(&mut self, path: PathBuf) -> Option<Vec<u8>> {
             if self.abandoned >= MAX_ABANDONED {
                 return None;
             }
@@ -244,11 +248,11 @@ pub(super) mod tracked {
             }
             let (req, replies) = self.helper.as_ref()?;
             let got = req
-                .send(proc_pid.join("environ"))
+                .send(path)
                 .ok()
                 .and_then(|()| replies.recv_timeout(ENV_TIMEOUT).ok());
             match got {
-                Some(env) => env,
+                Some(data) => data,
                 None => {
                     self.helper = None;
                     self.abandoned += 1;

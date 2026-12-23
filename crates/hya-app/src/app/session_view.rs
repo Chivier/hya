@@ -110,6 +110,16 @@ fn background_jobs(s: &hya_domain::domain::SessionProjection) -> Vec<pb::Backgro
             tty: j.tty,
             service: j.service,
             notify: j.notify.clone(),
+            oom_killed: j.oom_killed,
+            signal: j.signal,
+            residual_processes: j
+                .residual_processes
+                .iter()
+                .map(|p| pb::ResidualProcess {
+                    pid: p.pid,
+                    command: p.command.clone(),
+                })
+                .collect(),
         })
         .collect();
     jobs.sort_by_key(|j| j.started_at.map(|t| (t.seconds, t.nanos)));

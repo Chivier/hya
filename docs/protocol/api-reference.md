@@ -2600,7 +2600,8 @@ One curated projected event or live-only notification.
 ### `JobUpdated`
 
 A background job changed. A start carries every field of the job; an end
-carries `id`, `status`, `exit_code`, and `finished_at`; a delivered notice
+carries `id`, `status`, `exit_code`, `finished_at`, and when applicable
+`oom_killed`, `signal`, and `residual_processes`; a delivered notice
 carries `id` and `notified`. Fields left unset did not change.
 
 | Field | Type | Description |
@@ -3521,6 +3522,19 @@ headless execution.
 | `tty` (11) | `bool` | The job runs in a pseudo-terminal and accepts `job` op `input`. |
 | `notify` (12) | `optional string` | Regex whose matching output lines reach the model as notices; unset when the job has none. |
 | `service` (13) | `bool` | Whether the job was started with `service: true`. |
+| `oom_killed` (14) | `bool` | Whether the OS out-of-memory (OOM) killer terminated the job or a child process belonging to it. |
+| `signal` (15) | `optional int32` | Raw terminating signal number of the shell (for example 9 for SIGKILL); unset while running, on normal exit, or when unknown. |
+| `residual_processes` (16) | `repeated ResidualProcess` | Live processes still belonging to this job when its main shell exited, sorted by pid. |
+
+### `ResidualProcess`
+
+A live process still belonging to a background job when its main shell
+exited.
+
+| Field | Type | Description |
+|---|---|---|
+| `pid` (1) | `uint32` | Process id of the lingering process. |
+| `command` (2) | `string` | Single-line command line (or process name) of the lingering process. |
 
 ### `GetHealthRequest`
 

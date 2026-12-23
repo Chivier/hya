@@ -130,7 +130,7 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-hya-bundle-sdk = { version = "2", path = "../sdk/crates/hya-bundle-sdk" }
+hya-bundle-sdk = { version = "3", path = "../sdk/crates/hya-bundle-sdk" }
 ```
 
 Implement `BundleAuthor` and a managed `tools::Tool` in `src/lib.rs`:
