@@ -18,6 +18,7 @@
 | **Auth, providers & models** | `hya auth login\|logout\|use\|list`, `hya provider add\|list\|remove`, `hya model list\|default` |
 | **Sessions & agents** | `hya session list\|archive\|unarchive\|events`, `hya agent list` |
 | **Bundles** | `hya bundle install\|upgrade\|remove\|enable\|disable\|refresh\|registry\|mirror\|pack\|verify\|list\|info\|search\|schema` |
+| **Bus mounts** | `hya bus tree\|inspect\|conflicts\|pin\|unpin\|order\|routes` |
 | **Diagnostics & updates** | `hya doctor`, `hya abi info`, `hya completions <SHELL>`, `hya update` |
 
 ---
@@ -67,7 +68,7 @@ Global flags work before or after core subcommands. For bundle-contributed comma
 | `config show` | yes | yes | `--bare` / `--bundles` | yes | no |
 | `auth login\|logout`, `provider add\|list`, `model list`, `doctor`, `workflow list\|info` | no | no | yes | yes | `workflow` |
 | `agent list`, `bundle list\|search`, `completions` | no | no | yes | no | no |
-| `config validate\|paths`, `permissions *`, `server stop\|status\|reload\|upgrade\|logs`, `relay connect\|disconnect\|status\|link\|rotate`, `auth use`, `provider remove`, `session *`, `bundle install\|upgrade\|remove\|enable\|disable\|refresh`, `update` | no | no | no | yes | no |
+| `config validate\|paths`, `permissions *`, `server stop\|status\|reload\|upgrade\|logs`, `relay connect\|disconnect\|status\|link\|rotate`, `auth use`, `provider remove`, `session *`, `bundle install\|upgrade\|remove\|enable\|disable\|refresh`, `bus *`, `update` | no | no | no | yes | no |
 | `config schema`, `profile *`, `migrate`, `server list`, `trust *`, `relay proxy\|bridge\|doctor`, `auth list`, `model default`, `abi info`, `bundle registry\|mirror\|info\|schema\|pack\|verify` | no | no | no | no | no |
 
 ### Built-in bundle selection (`--bundles`)
@@ -490,6 +491,20 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 | `hya bundle mirror --profile <NAME> --target <TRIPLE> --out <DIR> [--registry <NAME>]` | Export a profile and its full artifact closure into `<DIR>` for [offline installation](../advanced/offline-and-source.md). |
 | `hya bundle mirror --bundle <ID[@VERSION]> ... --registry <NAME_OR_URL> --target <TRIPLE> --out <DIR>` | Repeat `--bundle` to export a pinned set and its dependencies as the `selected` offline profile. A `registry.json` URL reads one snapshot; the output remains a v2 mirror. |
 | `hya bundle registry list\|add\|remove\|refresh` | Manage static Registry v2 roots in `~/.config/hya/bundle-registries.json` (`list [--json]`, `add <NAME> <URL>`, `remove <NAME>`, `refresh [<NAME>]`). |
+
+### `hya bus`
+
+Inspect and control the unified [hya-bus](../developers/hya-bus.md) mount table, resolve same-tier conflicts, and view effective cross-bundle routes (routes through the running daemon on `--db` when active, or inspects the local catalog):
+
+| Command | Description |
+| --- | --- |
+| `hya bus tree [--session <ID>] [--directory <DIR>] [--kind <KIND>] [--json]` | Print the domain-grouped mount tree showing each mount point's topology, status, active owner, shadowed stack, and pipeline order. |
+| `hya bus inspect <MOUNT_POINT> [--session <ID>] [--directory <DIR>] [--json]` | Show detailed candidates (tier, runtime kind, execution mode, `EffectClass`, lazy/instance state, `replaces`/`before`/`after`), conflicts, and matching routes for one mount point. |
+| `hya bus conflicts [--session <ID>] [--directory <DIR>] [--json]` | List unresolved same-tier mount conflicts (fallback or frozen) and pipeline diagnostics (`UnlockedPipelineOrder`, cycles). |
+| `hya bus pin <MOUNT_POINT> <BUNDLE_ID> [--project]` | Pin `<BUNDLE_ID>` (or `builtin`) as the active owner of `<MOUNT_POINT>` in user `config.toml` (or `<directory>/.hya/config.toml` with `--project`) and hot-reload. |
+| `hya bus unpin <MOUNT_POINT> [--project]` | Remove the explicit owner pin for `<MOUNT_POINT>` and hot-reload. |
+| `hya bus order <MOUNT_POINT> <BUNDLE_ID>... [--project]` | Lock the explicit execution order of an `OrderedPipeline` mount point in `[bus.mounts."<MOUNT_POINT>"].order` and hot-reload. |
+| `hya bus routes [--session <ID>] [--directory <DIR>] [--json]` | List effective cross-bundle route rules (`caller`, `target`, `action`, and layer provenance). |
 
 ### `hya doctor`, `hya abi info`, `hya completions` & `hya update`
 

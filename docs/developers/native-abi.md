@@ -56,10 +56,10 @@ Steps from separate calls may overlap. Within each step, use the callbacks seria
 
 ### 1. Get `hya-bundle-sdk`
 
-Select an exact [SDK release](https://github.com/chrono-foundry/hya/releases/tag/sdk-v2.0.0), not a host tag. Each `sdk-vX.Y.Z` publishes `sdk-manifest.json`, `SHA256SUMS`, and a `.sigstore.json` proof for each file. Verify the selection before extracting it. For example, with Cosign and the GitHub CLI:
+Select an exact [SDK release](https://github.com/chrono-foundry/hya/releases/tag/sdk-v2.1.0), not a host tag. Each `sdk-vX.Y.Z` publishes `sdk-manifest.json`, `SHA256SUMS`, and a `.sigstore.json` proof for each file. Verify the selection before extracting it. For example, with Cosign and the GitHub CLI:
 
 ```sh
-version=2.0.0
+version=2.1.0
 tag=sdk-v$version
 target=$(rustc -vV | awk '/^host: /{print $2}')
 archive=hya-abi-v3-sdk-$version-$target.tar.gz
@@ -89,6 +89,9 @@ supports the archive's layout. It checks the target, ABI major, workspace
 members, lock entries and resolved runtime and build dependencies.
 Check `sdk_features` for `"binary_driver"` before using `Router::binary_driver`
 and independently for `"json_driver"` before using `Router::json_driver`.
+SDK `2.1.0` adds `"unified_mounts"`, `"invoke_next"`, `"bus_streams"`, and
+`"scoped_bus"` for the unified [hya-bus](hya-bus.md) mount plane (`DescribeResponse.mount_offers`
+field 14, `CapabilityDirectory` `16@2`, and `CapabilityProvider` `112@2`).
 A missing feature is unavailable. The host must still
 accept the optional slot and authorize the operation.
 
@@ -299,7 +302,7 @@ State in Hya is event-sourced. Instead of maintaining a side database that can d
 - **`Init` → `Apply` → `Read` → `Release`:** `Init` seeds state (at watermark `0` or from a JSON checkpoint snapshot). `Apply` folds ordered batches of up to 32 `Event::Extension` envelopes into a new immutable generation lease (`StateHandle` reporting `retained_bytes` for the host's projection cache budget) and can emit `tool_output_overrides` folded before the next model turn.
 - **Deterministic & pure:** `Apply` must be side-effect-free and depend only on its input state and event batch (never make reverse projection calls inside a reducer).
 - **Automatic `/v2` exposure:** `Read` serializes the folded JSON view, which appears automatically under `SessionInfo.extensions["<bundle-id>"]` for [TUI extensions](tui-extensions.md) and [SDK clients](protocol-and-sdk.md).
-- **Failure isolation:** If `Init` or `Apply` fails, the host logs a warning and the session reads without that reducer's state: its `extensions` entry is absent and its later `tool_output_overrides` are not applied, while the core session and other reducers stay readable. Such a fold is never cached or checkpointed, so each read retries the reducer. A checkpoint the reducer cannot restore is ignored and the log is refolded from the start.
+- **Failure isolation & cross-bundle takeover:** If `Init` or `Apply` fails, the host logs a warning and the session reads without that reducer's state: its `extensions` entry is absent and its later `tool_output_overrides` are not applied, while the core session and other reducers stay readable. Such a fold is never cached or checkpointed, so each read retries the reducer. A checkpoint the reducer cannot restore is ignored and the log is refolded from the start. By default `Event::Extension` replay stays isolated by `owner_bundle`; a replacement bundle takes over a reducer view only when it explicitly mounts `hya.reducer/<namespace>` with a matching `(schema_version, schema_sha256)` contract digest.
 
 ### 3. Hooks, Filtered Event Conduits & Stream Admission
 
@@ -326,7 +329,8 @@ Through `ctx.host().call(method, packet)` (or counted streams), bundles call aut
 | `ModelCaller` | `4` | `Complete`, counted `Stream`, `CompactWindow`, `ResolveModelRoute`, and `ModelCatalog`. |
 | `EventBus` | `5` | Filtered `Subscribe` conduits and `PublishExtension`. |
 | `CatalogReader` | `6` | Read resolved agent/bundle definitions, per-bundle TOML (`BundleConfig`), `GlobalConfig`, the executing host context (`GetRuntimeContext`, revision 2), and check agent/permission authorization. |
-| `ExtensionRegistry` & `BusyLeases` | `7`, `10` | Discover/invoke peer `BundleApi`s and hooks (`PreparedEventCapability` offers), and hold `BusyLeases` while background session work is active. |
+| `ExtensionRegistry` & `BusyLeases` | `7`, `10` | `ExtensionRegistry (7)` is **deprecated** (`removed_after: "0.70.0"`): migrate inter-bundle calls to `CapabilityDirectory (16@2)` via [hya-bus](hya-bus.md) `2.1.0`. `BusyLeases (10)` holds background session work leases. |
+| `CapabilityDirectory` | `16` | Revision `2` (always-on): unified `hya-bus` mount discovery, `Invoke` (`pure` and `scoped` modes with `PreparedEventCapability`), `InvokeNext` stack delegation, and `OpenStream` slab conduit negotiation. |
 | `ProviderAccounts` | `14` | Granted to both `local` and `official` trust tiers: `ListAccounts` (redacted `auth.json` + `models.toml` metadata, host-only URL, never secrets on the RPC wire), `SetActiveAccount` (switch active saved account by ID or label), and `ProbeAccount` (host-side lightweight health probe routed through the provider's real protocol/catalog request builder with bound credentials, redirect blocking, and sanitized results). SDK helpers: `HostRuntime::{list_provider_accounts, set_active_provider_account, probe_provider_account}`. |
 | `Interactions` | `15` | List and respond to pending permissions and questions within the calling bundle's session scope. |
 

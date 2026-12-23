@@ -115,6 +115,7 @@ my-bundle/
 | `apis` / `schemas` | Custom `hya.v2` HTTP/gRPC routes (`scope: global \| session`, `method`, `path`, optional JSON schemas) and custom URI schemes (`scheme`, `tool`, `writable?`). |
 | `permission_modes` | Custom `/permissions` modes (`[{ id, title, description? }]`) backed by `hook/permission.approve`. |
 | `cli` | Custom `hya` CLI subcommands (`name`, optional `parent: [...]`, `driver:` or `api:`, `database: false \| true \| read`, `args`). Displayed in `--help` with `[from: <publisher/name>]`. |
+| `mounts` | Optional `{ exports: [...], consumes: [...] }` declaring unified [hya-bus](hya-bus.md) mount points (`point`, `topology`: `exclusive \| pipeline \| fan_out`, `mode`: `pure \| scoped`, `replaces`, `before`, `after`, `contract`, `streams`) and consumed dependencies (`point` or `contract`, `optional`). Legacy `schema_version: 2` manifests without `mounts` are auto-projected deterministically on load (`todo` and `rewrite` remain reserved and cannot be replaced). |
 | `tui` | `{ api_version: 2, entry: "tui/main.ts", sdk: "2.1.0", permissions: [...] }` ([guide](tui-extensions.md)). |
 
 ### Agent tool views
@@ -127,6 +128,7 @@ An agent's `resource_view` decides which tools, skills and MCP servers it is off
 - An `allow` entry `harness:tool/<name>` for a tool that is not installed selects nothing, so an agent can list tools from optional bundles. A `deny` entry is skipped only when a known bundle declares the tool; a name that no known bundle declares is an error, because a mistyped `deny` would remove nothing.
 - Each name in a view means one tool. A view whose aliases, tools or MCP servers give one name to two of them does not compile, also when the name is one a bundle's MCP server expands to (`<server>__<tool>`).
 - A view left without the file `read`, by its own lists or by the refusals below, gets a `read` that serves only the registered URI schemes (such as `channel://`), when any are registered.
+- **Effect Ceiling Guard:** When a restricted or read-only agent (such as `hya-plan`) resolves `hya.tool/<name>` from an `ExclusiveStack`, any stack-top replacement whose static maximum `EffectClass` exceeds the agent's ceiling is skipped in favor of the highest compliant lower layer (such as builtin read-only `read`), or hidden with a diagnostic if no layer complies.
 - The harness adds its coordination tools on its own: `report` for subagents, `wait`, `send` and `list_channel`, plus `task` and `archive` for an agent with `can_spawn`. Do not list them.
 
 A spawned session is also limited by the sessions above it, through every generation. Each session above counts as its own agent, because every turn of a session, fenced or not, runs as that agent. A child is refused:

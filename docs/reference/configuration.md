@@ -65,6 +65,7 @@ reasoning = "medium"
 | `roles` | `map<name, string \| string[]>` | `{}` | Named `@role` aliases mapping to a model or ordered failover list (up to 8 alias levels). Use `roles`; top-level `categories` is not accepted. |
 | `agents` | `map<id, {model?, reasoning?}>` | `{}` | Per-agent model and reasoning effort pins. |
 | `bundles` | `table` | `{builtin = {profile = "full"}, session_idle_secs = 3600}` | Installed bundle selection, idle reload interval, and inline `[bundles."<publisher>/<name>"]` overrides. |
+| `bus` | `table` | `{mounts = {}, routes = []}` | Unified `hya-bus` mount policy (`[bus.mounts."<point>"]` owner/priority/order/disable and `[[bus.routes]]` cross-bundle route rules). |
 | `mcp` | `map<name, Mcp>` | `{}` | Local stdio and remote HTTP/SSE MCP tool servers (`[A-Za-z0-9_-]+` server names). |
 | `plugins` | `map<id, Plugin>` | `{}` | Sidecar JSON-RPC plugins (`rust`, `bun`, `claude`, `other`) and Project plugin overrides. |
 | `tools` | `{code?: CodeToolConfig}` | `{code = {mode = "normal"}}` | Core Code Mode (`code-mode__run`) and optional Jev classifier settings. |
@@ -100,6 +101,41 @@ disable = ["hya/network", "hya/session-title"]
 ### `bundles.session_idle_secs`
 
 `bundles.session_idle_secs` (`u64`, default `3600`) sets how many seconds a session tree must remain idle before its next root turn automatically activates newly published stateless bundles (`0` activates after any idle pause; `/reload` activates immediately when idle).
+
+### `bus`
+
+Control target-level mount ownership, priorities, pipeline order, disabled providers, and cross-bundle route overrides for the unified [hya-bus](../developers/hya-bus.md) mount table. `[bus]` merges recursively across base `config.toml`, `profiles/*.toml`, and trusted project `.hya/config.toml` / `.hya/config.local.toml` and hot-reloads on save. When `$HYA_BUS_POLICY` points to an absolute JSON policy file on the host, its rules act as the highest-priority administrator lock above `[bus]`.
+
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/config.json
+schema_version = 3
+
+# 1. Target-level ExclusiveStack ownership & priority
+[bus.mounts."hya.tool/read"]
+owner = "acme/semantic-read"
+priority = { "acme/semantic-read" = 100, "other/fast-read" = 50 }
+
+# 2. OrderedPipeline ordering & provider disabling
+[bus.mounts."hya.hook/tool.execute.before"]
+order = ["hya/direct-shell", "acme/audit-guard"]
+disable = ["noisy/plugin"]
+
+# 3. Cross-bundle route overrides (manifest-declared consumes are allowed by default)
+[[bus.routes]]
+caller = "acme/inspector"
+target = "hya.api/workspace-files"
+action = "allow" # "allow" | "deny" | "discover_only"
+```
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `bus.mounts."<point>".owner` | `string` | — | Explicitly pin a provider ID (`publisher/name` or `builtin`) to the top of an `ExclusiveStack` mount point. |
+| `bus.mounts."<point>".priority` | `map<string, i32>` | `{}` | Per-provider priority overrides within an `ExclusiveStack` mount point (higher wins). |
+| `bus.mounts."<point>".order` | `string[]` | `[]` | Explicit execution order for an `OrderedPipeline` mount point. |
+| `bus.mounts."<point>".disable` | `string[]` | `[]` | Provider IDs disabled on this mount point. |
+| `bus.routes[].caller` | `string` | **Required** | Calling bundle ID or glob pattern. |
+| `bus.routes[].target` | `string` | **Required** | Target mount point or glob pattern. |
+| `bus.routes[].action` | `"allow" \| "deny" \| "discover_only"` | **Required** | Authorization decision (`deny` pierces active session snapshots immediately). |
 
 ### Roles & `agents.<id>`
 
@@ -350,7 +386,7 @@ webfetch = { enabled = false }
 ### Project `.hya/config.toml` & `.hya/config.local.toml`
 
 Loaded only from registered Project roots with saved `trust = "all"` (`trust = "none"` on any root blocks opening the Project):
-- **Allowed keys:** `default_model`, `default_agent`, `reasoning`, `profile`, `roles`, `agents`, `mcp`, `tools`, `context`, `bundles`, and `plugins`.
+- **Allowed keys:** `default_model`, `default_agent`, `reasoning`, `profile`, `roles`, `agents`, `mcp`, `tools`, `context`, `bundles`, `bus`, and `plugins`.
 - **Safety restrictions:**
   - Project files **cannot** set `permissions_file`, `permission_preset`, or any permission rules.
   - Neither file can select a user `profile` whose `permission_preset` switches to `bypass` or sets `bypass_ignores_deny = true`. A bypass preset set in your own base config still applies when a Project file selects a profile without a preset.
