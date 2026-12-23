@@ -1,7 +1,7 @@
 //! Unified mount declaration builder for Native ABI v3 rev 2 bundles.
 
-use crate::dispatch::bundle::capability_provider as provider;
 use crate::bus_mount::{ExecutionMode, MountTopology};
+use crate::dispatch::bundle::capability_provider as provider;
 use crate::wire::CapabilitySpec as Spec;
 use crate::wire::handshake::{CapabilityOffer, DescribeResponse, Export, MountOffer};
 

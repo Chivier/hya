@@ -21,8 +21,8 @@ use crate::bundle::validation::{
     PREPARED_FORMAT_VERSION, RESERVED_OVERRIDE_TOOLS, digest_bytes, native_v3_hooks,
     normalize_js_entry, normalize_source_path, resource_order, set_bundle_digest, validate_apis,
     validate_cli, validate_hook_local_id, validate_identity, validate_mounts,
-    validate_override_target, validate_overrides, validate_permission_modes, validate_process, validate_relations,
-    validate_resource_views, validate_schemas, validate_tui,
+    validate_override_target, validate_overrides, validate_permission_modes, validate_process,
+    validate_relations, validate_resource_views, validate_schemas, validate_tui,
 };
 use crate::bundle::{
     AgentRole, ApiMethod, ApiScope, Bundle, BundleError, BundleIdentity, BundleSource,
@@ -841,9 +841,7 @@ fn prepare_bundle(
                     .exports
                     .into_iter()
                     .map(|e| {
-                        let topology = e
-                            .topology
-                            .unwrap_or_else(|| e.point.default_topology());
+                        let topology = e.topology.unwrap_or_else(|| e.point.default_topology());
                         let mode = e.mode.unwrap_or_else(|| e.point.default_mode());
                         MountExportDecl {
                             point: e.point,

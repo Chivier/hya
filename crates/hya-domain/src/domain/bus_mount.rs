@@ -114,7 +114,9 @@ impl fmt::Display for SystemMountKind {
 }
 
 /// Multi-mount adjudication topology for a [`MountPoint`].
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
+)]
 pub enum MountTopology {
     /// Single active owner on top of an active fallback/delegation stack.
     #[default]
@@ -168,7 +170,9 @@ impl fmt::Display for MountTopology {
 }
 
 /// Execution authority mode for a mounted capability or system handler.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionMode {
     /// Pure `EXECUTE_ONLY` execution eligible for synchronous C fast paths.
@@ -215,7 +219,9 @@ impl fmt::Display for ExecutionMode {
 }
 
 /// Precedence tier of a mount source from lowest (`Builtin`) to highest (`AdminEnvLock`).
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ScopeTier {
     /// Host built-in fallback implementation.
@@ -294,7 +300,10 @@ pub enum MountPoint {
 
 impl MountPoint {
     /// Construct a validated system mount point.
-    pub fn system(kind: SystemMountKind, target: impl Into<String>) -> Result<Self, MountPointError> {
+    pub fn system(
+        kind: SystemMountKind,
+        target: impl Into<String>,
+    ) -> Result<Self, MountPointError> {
         let target = target.into();
         let raw = format!("hya.{kind}/{target}");
         Self::parse(&raw)
@@ -446,7 +455,10 @@ fn is_valid_contract_token(seg: &str) -> bool {
         && seg != "."
         && seg != ".."
         && !seg.contains("..")
-        && seg.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && seg
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
         && seg
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -888,7 +900,10 @@ mod tests {
             MountTopology::OrderedPipeline,
             MountTopology::FanOut,
         ] {
-            assert_eq!(MountTopology::from_proto_u32(topo.to_proto_u32()), Some(topo));
+            assert_eq!(
+                MountTopology::from_proto_u32(topo.to_proto_u32()),
+                Some(topo)
+            );
             let s = serde_json::to_string(&topo).unwrap();
             let back: MountTopology = serde_json::from_str(&s).unwrap();
             assert_eq!(topo, back);
@@ -902,7 +917,10 @@ mod tests {
             MountTopology::OrderedPipeline
         );
         for mode in [ExecutionMode::Pure, ExecutionMode::Scoped] {
-            assert_eq!(ExecutionMode::from_proto_u32(mode.to_proto_u32()), Some(mode));
+            assert_eq!(
+                ExecutionMode::from_proto_u32(mode.to_proto_u32()),
+                Some(mode)
+            );
         }
     }
 }

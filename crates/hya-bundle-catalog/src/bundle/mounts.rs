@@ -2,141 +2,163 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use hya_domain::domain::bundle::{Bundle, CliCommand, PreparedNativeCapability};
 use hya_domain::domain::bus_mount::{
     CapabilitySpecDecl, ExecutionMode, MountExportDecl, MountPoint, MountTopology,
     PreparedBundleMounts, SystemMountKind,
 };
+use thiserror::Error;
 
-use super::{
-    Bundle, BundleError, CliCommand, PreparedNativeCapability, RESERVED_OVERRIDE_TOOLS, Res,
-    is_bundle_identity,
-};
-use crate::{bail_manifest, ensure_manifest};
+/// Tools that cannot be overridden or mounted by external bundles.
+pub const RESERVED_OVERRIDE_TOOLS: [&str; 2] = ["todo", "rewrite"];
 
 /// Peer token referring to the host's built-in stack bottom implementation.
 pub const BUILTIN_MOUNT_PEER: &str = "builtin";
 
+/// Validation error returned when inspecting declarative bundle `mounts`.
+#[derive(Clone, Debug, Error, Eq, PartialEq)]
+pub enum MountValidationError {
+    /// Attempted to mount or replace a kernel-reserved tool (`todo` or `rewrite`).
+    #[error("reserved tool `{tool}` cannot be overridden")]
+    ReservedTool {
+        /// Reserved tool name.
+        tool: String,
+    },
+    /// Manifest `mounts` entry violated structural or contract rules.
+    #[error("{0}")]
+    Invalid(String),
+}
+
+fn is_bundle_id(id: &str) -> bool {
+    let seg = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    id.split_once('/').is_some_and(|(p, n)| seg(p) && seg(n))
+}
+
 fn valid_peer_ref(bid: &str, peer: &str) -> bool {
-    (peer == BUILTIN_MOUNT_PEER || is_bundle_identity(peer)) && peer != bid
+    (peer == BUILTIN_MOUNT_PEER || is_bundle_id(peer)) && peer != bid
 }
 
 fn valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn validate_contract_spec(bid: &str, context: &str, spec: &CapabilitySpecDecl) -> Res<MountPoint> {
+fn validate_contract_spec(
+    context: &str,
+    spec: &CapabilitySpecDecl,
+) -> Result<MountPoint, MountValidationError> {
     let mp = spec.mount_point().map_err(|e| {
-        super::invalid_manifest(bid, format!("mounts.{context}: invalid contract: {e}"))
+        MountValidationError::Invalid(format!("mounts.{context}: invalid contract: {e}"))
     })?;
-    ensure_manifest!(
-        spec.major > 0,
-        bid,
-        "mounts.{context}: contract `{mp}` major version must be positive"
-    );
-    if let Some(rev) = spec.revision {
-        ensure_manifest!(
-            rev > 0,
-            bid,
+    if spec.major == 0 {
+        return Err(MountValidationError::Invalid(format!(
+            "mounts.{context}: contract `{mp}` major version must be positive"
+        )));
+    }
+    if spec.revision == Some(0) {
+        return Err(MountValidationError::Invalid(format!(
             "mounts.{context}: contract `{mp}` revision must be positive"
-        );
+        )));
     }
-    if let Some(min_rev) = spec.min_revision {
-        ensure_manifest!(
-            min_rev > 0,
-            bid,
+    if spec.min_revision == Some(0) {
+        return Err(MountValidationError::Invalid(format!(
             "mounts.{context}: contract `{mp}` min_revision must be positive"
-        );
+        )));
     }
-    if let Some(sha) = &spec.schema_sha256 {
-        ensure_manifest!(
-            valid_sha256_hex(sha),
-            bid,
+    if let Some(sha) = &spec.schema_sha256
+        && !valid_sha256_hex(sha)
+    {
+        return Err(MountValidationError::Invalid(format!(
             "mounts.{context}: contract `{mp}` schema_sha256 must be 64 hex characters"
-        );
+        )));
     }
     Ok(mp)
 }
 
 /// Validate and canonicalize explicit `mounts` declarations for bundle `bid`.
-pub fn validate_mounts(bid: &str, mounts: &PreparedBundleMounts) -> Res<PreparedBundleMounts> {
+pub fn validate_mounts_decl(
+    bid: &str,
+    mounts: &PreparedBundleMounts,
+) -> Result<PreparedBundleMounts, MountValidationError> {
     let mut seen_exports = BTreeSet::new();
     let mut exports = Vec::with_capacity(mounts.exports.len());
     for raw in &mounts.exports {
         let point_str = raw.point.canonical();
-        ensure_manifest!(
-            seen_exports.insert(point_str.clone()),
-            bid,
-            "mounts.exports: duplicate mount point `{point_str}`"
-        );
+        if !seen_exports.insert(point_str.clone()) {
+            return Err(MountValidationError::Invalid(format!(
+                "mounts.exports: duplicate mount point `{point_str}`"
+            )));
+        }
         if let MountPoint::System {
             kind: SystemMountKind::Tool,
             target,
         } = &raw.point
             && RESERVED_OVERRIDE_TOOLS.contains(&target.as_str())
         {
-            return Err(BundleError::ReservedToolOverride {
-                bundle_id: bid.into(),
+            return Err(MountValidationError::ReservedTool {
                 tool: target.clone(),
             });
         }
         if !raw.replaces.is_empty() {
-            ensure_manifest!(
-                raw.topology == MountTopology::ExclusiveStack,
-                bid,
-                "mounts.exports `{point_str}`: `replaces` is only valid on `exclusive` topology"
-            );
+            if raw.topology != MountTopology::ExclusiveStack {
+                return Err(MountValidationError::Invalid(format!(
+                    "mounts.exports `{point_str}`: `replaces` is only valid on `exclusive` topology"
+                )));
+            }
             for target in &raw.replaces {
-                ensure_manifest!(
-                    valid_peer_ref(bid, target),
-                    bid,
-                    "mounts.exports `{point_str}`: invalid `replaces` target `{target}`"
-                );
+                if !valid_peer_ref(bid, target) {
+                    return Err(MountValidationError::Invalid(format!(
+                        "mounts.exports `{point_str}`: invalid `replaces` target `{target}`"
+                    )));
+                }
             }
         }
         if !raw.before.is_empty() || !raw.after.is_empty() {
-            ensure_manifest!(
-                raw.topology == MountTopology::OrderedPipeline,
-                bid,
-                "mounts.exports `{point_str}`: `before` and `after` require `pipeline` topology"
-            );
+            if raw.topology != MountTopology::OrderedPipeline {
+                return Err(MountValidationError::Invalid(format!(
+                    "mounts.exports `{point_str}`: `before` and `after` require `pipeline` topology"
+                )));
+            }
             for peer in raw.before.iter().chain(&raw.after) {
-                ensure_manifest!(
-                    valid_peer_ref(bid, peer),
-                    bid,
-                    "mounts.exports `{point_str}`: invalid pipeline peer `{peer}`"
-                );
+                if !valid_peer_ref(bid, peer) {
+                    return Err(MountValidationError::Invalid(format!(
+                        "mounts.exports `{point_str}`: invalid pipeline peer `{peer}`"
+                    )));
+                }
             }
             let before_set: BTreeSet<&str> = raw.before.iter().map(String::as_str).collect();
             for peer in &raw.after {
-                ensure_manifest!(
-                    !before_set.contains(peer.as_str()),
-                    bid,
-                    "mounts.exports `{point_str}`: peer `{peer}` cannot be in both `before` and `after`"
-                );
+                if before_set.contains(peer.as_str()) {
+                    return Err(MountValidationError::Invalid(format!(
+                        "mounts.exports `{point_str}`: peer `{peer}` cannot be in both `before` and `after`"
+                    )));
+                }
             }
         }
         if let MountPoint::Contract { .. } = &raw.point {
             let Some(spec) = &raw.contract else {
-                bail_manifest!(
-                    bid,
+                return Err(MountValidationError::Invalid(format!(
                     "mounts.exports `{point_str}`: contract mount requires `contract` metadata"
-                );
+                )));
             };
-            let spec_point = validate_contract_spec(bid, "exports", spec)?;
-            ensure_manifest!(
-                spec_point == raw.point,
-                bid,
-                "mounts.exports `{point_str}`: contract metadata `{spec_point}` does not match mount point"
-            );
+            let spec_point = validate_contract_spec("exports", spec)?;
+            if spec_point != raw.point {
+                return Err(MountValidationError::Invalid(format!(
+                    "mounts.exports `{point_str}`: contract metadata `{spec_point}` does not match mount point"
+                )));
+            }
         } else if let Some(spec) = &raw.contract {
-            validate_contract_spec(bid, "exports", spec)?;
+            validate_contract_spec("exports", spec)?;
         }
-        if let Some(sha) = &raw.schema_sha256 {
-            ensure_manifest!(
-                valid_sha256_hex(sha),
-                bid,
+        if let Some(sha) = &raw.schema_sha256
+            && !valid_sha256_hex(sha)
+        {
+            return Err(MountValidationError::Invalid(format!(
                 "mounts.exports `{point_str}`: schema_sha256 must be 64 hex characters"
-            );
+            )));
         }
         let mut entry = raw.clone();
         entry.replaces.sort();
@@ -159,19 +181,19 @@ pub fn validate_mounts(bid: &str, mounts: &PreparedBundleMounts) -> Res<Prepared
 
     let mut consumes = Vec::with_capacity(mounts.consumes.len());
     for raw in &mounts.consumes {
-        ensure_manifest!(
-            raw.point.is_some() || raw.contract.is_some(),
-            bid,
-            "mounts.consumes: each entry must specify `point` or `contract`"
-        );
+        if raw.point.is_none() && raw.contract.is_none() {
+            return Err(MountValidationError::Invalid(
+                "mounts.consumes: each entry must specify `point` or `contract`".into(),
+            ));
+        }
         if let Some(spec) = &raw.contract {
-            let spec_point = validate_contract_spec(bid, "consumes", spec)?;
-            if let Some(point) = &raw.point {
-                ensure_manifest!(
-                    *point == spec_point,
-                    bid,
+            let spec_point = validate_contract_spec("consumes", spec)?;
+            if let Some(point) = &raw.point
+                && *point != spec_point
+            {
+                return Err(MountValidationError::Invalid(format!(
                     "mounts.consumes: `point` `{point}` does not match contract `{spec_point}`"
-                );
+                )));
             }
         }
         let mut entry = raw.clone();
@@ -200,7 +222,11 @@ pub fn validate_mounts(bid: &str, mounts: &PreparedBundleMounts) -> Res<Prepared
     Ok(PreparedBundleMounts { exports, consumes })
 }
 
-fn collect_legacy_replaces(bid: &str, bundle_ov: Option<&str>, item_ov: Option<&str>) -> Vec<String> {
+fn collect_legacy_replaces(
+    bid: &str,
+    bundle_ov: Option<&str>,
+    item_ov: Option<&str>,
+) -> Vec<String> {
     let mut set = BTreeSet::new();
     for target in bundle_ov.into_iter().chain(item_ov) {
         if valid_peer_ref(bid, target) {
@@ -242,8 +268,8 @@ pub fn auto_project_mounts(bundle: &Bundle) -> PreparedBundleMounts {
 
     for tool in bundle.tools() {
         let replaces = collect_legacy_replaces(bid, bundle_ov, tool.overrides.as_deref());
-        for name in std::iter::once(tool.local_id.as_str())
-            .chain(tool.aliases.iter().map(String::as_str))
+        for name in
+            std::iter::once(tool.local_id.as_str()).chain(tool.aliases.iter().map(String::as_str))
         {
             if RESERVED_OVERRIDE_TOOLS.contains(&name) {
                 continue;
@@ -447,18 +473,17 @@ pub fn effective_mounts(bundle: &Bundle) -> PreparedBundleMounts {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use hya_domain::domain::bus_mount::MountConsumeDecl;
-    use crate::bundle::{
-        BundleIdentity, BundleToolPlane, PREPARED_FORMAT_VERSION, PreparedResource, PreparedSchema,
-        digest_bytes,
+    use hya_domain::domain::bundle::{
+        BundleIdentity, BundleToolPlane, PreparedResource, PreparedSchema,
     };
+    use hya_domain::domain::bus_mount::MountConsumeDecl;
 
     fn dummy_resource(bid: &str, kind: &str, id: &str, ov: Option<&str>) -> PreparedResource {
         PreparedResource {
             local_id: id.into(),
             stable_id: format!("bundle:{bid}/{kind}/{id}"),
             source_path: format!("{kind}s/{id}.txt"),
-            digest: digest_bytes(b"body"),
+            digest: "0".repeat(64),
             content: "body".into(),
             binary_base64: None,
             aliases: Vec::new(),
@@ -484,8 +509,8 @@ mod tests {
             consumes: vec![],
         };
         assert!(matches!(
-            validate_mounts("acme/bad", &reserved),
-            Err(BundleError::ReservedToolOverride { tool, .. }) if tool == "todo"
+            validate_mounts_decl("acme/bad", &reserved),
+            Err(MountValidationError::ReservedTool { tool }) if tool == "todo"
         ));
 
         let bad_pipeline = PreparedBundleMounts {
@@ -503,7 +528,7 @@ mod tests {
             }],
             consumes: vec![],
         };
-        assert!(validate_mounts("acme/bad", &bad_pipeline).is_err());
+        assert!(validate_mounts_decl("acme/bad", &bad_pipeline).is_err());
 
         let valid = PreparedBundleMounts {
             exports: vec![
@@ -545,7 +570,7 @@ mod tests {
                 optional: true,
             }],
         };
-        let canon = validate_mounts("acme/demo", &valid).unwrap();
+        let canon = validate_mounts_decl("acme/demo", &valid).unwrap();
         assert_eq!(canon.exports[0].replaces, vec!["builtin", "other/demo"]);
     }
 
@@ -553,7 +578,7 @@ mod tests {
     fn auto_project_maps_legacy_resources_and_overrides_deterministically() {
         let bid = "acme/legacy";
         let bundle = Bundle {
-            format_version: PREPARED_FORMAT_VERSION,
+            format_version: 5,
             identity: BundleIdentity {
                 id: bid.into(),
                 version: "0.1.0".into(),

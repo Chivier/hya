@@ -696,7 +696,11 @@ impl BusCallEnvelope {
 
     #[must_use]
     pub fn allows_write_path(&self, path: &Path) -> bool {
-        self.write_fence.is_empty() || self.write_fence.iter().any(|allowed| path.starts_with(allowed))
+        self.write_fence.is_empty()
+            || self
+                .write_fence
+                .iter()
+                .any(|allowed| path.starts_with(allowed))
     }
 }
 
@@ -814,6 +818,7 @@ pub trait NativeHook: Send + Sync {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use hya_domain::domain::tool_error::{FailureKind as K, ToolFailure};
@@ -852,11 +857,23 @@ mod tests {
         assert!(!env.allows_write_path(Path::new("/workspace/b/file.rs")));
 
         let hop1 = env
-            .advance_hop(10, "acme/decorator", point.clone(), ExecutionMode::Scoped, 0)
+            .advance_hop(
+                10,
+                "acme/decorator",
+                point.clone(),
+                ExecutionMode::Scoped,
+                0,
+            )
             .unwrap();
         assert_eq!(hop1.hop_count(), 1);
         assert!(matches!(
-            hop1.advance_hop(10, "acme/decorator", point.clone(), ExecutionMode::Scoped, 0),
+            hop1.advance_hop(
+                10,
+                "acme/decorator",
+                point.clone(),
+                ExecutionMode::Scoped,
+                0
+            ),
             Err(HostError::Unavailable(_))
         ));
 
@@ -870,7 +887,13 @@ mod tests {
         let mut deep = BusCallEnvelope::new_root(point.clone(), ExecutionMode::Pure, None, 0);
         for i in 0..u64::from(MAX_BUS_HOPS) {
             deep = deep
-                .advance_hop(i + 1, format!("acme/b{i}"), point.clone(), ExecutionMode::Pure, 0)
+                .advance_hop(
+                    i + 1,
+                    format!("acme/b{i}"),
+                    point.clone(),
+                    ExecutionMode::Pure,
+                    0,
+                )
                 .unwrap();
         }
         assert!(matches!(
