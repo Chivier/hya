@@ -117,13 +117,7 @@ fn choose(binding: &TurnBinding, want: &[Spec]) -> Result<String, Error> {
 }
 
 fn context(session: SessionId) -> CallContext {
-    CallContext {
-        session,
-        caller: USER.into(),
-        caller_instance: 7,
-        deadline_mono_ns: 0,
-        cancel: CancellationToken::new(),
-    }
+    CallContext::new(session, USER, 7, 0, CancellationToken::new())
 }
 
 #[test]
