@@ -249,6 +249,8 @@ fn context() -> BusContext {
         session: SessionId::new(),
         deadline_mono_ns: 0,
         cancel: CancellationToken::new(),
+        stack_cursor: 0,
+        mount_point: None,
     }
 }
 

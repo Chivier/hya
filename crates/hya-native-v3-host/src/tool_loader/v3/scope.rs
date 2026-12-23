@@ -80,6 +80,8 @@ pub(super) struct Scope {
     pub stage: Option<Arc<EventStager>>,
     pub tool: Option<Arc<ToolScope>>,
     pub bus_lifetime: Option<CancellationToken>,
+    pub stack_cursor: u32,
+    pub mount_point: Option<String>,
 }
 
 impl Scope {

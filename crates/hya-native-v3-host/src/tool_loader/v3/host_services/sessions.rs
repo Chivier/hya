@@ -169,8 +169,8 @@ impl SessionStore {
         if grants.is_empty() {
             return Ok(());
         }
-        let issuer = Arc::downgrade(&self.prepared_commit);
-        let _lock = super::super::rpc::lock(&self.prepared_commit);
+        let issuer = Arc::downgrade(call.prepared_commit());
+        let _lock = super::super::rpc::lock(call.prepared_commit());
         let mut used = HashSet::new();
         for (id, ev) in grants {
             let valid = used.insert(*id)

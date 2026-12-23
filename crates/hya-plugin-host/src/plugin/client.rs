@@ -12,6 +12,11 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use crate::plugin::bus_stream::{
+    BUS_STREAM_CREDIT_WINDOW, BusReverseHandler, BusStreamHandle, BusStreams, METHOD_BUS_DISCOVER,
+    METHOD_BUS_INVOKE, METHOD_BUS_INVOKE_NEXT, METHOD_BUS_STREAM_CLOSE, METHOD_BUS_STREAM_CREDIT,
+    METHOD_BUS_STREAM_FRAME, METHOD_BUS_STREAM_OPEN, decode_frame_payload, register_stream,
+};
 use crate::plugin::child_io::codec::{FrameError, MAX_LINE_BYTES};
 use crate::plugin::child_io::rpc::scope_reverse_rpc;
 use crate::plugin::child_io::{ChildReaper, StdioTransport, lock, spawn_child};
@@ -208,6 +213,8 @@ pub struct PluginClient {
     io: Arc<StdioTransport<PluginError>>,
     capabilities: Capabilities,
     provider_streams: ProviderStreams,
+    bus_streams: BusStreams,
+    bus_handler: Arc<StdMutex<Option<Arc<dyn BusReverseHandler>>>>,
 }
 
 pub struct ChildGuard {
@@ -344,6 +351,11 @@ impl PluginClient {
         let provider_streams: ProviderStreams = Arc::new(StdMutex::new(Some(HashMap::new())));
         let streams = provider_streams.clone();
         let close_streams = provider_streams.clone();
+        let bus_streams: BusStreams = Arc::new(StdMutex::new(Some(HashMap::new())));
+        let bstreams = bus_streams.clone();
+        let close_bstreams = bus_streams.clone();
+        let bus_handler: Arc<StdMutex<Option<Arc<dyn BusReverseHandler>>>> = Arc::default();
+        let bhandler = bus_handler.clone();
         let io = StdioTransport::new_with_on_close(
             r,
             w,
@@ -404,10 +416,91 @@ impl PluginClient {
                         }
                         return Ok(None);
                     }
+                    Frame::Notification(n) if n.method == METHOD_BUS_STREAM_FRAME => {
+                        let stream_id = n.params["stream_id"]
+                            .as_str()
+                            .ok_or_else(|| PluginError::Json("missing bus stream_id".into()))?
+                            .to_owned();
+                        let payload = decode_frame_payload(&n.params).map_err(PluginError::Json)?;
+                        let mut guard = lock(&bstreams);
+                        if let Some(map) = guard.as_mut()
+                            && let Some(stream) = map.get(&stream_id)
+                            && let Err(reason) = stream.deliver_frame(payload)
+                            && let Some(stream) = map.remove(&stream_id)
+                        {
+                            stream.close(Some(reason.into()));
+                            let close_note = JsonRpcNotification::new(
+                                METHOD_BUS_STREAM_CLOSE,
+                                json!({ "stream_id": stream_id, "reason": reason }),
+                            );
+                            let writer = pri.clone();
+                            return Ok(Some(Box::pin(async move {
+                                let _ = writer.reply(&close_note).await;
+                            })));
+                        }
+                        return Ok(None);
+                    }
+                    Frame::Notification(n) if n.method == METHOD_BUS_STREAM_CREDIT => {
+                        let stream_id = n.params["stream_id"]
+                            .as_str()
+                            .ok_or_else(|| PluginError::Json("missing bus stream_id".into()))?;
+                        let credits = n.params["credits"]
+                            .as_u64()
+                            .and_then(|v| u32::try_from(v).ok())
+                            .unwrap_or(0);
+                        if credits > 0
+                            && let Some(map) = lock(&bstreams).as_mut()
+                            && let Some(stream) = map.get(stream_id)
+                        {
+                            stream.grant_send_credits(credits);
+                        }
+                        return Ok(None);
+                    }
+                    Frame::Notification(n) if n.method == METHOD_BUS_STREAM_CLOSE => {
+                        let stream_id = n.params["stream_id"]
+                            .as_str()
+                            .ok_or_else(|| PluginError::Json("missing bus stream_id".into()))?;
+                        let reason = n.params["reason"].as_str().map(str::to_owned);
+                        if let Some(stream) =
+                            lock(&bstreams).as_mut().and_then(|m| m.remove(stream_id))
+                        {
+                            stream.close(reason);
+                        }
+                        return Ok(None);
+                    }
                     Frame::Notification(_) => {
                         return Err(PluginError::Json("unexpected child notification".into()));
                     }
                     Frame::Request(r) if r.method == METHOD_HOST_CAPABILITY => r,
+                    Frame::Request(r)
+                        if matches!(
+                            r.method.as_str(),
+                            METHOD_BUS_DISCOVER
+                                | METHOD_BUS_INVOKE
+                                | METHOD_BUS_INVOKE_NEXT
+                                | METHOD_BUS_STREAM_OPEN
+                        ) =>
+                    {
+                        let (pri, bhandler, closer) =
+                            (pri.clone(), bhandler.clone(), closer.clone());
+                        return Ok(Some(Box::pin(async move {
+                            let handler = lock(&bhandler).clone();
+                            let resp = match handler {
+                                Some(h) => match h.handle_bus(&r.method, r.params).await {
+                                    Ok(val) => JsonRpcResponse::ok(r.id, val),
+                                    Err(err) => JsonRpcResponse::err(r.id, err.code, err.message),
+                                },
+                                None => JsonRpcResponse::err(
+                                    r.id,
+                                    codes::METHOD_NOT_FOUND,
+                                    format!("bus handler not attached for {}", r.method),
+                                ),
+                            };
+                            if let Err(e) = pri.reply(&resp).await {
+                                closer.close(e.into());
+                            }
+                        })));
+                    }
                     Frame::Request(_) => {
                         return Err(PluginError::Json("unexpected child request".into()));
                     }
@@ -425,12 +518,17 @@ impl PluginClient {
                 for (_, tx) in lock(&close_streams).take().into_iter().flatten() {
                     tx.finish(ProviderStreamFrame::Closed(reason.clone()));
                 }
+                for (_, tx) in lock(&close_bstreams).take().into_iter().flatten() {
+                    tx.close(Some(reason.clone()));
+                }
             },
         );
         Self {
             io,
             capabilities,
             provider_streams,
+            bus_streams,
+            bus_handler,
         }
     }
 
@@ -570,6 +668,57 @@ impl PluginClient {
 
     pub async fn notify(&self, m: &str, p: Value) -> Result<(), PluginError> {
         self.io.notify(m, p).await
+    }
+
+    /// Attach a reverse `bus/*` dispatcher for JS `ProcessBus` v2 requests.
+    pub fn set_bus_handler(&self, handler: Arc<dyn BusReverseHandler>) {
+        *lock(&self.bus_handler) = Some(handler);
+    }
+
+    pub(crate) fn remove_bus_stream(&self, stream_id: &str) -> bool {
+        lock(&self.bus_streams)
+            .as_mut()
+            .and_then(|m| m.remove(stream_id))
+            .is_some()
+    }
+
+    /// Invoke a mount point on this JS `ProcessBus` v2 child.
+    pub async fn bus_invoke(&self, params: Value, timeout: Duration) -> Result<Value, PluginError> {
+        self.call(METHOD_BUS_INVOKE, params, timeout).await
+    }
+
+    /// Open a 64-frame credit-windowed bidirectional bus stream with this JS child.
+    pub async fn open_bus_stream(
+        &self,
+        stream_id: String,
+        mount_point: &str,
+        initial_credits: Option<u32>,
+        timeout: Duration,
+    ) -> Result<BusStreamHandle, PluginError> {
+        let window = initial_credits.unwrap_or(BUS_STREAM_CREDIT_WINDOW);
+        let (handle, active) = BusStreamHandle::new(
+            stream_id.clone(),
+            Arc::clone(&self.io),
+            Arc::clone(&self.bus_streams),
+            window,
+        );
+        register_stream(&self.bus_streams, stream_id.clone(), active)?;
+        let res = self
+            .call(
+                METHOD_BUS_STREAM_OPEN,
+                json!({
+                    "stream_id": stream_id,
+                    "mount_point": mount_point,
+                    "initial_credits": window,
+                }),
+                timeout,
+            )
+            .await;
+        if let Err(err) = res {
+            self.remove_bus_stream(&stream_id);
+            return Err(err);
+        }
+        Ok(handle)
     }
 
     provider_requests!(provider_request);

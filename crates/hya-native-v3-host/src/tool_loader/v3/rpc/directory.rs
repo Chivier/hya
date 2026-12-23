@@ -8,7 +8,7 @@ use hya_native_v3_wire::{
     rpc::{CallError, Packet, bus},
     wire::host::{
         DiscoverCapabilitiesRequest, DiscoverCapabilitiesResponse, InvokeCapabilityRequest,
-        InvokeCapabilityResponse,
+        InvokeCapabilityResponse, InvokeNextRequest, OpenBusStreamRequest, OpenBusStreamResponse,
     },
 };
 
@@ -17,41 +17,81 @@ use crate::tool_loader::v3::{Attachment, BUS_INTERFACE, BusContext, BusHost, Pay
 
 struct Directory(Arc<dyn BusHost>);
 
-impl directory::Handler<BusContext, Attachment> for Directory {
+struct DirectoryCall {
+    ctx: BusContext,
+    incoming: Incoming,
+}
+
+impl directory::Handler<DirectoryCall, Attachment> for Directory {
     async fn discover<'a>(
         &'a self,
-        ctx: &'a BusContext,
+        call: &'a DirectoryCall,
         req: Packet<DiscoverCapabilitiesRequest, Attachment>,
     ) -> Result<Packet<DiscoverCapabilitiesResponse, Attachment>, CallError> {
-        ctx.check()?;
+        call.ctx.check()?;
         Ok(Packet::new(
-            self.0.discover(ctx.clone(), req.message).await?,
+            self.0.discover(call.ctx.clone(), req.message).await?,
         ))
     }
 
     async fn invoke<'a>(
         &'a self,
-        ctx: &'a BusContext,
+        call: &'a DirectoryCall,
         req: Packet<InvokeCapabilityRequest, Attachment>,
     ) -> Result<Packet<InvokeCapabilityResponse, Attachment>, CallError> {
-        ctx.check()?;
-        let reply = self.0.invoke(ctx.clone(), bus::unpack(req)?).await?;
-        bus::pack(reply)
+        call.ctx.check()?;
+        let reply = self
+            .0
+            .invoke_packet(call.ctx.clone(), &call.incoming, bus::unpack(req)?)
+            .await?;
+        bus::pack_packet(reply)
+    }
+
+    async fn invoke_next<'a>(
+        &'a self,
+        call: &'a DirectoryCall,
+        req: Packet<InvokeNextRequest, Attachment>,
+    ) -> Result<Packet<InvokeCapabilityResponse, Attachment>, CallError> {
+        call.ctx.check()?;
+        let reply = self
+            .0
+            .invoke_next(call.ctx.clone(), &call.incoming, bus::unpack(req)?)
+            .await?;
+        bus::pack_packet(reply)
+    }
+
+    async fn open_stream<'a>(
+        &'a self,
+        call: &'a DirectoryCall,
+        req: Packet<OpenBusStreamRequest, Attachment>,
+    ) -> Result<Packet<OpenBusStreamResponse, Attachment>, CallError> {
+        call.ctx.check()?;
+        Ok(Packet::new(
+            self.0
+                .open_stream(call.ctx.clone(), &call.incoming, req.message)
+                .await?,
+        ))
     }
 }
 
 impl Directory {
     async fn dispatch(self: Arc<Self>, call: Incoming, req: Payload) -> Result<Payload, CallError> {
+        let allows_attachments = matches!(
+            call.options.method_id,
+            m if m == directory::INVOKE.id.method || m == directory::INVOKE_NEXT.id.method
+        );
         if req.message.len() > HOST_MESSAGE_BYTES
-            || (!req.attachments.is_empty()
-                && call.options.method_id != directory::INVOKE.id.method)
+            || (!req.attachments.is_empty() && !allows_attachments)
         {
             return Err(STATUS_RESOURCE_EXHAUSTED.into());
         }
         let ctx = call.bus_context()?;
         let _lifetime = ctx.cancel.clone().drop_guard();
         ctx.check()?;
-        let child = ctx.clone();
+        let child = DirectoryCall {
+            ctx: ctx.clone(),
+            incoming: call.clone(),
+        };
         let (revision, opts) = (call.grant_revision, call.options);
         let run = async move {
             directory::dispatch(&*self, &child, revision, opts.method_id, opts.encoding, req).await

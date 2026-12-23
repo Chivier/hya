@@ -1,3 +1,4 @@
+pub mod bus_stream;
 pub mod child_io;
 pub mod client;
 pub mod config;
@@ -5,6 +6,11 @@ pub mod error;
 pub mod host;
 pub mod manifest;
 pub mod mcp;
+pub use bus_stream::{
+    BUS_STREAM_CREDIT_WINDOW, BusReverseHandler, BusStreamEvent, BusStreamHandle,
+    METHOD_BUS_DISCOVER, METHOD_BUS_INVOKE, METHOD_BUS_INVOKE_NEXT, METHOD_BUS_STREAM_CLOSE,
+    METHOD_BUS_STREAM_CREDIT, METHOD_BUS_STREAM_FRAME, METHOD_BUS_STREAM_OPEN,
+};
 pub use hya_plugin_wire::{messages, protocol};
 mod native_capability;
 pub mod permission_bridge;

@@ -142,7 +142,6 @@ struct SessionStore {
     sessions: Arc<dyn ports::SessionRead>,
     commits: Arc<dyn ports::SessionCommit>,
     status: Arc<dyn ports::RuntimeStatus>,
-    prepared_commit: Arc<std::sync::Mutex<()>>,
 }
 struct BundleStorage {
     fences: Arc<Fences>,
@@ -197,7 +196,6 @@ impl ServedCatalogs {
     }
 }
 struct ExtensionRegistry {
-    prepared_commit: Arc<std::sync::Mutex<()>>,
     prepared_api: Option<Arc<dyn PreparedApi>>,
     extensions: Arc<dyn ports::ExtensionDispatch>,
 }
@@ -210,12 +208,7 @@ struct Interactions {
     bundle: String,
     interactions: Arc<dyn ports::Interactions>,
 }
-// The same generation lock authorizes and serializes grant consumption.
-// A retained offer must not keep a host or generation alive.
-struct Prepared {
-    issuer: std::sync::Weak<std::sync::Mutex<()>>,
-    event: p::Event,
-}
+use super::rpc::Prepared;
 
 macro_rules! runtime_interfaces {
     ($m:ident) => {
@@ -276,14 +269,12 @@ pub fn runtime_host_rpc_with_ports(
         bundle: bundle.into(),
         claims: ports.claims,
     });
-    let prepared_commit = Arc::new(std::sync::Mutex::new(()));
     let svc = Arc::new(Services {
         session_store: SessionStore {
             fences: Arc::clone(&fences),
             sessions: Arc::clone(&ports.sessions),
             commits: Arc::clone(&ports.commits),
             status: Arc::clone(&ports.status),
-            prepared_commit: Arc::clone(&prepared_commit),
         },
         bundle_storage: BundleStorage {
             fences: Arc::clone(&fences),
@@ -314,7 +305,6 @@ pub fn runtime_host_rpc_with_ports(
             served: Default::default(),
         },
         extension_registry: ExtensionRegistry {
-            prepared_commit,
             prepared_api,
             extensions: ports.extensions,
         },

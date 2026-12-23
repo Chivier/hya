@@ -46,9 +46,7 @@ pub use bus::{BUS_INTERFACE, BusContext, BusHost};
 #[cfg(unix)]
 pub use completions::ToolBatchMetrics;
 #[cfg(unix)]
-pub use conduit::Conduit;
-#[cfg(unix)]
-pub(crate) use conduit::ConduitItem;
+pub use conduit::{Conduit, ConduitItem};
 #[cfg(unix)]
 pub use exports::{
     NativeTools, prepare_v3_tools, prepare_v3_tools_lazy, stateful_reducer_lazy,

@@ -5,10 +5,16 @@ use std::collections::HashSet;
 use hya_native_v3_wire::wire::{
     self,
     handshake::{
-        DescribeResponse, InterfaceGrant, NegotiateRequest, UnavailableInterface, UnavailableReason,
+        Deprecation, DescribeResponse, InterfaceGrant, NegotiateRequest, UnavailableInterface,
+        UnavailableReason,
     },
 };
 use thiserror::Error;
+
+/// Interface name for the deprecated `ExtensionRegistry` (interface_id 7).
+const EXTENSION_REGISTRY_INTERFACE: &str = "hya.native.v3.host.ExtensionRegistry";
+/// Release after which `ExtensionRegistry (7)` is scheduled for removal.
+const EXTENSION_REGISTRY_REMOVED_AFTER: &str = "0.70.0";
 
 /// Encodings supported by the Native ABI v3 host, in preference order.
 pub const ENCODINGS: [wire::Encoding; 2] = [wire::Encoding::Protobuf, wire::Encoding::Protojson];
@@ -77,11 +83,21 @@ pub fn negotiate(
             .iter()
             .find_map(|&(i, id, rev)| (i == name).then_some((id, rev)));
         match offer {
-            Some((id, rev)) if rev >= r.min_revision => req.granted.push(InterfaceGrant {
-                interface: name.into(),
-                interface_id: id,
-                revision: rev,
-            }),
+            Some((id, rev)) if rev >= r.min_revision => {
+                req.granted.push(InterfaceGrant {
+                    interface: name.into(),
+                    interface_id: id,
+                    revision: rev,
+                });
+                if name == EXTENSION_REGISTRY_INTERFACE || id == 7 {
+                    req.deprecations.push(Deprecation {
+                        interface: EXTENSION_REGISTRY_INTERFACE.into(),
+                        method_id: 0,
+                        field_path: None,
+                        removed_after: EXTENSION_REGISTRY_REMOVED_AFTER.into(),
+                    });
+                }
+            }
             _ if required => {
                 return Err(NegotiateError::RequiredInterface {
                     interface: name.into(),

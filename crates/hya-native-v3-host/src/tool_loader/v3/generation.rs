@@ -427,6 +427,41 @@ impl V3Client {
         self.outbound
             .invoke(opts, payload, frame, Some(session), false)
     }
+
+    /// Start a `Scoped` `CapabilityProvider` invocation with a session-scoped
+    /// `context_token` (no `EXECUTE_ONLY` bit), optional event stager, and
+    /// `ExclusiveStack` cursor/mount-point metadata for `InvokeNext`.
+    pub fn invoke_scoped_capability(
+        &self,
+        session: SessionId,
+        opts: CallOptions,
+        payload: Payload,
+        stage: Option<Arc<EventStager>>,
+        stack_cursor: u32,
+        mount_point: Option<String>,
+    ) -> Result<Call, ffi::StatusCode> {
+        self.check_encoding(opts.encoding)?;
+        let id = next_call_id().ok_or(ffi::STATUS_RESOURCE_EXHAUSTED)?;
+        let scope = scope::Scope {
+            session: Some(session),
+            stage,
+            stack_cursor,
+            mount_point,
+            ..Default::default()
+        };
+        self.outbound
+            .invoke_scoped_capability(id, opts, payload, scope)
+    }
+
+    /// Allocate a host-managed Slab conduit (`conduit_*_batch`) for a native bus stream.
+    pub fn open_bus_conduit(
+        &self,
+        cfg: ffi::ConduitConfig,
+    ) -> Result<(ffi::ConduitHandle, Conduit), ffi::StatusCode> {
+        let id = self.outbound.conduits.reserve(cfg)?;
+        let conduit = self.outbound.conduits.take(id)?;
+        Ok((id, conduit))
+    }
     /// Run an explicitly requested unary binary driver. The host supplies both
     /// the session and the directory authenticated for this generation. Neither
     /// authority can be assigned by the native transformation.
