@@ -33,6 +33,10 @@ pub use lifecycle::{ServerReloadControl, ShutdownReason, StreamShutdown};
 pub use relay_host::{RelayHost, RelayHostConfig, RelaySettings};
 use runtime::SharedState;
 pub use runtime::{AppState, ServerState, builder::AppStateBuilder};
+pub use v2::bus::{
+    diagnostics_to_pb as bus_diagnostics_to_pb, entry_to_pb as bus_entry_to_pb,
+    route_matches_point as bus_route_matches_point, routes_to_pb as bus_routes_to_pb,
+};
 pub use v2::core::{
     ACP_SESSION_DEFAULTS_PATH, AcpSessionDefaultsRequest, AcpSessionDefaultsResponse,
 };

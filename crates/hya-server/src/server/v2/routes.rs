@@ -7,7 +7,7 @@ use axum::routing::{MethodRouter, delete, get, patch, post, put};
 
 #[cfg(feature = "relay")]
 use super::remote;
-use super::{catalog, convert, core, extra, logins, mcp, settings, updates};
+use super::{bus, catalog, convert, core, extra, logins, mcp, settings, updates};
 use crate::server::{AppState, SharedState, admission};
 
 // Erase the function type before Axum builds its service stack. Each endpoint
@@ -194,6 +194,12 @@ fn routes() -> Router<SharedState> {
             "/v2/bundle-apis" => get(ex::list_bundle_apis);
             "/v2/sessions/{id}/bundles/{bundle}/{*path}" => any_b(ex::invoke_session_bundle);
             "/v2/bundles/{bundle}/api/{*path}" => any_b(ex::invoke_global_bundle);
+            "/v2/bus/mounts" => get(bus::list_mounts);
+            "/v2/bus/mounts/{*point}" => get(bus::inspect_mount);
+            "/v2/bus/conflicts" => get(bus::list_conflicts);
+            "/v2/bus/policy" => post(bus::update_mount_policy);
+            "/v2/bus/apis/{service}/{*path}" => any_b(bus::invoke_global_logical_api);
+            "/v2/sessions/{id}/bus/apis/{service}/{*path}" => any_b(bus::invoke_session_logical_api);
             "/v2/pty/shells" => get(ex::list_shells);
             "/v2/pty" => post(ex::create_pty);
             "/v2/pty/{id}" => get(ex::get_pty).put(ex::update_pty).delete(ex::delete_pty);

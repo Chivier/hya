@@ -43,3 +43,11 @@ pub struct SettingsContext {
     pub(super) preset: Option<String>,
     pub(super) live: Option<Arc<PermissionsStore>>,
 }
+
+impl SettingsContext {
+    /// Base `config.toml` path bound to this running process.
+    #[must_use]
+    pub fn config_path(&self) -> &std::path::Path {
+        &self.config
+    }
+}
