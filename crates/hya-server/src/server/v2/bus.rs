@@ -1073,6 +1073,13 @@ mod tests {
                 ExecutionMode::Scoped,
                 ScopeTier::Global,
             ),
+            MountNode::new(
+                "hya.events/turn",
+                "acme/observer",
+                MountTopology::FanOut,
+                ExecutionMode::Scoped,
+                ScopeTier::Global,
+            ),
         ];
         let table = BusMountTable::build(nodes, &BTreeMap::new());
         let (conflicts, diags) = diagnostics_to_pb(table.diagnostics(), &table);
@@ -1100,5 +1107,16 @@ mod tests {
             &diags,
         );
         assert_eq!(hook_entry.pipeline_order, vec!["hya/direct-shell"]);
+
+        let events_entry = entry_to_pb(
+            table.get("hya.events/turn").unwrap(),
+            &cfg,
+            &conflicts,
+            &diags,
+        );
+        assert_eq!(events_entry.domain, "hya.events");
+        assert_eq!(events_entry.kind, "events");
+        assert_eq!(events_entry.topology, pb::BusMountTopology::FanOut as i32);
+        assert_eq!(events_entry.candidates[0].provider_id, "acme/observer");
     }
 }

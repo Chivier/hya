@@ -168,7 +168,8 @@ message BusMountEntry {
   // Domain prefix (for example `hya.tool`, `hya.api`, or custom namespace).
   string domain = 2;
   // System kind (`tool`, `hook`, `api`, `provider`, `oauth`, `uri`, `driver`,
-  // `reducer`, `rewriter`, `post_write`, `skill`, `agent`, `command`) or `contract`.
+  // `reducer`, `rewriter`, `post_write`, `skill`, `agent`, `command`, `events`)
+  // or `contract`.
   string kind = 3;
   // Topology governing resolution for this mount point.
   BusMountTopology topology = 4;

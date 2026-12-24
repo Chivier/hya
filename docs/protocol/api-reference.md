@@ -1607,7 +1607,7 @@ Resolved mount state for one mount point.
 |---|---|---|
 | `point` (1) | `string` | Canonical mount point (for example `hya.tool/read` or `loop.eval/verify`). |
 | `domain` (2) | `string` | Domain prefix (for example `hya.tool`, `hya.api`, or custom namespace). |
-| `kind` (3) | `string` | System kind (`tool`, `hook`, `api`, `provider`, `oauth`, `uri`, `driver`, `reducer`, `rewriter`, `post_write`, `skill`, `agent`, `command`) or `contract`. |
+| `kind` (3) | `string` | System kind (`tool`, `hook`, `api`, `provider`, `oauth`, `uri`, `driver`, `reducer`, `rewriter`, `post_write`, `skill`, `agent`, `command`, `events`) or `contract`. |
 | `topology` (4) | `BusMountTopology` | Topology governing resolution for this mount point. |
 | `status` (5) | `BusMountStatus` | Current resolution status. |
 | `active_owner` (6) | `string` | Active owner provider id for `ExclusiveStack`; empty when frozen or non-exclusive. |
