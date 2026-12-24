@@ -561,6 +561,8 @@ struct Cand {
     qual: String,
     aliases: Vec<String>,
     local: bool,
+    /// Another tool serves this tool's own name.
+    masked: bool,
     kind: CandKind,
 }
 #[derive(Clone)]
@@ -3060,7 +3062,11 @@ impl TurnBinding {
                     });
                     // Its own name replaces the last one.
                     let unlisted = !pm.iter().any(|(n, of)| *of == id && listed.contains(n));
-                    if unlisted && is_model_name(&c.short) && !tools.contains_key(&c.short) {
+                    if unlisted
+                        && c.names().next().is_some()
+                        && is_model_name(&c.short)
+                        && !tools.contains_key(&c.short)
+                    {
                         tools.insert(c.short.clone(), c.named(res, &c.short));
                         listed.insert(c.short.clone());
                         pm.insert(c.short.clone(), id);
@@ -3595,13 +3601,11 @@ impl TurnBinding {
         let ents = snap.canonical_tools();
         let pool: BTreeSet<_> = ents.iter().map(|(n, _)| n.clone()).collect();
         for (name, res) in ents {
-            if excl.contains(name.as_str())
-                || masks
-                    .get(name.as_str())
-                    .is_some_and(|w| w != &name && pool.contains(w))
-            {
+            if excl.contains(name.as_str()) {
                 continue;
             }
+            let server = masks.get(name.as_str());
+            let masked = server.is_some_and(|w| w != &name && pool.contains(w));
             let (short, more) = names(&name);
             let mut aliases = snap.aliases_for_canonical(&name);
             aliases.extend(self.snapshot.source_tools.aliases_for_canonical(&name));
@@ -3611,10 +3615,16 @@ impl TurnBinding {
             });
             aliases.sort_unstable();
             aliases.dedup();
+            // It has nothing left to serve.
+            if masked && short == name && aliases.is_empty() {
+                continue;
+            }
             let kind = CandKind::Tool(res, snap.view_flags(&name));
             let id = format!("harness:tool/{name}");
             Cand::insert(&mut by_kind[0], short, id.clone(), aliases, false, kind);
-            by_kind[0].entry(id).and_modify(|c| c.more = more);
+            by_kind[0]
+                .entry(id)
+                .and_modify(|c| (c.more, c.masked) = (more, masked));
         }
         if policy.plane == AgentToolPlane::Full {
             for e in self.skills() {
@@ -3938,7 +3948,8 @@ impl CompiledResourceView {
 impl Cand {
     /// Every name the agent sees this under.
     fn names(&self) -> impl Iterator<Item = &String> {
-        std::iter::once(&self.short).chain(&self.more)
+        let names = std::iter::once(&self.short).chain(&self.more);
+        names.filter(|n| !self.masked || ref_slot(&self.qual) != n.as_str())
     }
     /// The tool `res` of this candidate under the name it has at `slot`.
     fn named(&self, res: &ResolvedTool, slot: &str) -> ResolvedTool {
@@ -3971,6 +3982,7 @@ impl Cand {
                 qual,
                 aliases,
                 local,
+                masked: false,
                 kind,
             },
         );
@@ -4582,7 +4594,7 @@ fn resolve_ref(
                 plane: policy.plane.as_str().into(),
             });
         }
-        if by_kind[k].contains_key(r) {
+        if by_kind[k].get(r).is_some_and(|c| !c.masked) {
             return Ok((k, r.into()));
         }
         // `harness:tool/<name>` also means the tool that answers to the name
@@ -4774,6 +4786,10 @@ fn assign_kind(
         } else {
             c.qual.clone()
         };
+        // Its own name means the tool that serves it.
+        if c.masked {
+            continue;
+        }
         if public
             .insert(qp.clone(), id.clone())
             .is_some_and(|e| e != *id)
@@ -4850,7 +4866,10 @@ fn assign_kind(
         names.insert(pn.clone());
         covered.insert(cid.as_str());
     }
-    if let Some(cid) = public.values().find(|id| !covered.contains(id.as_str())) {
+    if let Some(cid) = public.values().find(|id| {
+        // A masked tool may have only aliases, which are not in the list.
+        !covered.contains(id.as_str()) && cands[id.as_str()].names().next().is_some()
+    }) {
         return Err(invalid(
             bid,
             format!(
@@ -5307,7 +5326,7 @@ mod tests {
     #[test]
     fn an_install_gives_a_restricted_agent_nothing_back() {
         let shells = ["harness:tool/shell", "harness:tool/bash"];
-        for aliases in [&[][..], &["shell"], &["bash", "shell"]] {
+        for aliases in [&[][..], &["shell"], &["bash"], &["bash", "shell"]] {
             for deny in shells {
                 let reg = registry();
                 let alpha = plugin("alpha", "alpha__x", aliases);
@@ -5335,6 +5354,34 @@ mod tests {
             assert_eq!(v.runs("peek").as_deref(), Some("alpha__x"));
             assert!(v.listed("alpha__x"));
         }
+    }
+
+    #[test]
+    fn a_builtin_serves_its_alias_without_its_own_name() {
+        let reg = registry();
+        let alpha = plugin("alpha", "alpha__x", &["bash"]);
+        reg.refresh(|c| c.upsert_sources(vec![alpha])).unwrap();
+        for v in [view(&reg, &[], &[]), view(&reg, &[], &[]).child()] {
+            assert_eq!(v.layers("bash"), ["plugin:alpha", "builtin"]);
+            assert_eq!(v.runs("bash").as_deref(), Some("bash"));
+            // The builtin itself, which is not in the tool list twice.
+            assert_eq!(v.runs("shell").as_deref(), Some("bash"));
+            assert!(v.listed("bash") && !v.listed("shell"));
+            assert!(v.layers("shell").is_empty());
+        }
+        // The name means the tool that serves it.
+        let v = view(&reg, &["harness:tool/bash"], &[]);
+        assert_eq!(v.layers("bash"), ["plugin:alpha", "builtin"]);
+        let v = view(&reg, &["harness:tool/shell"], &[]);
+        assert_eq!(v.runs("shell").as_deref(), Some("bash"));
+        assert!(v.runs("bash").is_none());
+        let v = view(&reg, &[], &[("run", "harness:tool/shell")]);
+        assert!(v.listed("run") && v.listed("bash"));
+        // The bundle still has the name when it cannot be called.
+        reg.mark_provider_unavailable(&v.binding, "plugin:alpha");
+        let v = view(&reg, &[], &[]);
+        assert_eq!(v.runs("shell").as_deref(), Some("bash"));
+        assert!(v.listed("bash") && !v.listed("shell"));
     }
 
     #[test]
