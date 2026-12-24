@@ -85,7 +85,11 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Basic {
             // Publish each transition in one filesystem operation. A waiter
             // must never observe a partially written marker.
             std::fs::create_dir(path).map_err(|_| STATUS_INTERNAL)?;
-            std::thread::sleep(std::time::Duration::from_millis(350));
+            // Block until the test has seen its caller return.
+            let (start, release) = (std::time::Instant::now(), path.join("release"));
+            while !release.exists() && start.elapsed().as_secs() < 30 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             std::fs::create_dir(path.join("drained")).map_err(|_| STATUS_INTERNAL)?;
         }
         Ok(Packet::new(ExecuteCapabilityResponse {

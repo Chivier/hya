@@ -350,22 +350,23 @@ async fn check_slow_provider(
     let marker = root.join("slow-provider");
     let mut request = input.clone();
     request.payload = format!("slow:{}", marker.display()).into_bytes();
-    request.deadline_mono_ns = monotonic_ns() + 50_000_000;
-    let start = std::time::Instant::now();
+    // Long enough for a loaded machine to reach the provider.
+    request.deadline_mono_ns = monotonic_ns() + 2_000_000_000;
     let result = tokio::time::timeout(
-        Duration::from_secs(3),
+        Duration::from_secs(15),
         client.run_binary(request, CancellationToken::new()),
     )
     .await
     .unwrap_or_else(|_| panic!("caller stuck after deadline"));
-    let elapsed = start.elapsed();
-    eprintln!("bus deadline 50 ms, provider 350 ms, caller {elapsed:?}: {result:?}");
-    assert!(matches!(result, Err(HostError::Unavailable(_))));
-    assert!(elapsed < Duration::from_millis(250));
+    assert!(
+        matches!(result, Err(HostError::Unavailable(_))),
+        "{result:?}"
+    );
     let drained = marker.join("drained");
     assert!(marker.is_dir(), "provider had not started at the deadline");
     assert!(!drained.exists(), "caller waited for the provider to drain");
-    tokio::time::timeout(Duration::from_secs(3), async {
+    std::fs::create_dir(marker.join("release")).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !drained.is_dir() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
