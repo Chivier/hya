@@ -2165,10 +2165,8 @@ fn tool_priority_file_is_maintained_and_edited_live() -> TestResult {
     Ok(())
 }
 
-/// A model that calls `grep` once in each turn. Returns the results it got.
-fn serve_grep_caller() -> Result<(String, Arc<Mutex<Vec<String>>>), Box<dyn std::error::Error>> {
-    let results = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&results);
+/// A model that calls `grep` once in each turn and adds what it got to `seen`.
+fn serve_grep_caller(seen: Arc<Mutex<Vec<String>>>) -> std::io::Result<String> {
     let lis = TcpListener::bind("127.0.0.1:0")?;
     let addr = lis.local_addr()?;
     serve_mock_llm(lis, move |body| {
@@ -2195,7 +2193,7 @@ fn serve_grep_caller() -> Result<(String, Arc<Mutex<Vec<String>>>), Box<dyn std:
             "data: [DONE]\n\n"
         )
     });
-    Ok((format!("http://{addr}/v1"), results))
+    Ok(format!("http://{addr}/v1"))
 }
 
 #[test]
@@ -2203,7 +2201,8 @@ fn bus_priority_decides_which_provider_runs() -> TestResult {
     let scratch = Scratch::new("hya-hr-bus-priority")?;
     let mut daemons = Daemons(Vec::new());
     let db = scratch.db();
-    let (mock, results) = serve_grep_caller()?;
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let mock = serve_grep_caller(Arc::clone(&results))?;
     let file = configure_mock(&scratch, &mock)?.join("tool-priority.toml");
     let read = || std::fs::read_to_string(&file).unwrap_or_default();
     let priority = |args: &[&str]| -> Result<Output, Box<dyn std::error::Error>> {
