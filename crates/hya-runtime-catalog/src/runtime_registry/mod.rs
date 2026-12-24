@@ -59,6 +59,8 @@ type RefRes<T> = Result<T, RuntimeRefreshError>;
 type BRes<T> = Result<T, BE>;
 type SMap = BTreeMap<String, String>;
 type CMap = BTreeMap<String, Cand>;
+/// An agent's own names, with the ID and the name of what each refers to.
+type AliasMap = BTreeMap<String, (String, String)>;
 type SharedSkillDiscover = Arc<dyn Fn(Option<&Path>, &[PathBuf]) -> SkillDiscovery + Send + Sync>;
 type ConfigureTools = Arc<dyn Fn(&ToolRegistry) -> RefRes<()> + Send + Sync>;
 type ModelCfg = Arc<AgentModelConfiguration>;
@@ -506,6 +508,8 @@ pub struct ToolLayer {
 #[derive(Clone)]
 struct Cand {
     short: String,
+    /// The other shared names that this tool serves. The agent sees each.
+    more: Vec<String>,
     qual: String,
     aliases: Vec<String>,
     local: bool,
@@ -2775,13 +2779,13 @@ impl TurnBinding {
         };
         // 1. The agent's own view, as if nothing were inherited: every error
         // of its own manifest surfaces here, whoever spawned it.
-        let mut valias: [SMap; 3] = Default::default();
+        let mut valias: [AliasMap; 3] = Default::default();
         for (alias, target) in &policy.resource_view.aliases {
             let (k, canon) = resolve_ref(policy, target, by_kind)?;
             if !ids[k].contains(&canon) {
                 return Err(unknown_ref(bid, KIND[k], target));
             }
-            valias[k].insert(alias.clone(), canon);
+            valias[k].insert(alias.clone(), (canon, ref_slot(target).to_owned()));
         }
         let (mut pm0, mut mtools) = assign_kind(bid, ns, 0, by_kind, &ids[0], &valias[0], Some(2))?;
         let (pm1, _) = assign_kind(bid, ns, 1, by_kind, &ids[1], &valias[1], None)?;
@@ -2789,6 +2793,11 @@ impl TurnBinding {
         if let Some(dup) = pm0.keys().find(|n| pm2.contains_key(*n)) {
             return Err(coll(bid, dup.clone()));
         }
+        // The name behind a public one, which decides who else may serve it.
+        let slot = |k: usize, name: &str| match valias[k].get(name) {
+            Some((_, slot)) => slot.clone(),
+            None => ref_slot(name).to_owned(),
+        };
         let mut skill_facade = ids[0].contains("harness:tool/skill");
         if !skill_facade
             && pm1
@@ -2858,13 +2867,13 @@ impl TurnBinding {
                         if view.undeniable {
                             undeniable.insert(pname.clone());
                         }
-                        tools.insert(pname.clone(), res.clone());
+                        tools.insert(pname.clone(), c.named(res, &slot(k, pname)));
                     }
                     CandKind::Mcp(res) => {
                         if tools.contains_key(pname) {
                             return Err(coll(bid, pname.clone()));
                         }
-                        tools.insert(pname.clone(), res.clone());
+                        tools.insert(pname.clone(), c.named(res, &slot(k, pname)));
                     }
                     CandKind::Skill(_) => return Err(unknown_ref(bid, KIND[k], cid)),
                 }
@@ -3000,8 +3009,10 @@ impl TurnBinding {
                     continue;
                 }
                 mount_diagnostics.extend(selection.diagnostics);
+                let cid = pm0.get(&name).or_else(|| pm2.get(&name));
                 match selection
                     .selected
+                    .filter(|(_, node)| cid.is_none_or(|c| may_serve(policy, c, &name, node)))
                     .and_then(|(cursor, node)| Some((cursor, self.mount_layer_tool(&name, node)?)))
                 {
                     Some((cursor, fallback)) => {
@@ -3040,11 +3051,12 @@ impl TurnBinding {
         let mut layers = BTreeMap::new();
         for (k, names) in [(0, &pm0), (2, &pm2)] {
             for (name, cid) in names {
-                let (Some(tool), Some(cand)) = (tools.get(name), by_kind[k].get(cid)) else {
+                let Some(tool) = tools.get(name) else {
                     continue;
                 };
                 let cursor = within_ceiling.get(name).copied();
-                let mut below = self.tool_layers_below(policy, cid, cand, cursor, effect_ceiling);
+                let mut below =
+                    self.tool_layers_below(policy, cid, &slot(k, name), cursor, effect_ceiling);
                 if let Some((provider, rest)) = below.as_mut().filter(|(_, rest)| !rest.is_empty())
                 {
                     rest.iter_mut().for_each(|layer| wrap(&mut layer.tool));
@@ -3079,29 +3091,17 @@ impl TurnBinding {
             layers,
         }))
     }
-    /// The provider that serves the candidate `cid`, and the layers below it
-    /// that may replace it. `None` when nothing may.
+    /// The provider that serves the candidate `cid` under the name `slot`, and
+    /// the layers below it that may replace it.
     fn tool_layers_below(
         &self,
         policy: &AgentResourcePolicy,
         cid: &str,
-        cand: &Cand,
+        slot: &str,
         cursor: Option<usize>,
         ceiling: Option<EffectClass>,
     ) -> Option<(String, Vec<ToolLayer>)> {
-        let canonical = cid
-            .strip_prefix("harness:tool/")
-            .or_else(|| cid.strip_prefix("harness:mcp/"))?;
-        let (slot, view) = (cand.short.as_str(), &policy.resource_view);
-        let names =
-            |refs: &[String], id: &str, name: &str| refs.iter().any(|r| r == id || r == name);
-        // An agent that allows the tool of one provider gets no other.
-        if canonical != slot
-            && names(&view.allow, cid, canonical)
-            && !names(&view.allow, &format!("harness:tool/{slot}"), slot)
-        {
-            return None;
-        }
+        let canonical = harness_name(cid)?;
         let stack = self
             .snapshot
             .mount_table
@@ -3111,23 +3111,10 @@ impl TurnBinding {
             let mut layers = stack.candidates();
             layers.find(|(_, n)| is_own(n)).map(|(cursor, _)| cursor)
         })?;
-        let refused = |node: &MountNode| {
-            let Some(name) = node.canonical_name.as_deref().filter(|n| *n != slot) else {
-                return false;
-            };
-            // Only the full plane has tools that other sources export.
-            policy.plane == AgentToolPlane::InternalPublic
-                || ["tool", "mcp"].iter().any(|kind| {
-                    let id = format!("harness:{kind}/{name}");
-                    let inherited = policy.inherited_denials.as_deref();
-                    names(&view.deny, &id, name)
-                        || inherited.is_some_and(|d| d.contains(&id) || d.contains(name))
-                })
-        };
         let below = stack
             .below(cursor)
             .map(|(_, node)| node)
-            .filter(|node| !refused(node))
+            .filter(|node| may_serve(policy, cid, slot, node))
             .filter(|node| {
                 let effect = node.effect_class.unwrap_or(EffectClass::ProcessExec);
                 ceiling.is_none_or(|ceiling| effect_allowed(effect, ceiling))
@@ -3223,6 +3210,21 @@ impl TurnBinding {
                 }
             }
         }
+        // This agent has the tool, but not under every name that it serves.
+        for (id, c) in [0, 2]
+            .into_iter()
+            .flat_map(|k| ids[k].iter().map(move |id| (id, &by_kind[k][id])))
+        {
+            let names = self.snapshot.masks.iter();
+            let served = names.filter(|(_, tool)| harness_name(id) == Some(tool.as_str()));
+            let lacks = |n: &&String| !c.names().chain(&c.aliases).any(|own| own == *n);
+            withheld.extend(
+                served
+                    .map(|(name, _)| name)
+                    .filter(lacks)
+                    .map(|n| format!("harness:tool/{n}")),
+            );
+        }
         withheld.extend(
             by_kind[2]
                 .keys()
@@ -3242,7 +3244,7 @@ impl TurnBinding {
         };
         let mut keys = vec![id.to_owned()];
         if names {
-            keys.push(c.short.clone());
+            keys.extend(c.names().cloned());
             keys.extend(c.aliases.iter().cloned());
             keys.extend(
                 self.snapshot
@@ -3363,11 +3365,21 @@ impl TurnBinding {
             AgentToolPlane::InternalPublic => &self.snapshot.basic_tools,
             AgentToolPlane::Full => &self.snapshot.tools,
         };
-        let winners: HashMap<&str, &str> = masks
-            .iter()
-            .filter(|(b, w)| b != w)
-            .map(|(b, w)| (w.as_str(), b.as_str()))
-            .collect();
+        // The shared names each tool serves. A builtin keeps its own name, and
+        // its hidden aliases stay hidden.
+        let hidden = |name: &str, tool: &str| {
+            let builtin = self.snapshot.source_tools.resolve(name);
+            builtin.is_some_and(|r| r.tool.name() == tool)
+        };
+        let mut winners: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for (name, tool) in masks.iter().filter(|(n, t)| !hidden(n, t)) {
+            winners.entry(tool).or_default().push(name.clone());
+        }
+        let names = |canonical: &str| {
+            let mut more = winners.get(canonical).cloned().unwrap_or_default();
+            let short = more.pop().unwrap_or_else(|| canonical.to_owned());
+            (short, more)
+        };
         let mut excl = BTreeSet::new();
         for s in srcs.values() {
             let h = hsrc(s);
@@ -3379,7 +3391,7 @@ impl TurnBinding {
         }
         let ents = snap.canonical_tools();
         let pool: BTreeSet<_> = ents.iter().map(|(n, _)| n.clone()).collect();
-        for (name, mut res) in ents {
+        for (name, res) in ents {
             if excl.contains(name.as_str())
                 || masks
                     .get(name.as_str())
@@ -3387,22 +3399,19 @@ impl TurnBinding {
             {
                 continue;
             }
-            let short = match winners.get(name.as_str()) {
-                Some(&bare) => {
-                    res.tool = Arc::new(NamedTool::new(bare.to_owned(), res.tool));
-                    bare.to_owned()
-                }
-                None => name.clone(),
-            };
+            let (short, more) = names(&name);
+            let mut aliases = snap.aliases_for_canonical(&name);
+            aliases.extend(self.snapshot.source_tools.aliases_for_canonical(&name));
+            aliases.retain(|a| {
+                let server = masks.get(a);
+                server.is_none_or(|tool| tool == &name || !pool.contains(tool))
+            });
+            aliases.sort_unstable();
+            aliases.dedup();
             let kind = CandKind::Tool(res, snap.view_flags(&name));
-            Cand::insert(
-                &mut by_kind[0],
-                short,
-                format!("harness:tool/{name}"),
-                snap.aliases_for_canonical(&name),
-                false,
-                kind,
-            );
+            let id = format!("harness:tool/{name}");
+            Cand::insert(&mut by_kind[0], short, id.clone(), aliases, false, kind);
+            by_kind[0].entry(id).and_modify(|c| c.more = more);
         }
         if policy.plane == AgentToolPlane::Full {
             for e in self.skills() {
@@ -3441,33 +3450,13 @@ impl TurnBinding {
                 .flat_map(|s| &s.exports)
                 .filter(|e| e.permission == ToolPermission::Mcp)
             {
-                let mut aliases: Vec<_> = ex
-                    .aliases
-                    .iter()
-                    .filter(|a| {
-                        masks
-                            .get(a.as_str())
-                            .is_none_or(|w| w == &ex.canonical_name)
-                    })
-                    .cloned()
-                    .collect();
-                let mut res = ex.resolved_tool();
-                let short = match winners.get(ex.canonical_name.as_str()) {
-                    Some(&bare) => {
-                        aliases.retain(|a| a != bare);
-                        res.tool = Arc::new(NamedTool::new(bare.to_owned(), res.tool));
-                        bare.to_owned()
-                    }
-                    None => ex.canonical_name.clone(),
-                };
-                Cand::insert(
-                    &mut by_kind[2],
-                    short,
-                    format!("harness:mcp/{}", ex.canonical_name),
-                    aliases,
-                    false,
-                    CandKind::Mcp(res),
-                );
+                let free = |a: &&String| !masks.contains_key(a.as_str());
+                let aliases = ex.aliases.iter().filter(free).cloned().collect();
+                let (short, more) = names(&ex.canonical_name);
+                let kind = CandKind::Mcp(ex.resolved_tool());
+                let id = format!("harness:mcp/{}", ex.canonical_name);
+                Cand::insert(&mut by_kind[2], short, id.clone(), aliases, false, kind);
+                by_kind[2].entry(id).and_modify(|c| c.more = more);
             }
         }
         let (bid, view) = (policy.scope_label(), &policy.resource_view);
@@ -3503,6 +3492,18 @@ impl TurnBinding {
                     .collect();
                 allow[1].extend(by_kind[1].keys().cloned());
             }
+            // Allowing a shared name does not allow the others of its tool.
+            let allows = |name: &str| view.allow.iter().any(|r| ref_slot(r) == name);
+            for k in [0, 2] {
+                for (id, c) in &mut by_kind[k] {
+                    if c.local || !allow[k].contains(id) || allows(ref_slot(id)) {
+                        continue;
+                    }
+                    let mut more: Vec<_> = c.names().filter(|n| allows(n)).cloned().collect();
+                    c.short = more.pop().unwrap_or_else(|| ref_slot(id).to_owned());
+                    c.more = more;
+                }
+            }
             allow
         };
         let mut inj = Vec::new();
@@ -3517,10 +3518,9 @@ impl TurnBinding {
                 continue;
             }
             let claimed = [0, 2].into_iter().any(|k| {
-                sel[k]
-                    .iter()
-                    .filter_map(|x| by_kind[k].get(x))
-                    .any(|x| x.short == c.short || x.aliases.iter().any(|a| a == &c.short))
+                sel[k].iter().filter_map(|x| by_kind[k].get(x)).any(|x| {
+                    x.names().any(|n| n == &c.short) || x.aliases.iter().any(|a| a == &c.short)
+                })
             });
             if !claimed {
                 inj.push(id.clone());
@@ -3710,6 +3710,19 @@ impl CompiledResourceView {
 }
 
 impl Cand {
+    /// Every name the agent sees this under.
+    fn names(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.short).chain(&self.more)
+    }
+    /// The tool `res` of this candidate under the name it has at `slot`.
+    fn named(&self, res: &ResolvedTool, slot: &str) -> ResolvedTool {
+        let name = self.names().find(|n| *n == slot).unwrap_or(&self.short);
+        let mut res = res.clone();
+        if res.tool.name() != name {
+            res.tool = Arc::new(NamedTool::new(name.clone(), res.tool));
+        }
+        res
+    }
     fn view(&self) -> ToolViewFlags {
         match self.kind {
             CandKind::Tool(_, v) => v,
@@ -3728,6 +3741,7 @@ impl Cand {
             qual.clone(),
             Cand {
                 short,
+                more: Vec::new(),
                 qual,
                 aliases,
                 local,
@@ -4072,20 +4086,24 @@ fn tool_nodes(
         if crate::tool::is_reserved_kernel_tool(&name) || exported.contains(name.as_str()) {
             continue;
         }
-        let mut node = MountNode::new(
-            format!("hya.tool/{name}"),
-            "builtin",
-            MountTopology::ExclusiveStack,
-            ExecutionMode::Scoped,
-            ScopeTier::Builtin,
-        );
-        node.effect_class = Some(if res.permission == ToolPermission::ReadOnly {
+        let effect = Some(if res.permission == ToolPermission::ReadOnly {
             EffectClass::ReadOnly
         } else {
             builtin_effect_class(&name)
         });
-        node.canonical_name = Some(name);
-        nodes.push(node);
+        let aliases = registered.aliases_for_canonical(&name);
+        for slot in std::iter::once(&name).chain(&aliases) {
+            let mut node = MountNode::new(
+                format!("hya.tool/{slot}"),
+                "builtin",
+                MountTopology::ExclusiveStack,
+                ExecutionMode::Scoped,
+                ScopeTier::Builtin,
+            );
+            node.effect_class = effect;
+            node.canonical_name = Some(name.clone());
+            nodes.push(node);
+        }
     }
     for src in sources.values() {
         for ex in &src.exports {
@@ -4284,6 +4302,39 @@ fn skill_index<'a>(
 }
 /// `resource_view.allow` entry that selects every skill in the agent's plane.
 const ALL_SKILLS: &str = "harness:skill/*";
+/// The name in the reference to a harness tool.
+fn harness_name(r: &str) -> Option<&str> {
+    r.strip_prefix("harness:tool/")
+        .or_else(|| r.strip_prefix("harness:mcp/"))
+}
+/// The name that a reference selects a tool by.
+fn ref_slot(r: &str) -> &str {
+    harness_name(r).unwrap_or(r)
+}
+/// Whether the layer `node` of `hya.tool/<slot>` may serve an agent that
+/// selected `cid`. Another provider may only if the agent chose the name and
+/// not a provider, and was not refused that provider.
+fn may_serve(policy: &AgentResourcePolicy, cid: &str, slot: &str, node: &MountNode) -> bool {
+    let (Some(own), Some(name)) = (harness_name(cid), node.canonical_name.as_deref()) else {
+        return true;
+    };
+    if name == own {
+        return true;
+    }
+    let view = &policy.resource_view;
+    let by_name = own == slot || view.allow.is_empty();
+    if !by_name && !view.allow.iter().any(|r| ref_slot(r) == slot) {
+        return false;
+    }
+    // Only the full plane has tools that other sources export.
+    let exported = node.provider_id != "builtin" && name != slot;
+    if exported && policy.plane == AgentToolPlane::InternalPublic {
+        return false;
+    }
+    let inherited = policy.inherited_denials.as_deref();
+    let mut denied = view.deny.iter().chain(inherited.into_iter().flatten());
+    !denied.any(|r| ref_slot(r) == name)
+}
 fn ref_kind(r: &str) -> Option<usize> {
     let k = if let Some(rest) = r.strip_prefix("harness:") {
         rest.split_once('/')?.0
@@ -4327,7 +4378,7 @@ fn resolve_ref(
             .and_then(|n| {
                 by_kind[0].iter().find(|(id, c)| {
                     id.starts_with("harness:tool/")
-                        && (c.short == n || c.aliases.iter().any(|a| a == n))
+                        && (c.names().any(|s| s == n) || c.aliases.iter().any(|a| a == n))
                 })
             })
             .map(|(id, _)| (0, id.clone()))
@@ -4338,7 +4389,7 @@ fn resolve_ref(
         .enumerate()
         .flat_map(|(k, m)| {
             m.iter()
-                .filter(|(_, c)| c.short == r)
+                .filter(|(_, c)| c.names().any(|s| s == r))
                 .map(move |(id, _)| (k, id.clone()))
         })
         .collect();
@@ -4458,18 +4509,20 @@ fn assign_kind(
     k: usize,
     by_kind: &[CMap; 3],
     sel: &BTreeSet<String>,
-    valias: &SMap,
+    valias: &AliasMap,
     sib: Option<usize>,
 ) -> BRes<(SMap, BTreeSet<String>)> {
     let cands = &by_kind[k];
     let get = |id: &str| cands.get(id).ok_or_else(|| unknown_ref(bid, KIND[k], id));
     let mut owners: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for id in sel {
-        owners.entry(&get(id)?.short).or_default().push(id);
+        for name in get(id)?.names() {
+            owners.entry(name).or_default().push(id);
+        }
     }
     let mut reserved: BTreeSet<String> = BTreeSet::new();
     for c in cands.values() {
-        reserved.insert(c.short.clone());
+        reserved.extend(c.names().cloned());
         reserved.insert(c.qual.clone());
         if c.local {
             reserved.insert(format!("bundle:{ns}/{}/{}", KIND[k], c.short));
@@ -4477,30 +4530,29 @@ fn assign_kind(
     }
     if let Some(sk) = sib {
         for c in by_kind[sk].values() {
-            reserved.insert(c.short.clone());
+            reserved.extend(c.names().cloned());
             reserved.insert(c.qual.clone());
         }
     }
-    let (mut short_map, mut public) = (SMap::new(), SMap::new());
+    let mut public = SMap::new();
     for id in sel {
         let c = get(id)?;
-        let os = owners.get(c.short.as_str()).map_or(&[][..], Vec::as_slice);
-        let gets = if os.len() == 1 {
-            true
-        } else {
-            let loc = os
-                .iter()
-                .filter(|o| cands.get(**o).is_some_and(|x| x.local))
-                .count();
-            if loc > 1 || os.len() - loc > 1 {
-                return Err(coll(bid, c.short.clone()));
-            }
-            c.local
-        };
-        if gets {
-            short_map.insert(id.clone(), c.short.clone());
-            if public.insert(c.short.clone(), id.clone()).is_some() {
-                return Err(coll(bid, c.short.clone()));
+        for name in c.names() {
+            let os = owners.get(name.as_str()).map_or(&[][..], Vec::as_slice);
+            let gets = if os.len() == 1 {
+                true
+            } else {
+                let loc = os
+                    .iter()
+                    .filter(|o| cands.get(**o).is_some_and(|x| x.local))
+                    .count();
+                if loc > 1 || os.len() - loc > 1 {
+                    return Err(coll(bid, name.clone()));
+                }
+                c.local
+            };
+            if gets && public.insert(name.clone(), id.clone()).is_some() {
+                return Err(coll(bid, name.clone()));
             }
         }
         let qp = if c.local {
@@ -4515,7 +4567,7 @@ fn assign_kind(
             return Err(coll(bid, qp));
         }
     }
-    for (alias, canon) in valias {
+    for (alias, (canon, slot)) in valias {
         if !sel.contains(canon) {
             return Err(unknown_ref(bid, KIND[k], canon));
         }
@@ -4528,15 +4580,18 @@ fn assign_kind(
                 name: alias.clone(),
             });
         }
-        if let Some(s) = short_map.get(canon)
-            && public.get(s).is_some_and(|id| id == canon)
-        {
-            public.remove(s);
+        // The alias replaces the name it refers to, or all if it refers to the tool.
+        let c = get(canon)?;
+        let one = c.names().any(|n| n == slot);
+        for name in c.names().filter(|n| !one || *n == slot) {
+            if public.get(name) == Some(canon) {
+                public.remove(name);
+            }
         }
         public.insert(alias.clone(), canon.clone());
         reserved.insert(alias.clone());
     }
-    let explicit: BTreeSet<_> = valias.values().collect();
+    let explicit: BTreeSet<_> = valias.values().map(|(canon, _)| canon).collect();
     for id in sel.iter().filter(|id| !explicit.contains(id)) {
         for a in &get(id)?.aliases {
             if let Some(e) = public.get(a) {
@@ -4556,8 +4611,8 @@ fn assign_kind(
     }
     let (mut names, mut covered) = (BTreeSet::new(), BTreeSet::new());
     for (pn, cid) in &public {
-        let exp = valias.get(pn) == Some(cid);
-        if pn != &get(cid)?.short && !exp {
+        let exp = valias.get(pn).is_some_and(|(canon, _)| canon == cid);
+        if !exp && !get(cid)?.names().any(|name| name == pn) {
             continue;
         }
         if !is_model_name(pn) {
@@ -4857,6 +4912,134 @@ mod tests {
             reg.refresh(|c| c.upsert_sources(vec![bad])),
             Err(RuntimeRefreshError::NamingConflicts(_))
         ));
+    }
+
+    /// The view of a full-plane agent with this `allow` list and these aliases.
+    fn view(reg: &RuntimeRegistry, allow: &[&str], aliases: &[(&str, &str)]) -> Views {
+        let binding = reg.bind_turn(Path::new(".")).unwrap();
+        let mut policy = binding.agent_resource_policy(crate::BARE_AGENT_ID).unwrap();
+        policy.resource_view = Arc::new(ResourceView {
+            allow: allow.iter().map(|r| (*r).to_owned()).collect(),
+            aliases: aliases
+                .iter()
+                .map(|(a, r)| ((*a).to_owned(), (*r).to_owned()))
+                .collect(),
+            ..ResourceView::default()
+        });
+        Views {
+            compiled: binding.compile_agent_resources(&policy).unwrap(),
+            binding,
+            policy,
+        }
+    }
+    struct Views {
+        compiled: Arc<CompiledResourceView>,
+        binding: TurnBinding,
+        policy: AgentResourcePolicy,
+    }
+    impl Views {
+        fn listed(&self, name: &str) -> bool {
+            let schemas = self.compiled.tool_schemas();
+            schemas.iter().any(|s| s.name.as_str() == name)
+        }
+        /// The providers that may serve `name`, if there is a choice.
+        fn layers(&self, name: &str) -> Vec<&str> {
+            let layers = self.compiled.tool_layers(name).iter();
+            layers.map(|layer| layer.provider.as_str()).collect()
+        }
+        fn runs(&self, name: &str) -> Option<String> {
+            Some(self.compiled.resolve_tool(name)?.tool.name().to_owned())
+        }
+    }
+    /// A plugin with one tool, `<id>__x`, that also answers to `aliases`.
+    fn plugin(id: &str, canonical: &'static str, aliases: &[&str]) -> RuntimeSource {
+        let export = RuntimeSourceExport::tool(
+            "x",
+            canonical,
+            aliases.iter().map(|a| (*a).to_owned()).collect(),
+            Arc::new(StubTool(canonical)),
+            ToolPermission::Tool,
+        );
+        let id = RuntimeSourceId::plugin(id);
+        RuntimeSource::new(id, [1; 32], Arc::new(()), vec![export])
+    }
+
+    #[test]
+    fn a_tool_is_offered_under_every_name_it_wins() {
+        let reg = registry();
+        let alpha = plugin("alpha", "alpha__x", &["edit", "write", "look"]).with_installed_at(2);
+        let beta = plugin("beta", "beta__x", &["look"]).with_installed_at(1);
+        reg.refresh(|c| c.upsert_sources(vec![alpha, beta]))
+            .unwrap();
+        let v = view(&reg, &[], &[]);
+        for (name, next) in [
+            ("edit", "builtin"),
+            ("write", "builtin"),
+            ("look", "plugin:beta"),
+        ] {
+            assert_eq!(v.binding.masks()[name], "alpha__x");
+            assert!(v.listed(name), "{name}");
+            // Delegation finds the mount by the name of the tool.
+            assert_eq!(v.runs(name).as_deref(), Some(name));
+            assert_eq!(v.layers(name), ["plugin:alpha", next]);
+        }
+        // Renaming one name keeps the others.
+        let v = view(&reg, &[], &[("change", "harness:tool/edit")]);
+        assert!(v.listed("change") && v.listed("write") && !v.listed("edit"));
+        assert_eq!(v.layers("change"), ["plugin:alpha", "builtin"]);
+        // An agent gets no name that it did not allow, nor a fallback for one.
+        let v = view(&reg, &["harness:tool/look"], &[]);
+        assert!(v.listed("look") && !v.listed("edit") && !v.listed("write"));
+        let withheld = v.binding.withheld_tools(&v.policy, "child").unwrap();
+        assert!(withheld.contains("harness:tool/edit"));
+        let mut child = v.binding.agent_resource_policy(crate::BARE_AGENT_ID);
+        child = child.map(|p| p.with_inherited_denials(withheld));
+        let child = v.binding.compile_agent_resources(&child.unwrap()).unwrap();
+        assert!(child.resolve_tool("edit").is_some());
+        assert!(child.tool_layers("edit").is_empty());
+
+        reg.mark_provider_unavailable(&v.binding, "plugin:alpha");
+        let v = view(&reg, &[], &[]);
+        assert!(v.listed("edit") && v.listed("write") && v.listed("look"));
+        assert_eq!(v.binding.masks()["look"], "beta__x");
+    }
+
+    #[test]
+    fn a_named_provider_has_no_fallback() {
+        let reg = registry();
+        let alpha = plugin("alpha", "alpha__x", &["edit"]);
+        reg.refresh(|c| c.upsert_sources(vec![alpha])).unwrap();
+        let named = "harness:tool/alpha__x";
+        let v = view(&reg, &[], &[("change", named)]);
+        assert!(v.listed("change") && v.layers("change").is_empty());
+        let v = view(&reg, &[], &[]);
+        assert!(v.runs(named).is_some() && v.layers(named).is_empty());
+        assert_eq!(v.layers("edit"), ["plugin:alpha", "builtin"]);
+        let v = view(&reg, &[named], &[]);
+        assert!(v.listed("edit") && v.layers("edit").is_empty());
+        // Not even if the provider is above the agent's ceiling.
+        let policy = v.policy.with_effect_ceiling(EffectClass::WorkspaceWrite);
+        let limited = v.binding.compile_agent_resources(&policy).unwrap();
+        assert!(limited.resolve_tool("edit").is_none());
+    }
+
+    #[test]
+    fn a_builtin_takes_its_alias_back_from_an_unavailable_provider() {
+        let reg = registry();
+        let alpha = plugin("alpha", "alpha__x", &["shell"]);
+        let before = view(&reg, &[], &[]);
+        assert_eq!(before.runs("shell").as_deref(), Some("bash"));
+        reg.refresh(|c| c.upsert_sources(vec![alpha])).unwrap();
+        let v = view(&reg, &[], &[]);
+        assert_eq!(v.binding.masks()["shell"], "alpha__x");
+        assert_eq!(v.runs("shell").as_deref(), Some("shell"));
+        assert_eq!(v.layers("shell"), ["plugin:alpha", "builtin"]);
+        assert_eq!(v.runs("bash").as_deref(), Some("bash"));
+        reg.mark_provider_unavailable(&v.binding, "plugin:alpha");
+        let v = view(&reg, &[], &[]);
+        assert_eq!(v.runs("shell").as_deref(), Some("bash"));
+        assert!(v.listed("bash") && !v.listed("shell"));
+        assert!(v.layers("shell").is_empty());
     }
 
     #[test]
