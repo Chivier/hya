@@ -211,14 +211,14 @@ export function createViewsController({ store, client, directory, ui, refresh, o
           r.set({ ...v, busSaveToProject: !project, notice: { tone: "info", text: project ? "Changes are saved for you" : `Changes are saved in ${store.state.busProject}` } }); return
         }
         // The shown order is not the user's, so a move in it cannot be saved as theirs.
-        if (!project && busSetBy(mount) === "project") { info(`The project sets the order of ${tool} here · p to change it there`); return }
+        if (!project && busSetBy(mount) === "project") { info(`The project sets the order of ${tool} here${store.state.busProject ? " · p to change it there" : ""}`); return }
         if (ch !== "a" && !id) { info("No provider selected"); return }
         const order = ch === "a" ? undefined : busMovedOrder(mount, id!, ch === "u" ? -1 : 1)
         if (ch !== "a" && !order) { info(`${id} is already ${ch === "u" ? "first" : "last"}`); return }
         act(`Changing the order of ${tool}`, (s) => client.setToolPriority(tool, order, project, s), async () => {
           try { await loadBus() } catch (e) { r.notify({ tone: "error", text: `Order saved, but the refresh failed: ${errorText(e)}` }); return }
           const shown = store.state.busMounts.find((m) => m.point === mount.point)
-          r.patch((c) => ({ ...settle(c), notice: { tone: "ok", text: `${shown?.activeOwner || "No provider"} serves ${tool}${ch === "a" ? (project ? " · no order of the project" : " · default order") : project ? " · saved in the project" : ""}` } }))
+          r.patch((c) => ({ ...settle(c), notice: { tone: "ok", text: `${shown?.activeOwner || "No provider"} serves ${tool}${ch === "a" ? (!project ? " · default order" : shown && busSetBy(shown) === "project" ? " · another root of the project sets the order" : " · no order of the project") : project ? " · saved in the project" : ""}` } }))
         }, { errPfx: "Order not changed: ", onCancel: () => void reload("bus") })
         return
       }

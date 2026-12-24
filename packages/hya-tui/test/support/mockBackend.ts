@@ -197,7 +197,7 @@ export class FakeBackend {
   contextFiles: NonNullable<Bootstrap["contextFiles"]>; permissionModes: PermissionModeInfo[]
   todos = new Map<string, TodoItem[]>(); mcpServers: McpServerStatus[]; savedRules: SavedRule[]
   agentModels: AgentModelState[]; modelEffortPrefs: ModelEffortPreference[]; bundles: BundleSummary[]
-  busMounts: BusMountEntry[]; busConflicts: BusMountConflict[]; busDiagnostics: BusDiagnostic[]; busGeneration = "gen-1"; busProject = ""
+  busMounts: BusMountEntry[]; busConflicts: BusMountConflict[]; busDiagnostics: BusDiagnostic[]; busGeneration = "gen-1"; busProject = ""; busOtherRootSets = false
   /** Fails reads of the mounts. */
   busReadError = ""
   /** The global owner, where the open session has another one. */
@@ -634,7 +634,7 @@ export class FakeBackend {
       const providers = body?.auto ? [...known].sort((a, b) => Number(a === "builtin") - Number(b === "builtin") || a.localeCompare(b)) : (body?.providers ?? []) as string[]
       if (!mount || !providers.length) return errorResponse(400, "invalid_argument", `unknown tool "${tool}"`)
       mount.providerOrder = [...new Set([...providers, ...known])]
-      mount.setBy = body?.auto ? "BUS_ORDER_SET_BY_AUTO" : body?.project ? "BUS_ORDER_SET_BY_PROJECT" : "BUS_ORDER_SET_BY_USER"
+      mount.setBy = body?.project && this.busOtherRootSets ? "BUS_ORDER_SET_BY_PROJECT" : body?.auto ? "BUS_ORDER_SET_BY_AUTO" : body?.project ? "BUS_ORDER_SET_BY_PROJECT" : "BUS_ORDER_SET_BY_USER"
       mount.candidates = mount.providerOrder.flatMap((id) => mount.candidates?.find((c) => c.providerId === id) ?? [])
       const top = mount.candidates.findIndex((c) => !c.unavailable)
       mount.candidates.forEach((c, i) => { c.active = i === top; c.shadowed = i > top })

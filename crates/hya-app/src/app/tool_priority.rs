@@ -104,7 +104,7 @@ fn parse_entry(tool: &str, value: toml::Value) -> anyhow::Result<(Vec<String>, O
                     _ => bail!("{tool}.set_by must be \"auto\" or \"user\""),
                 });
             }
-            _ => bail!("{tool}.{key} is not a known key; expected providers or set_by"),
+            _ => bail!("{tool}.{key} is not a known key"),
         }
     }
     let providers = providers.with_context(|| format!("{tool}.providers is missing"))?;

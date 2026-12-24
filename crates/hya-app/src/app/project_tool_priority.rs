@@ -161,14 +161,20 @@ impl ProjectPriorityEdit<'_> {
         if let Some(providers) = self.providers {
             ensure!(!providers.is_empty(), "no providers for {tool}");
             check_providers(tool, providers)?;
-            let before = self.roots.iter().take_while(|r| *r != root);
-            for other in before.filter(|r| trusted.contains(r)) {
-                ensure!(
-                    !read_project_priority(other)?.contains_key(tool),
-                    "{} of the same project already sets the order of {tool} and comes first",
-                    project_tool_priority_path(other).display()
-                );
+        }
+        // An invalid file of another root also keeps this one from being used.
+        let mut first = true;
+        for other in self.roots.iter().filter(|r| trusted.contains(r)) {
+            if other == root {
+                first = false;
+                continue;
             }
+            let entries = read_project_priority(other)?;
+            ensure!(
+                !first || self.providers.is_none() || !entries.contains_key(tool),
+                "{} of the same project already sets the order of {tool} and comes first",
+                project_tool_priority_path(other).display()
+            );
         }
         let text = edited(raw.as_deref().unwrap_or(""), tool, self.providers)?;
         if raw == text {

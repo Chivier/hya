@@ -285,6 +285,11 @@ describe("TUI /bus interactive view", () => {
       await app.waitForText("no order of the project")
       expect(sent()[1]).toEqual({ tool: "peek", auto: true, project: true, directory: "/work/app" })
 
+      // Another root of the project can still set the order.
+      app.backend.busOtherRootSets = true
+      await app.press("a")
+      await app.waitForText("another root of the project sets the order")
+
       // The choice goes away with the trust.
       app.backend.busProject = ""
       await app.press("r")
@@ -293,6 +298,9 @@ describe("TUI /bus interactive view", () => {
       expect(app.frame()).not.toContain("p you/project")
       await app.press("p")
       await app.waitForText("Only a fully trusted project can have its own order")
+      await app.press("u")
+      await app.waitForText("The project sets the order of peek here")
+      expect(app.frame()).not.toContain("p to change it there")
     } finally {
       await app.dispose()
     }

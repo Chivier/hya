@@ -251,3 +251,26 @@ fn the_first_root_decides_and_the_innermost_is_edited() {
     assert_eq!(merged["grep"], ["acme/a"]);
     assert_eq!(merged["glob"], ["builtin"]);
 }
+
+#[test]
+fn an_invalid_file_of_another_root_refuses_a_change_before_writing() {
+    let h = Host::new();
+    let second = h.root.join("nested");
+    std::fs::create_dir_all(second.join(".hya")).unwrap();
+    let file = project_tool_priority_path(&second);
+    std::fs::write(&file, "[grep]\nproviders = [\"acme/a\"]\n").unwrap();
+    h.write("[grep\n");
+    let roots = [h.root.clone(), second.clone()];
+    let edit = ProjectPriorityEdit {
+        roots: &roots,
+        root: &second,
+        tool: "grep",
+        known: true,
+        providers: None,
+    };
+    h.refused(
+        edit.apply(&h.config, || Ok(roots.to_vec())),
+        &h.file().display().to_string(),
+    );
+    assert!(file.exists(), "nothing was removed");
+}
