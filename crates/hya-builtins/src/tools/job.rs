@@ -48,7 +48,7 @@ fn row(i: &JobInfo) -> String {
         display_path(&i.output_path)
     );
     if !i.residual_processes.is_empty() {
-        out.push_str("\n  residual processes:");
+        out.push_str("\n  left running when the shell exited:");
         for p in &i.residual_processes {
             let _ = write!(out, "\n    - pid {}: {}", p.pid, p.command);
         }
@@ -362,7 +362,10 @@ mod tests {
             rendered.contains("exited 137 (likely out of memory)"),
             "{rendered}"
         );
-        assert!(rendered.contains("residual processes:"), "{rendered}");
+        assert!(
+            rendered.contains("left running when the shell exited:"),
+            "{rendered}"
+        );
         assert!(rendered.contains("- pid 1001: sleep 30"), "{rendered}");
 
         let meta = rows(std::slice::from_ref(&info));

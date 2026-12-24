@@ -77,7 +77,7 @@ describe("background jobs", () => {
       await app.waitForText("likely out of memory")
       const frame = app.frame()
       expect(frame).toContain("j-oom  exited 137 (likely out of memory)")
-      expect(frame).toContain("residual:")
+      expect(frame).toContain("left running when the shell exited:")
       expect(frame).toContain("pid 4242: sleep 30")
       expect(app.store.state.jobs[0]).toMatchObject({
         oomKilled: true,

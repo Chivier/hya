@@ -228,8 +228,8 @@ The environment variable `HYA_JOB_ID` holds the job id.
   notice as its prompt, for the main session only. A job that was stopped on request sends
   no notice.
 - **`job` tool.** `{"op":"list"}` shows every job of the session with its status
-  (including OOM indication), runtime, service tag, output file, and any residual
-  processes. `{"op":"wait","ids":["j1a2b3c"],"timeout":600}` blocks until
+  (including OOM indication), runtime, service tag, output file, and any processes left
+  running when its shell exited. `{"op":"wait","ids":["j1a2b3c"],"timeout":600}` blocks until
   one of the jobs finishes or the timeout elapses. Without `ids` it watches running finite
   jobs, running services with a `notify` pattern, finished jobs with a `notify` pattern that
   left processes behind, and jobs with pending notices. Explicit
