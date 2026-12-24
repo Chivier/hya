@@ -189,10 +189,12 @@ fn mcp_startup_failed(name: &str, phase: &str, e: &dyn std::fmt::Display) -> Api
     ApiError::unavailable(format!("MCP server `{name}` failed during {phase}: {e}"))
 }
 
-fn is_transient_discovery_failure(error: &manager::McpStartupError) -> bool {
+/// Failures that leave the session usable without the peer: it is rate limited,
+/// or it is reachable but the user has not signed in to it yet (401/403).
+fn can_continue_without_peer(error: &manager::McpStartupError) -> bool {
     match &error.error {
         McpError::Rpc { code, .. } => *code == -32010,
-        McpError::Http { status: 429, .. } => true,
+        McpError::Http { status, .. } => matches!(status, 401 | 403 | 429),
         _ => false,
     }
 }
@@ -248,7 +250,7 @@ pub async fn open_session(
         };
         let prep = match manager::prepare_peer(peer.name.clone(), client).await {
             Ok(prep) => prep,
-            Err(error) if is_transient_discovery_failure(&error) => {
+            Err(error) if can_continue_without_peer(&error) => {
                 tracing::warn!(
                     server = %peer.name,
                     phase = error.phase,
@@ -305,7 +307,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_rate_limit_discovery_failures_are_degraded() {
+    fn only_rate_limit_and_auth_startup_failures_are_degraded() {
         let rate_limited = manager::McpStartupError {
             phase: "tools/list",
             error: McpError::Rpc {
@@ -325,8 +327,18 @@ mod tests {
             },
         };
 
-        assert!(is_transient_discovery_failure(&rate_limited));
-        assert!(is_transient_discovery_failure(&http_rate_limited));
-        assert!(!is_transient_discovery_failure(&malformed));
+        assert!(can_continue_without_peer(&rate_limited));
+        assert!(can_continue_without_peer(&http_rate_limited));
+        for (status, degraded) in [(401, true), (403, true), (404, false), (500, false)] {
+            let failed = manager::McpStartupError {
+                phase: "initialize",
+                error: McpError::Http {
+                    status,
+                    detail: String::new(),
+                },
+            };
+            assert_eq!(can_continue_without_peer(&failed), degraded, "{status}");
+        }
+        assert!(!can_continue_without_peer(&malformed));
     }
 }
