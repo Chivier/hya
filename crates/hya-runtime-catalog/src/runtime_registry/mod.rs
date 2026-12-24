@@ -398,6 +398,7 @@ impl<C: CatalogPublisher + 'static> RuntimeInput for C {
 pub type SnapshotObserver = dyn Fn(&RuntimeRegistry) + Send + Sync;
 
 pub struct RuntimeRegistry {
+    // Lock `publication` before `scopes`, and both before `session_sources`.
     publication: Mutex<ConfigGeneration>,
     binding_revision: AtomicU64,
     publisher: Box<dyn CatalogPublisher>,
@@ -1677,11 +1678,6 @@ impl RuntimeRegistry {
             schemes: a.schemes.as_ref().clone(),
         }
     }
-    fn compose_binding(&self, b: &mut TurnBinding, cand: RuntimeCandidate) -> RefRes<()> {
-        let g = next_gen(&mut lock(&self.publication))?;
-        b.snapshot = Arc::new(cand.into_snapshot(g, b.snapshot.base_tools.clone())?);
-        Ok(())
-    }
     pub fn set_session_sources(&self, session: SessionId, sources: Vec<RuntimeSource>) {
         self.replace_session_sources(session, SessionEntry::new(sources, None), None);
     }
@@ -1819,7 +1815,7 @@ impl RuntimeRegistry {
         Ok(next)
     }
     pub fn bind_session_sources(&self, s: SessionId, mut b: TurnBinding) -> RefRes<TurnBinding> {
-        let mut c = lock(&self.session_sources);
+        let (mut last_gen, mut c) = (lock(&self.publication), lock(&self.session_sources));
         let Some(SessionEntry {
             sources, composed, ..
         }) = c.entries.get_mut(&s)
@@ -1836,7 +1832,7 @@ impl RuntimeRegistry {
         }
         let mut cand = RuntimeCandidate::from_snapshot(&b.snapshot);
         cand.upsert_sources(sources.clone())?;
-        self.compose_binding(&mut b, cand)?;
+        compose_binding(&mut b, cand, next_gen(&mut last_gen)?)?;
         let prev = composed.replace((base, scope.clone(), Arc::clone(&b.snapshot)));
         if let Some((_, ps, _)) = &prev
             && *ps != scope
@@ -1844,7 +1840,7 @@ impl RuntimeRegistry {
             c.unlink(ps, s);
         }
         c.by_scope.entry(scope).or_default().insert(s);
-        drop((c, prev));
+        drop((c, last_gen, prev));
         Ok(b)
     }
     fn bind_inner(
@@ -2162,7 +2158,8 @@ impl RuntimeRegistry {
             .collect();
         cand.remove_sources(&rem);
         cand.upsert_sources(chosen.values().filter_map(|e| e.1.clone()).collect())?;
-        self.compose_binding(&mut b, cand)?;
+        let generation = next_gen(&mut lock(&self.publication))?;
+        compose_binding(&mut b, cand, generation)?;
         Ok(b)
     }
     pub fn global_plugin_chain(&self) -> Option<Arc<HookChain>> {
@@ -3949,6 +3946,14 @@ fn next_gen(last: &mut ConfigGeneration) -> RefRes<ConfigGeneration> {
     *last = n;
     Ok(n)
 }
+fn compose_binding(
+    b: &mut TurnBinding,
+    cand: RuntimeCandidate,
+    generation: ConfigGeneration,
+) -> RefRes<()> {
+    b.snapshot = Arc::new(cand.into_snapshot(generation, b.snapshot.base_tools.clone())?);
+    Ok(())
+}
 fn unknown_ref(bid: &str, kind: &str, r: &str) -> BE {
     BE::UnknownResourceReference {
         bundle_id: bid.into(),
@@ -4852,6 +4857,45 @@ mod tests {
             reg.refresh(|c| c.upsert_sources(vec![bad])),
             Err(RuntimeRefreshError::NamingConflicts(_))
         ));
+    }
+
+    #[test]
+    fn a_session_bind_and_an_availability_change_do_not_block_each_other() {
+        let source = |kind, id: &str| {
+            RuntimeSource::new(
+                RuntimeSourceId::new(kind, id),
+                [0; 32],
+                Arc::new(()),
+                vec![],
+            )
+        };
+        let reg = Arc::new(registry());
+        reg.refresh(|c| c.upsert_sources(vec![source(RuntimeSourceKind::Plugin, "global")]))
+            .unwrap();
+        let session = SessionId::new();
+        let (done, finished) = std::sync::mpsc::channel();
+        let run = |step: Box<dyn Fn(&RuntimeRegistry) + Send>| {
+            let (reg, done) = (reg.clone(), done.clone());
+            std::thread::spawn(move || {
+                (0..500).for_each(|_| step(&reg));
+                done.send(()).unwrap();
+            });
+        };
+        let own = source(RuntimeSourceKind::Mcp, "own");
+        run(Box::new(move |reg| {
+            reg.set_session_sources(session, vec![own.clone()]);
+            let turn = reg.bind_turn(Path::new(".")).unwrap();
+            reg.bind_session_sources(session, turn).unwrap();
+        }));
+        run(Box::new(|reg| {
+            let turn = reg.bind_turn(Path::new(".")).unwrap();
+            reg.mark_provider_unavailable(&turn, "plugin:global");
+            reg.retry_unavailable_providers();
+        }));
+        for _ in 0..2 {
+            let limit = std::time::Duration::from_secs(20);
+            finished.recv_timeout(limit).expect("a thread is stuck");
+        }
     }
 
     #[test]
