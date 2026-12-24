@@ -145,7 +145,12 @@ export interface BusHandlers {
   request: BusHandler;
   /** Route replies by shape before consulting IDs. Each direction owns its ID space. */
   response?: (frame: Record<string, unknown>) => void;
-  /** Handle an incoming `bus/stream_open` request with a credit-windowed stream. */
+  /**
+   * Handle an incoming `bus/stream_open` request with a credit-windowed stream.
+   * Throw or reject before accepting to refuse it. A `BusRpcError` sets the reply.
+   * `stream.accept()`, the first read, send, credit grant or close, and a normal
+   * return all accept. The host sends no frames until then.
+   */
   streamOpen?: (stream: BusStream, params: BusStreamOpenParams) => void | Promise<void>;
   /** Strict endpoints report protocol errors by default. Hooks may ignore invalid input. */
   malformed?: (kind: "json" | "frame") => void;
@@ -265,6 +270,7 @@ export class BusStream implements AsyncIterable<BusStreamFrame> {
     private readonly sendRaw: (frame: unknown) => void,
     private readonly flushRaw: (frame: unknown) => Promise<void>,
     private readonly onClosed: (streamId: string) => void,
+    private readonly onAccept?: () => void,
   ) {
     this.availablePeerCredit = Math.max(0, initialPeerCredit);
   }
@@ -279,6 +285,11 @@ export class BusStream implements AsyncIterable<BusStreamFrame> {
     return this.isClosed;
   }
 
+  /** Accept a stream the host opened. Later calls, and calls on a closed stream, do nothing. */
+  accept(): void {
+    if (!this.isClosed) this.onAccept?.();
+  }
+
   /** Send one frame, respecting the remote peer's credit window. */
   async sendFrame(
     payload: unknown,
@@ -287,6 +298,7 @@ export class BusStream implements AsyncIterable<BusStreamFrame> {
     if (this.isClosed) {
       throw this.closeError ?? new BusRpcError(-32000, `Stream ${this.streamId} is closed`);
     }
+    this.accept();
     while (this.availablePeerCredit <= 0) {
       await new Promise<void>((resolve, reject) => {
         if (this.isClosed) {
@@ -307,12 +319,14 @@ export class BusStream implements AsyncIterable<BusStreamFrame> {
   /** Replenish inbound flow-control credits for the remote peer. */
   grantCredit(credit: number): void {
     if (this.isClosed || !Number.isSafeInteger(credit) || credit <= 0) return;
+    this.accept();
     this.sendRaw(streamCredit(this.streamId, credit));
   }
 
   /** Close the stream and notify the remote peer with `bus/stream_close`. */
   async close(code = 0, reason?: string): Promise<void> {
     if (this.isClosed) return;
+    this.accept();
     this.terminateLocal(code !== 0 ? new BusRpcError(code, reason ?? `Stream closed (${code})`) : null);
     await this.flushRaw(streamClose(this.streamId, code, reason));
   }
@@ -368,6 +382,7 @@ export class BusStream implements AsyncIterable<BusStreamFrame> {
   [Symbol.asyncIterator](): AsyncIterator<BusStreamFrame> {
     return {
       next: (): Promise<IteratorResult<BusStreamFrame>> => {
+        this.accept();
         if (this.inboundQueue.length > 0) {
           const frame = this.inboundQueue.shift()!;
           this.recordConsumed();
@@ -510,36 +525,67 @@ export class ProcessBus {
       return true;
     }
     if (method === "bus/stream_open" && handlers?.streamOpen && params && typeof params.stream_id === "string") {
-      const streamId = params.stream_id;
-      const peerCredit =
-        typeof params.initial_credit === "number" && Number.isSafeInteger(params.initial_credit)
-          ? params.initial_credit
-          : this.defaultStreamCredit;
-      const stream = new BusStream(
-        streamId,
-        this.defaultStreamCredit,
-        peerCredit,
-        (frame) => this.writeRaw(frame),
-        (frame) => this.flushRaw(frame),
-        (id) => this.streams.delete(id),
-      );
-      this.streams.set(streamId, stream);
-      if (message.id !== undefined) {
-        this.writeRaw({
-          jsonrpc: "2.0",
-          id: message.id,
-          result: { stream_id: streamId, initial_credit: this.defaultStreamCredit },
-        });
-      }
-      void Promise.resolve(handlers.streamOpen(stream, params as unknown as BusStreamOpenParams)).catch((err) => {
-        void stream.close(
-          -32603,
-          err instanceof Error ? err.message : String(err),
-        );
-      });
+      this.acceptStream(message.id, params.stream_id, params, (stream) =>
+        handlers.streamOpen?.(stream, params as unknown as BusStreamOpenParams));
       return true;
     }
     return false;
+  }
+
+  /** Run a `streamOpen` handler and reply once it accepts or refuses. */
+  private acceptStream(
+    id: unknown,
+    streamId: string,
+    params: Record<string, unknown>,
+    handler: (stream: BusStream) => void | Promise<void>,
+  ): void {
+    let decided = false;
+    const reply = (outcome: { result: unknown } | { error: BusRpcErrorData }) => {
+      if (decided) return;
+      decided = true;
+      if (id !== undefined) this.writeRaw({ jsonrpc: "2.0", id, ...outcome });
+    };
+    if (this.streams.has(streamId)) {
+      reply({ error: { code: -32602, message: `Stream ${streamId} is already open` } });
+      return;
+    }
+    const peerCredit =
+      typeof params.initial_credit === "number" && Number.isSafeInteger(params.initial_credit)
+        ? params.initial_credit
+        : this.defaultStreamCredit;
+    const stream = new BusStream(
+      streamId,
+      this.defaultStreamCredit,
+      peerCredit,
+      (frame) => this.writeRaw(frame),
+      (frame) => this.flushRaw(frame),
+      (closed) => {
+        this.streams.delete(closed);
+        // The host can close an open request that it no longer waits for.
+        reply({ error: { code: -32000, message: `Stream ${streamId} closed before it was accepted` } });
+      },
+      () => reply({ result: { stream_id: streamId, initial_credit: this.defaultStreamCredit } }),
+    );
+    // Registered while undecided so that such a close reaches the handler.
+    this.streams.set(streamId, stream);
+    const failed = (err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err);
+      if (decided) {
+        void stream.close(-32603, message);
+        return;
+      }
+      const error = err instanceof BusRpcError ? err : new BusRpcError(-32603, message);
+      reply({
+        error: { code: error.code, message, ...(error.data !== undefined ? { data: error.data } : {}) },
+      });
+      stream.terminateLocal(error);
+    };
+    // The handler may run as long as its stream, so never await it before replying.
+    try {
+      Promise.resolve(handler(stream)).then(() => stream.accept(), failed);
+    } catch (err) {
+      failed(err);
+    }
   }
 
   private callHost(method: string, params: unknown): Promise<unknown> {

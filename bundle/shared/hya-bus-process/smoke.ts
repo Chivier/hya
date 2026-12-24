@@ -3,6 +3,9 @@
 import { strict as assert } from "node:assert";
 import { join, resolve } from "node:path";
 import {
+  BusRpcError,
+  type BusStream,
+  type BusStreamOpenParams,
   ProcessBus,
   declareMounts,
   mountOffer,
@@ -156,3 +159,117 @@ async function exerciseBusV2(): Promise<void> {
 }
 
 await exerciseBusV2();
+
+// A provider decides about an incoming stream before the host gets its reply.
+async function exerciseStreamOpen(): Promise<void> {
+  const sent: Record<string, any>[] = [];
+  const bus = new ProcessBus({
+    write: (frame) => { sent.push(frame as Record<string, any>); },
+    flush: async (frame) => { sent.push(frame as Record<string, any>); },
+    defaultStreamCredit: 2,
+  });
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const open = (id: string, streamOpen: (stream: BusStream, params: BusStreamOpenParams) => void | Promise<void>) =>
+    bus.dispatchBusFrame(
+      { jsonrpc: "2.0", id, method: "bus/stream_open", params: { stream_id: id, initial_credit: 1 } },
+      { streamOpen },
+    );
+  const accepted = (id: string) =>
+    ({ jsonrpc: "2.0", id, result: { stream_id: id, initial_credit: 2 } });
+
+  // A throw or a rejection refuses, and leaves no stream behind.
+  let refused: BusStream | undefined;
+  open("throws", () => { throw new BusRpcError(-32000, "not today", { retry: false }); });
+  open("rejects", async (stream) => {
+    refused = stream;
+    await settled();
+    throw new Error("bad metadata");
+  });
+  assert.equal(sent.length, 1, "no reply before the provider decides");
+  await settled();
+  await settled();
+  assert.deepEqual(sent.splice(0), [
+    { jsonrpc: "2.0", id: "throws", error: { code: -32000, message: "not today", data: { retry: false } } },
+    { jsonrpc: "2.0", id: "rejects", error: { code: -32603, message: "bad metadata" } },
+  ]);
+  for (const id of ["throws", "rejects"]) {
+    assert.equal(bus.dispatchBusFrame(streamFrame(id, 1, {})), false);
+  }
+  await assert.rejects(refused!.sendFrame({}), /bad metadata/);
+  assert.equal(sent.length, 0);
+
+  // Reading accepts, so a handler that runs as long as its stream still works.
+  let ended = false;
+  open("echo", async (stream) => {
+    await settled();
+    for await (const frame of stream) await stream.sendFrame(frame.payload);
+    ended = true;
+  });
+  await settled();
+  await settled();
+  assert.deepEqual(sent.splice(0), [accepted("echo")]);
+  for (const seq of [1, 2]) assert.equal(bus.dispatchBusFrame(streamFrame("echo", seq, { seq })), true);
+  await settled();
+  // The host granted one frame. The second waits for more credit.
+  assert.deepEqual(sent.splice(0), [
+    streamCredit("echo", 1),
+    streamFrame("echo", 1, { seq: 1 }),
+    streamCredit("echo", 1),
+  ]);
+  bus.dispatchBusFrame(streamCredit("echo", 1));
+  await settled();
+  assert.deepEqual(sent.splice(0), [streamFrame("echo", 2, { seq: 2 })]);
+  assert.equal(ended, false);
+  bus.dispatchBusFrame(streamClose("echo"));
+  await settled();
+  assert.equal(ended, true);
+  assert.equal(sent.length, 0);
+
+  // Sending and closing also accept first. The reply precedes their frames.
+  open("sends", async (stream) => {
+    await stream.sendFrame("hi");
+    await stream.close();
+  });
+  await settled();
+  assert.deepEqual(sent.splice(0), [accepted("sends"), streamFrame("sends", 1, "hi"), streamClose("sends")]);
+
+  // An explicit accept replies while the handler keeps working. A later failure closes.
+  open("explicit", async (stream) => {
+    stream.accept();
+    stream.accept();
+    await settled();
+    throw new Error("broke later");
+  });
+  assert.deepEqual(sent.splice(0), [accepted("explicit")]);
+  await settled();
+  await settled();
+  assert.deepEqual(sent.splice(0), [streamClose("explicit", -32603, "broke later")]);
+
+  // Returning accepts, for a handler that keeps the stream for later.
+  let kept: BusStream | undefined;
+  open("kept", (stream) => { kept = stream; });
+  await settled();
+  assert.deepEqual(sent.splice(0), [accepted("kept")]);
+  // A second open of a live stream fails without disturbing it.
+  open("kept", () => { throw new Error("unreachable"); });
+  assert.equal(sent.splice(0)[0].error.code, -32602);
+  await kept!.sendFrame(1);
+  assert.deepEqual(sent.splice(0), [streamFrame("kept", 1, 1)]);
+
+  // The host may give up before the provider decides. Accepting is then too late.
+  let late: BusStream | undefined;
+  open("abandoned", async (stream) => {
+    late = stream;
+    await settled();
+    stream.accept();
+  });
+  assert.equal(bus.dispatchBusFrame(streamClose("abandoned")), true);
+  await settled();
+  await settled();
+  assert.equal(late!.closed, true);
+  assert.deepEqual(sent.splice(0).map((frame) => [frame.id, frame.error?.code]), [["abandoned", -32000]]);
+  bus.close();
+  console.log("ProcessBus v2 accept/refuse stream PASS");
+}
+
+await exerciseStreamOpen();

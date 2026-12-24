@@ -9,6 +9,7 @@ The six JavaScript process plugins use the host's protocol v1 transport over std
 - `bus.invoke(params)`: invoke another bundle's logical mount point or typed contract (`bus/invoke`).
 - `bus.invokeNext(params)`: delegate down an `ExclusiveStack` mount (`bus/invoke_next`).
 - `bus.openStream(params)` / `streamFrame` / `streamCredit` / `streamClose`: open and drive credit-windowed bidirectional streams (`bus/stream_open`, `bus/stream_frame`, `bus/stream_credit`, `bus/stream_close`, default 64-frame sliding window).
+- `bus.serve({ streamOpen(stream, params) { ... } })`: serve streams that the host opens. The host gets its reply when the handler decides. To refuse, throw or reject before accepting. A `BusRpcError` sets the error code, message and data of the reply; any other error uses `-32603`. To accept, call `stream.accept()`, use the stream (read, send, grant credit or close), or return. Call `accept()` explicitly before slow work that does not use the stream, because the host stops waiting after a limited time. An error after accepting closes the stream with `-32603`.
 
 Use `flushFrame` when a serial stream or shutdown requires a completed write. Return `true` from a request handler to close the reader. When awaiting a reverse capability or bus call, dispatch the asynchronous task and return immediately so the reader can consume the reply. Each direction has its own request IDs (`bus:<n>` is reserved for `ProcessBus` v2 reverse calls).
 
@@ -21,4 +22,4 @@ bun run --cwd bundle/builtin/provider-anthropic build
 bun bundle/shared/hya-bus-process/smoke.ts
 ```
 
-To test trusted local archives, unpack the six packages into separate folders named `provider-anthropic`, `disk-inspector`, `jev-model-router`, `model-fallback`, `orchestrator`, and `token-summary`. Pass the parent directory to `smoke.ts`. It starts each process, checks initialization (including `mounts`), a notification and shutdown, interleaves a token-summary reverse request with an incoming request using the same ID, and exercises `ProcessBus` v2 `invoke`, `invokeNext`, and credit-windowed `openStream` / `streamFrame`.
+To test trusted local archives, unpack the six packages into separate folders named `provider-anthropic`, `disk-inspector`, `jev-model-router`, `model-fallback`, `orchestrator`, and `token-summary`. Pass the parent directory to `smoke.ts`. It starts each process, checks initialization (including `mounts`), a notification and shutdown, interleaves a token-summary reverse request with an incoming request using the same ID, and exercises `ProcessBus` v2 `invoke`, `invokeNext`, credit-windowed `openStream` / `streamFrame`, and accepting or refusing a stream in `streamOpen`.
