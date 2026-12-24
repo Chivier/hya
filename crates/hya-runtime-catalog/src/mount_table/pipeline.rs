@@ -1,69 +1,24 @@
-//! Deterministic `OrderedPipeline` adjudication via policy order and per-tier Kahn topological sort.
+//! Deterministic `OrderedPipeline` adjudication via a per-tier Kahn topological sort.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::types::{
-    MountDiagnostic, MountNode, MountPolicyOverride, ResolvedPipeline, ScopeTier,
-    dedupe_by_provider,
-};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct PipelineBucketKey {
-    priority: i32,
-    tier: ScopeTier,
-}
+use super::types::{MountDiagnostic, MountNode, ResolvedPipeline, ScopeTier, dedupe_by_provider};
 
 pub(super) fn resolve(
     point: &str,
     nodes: Vec<MountNode>,
-    policy: Option<&MountPolicyOverride>,
     diagnostics: &mut Vec<MountDiagnostic>,
 ) -> ResolvedPipeline {
-    let deduped = dedupe_by_provider(nodes, policy.map(|p| &p.disable));
-    if deduped.is_empty() {
-        return ResolvedPipeline {
-            point: point.to_owned(),
-            chain: Vec::new(),
-            rejected_cyclic: Vec::new(),
-        };
+    let mut buckets: BTreeMap<ScopeTier, Vec<MountNode>> = BTreeMap::new();
+    for node in dedupe_by_provider(nodes) {
+        buckets.entry(node.tier).or_default().push(node);
     }
-
-    let mut remaining: BTreeMap<String, MountNode> = deduped
-        .into_iter()
-        .map(|n| (n.provider_id.clone(), n))
-        .collect();
-
-    let mut chain = Vec::with_capacity(remaining.len());
-    let mut rejected_cyclic = Vec::new();
-
-    // 1. Honor explicit `[bus.mounts."<point>"].order` first.
-    if let Some(policy) = policy {
-        for provider_id in &policy.order {
-            if let Some(node) = remaining.remove(provider_id) {
-                chain.push(node);
-            }
-        }
-    }
-
-    // 2. Bucket remaining nodes by `(priority, ScopeTier)` descending and run Kahn topo sort per bucket.
-    let mut buckets: BTreeMap<PipelineBucketKey, Vec<MountNode>> = BTreeMap::new();
-    for node in remaining.into_values() {
-        let priority = policy
-            .and_then(|p| p.priority.get(&node.provider_id).copied())
-            .unwrap_or(0);
-        let key = PipelineBucketKey {
-            priority,
-            tier: node.tier,
-        };
-        buckets.entry(key).or_default().push(node);
-    }
-
-    for (key, bucket) in buckets.into_iter().rev() {
-        let (ordered, cyclic) = kahn_sort_bucket(point, key.tier, bucket, diagnostics);
+    let (mut chain, mut rejected_cyclic) = (Vec::new(), Vec::new());
+    for (tier, bucket) in buckets.into_iter().rev() {
+        let (ordered, cyclic) = kahn_sort_bucket(point, tier, bucket, diagnostics);
         chain.extend(ordered);
         rejected_cyclic.extend(cyclic);
     }
-
     ResolvedPipeline {
         point: point.to_owned(),
         chain,

@@ -7,21 +7,21 @@ import subprocess
 import sys
 
 
-def check_grants(driver, scenario, log):
+def check_runs(driver, scenario, log):
     revision = {"goal": 2, "loop": 1}[driver]
     runs = scenario["runs"]
     if (scenario.get("binary", {}).get("revision") != revision
-            or [r["grant"] for r in runs] != [True, False, True]):
-        raise ValueError(f"{driver}: missing binary case or grant/revoke/regrant scenario")
+            or [r["provider"] for r in runs] != [True, False, True]):
+        raise ValueError(f"{driver}: missing binary case or enable/disable/enable scenario")
     expected = []
     for run in runs:
-        grant = json.dumps(run["grant"])
+        provider = json.dumps(run["provider"])
         expected.extend([
-            f"binary grant={grant} revision={revision} verified",
-            f"grant={grant} {driver} outcome: {run['expected_stdout']}",
+            f"binary provider={provider} revision={revision} verified",
+            f"provider={provider} {driver} outcome: {run['expected_stdout']}",
         ])
     # Cargo's serial harness may emit the test name before the first diagnostic.
-    markers = re.findall(r"(?:binary )?grant=.*", log)
+    markers = re.findall(r"(?:binary )?provider=.*", log)
     if markers != expected or "test result: ok. 1 passed; 0 failed;" not in log:
         raise ValueError(f"{driver}: incomplete binary or ordinary driver evidence: {markers!r}")
 
@@ -43,7 +43,7 @@ def verify(host: Path, dist: Path, out: Path) -> None:
             HYA_BUS_PROVIDER=str(out / f"{prefix}evaluator.hyabundle"),
             HYA_BUS_SCENARIO=str(scenario),
         )
-        # The grant markers are emitted on stderr. Preserve diagnostics even on failure.
+        # The run markers are emitted on stderr. Preserve diagnostics even on failure.
         result = subprocess.run(
             ["cargo", "test", "--locked", "-p", "hya-app", "--lib",
              "hya_bus_external_driver", "--", "--ignored", "--nocapture"],
@@ -52,7 +52,7 @@ def verify(host: Path, dist: Path, out: Path) -> None:
         print(result.stdout)
         (out / f"{driver}-engine.log").write_text(result.stdout)
         result.check_returncode()
-        check_grants(driver, json.loads(scenario.read_bytes()), result.stdout)
+        check_runs(driver, json.loads(scenario.read_bytes()), result.stdout)
 
 
 if __name__ == "__main__":

@@ -13,21 +13,21 @@ Both revisions use namespace `goal/evaluation`, operation `evaluate`, major 1. T
 
 Revision 2 strings are strict UTF-8. The last string extends to the end of the message. See the [borrowed codec](../../shared/goal-evaluation/src/binary.rs). Each complete request and response is bounded by 24 KiB including headers. Truncation changes the judgment and is forbidden.
 
-## Authorization and upgrade order
+## Providers and upgrade order
 
-For the CLI, set `HYA_BUS_DRIVER_POLICY` to the absolute path of the driver policy. The server policy alone does not grant the driver access. The [sample policy](policy.json) only authorizes a test fixture. The transcript includes user and assistant messages, tool names and phases. Only authorize a reviewed native provider trusted with this session data.
+Every bundle in the catalog can discover and call every other one, so an installed and enabled evaluator is used without any configuration. The transcript includes user and assistant messages, tool names and phases. Only install a reviewed evaluator trusted with this session data. Disable or remove its bundle to stop using it.
 
-1. Keep the existing revision 1 rule while upgrading the provider. Add a separate exact rule for revision 2, using its own digest. To test both, use a dual-revision provider.
-2. Upgrade the consumer. Each evaluation discovers the allowed exact contracts for the current session. The unique highest matching revision wins. Providers tied at the highest revision cause an error. The invocation names the selected provider and exact spec.
-3. Remove revision 1 only after upgrading all consumers. With a dual provider but only revision 2 authorized, a revision 1 consumer sees an incompatible contract and fails. With an old provider and only revision 2 authorized there is no visible provider. Restore the revision 1 rule before rolling back a consumer.
-4. With no session, no directory grant, no visible evaluator, a retired caller generation (discovery returns Unavailable), or a pre-directory SDK, the original hook and model fallback remain available. The evaluator model still comes from CLI, bundle configuration or the worker model. Incompatibility, ambiguity, other discovery errors and `discover_only` execution failures do not trigger fallback. After selection, failure, cancellation, a malformed response, a provider mismatch or a size violation ends that evaluation. Nothing retries via another revision, hook or model.
+1. Upgrade the provider to one that offers both revisions.
+2. Upgrade the consumer. Each evaluation discovers the exact contracts it accepts in the current session. The unique highest matching revision wins. Providers tied at the highest revision cause an error. The invocation names the selected provider and exact spec.
+3. Drop revision 1 from the provider only after upgrading all consumers. A revision 1 consumer sees only an incompatible contract then, and fails.
+4. With no session, no directory interface, no enabled evaluator, a retired caller generation (discovery returns Unavailable), or a pre-directory SDK, the original hook and model fallback remain available. The evaluator model still comes from CLI, bundle configuration or the worker model. Incompatibility, ambiguity and other discovery errors do not trigger fallback. After selection, failure, cancellation, a malformed response, a provider mismatch or a size violation ends that evaluation. Nothing retries via another revision, hook or model.
 
 ## Two host entry points
 
-- `Driver.Run` remains asynchronous. Layout 4 SDKs expose the directory API. The normal Goal loop uses discovery and a single invocation per evaluation when authorized. Its revision 2 payload uses the binary codec independently of the direct binary route.
+- `Driver.Run` remains asynchronous. Layout 4 SDKs expose the directory API. The normal Goal loop uses discovery and a single invocation per evaluation when an evaluator is enabled. Its revision 2 payload uses the binary codec independently of the direct binary route.
 - For a single independent verdict, get the registered driver `hya/goal:goal` and call `NativeDriver::run_binary` with the current session, the revision 2 digest, `binary::Request { condition, transcript }.encode()?` and the desired monotonic deadline. Decode the returned bytes with `binary::Verdict::decode`. Check the returned provider and revision. This path validates both byte slices on the host task, uses exactly one revision 2 directory invocation, and never starts a worker or falls back. It does not run the full goal loop.
 
-The packaged SDK must provide layout 4 and advertise `binary_driver` in the `sdk_features` list of `abi-manifest.json`. Older archives with the same version can lack this marker. A live host grant is still required. Older hosts can use the ordinary Driver through the existing ABI prefix.
+The packaged SDK must provide layout 4 and advertise `binary_driver` in the `sdk_features` list of `abi-manifest.json`. Older archives with the same version can lack this marker. The host must still grant the directory interface. Older hosts can use the ordinary Driver through the existing ABI prefix.
 
 ## Reproduce the test
 
@@ -54,4 +54,4 @@ HYA_BUS_SCENARIO="$PACKAGES/scenario.json" \
 cargo test --locked -p hya-app --lib hya_bus_external_driver -- --ignored --nocapture
 ```
 
-When the archive advertises the binary driver, the generated scenario also exercises a separate direct call before each worker run. The host checks the provider, revision and exact independent test vectors. With the grant withdrawn a direct call must fail with NotFound. The same driver and session must report the provider verdict, then the fallback verdict after policy withdrawal, then the provider verdict after restoration. No installed package is replaced in this test.
+When the archive advertises the binary driver, the generated scenario also exercises a separate direct call before each worker run. The host checks the provider, revision and exact independent test vectors. With the provider disabled a direct call must fail with NotFound. The same driver and session must report the provider verdict, then the fallback verdict while the provider is disabled, then the provider verdict once it is enabled again. No installed package is replaced in this test.

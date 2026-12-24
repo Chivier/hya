@@ -2051,3 +2051,56 @@ async fn identity_snapshot_never_tears_generation_and_commit_id_under_concurrent
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn an_update_keeps_the_install_time_and_a_shared_tool_name_blocks_nothing()
+-> Result<(), Box<dyn std::error::Error>> {
+    let candidate = |id: &str, version: &str, installed_at: i64| {
+        let manifest = format!(
+            "kind: Bundle\nschema_version: 2\nidentity: {{ id: {id}, version: {version}, publisher: test }}\nruntime: {{ kind: js, mode: process, command: [python3, '${{BUNDLE_ROOT}}/run.py'] }}\nassets: [{{ id: run, path: run.py }}]\nresources:\n  tools: [{{ id: peek, path: peek.json, aliases: [look] }}]\n"
+        );
+        let files = [
+            ("bundle.yaml", manifest),
+            ("run.py", "pass".into()),
+            ("peek.json", "{}".into()),
+        ];
+        let files = files.map(|(path, text)| crate::bundle::SourceFile::new(path, text));
+        let prep = crate::bundle::prepare::prepare_package(crate::bundle::BundleSource::new(
+            id,
+            files.to_vec(),
+        ))
+        .unwrap();
+        BundleInstallCandidate {
+            source_digest: crate::bundle::validation::digest_bytes(prep.bytes())
+                .as_bytes()
+                .first_chunk()
+                .copied()
+                .unwrap(),
+            prepared_digest: prep.digest().to_owned(),
+            prepared_bytes: prep.bytes().to_vec(),
+            installed_at,
+        }
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("registry.sqlite3");
+    let reg = open_registry(&path.to_string_lossy()).await?;
+    let install = async |id: &str, version: &str, at: i64| {
+        let deny = NamespaceInstallPolicy::DenyConflicts;
+        reg.install(&[], deny, candidate(id, version, at)).await
+    };
+    let times = async || -> Result<Vec<(String, i64)>, BundleRegistryError> {
+        let snapshot = reg.verified_profile("default").await?;
+        Ok(snapshot.installed_at.into_iter().collect())
+    };
+    let row = |id: &str, at: i64| (id.to_owned(), at);
+    install("test/a", "1.0.0", 10).await?;
+    // Both export `peek` and `look`.
+    install("test/b", "1.0.0", 20).await?;
+    assert_eq!(times().await?, [row("test/a", 10), row("test/b", 20)]);
+    install("test/a", "2.0.0", 30).await?;
+    assert_eq!(times().await?, [row("test/a", 10), row("test/b", 20)]);
+    reg.uninstall("test/a").await?;
+    install("test/a", "2.0.0", 40).await?;
+    assert_eq!(times().await?, [row("test/a", 40), row("test/b", 20)]);
+    Ok(())
+}

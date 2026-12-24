@@ -338,7 +338,12 @@ async fn additional_roots_keep_grants_local_and_inherit_to_children() {
     let inherited = async |perm: &super::permissions::ToolPermission| {
         let (_, _, snapshot) = perm.step_view();
         let mut approval = decide(&*snapshot);
-        perm.apply_grants(call, &mut approval, perm.live_parent_roots().await.as_ref());
+        perm.apply_grants(
+            call,
+            &mut approval,
+            perm.live_parent_roots().await.as_ref(),
+            &[],
+        );
         approval.grants().collect::<Vec<_>>()
     };
     assert_eq!(inherited(&child_perm).await, [turn_grant]);
@@ -539,7 +544,12 @@ async fn children_keep_inherited_grants_when_the_root_session_gains_a_root() {
         let perm = policy(child).await;
         let (_, _, snapshot) = perm.step_view();
         let mut approval = decide(&*snapshot, invocation);
-        perm.apply_grants(call, &mut approval, perm.live_parent_roots().await.as_ref());
+        perm.apply_grants(
+            call,
+            &mut approval,
+            perm.live_parent_roots().await.as_ref(),
+            &[],
+        );
         approval.grants().collect::<Vec<_>>()
     };
     let grant = engine

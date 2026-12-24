@@ -3,8 +3,6 @@
 use super::process::is_tool;
 use super::stream::{accept_budget, conduit, conduit_ref, lifetime};
 use crate::app::bus_bridge::{self, NativeSide};
-use crate::app::host_runtime::AppHostRuntime;
-use crate::app::host_runtime::bus::{Access, Dispatch};
 use crate::app::native_generation::bus::{read_spec, write_spec};
 use crate::app::native_rpc::{LazyLoaded, Peer, offered_events};
 use crate::engine::hya_bus::{
@@ -38,7 +36,6 @@ pub(crate) trait Generation: Send + Sync + 'static {
 
 struct Provider<G> {
     generation: Weak<G>,
-    access: Arc<Access>,
     handle: u64,
     mode: ExecutionMode,
 }
@@ -53,10 +50,7 @@ pub(crate) struct Offers {
     pub(crate) streams: Vec<StreamHandler>,
 }
 
-pub(crate) fn offers<G: Generation>(
-    generation: &Arc<G>,
-    host: &AppHostRuntime,
-) -> Result<Offers, Error> {
+pub(crate) fn offers<G: Generation>(generation: &Arc<G>) -> Result<Offers, Error> {
     let desc = &generation.peer().description;
     // A project-only copy or a server-only service in a CLI host cannot START.
     if !generation.has_services()
@@ -70,7 +64,6 @@ pub(crate) fn offers<G: Generation>(
     let endpoint = |handle, mode| {
         Arc::new(Provider {
             generation: Arc::downgrade(generation),
-            access: host.bus.clone(),
             handle,
             mode,
         })
@@ -149,32 +142,6 @@ impl<G: Generation> Provider<G> {
         }
     }
 
-    /// Recheck policy, cancellation and deadline once the call is admitted.
-    fn authorize(
-        &self,
-        ctx: &CallContext,
-        provider: &str,
-        spec: Option<&Spec>,
-    ) -> Result<(), Error> {
-        let target = Dispatch {
-            access: ctx.access,
-            caller: &ctx.caller,
-            provider,
-            point: ctx.mount_point.as_deref(),
-            session: ctx.session,
-        };
-        if !self.access.policy.snapshot().permits(target, spec) {
-            return Err(Error::Denied);
-        }
-        lifetime(ctx).check().map_err(|e| {
-            if e.code == STATUS_CANCELLED {
-                Error::Cancelled
-            } else {
-                Error::Deadline
-            }
-        })
-    }
-
     fn start(
         &self,
         client: &V3Client,
@@ -200,6 +167,17 @@ impl<G: Generation> Provider<G> {
         }
         .map_err(|_| Error::Unavailable)
     }
+}
+
+/// Recheck cancellation and the deadline once the call is admitted.
+fn check_live(ctx: &CallContext) -> Result<(), Error> {
+    lifetime(ctx).check().map_err(|e| {
+        if e.code == STATUS_CANCELLED {
+            Error::Cancelled
+        } else {
+            Error::Deadline
+        }
+    })
 }
 
 fn failure(err: &CallError) -> Error {
@@ -256,7 +234,7 @@ impl<G: Generation> Endpoint for Provider<G> {
             let opts = options(method.id, encoding, &ctx);
             let client = loaded.client();
             let _in_flight = lazy.bus.admit()?;
-            self.authorize(&ctx, &lazy.description.bundle_id, spec)?;
+            check_live(&ctx)?;
             let cancel = ctx.cancel.clone();
             let call = self.start(&client, ctx, spec, opts, packet)?;
             let reply = Peer::wait_with(&client, call, Some(&cancel)).await;
@@ -332,7 +310,7 @@ impl<G: Generation> Provider<G> {
         let encoding = loaded.encoding as u32;
         let client = loaded.client();
         let in_flight = lazy.bus.admit()?;
-        self.authorize(ctx, &lazy.description.bundle_id, spec)?;
+        check_live(ctx)?;
         let open = |direction| {
             client
                 .open_bus_conduit(conduit(&request.limits, direction))

@@ -354,20 +354,15 @@ impl SessionEngine {
         previous.id + 1
     }
 
-    /// Publish updated `[bus.mounts]` policies into the live `BusMountTable` and
-    /// advance catalog invalidations so idle sessions pick up the new
-    /// `SnapshotDirectory` / `BusMountTable` atomically at their next turn-idle
-    /// boundary while active turns remain strictly pinned.
-    pub fn publish_bus_policy_reload(
+    /// Publish the user's `[tools.priority]`. Idle sessions pick it up on their
+    /// next turn. Active turns stay pinned.
+    pub fn publish_tool_priority(
         &self,
-        policies: std::collections::BTreeMap<
-            String,
-            crate::engine::mount_table::MountPolicyOverride,
-        >,
+        priority: crate::engine::mount_table::ToolPriority,
     ) -> Result<hya_domain::domain::ConfigGeneration, crate::engine::RuntimeRefreshError> {
-        let gen_ = self.runtime.publish_bus_policies(policies)?;
+        let generation = self.runtime.publish_tool_priority(priority)?;
         self.scope_invalidations.advance();
-        Ok(gen_)
+        Ok(generation)
     }
     pub fn with_model_fallbacks(mut self, f: HashMap<ModelRef, Vec<ModelRef>>) -> Self {
         self.model_fallbacks = model_fallbacks(f);

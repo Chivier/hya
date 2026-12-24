@@ -389,6 +389,20 @@
       "properties": {
         "code": {
           "$ref": "#/$defs/CodeToolConfig"
+        },
+        "priority": {
+          "type": "object",
+          "description": "Order of the providers of each tool name, highest first. Providers that are not listed follow in the default order.",
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^(builtin|plugin:.+|[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)$"
+            }
+          }
         }
       }
     },

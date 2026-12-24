@@ -7,7 +7,7 @@ import unittest
 
 
 prepare = runpy.run_path("scripts/prepare-bus-sdk.py")["prepare"]
-check_grants = runpy.run_path("scripts/test-bus-drivers.py")["check_grants"]
+check_runs = runpy.run_path("scripts/test-bus-drivers.py")["check_runs"]
 
 
 class SdkGate(unittest.TestCase):
@@ -81,27 +81,27 @@ class DriverGate(unittest.TestCase):
     def test_requires_both_routes_in_order(self):
         scenario = {
             "binary": {"revision": 2},
-            "runs": [{"grant": grant, "expected_stdout": "out"} for grant in (True, False, True)],
+            "runs": [{"provider": provider, "expected_stdout": "out"} for provider in (True, False, True)],
         }
         lines = [
-            "binary grant=true revision=2 verified",
-            "grant=true goal outcome: out",
-            "binary grant=false revision=2 verified",
-            "grant=false goal outcome: out",
-            "binary grant=true revision=2 verified",
-            "grant=true goal outcome: out",
+            "binary provider=true revision=2 verified",
+            "provider=true goal outcome: out",
+            "binary provider=false revision=2 verified",
+            "provider=false goal outcome: out",
+            "binary provider=true revision=2 verified",
+            "provider=true goal outcome: out",
             "test result: ok. 1 passed; 0 failed;",
         ]
-        check_grants("goal", scenario, "\n".join(lines))
+        check_runs("goal", scenario, "\n".join(lines))
         with self.assertRaises(ValueError):
-            check_grants("goal", {"runs": scenario["runs"]}, "\n".join(lines))
+            check_runs("goal", {"runs": scenario["runs"]}, "\n".join(lines))
         for index in range(len(lines)):
             with self.subTest(omitted=index), self.assertRaises(ValueError):
-                check_grants("goal", scenario, "\n".join(lines[:index] + lines[index + 1:]))
+                check_runs("goal", scenario, "\n".join(lines[:index] + lines[index + 1:]))
         with self.assertRaises(ValueError):
-            check_grants("goal", scenario, "\n".join(lines).replace("revision=2", "revision=1"))
+            check_runs("goal", scenario, "\n".join(lines).replace("revision=2", "revision=1"))
         with self.assertRaises(ValueError):
-            check_grants("goal", scenario, "\n".join(lines).replace("false", "true"))
+            check_runs("goal", scenario, "\n".join(lines).replace("false", "true"))
 
 
 if __name__ == "__main__":

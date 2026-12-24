@@ -1,18 +1,8 @@
 //! `test_bus_layer` owns the top of several stacks and delegates below itself.
 use super::*;
-use crate::app::config::{BusConfigFile, BusRouteAction, BusRouteRuleFile};
 use crate::tool::host_runtime::DriverReport;
 
-const CLIENT: &str = "test/bus-client";
 const LAYER: &str = "test/bus-layer";
-
-fn route(caller: &str, target: &str, action: BusRouteAction) -> BusRouteRuleFile {
-    BusRouteRuleFile {
-        caller: caller.into(),
-        target: target.into(),
-        action,
-    }
-}
 
 /// Install the client, the delegating bundle and its lower layer.
 async fn layered(agents: &PreparedCatalog, scripts: Vec<Vec<FakeStep>>) -> Fixture {
@@ -23,7 +13,7 @@ async fn refreshable(
     agents: &PreparedCatalog,
     scripts: Vec<Vec<FakeStep>>,
 ) -> (Fixture, InstalledBundleRefresh) {
-    let f = Fixture::build_with_policy(scripts, false, false, Vec::new(), None, None).await;
+    let f = Fixture::build_inner(scripts, false, false, Vec::new(), None).await;
     let path = f._dir.path().join("registry.sqlite3");
     let registry = test_registry::connect(path.to_str().unwrap())
         .await
@@ -50,32 +40,6 @@ async fn refreshable(
 async fn publish(f: &Fixture, refresh: &InstalledBundleRefresh) {
     let runtime = f.engine.runtime_registry();
     assert!(refresh.refresh_explicit(&runtime).await.unwrap());
-}
-
-fn allow(f: &Fixture, denied: &[&str]) {
-    let points = [
-        "hya.api/layered",
-        "hya.api/alone",
-        "hya.api/host-peer",
-        "hya.api/bus-a",
-        "hya.api/bus-layer",
-        "hya.api/offered",
-        "hya.tool/read",
-        "test/text/normalize",
-    ];
-    f.host.bus.policy.apply_config(BusConfigFile {
-        mounts: BTreeMap::new(),
-        routes: points
-            .map(|point| route(CLIENT, point, BusRouteAction::Allow))
-            .into_iter()
-            .chain([route(LAYER, "hya.api/bus-layer", BusRouteAction::Allow)])
-            .chain(
-                denied
-                    .iter()
-                    .map(|point| route(LAYER, point, BusRouteAction::Deny)),
-            )
-            .collect(),
-    });
 }
 
 async fn drive(f: &Fixture, args: Value) -> Value {
@@ -116,7 +80,6 @@ async fn below(f: &Fixture, point: &str, payload: Value) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hya_bus_native_layers_delegate_capabilities_and_apis() {
     let f = layered(host_catalog(), Vec::new()).await;
-    allow(&f, &[]);
     // A system mount without a contract. The lower layer runs in `pure` mode.
     assert_eq!(
         below(&f, "hya.api/layered", json!({})).await,
@@ -176,7 +139,7 @@ async fn hya_bus_native_layers_delegate_capabilities_and_apis() {
         error("hya.api/layered", json!({ "on": "hya.api/layered" })).await,
         Value::Null
     );
-    // Declared nowhere, re-entry by mount point needs its own route.
+    // A provider cannot call its own layer by mount point.
     assert_eq!(
         error("hya.api/layered", json!({ "again": true })).await,
         STATUS_PERMISSION_DENIED
@@ -190,10 +153,6 @@ async fn hya_bus_native_layers_delegate_capabilities_and_apis() {
         drive(&f, json!({ "point": "hya.tool/read", "payload": {} })).await["error"],
         STATUS_UNIMPLEMENTED
     );
-    allow(&f, &["hya.api/layered", "test/text/normalize"]);
-    for point in ["hya.api/layered", "test/text/normalize"] {
-        assert_eq!(error(point, json!({})).await, STATUS_PERMISSION_DENIED);
-    }
     f.engine.runtime_registry().shutdown_sources().await;
 }
 
@@ -202,7 +161,6 @@ async fn hya_bus_native_layers_delegate_capabilities_and_apis() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hya_bus_native_capabilities_offer_prepared_events() {
     let f = layered(host_catalog(), Vec::new()).await;
-    allow(&f, &[]);
     let event = |bundle: &str, payload: &str| {
         json!([Event::Extension {
             session: f.root,
@@ -233,7 +191,6 @@ async fn hya_bus_native_capabilities_offer_prepared_events() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hya_bus_native_api_cannot_reenter_itself_without_a_session() {
     let f = layered(host_catalog(), Vec::new()).await;
-    allow(&f, &[]);
     let request = json!({ "method": "GET", "path": "/again" });
     let reply = drive(
         &f,
@@ -253,7 +210,6 @@ async fn hya_bus_native_api_cannot_reenter_itself_without_a_session() {
 async fn hya_bus_native_api_layer_ends_with_its_caller() {
     for retire in [false, true] {
         let (f, refresh) = refreshable(host_catalog(), Vec::new()).await;
-        allow(&f, &[]);
         let marker = f._dir.path().join("held");
         let payload = json!({ "method": "POST", "path": "/hold", "body": { "marker": marker } });
         let cancel = CancellationToken::new();
@@ -314,8 +270,6 @@ async fn hya_bus_native_tool_delegates_to_the_builtin_with_its_permissions() {
             call(json!({ "path": "hello.txt", "lower": { "path": outside.path() } })),
             call(json!({ "path": "hello.txt", "on": "hya.api/alone" })),
             FakeStep::text_round("done"),
-            call(json!({ "path": "hello.txt" })),
-            FakeStep::text_round("done"),
         ],
     )
     .await;
@@ -329,8 +283,66 @@ async fn hya_bus_native_tool_delegates_to_the_builtin_with_its_permissions() {
     assert_eq!(results[1]["error"], STATUS_PERMISSION_DENIED, "{results:?}");
     assert!(!results[1].to_string().contains("secret"), "{results:?}");
     assert_eq!(results[2]["error"], STATUS_PERMISSION_DENIED);
-
-    allow(&f, &["hya.tool/read"]);
-    assert_eq!(read(&f).await[3]["error"], STATUS_PERMISSION_DENIED);
     f.engine.runtime_registry().shutdown_sources().await;
+}
+
+/// The library loads with the first call, which is too late to decide who
+/// serves the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_native_library_that_does_not_load_leaves_the_call_to_the_next_provider() {
+    struct NoLibrary;
+    impl crate::tool_loader::LazyV3Loader for NoLibrary {
+        fn load_v3(&self) -> Result<Arc<LoadedV3>, String> {
+            Err("no such library".into())
+        }
+    }
+    struct Owner(crate::tool_loader::NativeTools);
+    impl crate::engine::RuntimeSourceOwner for Owner {
+        fn register_native_tools(
+            &self,
+            registry: &crate::tool::ToolRegistry,
+            serves: &dyn Fn(&str) -> bool,
+        ) -> Result<(), String> {
+            self.0.register(registry, serves)
+        }
+        fn native_tools(&self) -> Option<&crate::tool::ToolRegistrySnapshot> {
+            Some(self.0.exports())
+        }
+    }
+    let f = layered(
+        &agent_only_catalog(),
+        vec![
+            FakeStep::tool_round("read", json!({ "path": "hello.txt" })),
+            FakeStep::text_round("done"),
+        ],
+    )
+    .await;
+    let catalog = prepare("layer", "apis, tools");
+    let generation = Negotiated::load(catalog.runtime_bundle(), false).unwrap();
+    let tools = crate::tool_loader::prepare_v3_tools_lazy(
+        catalog.bundle(),
+        &generation.loaded.description,
+        Arc::new(NoLibrary),
+    )
+    .unwrap();
+    let source = crate::engine::RuntimeSource::new(
+        crate::engine::RuntimeSourceId::bundle(LAYER),
+        [7; 32],
+        Arc::new(Owner(tools)),
+        Vec::new(),
+    );
+    let runtime = f.engine.runtime_registry();
+    runtime.refresh(|c| c.upsert_sources(vec![source])).unwrap();
+    f.engine.refresh_session_bundles(f.root).await.unwrap();
+    let owner = || {
+        let table = runtime.mount_table();
+        let stack = table.exclusive("hya.tool/read").unwrap();
+        stack.active().unwrap().provider_id.clone()
+    };
+    assert_eq!(owner(), LAYER);
+    // Output of the builtin, which no layer wrapped.
+    assert_eq!(read(&f).await, [Value::Null]);
+    assert_eq!(owner(), "builtin");
+    generation.loaded.shutdown().await;
+    runtime.shutdown_sources().await;
 }

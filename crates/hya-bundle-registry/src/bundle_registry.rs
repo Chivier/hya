@@ -1054,6 +1054,10 @@ impl BundleRegistry {
             (records, BTreeMap::new())
         };
         tx.commit().await?;
+        let installed_at = records
+            .iter()
+            .map(|r| (r.bundle_id.clone(), r.installed_at))
+            .collect();
 
         #[cfg(test)]
         if let Some((captured, resume)) = after_capture {
@@ -1082,6 +1086,7 @@ impl BundleRegistry {
         Ok(VerifiedRegistrySnapshot {
             generation,
             bundles,
+            installed_at,
             unreadable,
             profile_overrides,
         })
@@ -3255,12 +3260,14 @@ async fn delete_bundle_rows(
 
 /// Writes `r` and, in the same transaction, the listing metadata of `bundle`
 /// (the bundle `r.prepared_bytes` decodes to) so the next listing is a cache hit.
+/// A bundle that is already installed keeps its `installed_at`, which orders
+/// the providers of a tool.
 async fn write_registry_record(
     tx: &mut Transaction<'_, Sqlite>,
     r: BundleRegistryRecord,
     bundle: &Bundle,
 ) -> Result<(), BundleRegistryError> {
-    sqlx::query("INSERT INTO installed_bundle (bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at, trust_tier, archive_sha256, sigstore_bundle_json, signed_archive) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(bundle_id) DO UPDATE SET version = excluded.version, publisher = excluded.publisher, source_digest = excluded.source_digest, prepared_digest = excluded.prepared_digest, prepared_bytes = excluded.prepared_bytes, installed_at = excluded.installed_at, trust_tier = excluded.trust_tier, archive_sha256 = excluded.archive_sha256, sigstore_bundle_json = excluded.sigstore_bundle_json, signed_archive = excluded.signed_archive")
+    sqlx::query("INSERT INTO installed_bundle (bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at, trust_tier, archive_sha256, sigstore_bundle_json, signed_archive) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(bundle_id) DO UPDATE SET version = excluded.version, publisher = excluded.publisher, source_digest = excluded.source_digest, prepared_digest = excluded.prepared_digest, prepared_bytes = excluded.prepared_bytes, trust_tier = excluded.trust_tier, archive_sha256 = excluded.archive_sha256, sigstore_bundle_json = excluded.sigstore_bundle_json, signed_archive = excluded.signed_archive")
         .bind(&r.bundle_id)
         .bind(&r.version)
         .bind(&r.publisher)

@@ -162,7 +162,7 @@ impl SnapshotDirectory {
         &self,
         spec: &Spec,
         preferred: Option<&str>,
-        visible: impl Fn(&str, &Spec) -> bool,
+        visible: impl Fn(&str) -> bool,
     ) -> Result<&str, Error> {
         spec.validate()?;
         check_preferred(preferred)?;
@@ -177,7 +177,7 @@ impl SnapshotDirectory {
             let streams = slot.streams.iter().filter_map(|h| h.spec.as_ref());
             let mut exact = false;
             for s in offers.chain(streams) {
-                if same(s) && visible(&slot.id, s) {
+                if same(s) && visible(&slot.id) {
                     seen = true;
                     exact |= s == spec;
                 }
@@ -197,7 +197,7 @@ impl SnapshotDirectory {
         &self,
         accept: &[Spec],
         preferred: Option<&str>,
-        visible: impl Fn(&str, &Spec) -> bool,
+        visible: impl Fn(&str) -> bool,
     ) -> Result<Resolution<'_>, Error> {
         let first = accept.first().ok_or(Error::Invalid)?;
         if accept.len() > MAX_ACCEPT {
@@ -231,7 +231,7 @@ impl SnapshotDirectory {
             if s.namespace != first.namespace
                 || s.operation != first.operation
                 || preferred.is_some_and(|p| p != &*slot.id)
-                || !visible(&slot.id, s)
+                || !visible(&slot.id)
             {
                 continue;
             }
@@ -376,11 +376,8 @@ mod tests {
         };
         directory.operations.insert(key, bucket);
         let resolve = |d: &SnapshotDirectory| {
-            d.resolve(std::slice::from_ref(&requested), None, |_, spec| {
-                assert_eq!(spec, &requested);
-                true
-            })
-            .and_then(|r| r.single().map(|(m, _)| m.spec))
+            d.resolve(std::slice::from_ref(&requested), None, |_| true)
+                .and_then(|r| r.single().map(|(m, _)| m.spec))
         };
         assert_eq!(resolve(&directory), Err(Error::Missing));
         directory

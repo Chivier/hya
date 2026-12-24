@@ -14,6 +14,7 @@ use toml::Value as TV;
 use crate::bundle::{BUILTIN_BUNDLES_ENV, BuiltinBundleSelection};
 use crate::engine::{
     AgentModelConfiguration, CategoryEntry, CategoryRegistry, TokenAccountingMode,
+    mount_table::ToolPriority,
 };
 use crate::plugin::{
     config::{PluginEntry, PluginSpec},
@@ -84,40 +85,6 @@ impl Default for BundlesConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct BusMountPolicyFile {
-    pub owner: Option<String>,
-    pub priority: BTreeMap<String, i32>,
-    pub order: Vec<String>,
-    pub disable: Vec<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BusRouteAction {
-    Allow,
-    Deny,
-    DiscoverOnly,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BusRouteRuleFile {
-    /// Calling bundle, exact or a pattern in which `*` matches any characters.
-    pub caller: String,
-    /// Mount point or `<namespace>/<operation>`, exact or a pattern like `caller`.
-    pub target: String,
-    pub action: BusRouteAction,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct BusConfigFile {
-    pub mounts: BTreeMap<String, BusMountPolicyFile>,
-    pub routes: Vec<BusRouteRuleFile>,
-}
-
 toml_structs! {
     pub(super) struct ProviderRetryFile {
         pub(super) max_attempts: Option<usize>,
@@ -134,14 +101,13 @@ toml_structs! {
         pub(super) default_agent: Option<String>,
         pub(crate) agents: BTreeMap<String, AgentFileSettings>, mcp: BTreeMap<String, McpServerConfig>,
         pub(crate) plugins: BTreeMap<String, PluginEntry>, pub(crate) bundles: BundlesConfig,
-        pub(crate) bus: BusConfigFile,
         tools: Option<ToolsConfig>, roles: BTreeMap<String, Role>,
         pub(super) provider_retry: Option<ProviderRetryFile>, catalog_scopes: Option<CatalogScopesFile>,
         context: Option<ContextFile>, pub(crate) projection_cache_budget_bytes: Option<NonZeroUsize>,
         admission: AdmissionFile,
     }
     struct CatalogScopesFile { directory_max: Option<usize>, project_max: Option<usize>, idle_ttl_secs: Option<u64> }
-    struct ToolsConfig { code: CodeToolConfig }
+    struct ToolsConfig { code: CodeToolConfig, priority: ToolPriority }
     struct CodeToolConfig { mode: CodeMode, judge: Option<CodeJudgeConfig> }
     struct ContextFile { token_accounting: Option<TokenAccountingMode>, compact_max_context: Option<u32> }
 }
@@ -306,7 +272,9 @@ fn parse_config_shape(raw: &str) -> anyhow::Result<FileConfig> {
     for id in f.bundles.inline.keys() {
         split_bundle_id(id)?;
     }
-    validate_bus_config(&f.bus)?;
+    if let Some(tools) = &f.tools {
+        validate_tool_priority(&tools.priority)?;
+    }
     if let Some(j) = f.tools.as_ref().and_then(|t| t.code.judge.as_ref()) {
         ensure!(
             j.api_key.is_some() != j.api_key_file.is_some(),
@@ -434,7 +402,6 @@ pub fn validate_project(cfg: &Path, t: &toml::Table) -> anyhow::Result<()> {
         "tools",
         "context",
         "bundles",
-        "bus",
         "plugins",
     ];
     for k in t.keys() {
@@ -456,6 +423,12 @@ pub fn validate_project(cfg: &Path, t: &toml::Table) -> anyhow::Result<()> {
             p.display()
         );
     }
+    ensure!(
+        t.get("tools")
+            .and_then(|tools| tools.get("priority"))
+            .is_none(),
+        "forbidden project key tools.priority; move it to your user configuration"
+    );
     if let Some(pl) = t.get("plugins") {
         for (id, e) in pl.as_table().context("plugins must be a table")? {
             for k in e
@@ -663,39 +636,23 @@ pub(in crate::app) fn split_bundle_id(id: &str) -> anyhow::Result<(&str, &str)> 
     anyhow::bail!("invalid bundle identity `{id}`; expected ASCII <namespace>/<name>")
 }
 
-fn validate_bus_config(bus: &BusConfigFile) -> anyhow::Result<()> {
-    for (point, policy) in &bus.mounts {
+fn validate_tool_priority(priority: &ToolPriority) -> anyhow::Result<()> {
+    for (tool, providers) in priority {
         ensure!(
-            !point.trim().is_empty() && point.contains('/'),
-            "bus.mounts key `{point}` must be a `<domain>/<target>` mount point"
+            !tool.is_empty()
+                && tool
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+            "tools.priority key {tool:?} is not a tool name"
         );
-        if let Some(owner) = &policy.owner {
+        for id in providers {
             ensure!(
-                !owner.trim().is_empty(),
-                "bus.mounts.{point}.owner must not be blank"
+                id == crate::bundle::BUILTIN_MOUNT_PEER
+                    || id.strip_prefix("plugin:").is_some_and(|p| !p.is_empty())
+                    || crate::bundle::validation::is_bundle_identity(id),
+                "tools.priority.{tool} lists {id:?}; expected publisher/name, plugin:<id> or \"builtin\""
             );
         }
-        for id in policy
-            .priority
-            .keys()
-            .chain(&policy.order)
-            .chain(&policy.disable)
-        {
-            ensure!(
-                !id.trim().is_empty(),
-                "bus.mounts.{point} provider identity must not be blank"
-            );
-        }
-    }
-    for (idx, rule) in bus.routes.iter().enumerate() {
-        ensure!(
-            !rule.caller.trim().is_empty(),
-            "bus.routes[{idx}].caller must not be blank"
-        );
-        ensure!(
-            !rule.target.trim().is_empty(),
-            "bus.routes[{idx}].target must not be blank"
-        );
     }
     Ok(())
 }

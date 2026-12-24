@@ -79,8 +79,8 @@ pub mod usage;
 
 pub use bus_mount::{
     CallChainId, CapabilitySpecDecl, EffectCeiling, ExecutionMode, MAX_BUS_HOPS,
-    MAX_MOUNT_POINT_BYTES, MountConsumeDecl, MountExportDecl, MountPoint, MountPointError,
-    MountTopology, PreparedBundleMounts, ScopeTier, SystemMountKind,
+    MAX_MOUNT_POINT_BYTES, MountExportDecl, MountPoint, MountPointError, MountTopology,
+    PreparedBundleMounts, ScopeTier, SystemMountKind,
 };
 pub use event::{CompactionStrategy, Envelope, Event, SessionKind, StepCut};
 pub use file_state::{FileChange, FileChangeRecord, FileRestore, FileState};

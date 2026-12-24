@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, Weak,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use arc_swap::ArcSwap;
@@ -34,9 +34,10 @@ use crate::{
     bundle_apis::{BundleApiProvider, PublishedBundleApis, SourceApi, SourceApis},
     catalog_scope::{CatalogScope, ScopeCache, ScopeKey, ScopePin},
     hooks::{HookChain, HookEntry, NativeHook},
+    mount_table::effect_allowed,
     mount_table::{
-        BusMountTable, ExecutionMode, MountDiagnostic, MountNode, MountPolicyOverride,
-        MountTopology, ScopeTier,
+        BusMountTable, ExecutionMode, MountDiagnostic, MountNode, MountTopology, ScopeTier,
+        ToolPriority,
     },
     permission_mode::{PublishedPermissionMode, RuntimePermissionMode},
 };
@@ -211,6 +212,9 @@ pub struct RuntimeSource {
     permission_modes: Vec<RuntimePermissionMode>,
     scope_tier: ScopeTier,
     mount_nodes: Vec<MountNode>,
+    installed_at: i64,
+    /// Shared by all clones, so the provider is marked in every scope at once.
+    available: Arc<AtomicBool>,
 }
 #[derive(Clone)]
 pub struct ScopeOverlay {
@@ -246,9 +250,8 @@ pub struct RuntimeCandidate {
     tools: ToolRegistry,
     skills: BTreeMap<PathBuf, Arc<Vec<SkillCatalogEntry>>>,
     sources: BTreeMap<RuntimeSourceId, RuntimeSource>,
-    masks: SMap,
     schemes: BTreeMap<String, SchemeBinding>,
-    bus_policies: BTreeMap<String, MountPolicyOverride>,
+    tool_priority: ToolPriority,
 }
 #[derive(Clone)]
 /// Immutable base catalog. Only the registry may derive and publish a new generation.
@@ -265,7 +268,9 @@ pub struct RuntimeSnapshot {
     global_plugin_hooks: Option<Arc<HookChain>>,
     directory: Arc<SnapshotDirectory>,
     mount_table: Arc<BusMountTable>,
-    bus_policies: Arc<BTreeMap<String, MountPolicyOverride>>,
+    tool_priority: Arc<ToolPriority>,
+    /// Sources that could not be called when this snapshot was built.
+    unavailable: Arc<BTreeSet<RuntimeSourceId>>,
     masks: Arc<SMap>,
     schemes: Arc<BTreeMap<String, SchemeBinding>>,
     rewriters: Vec<Arc<dyn Rewriter>>,
@@ -277,11 +282,14 @@ pub struct RuntimeSnapshot {
 }
 
 impl RuntimeSnapshot {
+    fn provider(&self, label: &str) -> Option<&RuntimeSource> {
+        self.sources.values().find(|s| s.provider_label() == label)
+    }
     /// Start a catalog from exactly the supplied tools and agents.
     #[must_use]
     pub fn initial(tools: ToolRegistrySnapshot, catalog: Arc<AgentCatalog>) -> Self {
         let mount_table = Arc::new(build_mount_table(
-            &tools,
+            tool_nodes(&tools, &BTreeMap::new(), &SnapshotDirectory::default()),
             &BTreeMap::new(),
             &BTreeMap::new(),
         ));
@@ -298,7 +306,8 @@ impl RuntimeSnapshot {
             global_plugin_hooks: None,
             directory: Arc::default(),
             mount_table,
-            bus_policies: Arc::default(),
+            tool_priority: Arc::default(),
+            unavailable: Arc::default(),
             masks: Arc::default(),
             schemes: Arc::default(),
             rewriters: Vec::new(),
@@ -486,6 +495,12 @@ pub struct CompiledResourceView {
     skill_facade_selected: bool,
     mount_diagnostics: Vec<MountDiagnostic>,
     effect_ceiling: Option<EffectClass>,
+    layers: BTreeMap<String, Vec<ToolLayer>>,
+}
+/// One provider of a tool name in an agent's view.
+pub struct ToolLayer {
+    pub provider: String,
+    pub tool: ResolvedTool,
 }
 #[derive(Clone)]
 struct Cand {
@@ -639,7 +654,8 @@ impl RuntimeSource {
         with_skills(skills: Vec<RuntimeSourceSkill>),
         with_schemas(schemas: Vec<SourceSchema>),
         with_scope_tier(scope_tier: ScopeTier),
-        with_mount_nodes(mount_nodes: Vec<MountNode>)
+        with_mount_nodes(mount_nodes: Vec<MountNode>),
+        with_installed_at(installed_at: i64)
     );
     getters!(val pub is_stateful -> bool : stateful;);
     getters!(val pub declaration_digest -> [u8; 32] : declaration_digest;);
@@ -675,6 +691,27 @@ impl RuntimeSource {
                 })
             }
         }
+    }
+    /// This source's layer of the tool `name`, which its manifest need not declare.
+    fn tool_node(&self, name: &str, canonical: &str, effect: Option<EffectClass>) -> MountNode {
+        let point = format!("hya.tool/{name}");
+        let declared = self.mount_nodes.iter().find(|m| m.point == point);
+        let mut node = declared.cloned().unwrap_or_else(|| {
+            MountNode::new(
+                point,
+                String::new(),
+                MountTopology::ExclusiveStack,
+                ExecutionMode::Scoped,
+                self.scope_tier,
+            )
+        });
+        node.provider_id = self.provider_label();
+        node.instance_id = self.bus_instance;
+        node.tier = self.scope_tier;
+        node.installed_at = self.installed_at;
+        node.canonical_name = Some(canonical.to_owned());
+        node.effect_class = node.effect_class.or(effect);
+        node
     }
     /// The tool this source exports under the slot name of a `hya.tool/*` point.
     fn mounted_tool(&self, slot: &str) -> Option<ResolvedTool> {
@@ -714,6 +751,8 @@ impl RuntimeSource {
             permission_modes: Vec::new(),
             scope_tier: ScopeTier::Global,
             mount_nodes: Vec::new(),
+            installed_at: 0,
+            available: Arc::new(AtomicBool::new(true)),
         }
     }
     pub fn with_resources(mut self, resources: BTreeMap<String, Value>) -> Self {
@@ -787,10 +826,8 @@ impl RuntimeCandidate {
             self.replace_skills(w, d(Some(w), &[]).skills);
         }
     }
-    pub fn replace_bus_policies(&mut self, policies: BTreeMap<String, MountPolicyOverride>) {
-        self.bus_policies = policies;
-        self.masks = self.adjudicate_names(&[]).1;
-        self.schemes = self.adjudicate_schemes(&[]).1;
+    pub fn replace_tool_priority(&mut self, priority: ToolPriority) {
+        self.tool_priority = priority;
     }
     fn from_snapshot(s: &RuntimeSnapshot) -> Self {
         Self {
@@ -800,9 +837,8 @@ impl RuntimeCandidate {
             tools: ToolRegistry::from_snapshot(&s.source_tools),
             skills: s.skills.clone(),
             sources: s.sources.clone(),
-            masks: s.masks.as_ref().clone(),
             schemes: s.schemes.as_ref().clone(),
-            bus_policies: s.bus_policies.as_ref().clone(),
+            tool_priority: s.tool_priority.as_ref().clone(),
         }
     }
     fn replace_skills(&mut self, w: &Path, skills: Vec<SkillCatalogEntry>) {
@@ -840,14 +876,19 @@ impl RuntimeCandidate {
                 });
             }
         }
-        self.masks = self.adjudicate_names(&[]).1;
         self.schemes = self.adjudicate_schemes(&[]).1;
+    }
+    fn unavailable(&self) -> BTreeSet<RuntimeSourceId> {
+        let sources = self.sources.values();
+        let gone = sources.filter(|s| !s.available.load(Ordering::Acquire));
+        gone.map(|s| s.id.clone()).collect()
     }
     fn logically_matches(&self, s: &RuntimeSnapshot) -> bool {
         self.catalog.bundles().bundles() == s.catalog.bundles().bundles()
             && self.tools.logically_matches(&s.source_tools)
             && self.skills == s.skills
-            && self.bus_policies == *s.bus_policies
+            && self.tool_priority == *s.tool_priority
+            && self.unavailable() == *s.unavailable
             && self.sources.len() == s.sources.len()
             && self.sources.iter().all(|(id, a)| {
                 s.sources.get(id).is_some_and(|b| {
@@ -855,6 +896,7 @@ impl RuntimeCandidate {
                         && a.bus_instance == b.bus_instance
                         && a.same_bus(b)
                         && a.scope_tier == b.scope_tier
+                        && a.installed_at == b.installed_at
                         && a.mount_nodes == b.mount_nodes
                         && a.stateful == b.stateful
                         && a.commands == b.commands
@@ -885,20 +927,34 @@ impl RuntimeCandidate {
         generation: ConfigGeneration,
         base_tools: ToolRegistrySnapshot,
     ) -> RefRes<RuntimeSnapshot> {
+        // Read once: a provider can become unavailable at any time.
+        let unavailable = self.unavailable();
         let Self {
             catalog,
             tools,
             skills,
             configure_tools,
             sources,
-            masks,
             schemes,
-            bus_policies,
+            tool_priority,
             ..
         } = self;
         let (source_tools, same) = (tools.snapshot(), tools.logically_matches(&base_tools));
         let basic = ToolRegistry::from_snapshot(&base_tools);
-        let mount_table = Arc::new(build_mount_table(&base_tools, &sources, &bus_policies));
+        let directory = SnapshotDirectory::build(
+            &catalog,
+            sources.values().filter_map(RuntimeSource::directory_slot),
+        );
+        // The table, the name masks and the registered tools all follow from
+        // these nodes, so they agree on who serves a name.
+        let mut nodes = tool_nodes(&source_tools, &sources, &directory);
+        for src in unavailable.iter().filter_map(|id| sources.get(id)) {
+            let label = src.provider_label();
+            let own = nodes.iter_mut().filter(|n| n.provider_id == label);
+            own.for_each(|node| node.available = false);
+        }
+        let mount_table = Arc::new(build_mount_table(nodes, &sources, &tool_priority));
+        let masks = tool_masks(&mount_table);
         let ordered_sources = |point: &str| -> Vec<&RuntimeSource> {
             let mut by_label: HashMap<String, &RuntimeSource> = sources
                 .values()
@@ -958,9 +1014,39 @@ impl RuntimeCandidate {
                     .map_err(|e| inv(e.to_string()))?;
             }
         }
+        // Tools registered under their own name: native ones and builtins. The
+        // highest of them has the name in the registry, even if an exported
+        // tool with a longer name serves it.
+        let serves = |label: &str, name: &str| {
+            let Some(stack) = mount_table.exclusive(&format!("hya.tool/{name}")) else {
+                return false;
+            };
+            let own_name = |node: &&MountNode| node.canonical_name.as_deref() == Some(name);
+            let mut layers = stack.candidates().map(|(_, node)| node);
+            let first = layers.find(own_name).or(stack.stack.iter().find(own_name));
+            first.is_some_and(|node| node.provider_id == label)
+        };
+        // Higher providers first, since a free alias goes to the first one.
+        let mut ordered: Vec<_> = sources.values().collect();
+        ordered.sort_by_key(|s| std::cmp::Reverse((s.scope_tier, s.installed_at)));
         let apply = |reg: &ToolRegistry| -> RefRes<()> {
-            for src in sources.values() {
-                src.owner.register_native_tools(reg).map_err(inv)?;
+            for src in &ordered {
+                let label = src.provider_label();
+                src.owner
+                    .register_native_tools(reg, &|name| serves(&label, name))
+                    .map_err(inv)?;
+            }
+            for (src, ex) in ordered
+                .iter()
+                .flat_map(|s| s.exports.iter().map(move |ex| (s, ex)))
+            {
+                for alias in &ex.aliases {
+                    // A private tool never takes a name from a public one.
+                    let taken = is_private(src, &directory) && reg.resolve(alias).is_some();
+                    if !masks.contains_key(alias) && !taken {
+                        reg.set_alias(alias, &ex.canonical_name);
+                    }
+                }
             }
             if let Some(cfg) = &configure_tools {
                 cfg(reg)?;
@@ -978,12 +1064,10 @@ impl RuntimeCandidate {
             basic.snapshot()
         };
         Ok(RuntimeSnapshot {
-            directory: Arc::new(SnapshotDirectory::build(
-                &catalog,
-                sources.values().filter_map(RuntimeSource::directory_slot),
-            )),
+            directory: Arc::new(directory),
             mount_table,
-            bus_policies: Arc::new(bus_policies),
+            tool_priority: Arc::new(tool_priority),
+            unavailable: Arc::new(unavailable),
             generation,
             catalog,
             base_tools,
@@ -1012,8 +1096,8 @@ impl RuntimeCandidate {
                 return Err(inv(format!("duplicate runtime source {}", s.id)));
             }
         }
-        let ((nc, masks), (sc, schemes)) = (
-            self.adjudicate_names(&sources),
+        let (nc, (sc, schemes)) = (
+            self.check_names(&sources),
             self.adjudicate_schemes(&sources),
         );
         if !nc.is_empty() {
@@ -1022,7 +1106,7 @@ impl RuntimeCandidate {
         if !sc.is_empty() {
             return Err(RRE::SchemaConflicts(sc.join("\n")));
         }
-        (self.masks, self.schemes) = (masks, schemes);
+        self.schemes = schemes;
         for s in &sources {
             if let Some(prev) = self.sources.remove(&s.id) {
                 prev.exports.iter().for_each(|e| {
@@ -1047,17 +1131,9 @@ impl RuntimeCandidate {
                         ex.tool.name()
                     )));
                 }
-                let aliases: Vec<_> = ex
-                    .aliases
-                    .iter()
-                    .filter(|a| !self.masks.contains_key(a.as_str()))
-                    .cloned()
-                    .collect();
-                self.tools.register_resolved(
-                    ex.resolved_tool(),
-                    &aliases,
-                    Some(dispatch_id(&s, ex)),
-                )?;
+                // Its aliases depend on the other providers, see `into_snapshot`.
+                self.tools
+                    .register_resolved(ex.resolved_tool(), &[], Some(dispatch_id(&s, ex)))?;
             }
             for sk in &s.skills {
                 if !sks.insert(sk.stable_id.as_str()) {
@@ -1090,9 +1166,10 @@ impl RuntimeCandidate {
         }
         Ok(())
     }
-    fn adjudicate_names(&self, incoming: &[RuntimeSource]) -> (Vec<String>, SMap) {
+    /// Problems in the names that `incoming` declares. Two providers of the
+    /// same tool name are none.
+    fn check_names(&self, incoming: &[RuntimeSource]) -> Vec<String> {
         const RESERVED: [&str; 3] = ["mcp", "harness", "builtin"];
-        const BUILTIN: &str = "builtin";
         let valid = |t: &str| {
             !t.is_empty()
                 && t.bytes()
@@ -1100,47 +1177,14 @@ impl RuntimeCandidate {
         };
         let tools = self.tools.snapshot();
         let replaced: BTreeSet<_> = incoming.iter().map(|s| &s.id).collect();
-        let (mut errs, mut owners, mut rep) = (Vec::new(), SMap::new(), BTreeSet::new());
-        let mut claims: BTreeMap<String, Vec<MountNode>> = BTreeMap::new();
-        let build_claim_node = |src: &RuntimeSource, alias: &str, ex: &RuntimeSourceExport| {
-            let point = format!("hya.tool/{alias}");
-            let mut node = MountNode::new(
-                point.clone(),
-                src.provider_label(),
-                MountTopology::ExclusiveStack,
-                ExecutionMode::Scoped,
-                src.scope_tier,
-            );
-            node.instance_id = src.bus_instance;
-            node.canonical_name = Some(ex.canonical_name.clone());
-            node.effect_class = Some(effect_class_for_export(ex));
-            if let Some(decl) = src.mount_nodes.iter().find(|m| m.point == point) {
-                node.replaces = decl.replaces.clone();
-                node.mode = decl.mode;
-                if decl.effect_class.is_some() {
-                    node.effect_class = decl.effect_class;
-                }
-            }
-            node
-        };
-        for (id, src) in &self.sources {
-            if replaced.contains(id) {
-                rep.extend(src.exports.iter().map(|e| e.canonical_name.as_str()));
-                continue;
-            }
-            let lbl = src.provider_label();
-            for ex in &src.exports {
-                owners.insert(ex.canonical_name.clone(), lbl.clone());
-                for a in &ex.aliases {
-                    claims
-                        .entry(a.clone())
-                        .or_default()
-                        .push(build_claim_node(src, a, ex));
-                }
-            }
+        let (mut errs, mut owners) = (Vec::new(), SMap::new());
+        for (_, src) in self.sources.iter().filter(|(id, _)| !replaced.contains(id)) {
+            let label = src.provider_label();
+            let names = src.exports.iter().map(|e| e.canonical_name.clone());
+            owners.extend(names.map(|name| (name, label.clone())));
         }
         for src in incoming {
-            let lbl = src.provider_label();
+            let (lbl, mut aliases) = (src.provider_label(), BTreeSet::new());
             for ex in &src.exports {
                 let (n, segs) = (
                     ex.canonical_name.as_str(),
@@ -1190,62 +1234,13 @@ impl RuntimeCandidate {
                             "source {}: alias `{a}` collides with own canonical",
                             src.id
                         ));
-                    } else {
-                        let cs = claims.entry(a.clone()).or_default();
-                        if cs.iter().any(|node| node.provider_id == lbl) {
-                            errs.push(format!("source {}: duplicate alias `{a}`", src.id));
-                        } else {
-                            cs.push(build_claim_node(src, a, ex));
-                        }
+                    } else if !aliases.insert(a) {
+                        errs.push(format!("source {}: duplicate alias `{a}`", src.id));
                     }
                 }
             }
         }
-        let tnames: BTreeSet<_> = tools
-            .canonical_tools()
-            .into_iter()
-            .map(|(n, _)| n)
-            .collect();
-        let mut masks = SMap::new();
-        for (name, mut nodes) in claims {
-            let point = format!("hya.tool/{name}");
-            if let Some(o) = owners.get(&name) {
-                let mut node = MountNode::new(
-                    point.clone(),
-                    o.clone(),
-                    MountTopology::ExclusiveStack,
-                    ExecutionMode::Scoped,
-                    ScopeTier::Global,
-                );
-                node.canonical_name = Some(name.clone());
-                nodes.push(node);
-            } else if !rep.contains(name.as_str()) && tnames.contains(&name) {
-                let mut node = MountNode::new(
-                    point.clone(),
-                    BUILTIN,
-                    MountTopology::ExclusiveStack,
-                    ExecutionMode::Scoped,
-                    ScopeTier::Builtin,
-                );
-                node.canonical_name = Some(name.clone());
-                node.effect_class = Some(builtin_effect_class(&name));
-                nodes.push(node);
-            }
-            if nodes.len() >= 2 {
-                let table = BusMountTable::build(nodes, &self.bus_policies);
-                if let Some(stack) = table.exclusive(&point) {
-                    if let Some(winner) = stack.active() {
-                        if let Some(canon) = &winner.canonical_name {
-                            masks.insert(name, canon.clone());
-                        }
-                    } else {
-                        // Frozen in Conflict: prevent duplicate alias registration without guessing a winner.
-                        masks.insert(name, String::new());
-                    }
-                }
-            }
-        }
-        (errs, masks)
+        errs
     }
     fn adjudicate_schemes(
         &self,
@@ -1308,7 +1303,7 @@ impl RuntimeCandidate {
         for (scheme, candidates) in claims {
             let point = format!("hya.uri/{scheme}");
             let nodes: Vec<MountNode> = candidates.iter().map(|(n, _)| n.clone()).collect();
-            let table = BusMountTable::build(nodes, &self.bus_policies);
+            let table = BusMountTable::build(nodes, &ToolPriority::new());
             if let Some(winner) = table.exclusive(&point).and_then(|s| s.active())
                 && let Some((_, binding)) = candidates
                     .into_iter()
@@ -1404,14 +1399,67 @@ impl RuntimeRegistry {
     pub fn mount_table(&self) -> Arc<BusMountTable> {
         Arc::clone(&self.active().mount_table)
     }
-    pub fn publish_bus_policies(
-        &self,
-        policies: BTreeMap<String, MountPolicyOverride>,
-    ) -> RefRes<ConfigGeneration> {
+    pub fn publish_tool_priority(&self, priority: ToolPriority) -> RefRes<ConfigGeneration> {
         self.refresh(|cand| {
-            cand.replace_bus_policies(policies);
+            cand.replace_tool_priority(priority);
             Ok(())
         })
+    }
+    /// Whether calls to the tools of `provider` are worth a try. This is live,
+    /// unlike the pinned `binding`.
+    pub fn is_provider_available(&self, binding: &TurnBinding, provider: &str) -> bool {
+        let source = binding.snapshot.provider(provider);
+        source.is_none_or(|s| s.available.load(Ordering::Acquire))
+    }
+    /// Let the next provider serve the tools of one that could not be called,
+    /// from the next binding on.
+    pub fn mark_provider_unavailable(&self, binding: &TurnBinding, provider: &str) {
+        if let Some(source) = binding.snapshot.provider(provider)
+            && source.available.swap(false, Ordering::AcqRel)
+        {
+            self.republish();
+        }
+    }
+    /// Give every unavailable provider its place back. A call that finds one
+    /// still broken takes it away again. Returns whether there was any.
+    pub fn retry_unavailable_providers(&self) -> bool {
+        let mut sources: Vec<_> = self.active().sources.values().cloned().collect();
+        for scope in lock(&self.scopes).values() {
+            sources.extend(scope.overlay.bundle_sources.iter().cloned());
+            sources.extend(scope.overlay.plugin_sources.iter().cloned());
+        }
+        for session in lock(&self.session_sources).entries.values() {
+            sources.extend(session.sources.iter().cloned());
+        }
+        let retried = sources
+            .iter()
+            .filter(|s| !s.available.swap(true, Ordering::AcqRel))
+            .count();
+        if retried > 0 {
+            self.republish();
+        }
+        retried > 0
+    }
+    /// Rebuild the views that a changed availability affects.
+    fn republish(&self) {
+        if let Err(e) = self.refresh(|_| Ok(())) {
+            tracing::warn!(%e, "could not publish the availability of a provider");
+        }
+        // The provider may belong to a scope or a session only.
+        let publication = lock(&self.publication);
+        let scopes: Vec<_> = lock(&self.scopes)
+            .values_mut()
+            .filter_map(|e| e.snapshot.take())
+            .collect();
+        let mut cache = lock(&self.session_sources);
+        cache.by_scope.clear();
+        let sessions: Vec<_> = cache
+            .entries
+            .values_mut()
+            .filter_map(|e| e.composed.take())
+            .collect();
+        self.invalidate_bindings();
+        drop((cache, publication, scopes, sessions));
     }
     pub fn known_bundle_tools_snapshot(&self) -> Arc<BTreeSet<String>> {
         self.known_bundle_tools.load_full()
@@ -2565,34 +2613,20 @@ impl TurnBinding {
         };
         Some((id.to_owned(), ident))
     }
-    fn with_scheme_dispatch(
-        &self,
-        tools: BTreeMap<String, ResolvedTool>,
-    ) -> BTreeMap<String, ResolvedTool> {
-        let mut hs = BTreeMap::new();
-        for (sc, b) in self.snapshot.schemes.iter() {
-            if let Some(r) = tools.values().find(|r| r.tool.name() == b.canonical_tool()) {
-                hs.insert(
-                    sc.clone(),
-                    SchemeHandler::new(b.clone(), Arc::clone(&r.tool)),
-                );
-            }
-        }
-        if hs.is_empty() {
-            return tools;
-        }
-        let d = SchemeDispatch::new(hs);
-        tools
-            .into_iter()
-            .map(|(n, mut r)| {
-                r.tool = match r.tool.name() {
-                    "read" => Arc::new(SchemeReadTool::new(Arc::clone(&r.tool), d.clone())),
-                    "write" => Arc::new(SchemeWriteTool::new(Arc::clone(&r.tool), d.clone())),
-                    _ => r.tool,
-                };
-                (n, r)
+    fn scheme_dispatch(&self, tools: &BTreeMap<String, ResolvedTool>) -> Option<SchemeDispatch> {
+        let handlers: BTreeMap<_, _> = self
+            .snapshot
+            .schemes
+            .iter()
+            .filter_map(|(scheme, b)| {
+                let r = tools
+                    .values()
+                    .find(|r| r.tool.name() == b.canonical_tool())?;
+                let handler = SchemeHandler::new(b.clone(), Arc::clone(&r.tool));
+                Some((scheme.clone(), handler))
             })
-            .collect()
+            .collect();
+        (!handlers.is_empty()).then(|| SchemeDispatch::new(handlers))
     }
     pub(crate) fn bound_hooks_for_agent(&self, id: &str) -> Vec<BoundAgentHook> {
         let Some(agent) = self.resolve_agent(id) else {
@@ -2941,6 +2975,7 @@ impl TurnBinding {
         // 2b. Apply `EffectCeilingGuard` for read-only or restricted agents so
         // over-privileged shadowed tools fall back to compliant stack layers.
         let mut mount_diagnostics = Vec::new();
+        let mut within_ceiling = BTreeMap::new();
         let implicit_readonly = policy.effect_ceiling.is_none()
             && (!policy.resource_view.allow.is_empty() || policy.inherited_denials.is_some())
             && !tools.is_empty()
@@ -2970,9 +3005,10 @@ impl TurnBinding {
                 mount_diagnostics.extend(selection.diagnostics);
                 match selection
                     .selected
-                    .and_then(|(_, node)| self.mount_layer_tool(&name, node))
+                    .and_then(|(cursor, node)| Some((cursor, self.mount_layer_tool(&name, node)?)))
                 {
-                    Some(fallback) => {
+                    Some((cursor, fallback)) => {
+                        within_ceiling.insert(name.clone(), cursor);
                         tools.insert(name, fallback);
                     }
                     None => {
@@ -2993,7 +3029,37 @@ impl TurnBinding {
             s.name = ToolName::new(n.clone());
             schemas.push(s);
         }
-        let mut tools = self.with_scheme_dispatch(tools);
+        let schemes = self.scheme_dispatch(&tools);
+        let wrap = |r: &mut ResolvedTool| {
+            if let Some(d) = &schemes {
+                r.tool = match r.tool.name() {
+                    "read" => Arc::new(SchemeReadTool::new(Arc::clone(&r.tool), d.clone())),
+                    "write" => Arc::new(SchemeWriteTool::new(Arc::clone(&r.tool), d.clone())),
+                    _ => return,
+                };
+            }
+        };
+        tools.values_mut().for_each(wrap);
+        let mut layers = BTreeMap::new();
+        for (k, names) in [(0, &pm0), (2, &pm2)] {
+            for (name, cid) in names {
+                let (Some(tool), Some(cand)) = (tools.get(name), by_kind[k].get(cid)) else {
+                    continue;
+                };
+                let cursor = within_ceiling.get(name).copied();
+                let mut below = self.tool_layers_below(policy, cid, cand, cursor, effect_ceiling);
+                if let Some((provider, rest)) = below.as_mut().filter(|(_, rest)| !rest.is_empty())
+                {
+                    rest.iter_mut().for_each(|layer| wrap(&mut layer.tool));
+                    let top = ToolLayer {
+                        provider: std::mem::take(provider),
+                        tool: tool.clone(),
+                    };
+                    rest.insert(0, top);
+                    layers.insert(name.clone(), std::mem::take(rest));
+                }
+            }
+        }
         if let Some(res) = uri_read(&pm0, &tools) {
             let ur: Arc<dyn Tool> = Arc::new(UriReadTool(
                 Arc::clone(&res.tool),
@@ -3013,19 +3079,77 @@ impl TurnBinding {
             skill_facade_selected: skill_facade,
             mount_diagnostics,
             effect_ceiling,
+            layers,
         }))
     }
-    /// The tool one layer of `hya.tool/<slot_name>` runs. A provider can mount
-    /// a point without exporting a tool for it.
+    /// The provider that serves the candidate `cid`, and the layers below it
+    /// that may replace it. `None` when nothing may.
+    fn tool_layers_below(
+        &self,
+        policy: &AgentResourcePolicy,
+        cid: &str,
+        cand: &Cand,
+        cursor: Option<usize>,
+        ceiling: Option<EffectClass>,
+    ) -> Option<(String, Vec<ToolLayer>)> {
+        let canonical = cid
+            .strip_prefix("harness:tool/")
+            .or_else(|| cid.strip_prefix("harness:mcp/"))?;
+        let (slot, view) = (cand.short.as_str(), &policy.resource_view);
+        let names =
+            |refs: &[String], id: &str, name: &str| refs.iter().any(|r| r == id || r == name);
+        // An agent that allows the tool of one provider gets no other.
+        if canonical != slot
+            && names(&view.allow, cid, canonical)
+            && !names(&view.allow, &format!("harness:tool/{slot}"), slot)
+        {
+            return None;
+        }
+        let stack = self
+            .snapshot
+            .mount_table
+            .exclusive(&format!("hya.tool/{slot}"))?;
+        let is_own = |node: &MountNode| node.canonical_name.as_deref() == Some(canonical);
+        let cursor = cursor.or_else(|| {
+            let mut layers = stack.candidates();
+            layers.find(|(_, n)| is_own(n)).map(|(cursor, _)| cursor)
+        })?;
+        let refused = |node: &MountNode| {
+            let Some(name) = node.canonical_name.as_deref().filter(|n| *n != slot) else {
+                return false;
+            };
+            // Only the full plane has tools that other sources export.
+            policy.plane == AgentToolPlane::InternalPublic
+                || ["tool", "mcp"].iter().any(|kind| {
+                    let id = format!("harness:{kind}/{name}");
+                    let inherited = policy.inherited_denials.as_deref();
+                    names(&view.deny, &id, name)
+                        || inherited.is_some_and(|d| d.contains(&id) || d.contains(name))
+                })
+        };
+        let below = stack
+            .below(cursor)
+            .map(|(_, node)| node)
+            .filter(|node| !refused(node))
+            .filter(|node| {
+                let effect = node.effect_class.unwrap_or(EffectClass::ProcessExec);
+                ceiling.is_none_or(|ceiling| effect_allowed(effect, ceiling))
+            })
+            .filter_map(|node| {
+                Some(ToolLayer {
+                    provider: node.provider_id.clone(),
+                    tool: self.mount_layer_tool(slot, node)?,
+                })
+            })
+            .collect();
+        Some((stack.stack[cursor].provider_id.clone(), below))
+    }
+    /// The tool that one layer of `hya.tool/<slot_name>` runs.
     pub fn mount_layer_tool(&self, slot_name: &str, node: &MountNode) -> Option<ResolvedTool> {
         if node.provider_id == "builtin" {
-            return self.snapshot.base_tools.resolve(slot_name);
+            return self.snapshot.source_tools.resolve(slot_name);
         }
-        let src = self
-            .snapshot
-            .sources
-            .values()
-            .find(|s| s.provider_label() == node.provider_id)?;
+        let src = self.snapshot.provider(&node.provider_id)?;
         let mut resolved = src.mounted_tool(slot_name)?;
         if resolved.tool.name() != slot_name {
             resolved.tool = Arc::new(NamedTool::new(slot_name.to_owned(), resolved.tool));
@@ -3495,6 +3619,9 @@ impl TurnBinding {
         if let Some(models) = &self.session_agent_models {
             enc!(e; 9 => map(models, Enc::model));
         }
+        if !self.snapshot.masks.is_empty() {
+            enc!(e; 10 => map(&self.snapshot.masks, |e: &mut Enc, tool: &String| e.str(tool)));
+        }
         Some(Sha256::digest(e.0).into())
     }
 }
@@ -3514,6 +3641,7 @@ impl CompiledResourceView {
             skill_facade_selected: false,
             mount_diagnostics: Vec::new(),
             effect_ceiling: None,
+            layers: BTreeMap::new(),
         }
     }
     getters!(
@@ -3535,6 +3663,11 @@ impl CompiledResourceView {
     }
     pub fn resolve_tool(&self, n: &str) -> Option<ResolvedTool> {
         self.tools.get(n).cloned()
+    }
+    /// The providers of a tool that may serve this agent, highest first. Empty
+    /// when there is no choice: the tool has one provider, or the agent names it.
+    pub fn tool_layers(&self, name: &str) -> &[ToolLayer] {
+        self.layers.get(name).map_or(&[], Vec::as_slice)
     }
     pub fn skill_plane(&self) -> SkillPlane {
         SkillPlane::from_snapshot(self.skills.clone())
@@ -3915,14 +4048,23 @@ fn permission_effect_class(permission: ToolPermission) -> EffectClass {
     }
 }
 
-fn build_mount_table(
-    base_tools: &ToolRegistrySnapshot,
+/// Whether only the agents of the bundle itself see what it exports.
+fn is_private(src: &RuntimeSource, directory: &SnapshotDirectory) -> bool {
+    src.id.kind == RuntimeSourceKind::Bundle && !directory.agentless(src.id.configured_id())
+}
+
+/// Every provider of every tool name. A source that declares the mount of a
+/// tool without exporting one is no provider of it.
+fn tool_nodes(
+    registered: &ToolRegistrySnapshot,
     sources: &BTreeMap<RuntimeSourceId, RuntimeSource>,
-    policies: &BTreeMap<String, MountPolicyOverride>,
-) -> BusMountTable {
+    directory: &SnapshotDirectory,
+) -> Vec<MountNode> {
     let mut nodes = Vec::new();
-    for (name, res) in base_tools.canonical_tools() {
-        if crate::tool::is_reserved_kernel_tool(&name) {
+    let exports = sources.values().flat_map(|s| &s.exports);
+    let exported: HashSet<_> = exports.map(|e| e.canonical_name.as_str()).collect();
+    for (name, res) in registered.canonical_tools() {
+        if crate::tool::is_reserved_kernel_tool(&name) || exported.contains(name.as_str()) {
             continue;
         }
         let mut node = MountNode::new(
@@ -3932,54 +4074,76 @@ fn build_mount_table(
             ExecutionMode::Scoped,
             ScopeTier::Builtin,
         );
-        node.canonical_name = Some(name.clone());
         node.effect_class = Some(if res.permission == ToolPermission::ReadOnly {
             EffectClass::ReadOnly
         } else {
             builtin_effect_class(&name)
         });
+        node.canonical_name = Some(name);
         nodes.push(node);
     }
+    for src in sources.values() {
+        for ex in &src.exports {
+            let aliases = ex.aliases.iter().filter(|_| !is_private(src, directory));
+            for name in std::iter::once(&ex.canonical_name).chain(aliases) {
+                let effect = Some(effect_class_for_export(ex));
+                nodes.push(src.tool_node(name, &ex.canonical_name, effect));
+            }
+        }
+        let Some(native) = src.owner.native_tools() else {
+            continue;
+        };
+        for (name, _) in native.canonical_tools() {
+            // Only a tool that declares it as such replaces a protected one.
+            let declared = native.declared_override(&name);
+            if registered.is_protected(&name)
+                && registered.resolve(&name).is_some()
+                && (declared.is_none() || declared != registered.builtin_bundle_origin(&name))
+            {
+                tracing::warn!(source = %src.id, tool = name, "ignoring a tool with a protected name");
+                continue;
+            }
+            nodes.push(src.tool_node(&name, &name, src.tool_effect_class(&name)));
+        }
+    }
+    nodes
+}
 
+/// The tool that serves each name with more than one provider.
+fn tool_masks(table: &BusMountTable) -> SMap {
+    let mounts = table.entries().iter();
+    mounts
+        .filter_map(|(point, mount)| {
+            let (name, stack) = (point.strip_prefix("hya.tool/")?, mount.exclusive()?);
+            let tool = stack.active()?.canonical_name.clone()?;
+            (stack.stack.len() > 1).then(|| (name.to_owned(), tool))
+        })
+        .collect()
+}
+
+fn build_mount_table(
+    mut nodes: Vec<MountNode>,
+    sources: &BTreeMap<RuntimeSourceId, RuntimeSource>,
+    priority: &ToolPriority,
+) -> BusMountTable {
     for src in sources.values() {
         let provider = src.provider_label();
         let mut declared_points: BTreeSet<&str> = BTreeSet::new();
-        for decl in &src.mount_nodes {
+        for decl in src
+            .mount_nodes
+            .iter()
+            .filter(|m| !m.point.starts_with("hya.tool/"))
+        {
             declared_points.insert(decl.point.as_str());
             let mut node = decl.clone();
+            node.tier = src.scope_tier;
             if node.provider_id.is_empty() {
                 node.provider_id = provider.clone();
             }
             if node.instance_id == 0 {
                 node.instance_id = src.bus_instance;
             }
-            // Without this, a read-only layer counts as a process launcher.
-            if node.effect_class.is_none()
-                && let Some(slot) = decl.point.strip_prefix("hya.tool/")
-            {
-                node.effect_class = src.tool_effect_class(slot);
-            }
             nodes.push(node);
-        }
-        for ex in &src.exports {
-            let eff = effect_class_for_export(ex);
-            for alias in ex.aliases.iter().chain(std::iter::once(&ex.canonical_name)) {
-                let point = format!("hya.tool/{alias}");
-                if declared_points.contains(point.as_str()) {
-                    continue;
-                }
-                let mut node = MountNode::new(
-                    point,
-                    provider.clone(),
-                    MountTopology::ExclusiveStack,
-                    ExecutionMode::Scoped,
-                    src.scope_tier,
-                );
-                node.instance_id = src.bus_instance;
-                node.canonical_name = Some(ex.canonical_name.clone());
-                node.effect_class = Some(eff);
-                nodes.push(node);
-            }
         }
         for sc in &src.schemas {
             let point = format!("hya.uri/{}", sc.scheme);
@@ -4082,7 +4246,7 @@ fn build_mount_table(
         }
     }
 
-    BusMountTable::build(nodes, policies)
+    BusMountTable::build(nodes, priority)
 }
 
 fn dispatch_id(src: &RuntimeSource, ex: &RuntimeSourceExport) -> [u8; 32] {
@@ -4224,6 +4388,7 @@ fn compose_scope(
         .cloned()
         .map(|mut s| {
             s.project_plugin = true;
+            s.scope_tier = ScopeTier::Project;
             s
         })
         .collect();
@@ -4651,41 +4816,26 @@ mod tests {
         reg.refresh(|c| c.upsert_sources(vec![src_a, src_b]))
             .unwrap();
         let b = reg.bind_turn(Path::new(".")).unwrap();
-        // Undeclared same-tier tie NEVER picks `beta` alphabetically:
-        // `edit` falls back deterministically to builtin `edit`, and `db`
-        // (no builtin fallback) freezes in Conflict with no active scheme.
-        assert_eq!(b.masks().get("edit").map(String::as_str), Some("edit"));
+        // A tool always has an order, here by ID since neither was installed.
+        // `db` freezes in Conflict with no active scheme.
+        assert_eq!(
+            b.masks().get("edit").map(String::as_str),
+            Some("alpha__edit")
+        );
         assert!(b.schemes().get("db").is_none());
         assert_eq!(b.scheme_chain("db").len(), 2);
-        // Pinning `plugin:beta` via `[bus.mounts]` deterministically resolves both.
-        reg.publish_bus_policies(BTreeMap::from([
-            (
-                "hya.tool/edit".into(),
-                MountPolicyOverride {
-                    owner: Some("plugin:beta".into()),
-                    ..MountPolicyOverride::default()
-                },
-            ),
-            (
-                "hya.uri/db".into(),
-                MountPolicyOverride {
-                    owner: Some("plugin:beta".into()),
-                    ..MountPolicyOverride::default()
-                },
-            ),
-        ]))
+        // The user's order comes first. A scheme has no such setting.
+        reg.publish_tool_priority(BTreeMap::from([(
+            "edit".into(),
+            vec!["plugin:beta".into()],
+        )]))
         .unwrap();
         let b = reg.bind_turn(Path::new(".")).unwrap();
         assert_eq!(
             b.masks().get("edit").map(String::as_str),
             Some("beta__edit")
         );
-        assert_eq!(
-            b.schemes()
-                .get("db")
-                .map(|s| (s.canonical_tool(), s.writable())),
-            Some(("beta__edit", true))
-        );
+        assert!(b.schemes().get("db").is_none());
         let bad = RuntimeSource::new(
             RuntimeSourceId::plugin("gamma"),
             [3; 32],

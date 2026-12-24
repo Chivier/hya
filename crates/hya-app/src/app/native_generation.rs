@@ -63,14 +63,12 @@ struct Offers {
 }
 
 impl Offers {
-    fn new(bundle: &Bundle, official: bool, offer_bus: bool) -> Self {
+    fn new(bundle: &Bundle, official: bool) -> Self {
         let runtime = Arc::new(OnceLock::new());
         let oauth = Arc::new(model_provider::Flows::default());
         let rt = Arc::clone(&runtime);
         let mut interfaces = RUNTIME_HOST_INTERFACES.to_vec();
-        if offer_bus {
-            interfaces.push(crate::tool_loader::BUS_INTERFACE);
-        }
+        interfaces.push(crate::tool_loader::BUS_INTERFACE);
         interfaces.push((
             "hya.native.v3.host.RewriteHost",
             host::rewrite_host::ID,
@@ -165,17 +163,8 @@ impl Negotiated {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn load(source: &RuntimeBundle, official: bool) -> anyhow::Result<Self> {
-        Self::load_for_host(source, official, false)
-    }
-
-    pub(crate) fn load_for_host(
-        source: &RuntimeBundle,
-        official: bool,
-        offer_bus: bool,
-    ) -> anyhow::Result<Self> {
-        let (neg, pending) = Self::load_eager_with_pending(source, official, offer_bus)?;
+        let (neg, pending) = Self::load_eager_with_pending(source, official)?;
         if let Some(p) = pending {
             descriptor_cache::store_batch(vec![p]);
         }
@@ -185,10 +174,9 @@ impl Negotiated {
     pub(crate) fn load_eager_with_pending(
         source: &RuntimeBundle,
         official: bool,
-        offer_bus: bool,
     ) -> anyhow::Result<(Self, Option<descriptor_cache::PendingDescriptor>)> {
         let bundle = source.bundle();
-        let offers = Offers::new(bundle, official, offer_bus);
+        let offers = Offers::new(bundle, official);
         let raw = Arc::new(load_raw(source, offers.rpc.clone())?);
         let granted = granted_of(&raw);
         let pending =
@@ -200,19 +188,7 @@ impl Negotiated {
         ))
     }
 
-    #[cfg(test)]
-    pub(crate) fn try_load_cached(
-        source: &RuntimeBundle,
-        official: bool,
-    ) -> anyhow::Result<Option<Self>> {
-        Self::cached_for_host(source, official, false)
-    }
-
-    pub(crate) fn cached_for_host(
-        source: &RuntimeBundle,
-        official: bool,
-        offer_bus: bool,
-    ) -> anyhow::Result<Option<Self>> {
+    pub(crate) fn cached(source: &RuntimeBundle, official: bool) -> anyhow::Result<Option<Self>> {
         let bundle = source.bundle();
         crate::tool_loader::check_bundle_v3_compatibility(bundle)?;
         if !crate::tool_loader::has_runtime_v3_library_available(source) {
@@ -221,7 +197,7 @@ impl Negotiated {
         let Some(c) = descriptor_cache::lookup(bundle, official) else {
             return Ok(None);
         };
-        let offers = Offers::new(bundle, official, offer_bus);
+        let offers = Offers::new(bundle, official);
         Ok(Some(Self::assemble(
             source,
             c.description,

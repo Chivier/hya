@@ -67,10 +67,12 @@ pub(crate) struct CachedBundleSource {
     pub(crate) providers: Option<Arc<BundleKinds>>,
     #[cfg(all(unix, feature = "native-v3"))]
     pub(crate) native: Option<Arc<NativeGeneration>>,
+    process: Option<std::sync::Weak<PluginHost>>,
 }
 
 impl CachedBundleSource {
-    /// Whether the source's native services failed to start, which shut its library down.
+    /// Whether the source can only be replaced: its native services failed to
+    /// start, which shut its library down, or its process will not start again.
     pub(crate) fn failed(&self) -> bool {
         #[cfg(all(unix, feature = "native-v3"))]
         let failed = self
@@ -80,6 +82,11 @@ impl CachedBundleSource {
         #[cfg(not(all(unix, feature = "native-v3")))]
         let failed = false;
         failed
+            || self
+                .process
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some_and(|host| host.is_disabled())
     }
 }
 
@@ -229,9 +236,13 @@ impl crate::engine::RuntimeSourceOwner for BundleOwner {
             .map(|p| p as &dyn crate::engine::hooks::ChatParamsHook)
     }
     #[cfg(all(unix, feature = "native-v3"))]
-    fn register_native_tools(&self, reg: &crate::tool::ToolRegistry) -> Result<(), String> {
+    fn register_native_tools(
+        &self,
+        reg: &crate::tool::ToolRegistry,
+        serves: &dyn Fn(&str) -> bool,
+    ) -> Result<(), String> {
         if let Some(n) = &self.native {
-            n.tools.register(reg)?;
+            n.tools.register(reg, serves)?;
         }
         Ok(())
     }
@@ -684,15 +695,6 @@ pub(crate) async fn prepare_source(
     });
     let eff_mounts = crate::bundle::effective_mounts(bundle);
     #[cfg(all(unix, feature = "native-v3"))]
-    if let Some(host) = parts.host_runtime {
-        let consumes: std::collections::HashSet<String> = eff_mounts
-            .consumes
-            .iter()
-            .filter_map(|c| c.effective_point().ok().map(|p| p.canonical()))
-            .collect();
-        host.bus.policy.register_declared_consumes(id, consumes);
-    }
-    #[cfg(all(unix, feature = "native-v3"))]
     let (native, mut bundle_providers, regs, native_hooks, native_apis, stateful) =
         if crate::tool_loader::is_v3_bundle(bundle) {
             use crate::app::native_v3::PeerSource;
@@ -788,6 +790,7 @@ pub(crate) async fn prepare_source(
     let mut resources = BTreeMap::new();
     let mut hooks = None;
     let mut api_provider = None;
+    let mut process_host = None;
     let mut decl = Sha256::new();
     decl.update(fp);
     if process.is_some() || !bundle.mcp().is_empty() {
@@ -861,6 +864,7 @@ pub(crate) async fn prepare_source(
                 }
                 h
             };
+            process_host = Some(Arc::downgrade(&host));
             let declared_providers = host.declared_providers();
             if declares_providers {
                 ensure_inv!(
@@ -1105,21 +1109,15 @@ pub(crate) async fn prepare_source(
         }
     }
     #[cfg(all(unix, feature = "native-v3"))]
-    let mut stream_handlers = match (&owner.plugin, parts.host_runtime) {
-        (Some(plugin), Some(host)) if host.bus_enabled() => plugin
+    let mut stream_handlers = match &owner.plugin {
+        Some(plugin) => plugin
             .plugins()
             .iter()
             .flat_map(|conn| {
-                crate::app::native_v3::bus::process_streams(
-                    id,
-                    conn,
-                    &eff_mounts.exports,
-                    &mount_nodes,
-                    host,
-                )
+                crate::app::native_v3::bus::process_streams(conn, &eff_mounts.exports, &mount_nodes)
             })
             .collect(),
-        _ => Vec::new(),
+        None => Vec::new(),
     };
     #[cfg(all(unix, feature = "native-v3"))]
     if let Some(n) = &native {
@@ -1186,12 +1184,11 @@ pub(crate) async fn prepare_source(
         if let Some(n) = &native {
             source = source.with_bus_instance(n.loaded.bus.id());
         }
-        if let (Some(n), Some(host)) = (&native, parts.host_runtime)
+        if let Some(n) = &native
             && (!n.loaded.description.capability_offers.is_empty()
                 || !n.loaded.description.mount_offers.is_empty())
-            && host.bus_enabled()
         {
-            let offers = crate::app::native_v3::bus::offers(n, host)
+            let offers = crate::app::native_v3::bus::offers(n)
                 .map_err(|e| CoreError::Invalid(e.to_string()))?;
             stream_handlers.extend(
                 offers
@@ -1234,6 +1231,7 @@ pub(crate) async fn prepare_source(
         providers: bundle_providers,
         #[cfg(all(unix, feature = "native-v3"))]
         native,
+        process: process_host,
     })
 }
 

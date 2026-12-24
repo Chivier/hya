@@ -23,7 +23,7 @@ pub const fn effect_allowed(actual: EffectClass, ceiling: EffectClass) -> bool {
     EffectCeiling::up_to(ceiling).allows(actual)
 }
 
-/// Scan `stack` from top to bottom for the first layer whose static effect class
+/// Scan `stack` from top to bottom for the first layer that may serve and whose static effect class
 /// does not exceed `ceiling`.
 ///
 /// Nodes with an undeclared `effect_class` conservatively default to
@@ -37,7 +37,7 @@ pub fn select_within_ceiling<'a>(
     let mut skipped: Vec<(&str, EffectClass)> = Vec::new();
     let mut selected: Option<(usize, &'a MountNode)> = None;
 
-    for (cursor, node) in stack.stack.iter().enumerate() {
+    for (cursor, node) in stack.candidates() {
         let actual = node.effect_class.unwrap_or(EffectClass::ProcessExec);
         if effect_allowed(actual, ceiling) {
             selected = Some((cursor, node));

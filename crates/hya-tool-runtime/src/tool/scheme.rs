@@ -81,6 +81,7 @@ macro_rules! scheme_tool {
             fn name(&self) -> &str { self.inner.name() }
             fn schema(&self) -> ToolSchema { self.inner.schema() }
             fn result_policy(&self) -> ToolResultPolicy { self.inner.result_policy() }
+            fn ready(&self) -> BoxFuture<'_, Result<(), ToolError>> { self.inner.ready() }
             fn execute<'a>(&'a self, ctx: &'a ToolCtx, input: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
                 Box::pin(async move { match try_scheme_dispatch(&self.dispatch, ctx, &input, $w).await { Some(r) => r, None => self.inner.execute(ctx, input).await } })
             }

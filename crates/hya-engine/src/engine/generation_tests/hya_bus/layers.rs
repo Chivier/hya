@@ -1,15 +1,13 @@
 //! Calls by mount point and delegation below the layer that a caller owns.
 use super::*;
 use crate::engine::hya_bus::{
-    Access, LayerReply, MountHandler, StreamEndpoint, StreamHandler, StreamLimits, StreamPeer,
+    LayerReply, MountHandler, StreamEndpoint, StreamHandler, StreamLimits, StreamPeer,
     StreamRequest, StreamTarget,
 };
-use crate::engine::mount_table::{
-    ExecutionMode, MountNode, MountPolicyOverride, MountTopology, ScopeTier,
-};
+use crate::engine::mount_table::{ExecutionMode, MountNode, MountTopology, ScopeTier};
 use crate::engine::{
     ApiMethod, ApiPathTemplate, ApiScope, BundleApiCall, BundleApiProvider, BundleApiReply,
-    BundleApiRequest, RuntimeSourceExport, RuntimeSourceOwner, SourceApi,
+    BundleApiRequest, RuntimeSourceExport, RuntimeSourceKind, RuntimeSourceOwner, SourceApi,
 };
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::tool::{NamedTool, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistrySnapshot};
@@ -54,27 +52,23 @@ impl StreamEndpoint for Layer {
     }
 }
 
-fn order(points: &[&str]) -> BTreeMap<String, MountPolicyOverride> {
-    points
-        .iter()
-        .map(|point| {
-            let order = MountPolicyOverride {
-                order: vec![A.into(), B.into()],
-                ..Default::default()
-            };
-            ((*point).to_owned(), order)
-        })
-        .collect()
+/// Declares `points` with this provider above `below`.
+fn above(id: &str, below: &[&str], points: &[&str]) -> Vec<MountNode> {
+    let node = |point: &&str| {
+        let mut node = MountNode::new(
+            *point,
+            id,
+            MountTopology::ExclusiveStack,
+            ExecutionMode::Scoped,
+            ScopeTier::Global,
+        );
+        node.replaces = below.iter().map(|id| (*id).to_owned()).collect();
+        node
+    };
+    points.iter().map(node).collect()
 }
 
 fn layer(id: &str, endpoint: &Arc<Layer>, revisions: &[u32], handles_files: bool) -> RuntimeSource {
-    let node = MountNode::new(
-        FILES,
-        id,
-        MountTopology::ExclusiveStack,
-        ExecutionMode::Scoped,
-        ScopeTier::Global,
-    );
     let handler = MountHandler {
         point: FILES.into(),
         endpoint: endpoint.clone(),
@@ -89,7 +83,7 @@ fn layer(id: &str, endpoint: &Arc<Layer>, revisions: &[u32], handles_files: bool
                 })
                 .collect(),
         )
-        .with_mount_nodes(vec![node])
+        .with_mount_nodes(above(id, &[], &[FILES]))
         .with_mount_handlers(handles_files.then_some(handler).into_iter().collect())
 }
 
@@ -100,10 +94,9 @@ async fn layers_keep_their_contract_position_owner_and_call_chain() {
     runtime
         .refresh(|c| {
             c.replace_catalog(catalog(&[USER, A, B]));
-            c.replace_bus_policies(order(&[POINT, FILES]));
             c.upsert_sources(vec![
                 source(USER, &Arc::new(Probe::default()), &[]),
-                layer(A, &a, &[1, 3], true),
+                layer(A, &a, &[1, 3], true).with_mount_nodes(above(A, &[B], &[POINT, FILES])),
                 layer(B, &b, &[1, 2], false),
             ])
         })
@@ -117,7 +110,7 @@ async fn layers_keep_their_contract_position_owner_and_call_chain() {
     };
     let point = async |ctx: CallContext, point: &str, preferred: Option<&str>| {
         engine
-            .invoke_bus_point(ctx, point, preferred, b"x".to_vec(), |_, _| true)
+            .invoke_bus_point(ctx, point, preferred, b"x".to_vec())
             .await
     };
     // The caller of `next` runs the given layer of its own stack.
@@ -125,7 +118,7 @@ async fn layers_keep_their_contract_position_owner_and_call_chain() {
         ctx.stack_cursor = cursor;
         let exact = exact.map(contract);
         engine
-            .invoke_bus_next(ctx, point, exact.as_ref(), b"x".to_vec(), |_, _| true)
+            .invoke_bus_next(ctx, point, exact.as_ref(), b"x".to_vec())
             .await
     };
     let own = |caller: &str, instance: u64| {
@@ -134,20 +127,18 @@ async fn layers_keep_their_contract_position_owner_and_call_chain() {
 
     // An exact call reports the position the selected provider really has.
     engine
-        .invoke_bus(context(id), &contract(2), None, b"x".to_vec(), |_, _| true)
+        .invoke_bus(context(id), &contract(2), None, b"x".to_vec())
         .await
         .unwrap();
     let seen = b.last();
     assert_eq!(seen.stack_cursor, 1);
     assert_eq!(seen.mount_point.as_deref(), Some(POINT));
-    assert_eq!(seen.access, Access::Contract);
 
     // A point alone selects the owner and its newest contract.
     assert_eq!(
         point(context(id), POINT, None).await,
         Ok(served(A, Some(3)))
     );
-    assert_eq!(a.last().access, Access::Point);
     assert_eq!(
         point(context(id), POINT, Some(B)).await,
         Ok(served(B, Some(2)))
@@ -159,8 +150,7 @@ async fn layers_keep_their_contract_position_owner_and_call_chain() {
         next(own(A, 8), POINT, 0, Some(1)).await,
         Ok(served(B, Some(1)))
     );
-    let seen = b.last();
-    assert_eq!((seen.stack_cursor, seen.access), (1, Access::Next));
+    assert_eq!(b.last().stack_cursor, 1);
     let calls = b.0.lock().unwrap().len();
     assert_eq!(
         next(own(A, 8), POINT, 0, Some(3)).await,
@@ -173,12 +163,6 @@ async fn layers_keep_their_contract_position_owner_and_call_chain() {
     for (ctx, cursor) in [(own(USER, 7), 0), (own(A, 9), 0), (own(A, 8), 1)] {
         assert_eq!(next(ctx, POINT, cursor, Some(1)).await, Err(Error::Denied));
     }
-    let refused = engine
-        .invoke_bus_next(own(A, 8), POINT, Some(&contract(1)), Vec::new(), |_, _| {
-            false
-        })
-        .await;
-    assert_eq!(refused, Err(Error::Denied));
     assert_eq!(b.0.lock().unwrap().len(), calls);
 
     // A chain continues through calls that borrow it, so a layer cannot re-enter.
@@ -245,16 +229,14 @@ async fn a_delegated_api_runs_the_selected_generation_in_the_callers_session() {
     runtime
         .refresh(|c| {
             c.replace_catalog(catalog(&[USER, A, B]));
-            c.replace_bus_policies(order(&[FILES]));
-            c.upsert_sources(vec![layer(A, &handler, &[], true), below("old")])
+            let top = layer(A, &handler, &[], true).with_mount_nodes(above(A, &[B], &[FILES]));
+            c.upsert_sources(vec![top, below("old")])
         })
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let id = engine.create(create_spec(None, dir.path())).await.unwrap();
     let ctx = CallContext::new(id, A, 8, 0, CancellationToken::new());
-    let selected = engine
-        .invoke_bus_next(ctx, FILES, None, Vec::new(), |_, _| true)
-        .await;
+    let selected = engine.invoke_bus_next(ctx, FILES, None, Vec::new()).await;
     let Ok(LayerReply::Unhandled {
         apis: Some(apis), ..
     }) = selected
@@ -342,12 +324,15 @@ impl Tool for Peek {
 /// Exports a tool like a native bundle, which replaces the builtin by name.
 struct NativePeek {
     tools: ToolRegistrySnapshot,
-    active: bool,
 }
 
 impl RuntimeSourceOwner for NativePeek {
-    fn register_native_tools(&self, registry: &ToolRegistry) -> Result<(), String> {
-        if self.active {
+    fn register_native_tools(
+        &self,
+        registry: &ToolRegistry,
+        serves: &dyn Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        if serves("peek") {
             registry.remove("peek");
             let tool = self.tools.resolve("peek").unwrap();
             registry.register_resolved(tool, &[], None).unwrap();
@@ -393,17 +378,9 @@ async fn peek(agent: &str, native: bool, lower: ToolPermission) -> Value {
             tools.register_with_permission(peek, permission).unwrap();
             let owner = Arc::new(NativePeek {
                 tools: tools.snapshot(),
-                active: id == A,
             });
-            let node = MountNode::new(
-                "hya.tool/peek",
-                id,
-                MountTopology::ExclusiveStack,
-                ExecutionMode::Scoped,
-                ScopeTier::Global,
-            );
             return RuntimeSource::new(source_id, [1; 32], owner, Vec::new())
-                .with_mount_nodes(vec![node])
+                .with_mount_nodes(above(id, &[], &["hya.tool/peek"]))
                 .with_bus_instance(instance);
         }
         let canonical = format!("{}__peek", id.split_once('/').unwrap().1);
@@ -419,7 +396,8 @@ async fn peek(agent: &str, native: bool, lower: ToolPermission) -> Value {
     };
     runtime
         .refresh(|c| {
-            c.replace_bus_policies(order(&["hya.tool/peek"]));
+            let order = vec![A.to_owned(), B.to_owned()];
+            c.replace_tool_priority([("peek".to_owned(), order)].into());
             c.upsert_sources(vec![
                 mounted(A, 8, ToolPermission::ReadOnly),
                 mounted(B, 9, lower),
@@ -499,20 +477,21 @@ async fn contract_streams_resolve_like_calls_on_a_tied_mount() {
         };
         revisions.iter().map(handler).collect::<Vec<_>>()
     };
-    let publish = |policies| {
+    let publish = |bundles: &[&str]| {
         runtime
             .refresh(|c| {
-                c.replace_catalog(catalog(&[USER, A, B]));
-                c.replace_bus_policies(policies);
-                c.upsert_sources(vec![
+                c.replace_catalog(catalog(bundles));
+                let mut sources = vec![
                     source(USER, &Arc::new(Probe::default()), &[]),
                     layer(A, &a, &[1, 3], true).with_stream_handlers(streams(&a, &[1, 3])),
                     layer(B, &b, &[1, 2], true).with_stream_handlers(streams(&b, &[1, 2])),
-                ])
+                ];
+                sources.retain(|s| bundles.contains(&s.id().configured_id()));
+                c.replace_sources_of_kind(RuntimeSourceKind::Bundle, sources)
             })
             .unwrap();
     };
-    publish(BTreeMap::new());
+    publish(&[USER, A, B]);
     let dir = tempfile::tempdir().unwrap();
     let id = engine.create(create_spec(None, dir.path())).await.unwrap();
     let open = async |revision, preferred| {
@@ -530,7 +509,7 @@ async fn contract_streams_resolve_like_calls_on_a_tied_mount() {
         let exact = contract(revision);
         let target = StreamTarget::Contract(&exact);
         engine
-            .open_bus_stream(context(id), target, preferred, request, |_, _| true)
+            .open_bus_stream(context(id), target, preferred, request)
             .await
             .map(|opened| opened.provider)
     };
@@ -558,17 +537,13 @@ async fn contract_streams_resolve_like_calls_on_a_tied_mount() {
         }
         let exact = contract(revision);
         let call = engine
-            .invoke_bus(context(id), &exact, preferred, b"x".to_vec(), |_, _| true)
+            .invoke_bus(context(id), &exact, preferred, b"x".to_vec())
             .await
             .map(|(served, _)| served.provider);
         assert_eq!(call, want, "{revision} {preferred:?}");
     }
-    // A provider disabled on the mount accepts no stream and no call.
-    let disabled = MountPolicyOverride {
-        disable: [B.to_owned()].into(),
-        ..Default::default()
-    };
-    publish(BTreeMap::from([(POINT.to_owned(), disabled)]));
+    // A disabled provider accepts no stream and no call.
+    publish(&[USER, A]);
     engine.refresh_session_bundles(id).await.unwrap();
     assert_eq!(open(1, Some(B)).await, Err(Error::Missing));
     assert_eq!(open(1, None).await, Ok(A.to_owned()));
@@ -581,7 +556,7 @@ async fn contract_streams_resolve_like_calls_on_a_tied_mount() {
     ] {
         let exact = [contract(revision)];
         let found = engine
-            .discover_bus(id, USER, 7, &exact, preferred, |_, _| true)
+            .discover_bus(id, USER, 7, &exact, preferred)
             .await
             .map(|found| {
                 let ids = found.matches.into_iter().map(|m| m.provider);
@@ -589,9 +564,7 @@ async fn contract_streams_resolve_like_calls_on_a_tied_mount() {
             });
         assert_eq!(found, want.map(|id| vec![id.to_owned()]));
         let call = engine
-            .invoke_bus(context(id), &exact[0], preferred, b"x".to_vec(), |_, _| {
-                true
-            })
+            .invoke_bus(context(id), &exact[0], preferred, b"x".to_vec())
             .await
             .map(|(served, _)| served.provider);
         assert_eq!(call, want.map(str::to_owned));
@@ -611,10 +584,9 @@ async fn streams_open_on_the_selected_layer_and_pin_no_generation() {
     runtime
         .refresh(|c| {
             c.replace_catalog(catalog(&[USER, A, B]));
-            c.replace_bus_policies(order(&[POINT, FILES]));
             c.upsert_sources(vec![
                 source(USER, &Arc::new(Probe::default()), &[]),
-                layer(A, &a, &[1, 3], true),
+                layer(A, &a, &[1, 3], true).with_mount_nodes(above(A, &[B], &[POINT, FILES])),
                 layer(B, &b, &[1, 2], true).with_stream_handlers(vec![
                     stream(POINT, Some(1)),
                     stream(POINT, Some(2)),
@@ -625,7 +597,7 @@ async fn streams_open_on_the_selected_layer_and_pin_no_generation() {
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let id = engine.create(create_spec(None, dir.path())).await.unwrap();
-    let open = async |ctx: CallContext, target: StreamTarget<'_>, preferred, allowed: bool| {
+    let open = async |ctx: CallContext, target: StreamTarget<'_>, preferred| {
         let request = StreamRequest {
             stream_id: 5,
             limits: StreamLimits {
@@ -638,51 +610,48 @@ async fn streams_open_on_the_selected_layer_and_pin_no_generation() {
             metadata: Vec::new(),
         };
         engine
-            .open_bus_stream(ctx, target, preferred, request, |_, _| allowed)
+            .open_bus_stream(ctx, target, preferred, request)
             .await
     };
     let (one, two, four) = (contract(1), contract(2), contract(4));
     let exact = StreamTarget::Contract;
 
     // Only B offers revision 2. Both offer 1, and A comes first.
-    let opened = open(context(id), exact(&two), None, true).await.unwrap();
+    let opened = open(context(id), exact(&two), None).await.unwrap();
     assert_eq!((&*opened.provider, &opened.spec), (B, &Some(contract(2))));
     assert_eq!(opened.peer.downcast_ref::<u64>(), Some(&5));
     let seen = b.last();
-    assert_eq!((seen.access, seen.stack_cursor), (Access::Contract, 1));
+    assert_eq!(seen.stack_cursor, 1);
     assert_eq!(seen.mount_point.as_deref(), Some(POINT));
     assert_eq!(seen.call_chain.hops.last().unwrap().instance_id, 9);
-    let point = open(context(id), StreamTarget::Point(POINT), Some(B), true)
+    let point = open(context(id), StreamTarget::Point(POINT), Some(B))
         .await
         .unwrap();
     assert_eq!(point.spec, Some(contract(2)), "the newest contract");
-    assert_eq!(b.last().access, Access::Point);
 
-    let error = async |target, preferred, allowed| {
-        let opened = open(context(id), target, preferred, allowed).await;
+    let error = async |target, preferred| {
+        let opened = open(context(id), target, preferred).await;
         opened.err().unwrap()
     };
     // The order of the mount does not choose between equal contracts.
-    assert_eq!(error(exact(&one), None, true).await, Error::Ambiguous);
-    assert_eq!(error(exact(&one), Some(A), true).await, Error::Unsupported);
-    assert!(open(context(id), exact(&one), Some(B), true).await.is_ok());
-    assert_eq!(error(exact(&four), None, true).await, Error::Incompatible);
-    assert_eq!(error(exact(&one), None, false).await, Error::Missing);
+    assert_eq!(error(exact(&one), None).await, Error::Ambiguous);
+    assert_eq!(error(exact(&one), Some(A)).await, Error::Unsupported);
+    assert!(open(context(id), exact(&one), Some(B)).await.is_ok());
+    assert_eq!(error(exact(&four), None).await, Error::Incompatible);
     let files = StreamTarget::Point(FILES);
-    assert_eq!(error(files, None, true).await, Error::Unsupported);
-    assert_eq!(error(files, Some(B), false).await, Error::Denied);
+    assert_eq!(error(files, None).await, Error::Unsupported);
     let nobody = StreamTarget::Point("hya.api/nobody");
-    assert_eq!(error(nobody, None, true).await, Error::Missing);
+    assert_eq!(error(nobody, None).await, Error::Missing);
     // A provider cannot open its own layer, nor one already on the chain.
     let own = CallContext::new(id, B, 9, 0, CancellationToken::new());
-    let refused = open(own, files, None, true).await.err();
+    let refused = open(own, files, None).await.err();
     assert_eq!(refused, Some(Error::Unsupported), "A is on top");
     let own = CallContext::new(id, B, 9, 0, CancellationToken::new());
-    let refused = open(own, files, Some(B), true).await.err();
+    let refused = open(own, files, Some(B)).await.err();
     assert_eq!(refused, Some(Error::Denied));
     let mut looped = context(id);
     looped.call_chain = looped.call_chain.enter_hop(9, FILES).unwrap();
-    let refused = open(looped, files, Some(B), true).await.err();
+    let refused = open(looped, files, Some(B)).await.err();
     assert_eq!(refused, Some(Error::Unavailable));
 
     // An open stream counts as session work, which revokes it.
@@ -694,7 +663,7 @@ async fn streams_open_on_the_selected_layer_and_pin_no_generation() {
 
     // Released work leaves the session idle, but ends with it all the same.
     let start = async || {
-        let opened = open(context(id), exact(&two), None, true).await;
+        let opened = open(context(id), exact(&two), None).await;
         opened.unwrap().work
     };
     let (mut work, other) = (start().await, start().await);

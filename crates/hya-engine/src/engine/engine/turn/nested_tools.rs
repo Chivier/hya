@@ -23,7 +23,6 @@ use super::invocation::{ExecutionContext, TurnContext, execute_body, prepare_cap
 use crate::core_kernel::CoreError;
 use crate::engine::category::{apply_agent_model_preference, resolve_configured_agent_model};
 use crate::engine::hooks::{HookChain, ToolVisibilityOutcome, TurnHookGrants};
-use crate::engine::hya_bus::Error as BusError;
 use crate::engine::mount_table::effect_allowed;
 use crate::engine::store_bridge::ToolResultBatch;
 use crate::provider::ReasoningEffort;
@@ -350,6 +349,16 @@ impl Layer {
     }
 }
 
+/// Why a nested call has no output.
+#[derive(Debug, thiserror::Error)]
+enum NestedError {
+    /// The provider could not be called, so nothing ran.
+    #[error("the tool provider is unavailable")]
+    Unavailable,
+    #[error(transparent)]
+    Tool(#[from] ToolError),
+}
+
 /// What a nested tool gets instead of the caller's plane.
 struct LayerTools {
     turn: Weak<TurnNestedTools>,
@@ -417,64 +426,100 @@ impl TurnNestedTools {
             .and_then(|stack| stack.by_provider(provider))
             .map(|(cursor, _)| cursor)
             .ok_or(NextToolError::NotMounted)?;
-        let (_, node) = self
+        let below: Vec<_> = self
             .binding
-            .resolve_mount_next(provider, instance, &point, cursor, |_| true)
-            .map_err(|e| match e {
-                BusError::Missing => NextToolError::Bottom {
-                    point: point.clone(),
-                    provider: provider.to_owned(),
-                },
-                _ => NextToolError::NotMounted,
-            })?;
-        let below = node.provider_id.clone();
-        if self.resources.effect_ceiling().is_some_and(|ceiling| {
-            !effect_allowed(
-                node.effect_class.unwrap_or(EffectClass::ProcessExec),
-                ceiling,
-            )
-        }) {
-            return Err(NextToolError::AboveCeiling {
-                point,
-                provider: below,
-            });
+            .layers_below(provider, instance, &point, cursor)
+            .map_err(|_| NextToolError::NotMounted)?
+            .map(|(_, node)| node)
+            .collect();
+        for (i, node) in below.iter().enumerate() {
+            let below_provider = node.provider_id.clone();
+            if !self.binding.trusts(&below_provider) {
+                return Err(NextToolError::NotMounted);
+            }
+            if self.resources.effect_ceiling().is_some_and(|ceiling| {
+                !effect_allowed(
+                    node.effect_class.unwrap_or(EffectClass::ProcessExec),
+                    ceiling,
+                )
+            }) {
+                return Err(NextToolError::AboveCeiling {
+                    point,
+                    provider: below_provider,
+                });
+            }
+            let slot = point.trim_start_matches("hya.tool/");
+            let Some(resolved) = self.binding.mount_layer_tool(slot, node) else {
+                return Err(NextToolError::Unhandled {
+                    point,
+                    provider: below_provider,
+                });
+            };
+            layer.release_leaf();
+            // The last layer has nothing to fall back to.
+            let provider = (i + 1 < below.len()).then_some(below_provider.as_str());
+            if let Some(provider) = provider
+                && !self
+                    .provider_ready(provider, &resolved, &self.base.cancel)
+                    .await?
+            {
+                continue;
+            }
+            match self
+                .run_nested(slot, resolved, provider, input.clone(), layer.call)
+                .await
+            {
+                Err(NestedError::Unavailable) => {}
+                Err(NestedError::Tool(e)) => return Err(e.into()),
+                Ok(output) => {
+                    return Ok(NextTool {
+                        provider: below_provider,
+                        output,
+                    });
+                }
+            }
         }
-        let slot = point.trim_start_matches("hya.tool/");
-        let Some(resolved) = self.binding.mount_layer_tool(slot, node) else {
-            return Err(NextToolError::Unhandled {
-                point,
-                provider: below,
-            });
-        };
-        layer.release_leaf();
-        let output = self.run_nested(slot, resolved, input, layer.call).await?;
-        Ok(NextTool {
-            provider: below,
-            output,
+        Err(NextToolError::Bottom {
+            point,
+            provider: provider.to_owned(),
         })
     }
 
     async fn call_inner(&self, name: &str, input: Value) -> Result<Value, ToolError> {
-        let resolved = self
-            .resources
-            .resolve_tool(name)
-            .ok_or_else(|| super::super::tool_error::unknown_tool(name))?;
-        if resolved.tool.name() == self.caller {
-            return Err(ToolError::Input(format!(
-                "tool `{name}` cannot call itself"
-            )));
+        loop {
+            let (place, resolved) = self
+                .serving_tool(name, &self.base.cancel)
+                .await?
+                .ok_or_else(|| super::super::tool_error::unknown_tool(name))?;
+            if resolved.tool.name() == self.caller {
+                return Err(ToolError::Input(format!(
+                    "tool `{name}` cannot call itself"
+                )));
+            }
+            self.release_leaf();
+            let layers = self.resources.tool_layers(name);
+            let provider = layers.get(place).filter(|_| place + 1 < layers.len());
+            let provider = provider.map(|layer| layer.provider.as_str());
+            match self
+                .run_nested(name, resolved, provider, input.clone(), None)
+                .await
+            {
+                Err(NestedError::Unavailable) => {}
+                Err(NestedError::Tool(e)) => return Err(e),
+                Ok(output) => return Ok(output),
+            }
         }
-        self.release_leaf();
-        self.run_nested(name, resolved, input, None).await
     }
 
+    /// `provider` is set while another one can take over from it.
     async fn run_nested(
         &self,
         name: &str,
         resolved: ResolvedTool,
+        provider: Option<&str>,
         input: Value,
         parent: Option<ToolCallId>,
-    ) -> Result<Value, ToolError> {
+    ) -> Result<Value, NestedError> {
         let call = ToolCallId::new();
         let nested_call = self.calls.enqueue(call, parent);
         let mut hctx = self.hook_ctx(
@@ -489,7 +534,7 @@ impl TurnNestedTools {
             self.validate().await.map_err(core_err)?;
             let rw = tokio::select! {
                 biased;
-                () = self.base.cancel.cancelled() => return Err(ToolError::Cancelled),
+                () = self.base.cancel.cancelled() => return Err(ToolError::Cancelled.into()),
                 r = hctx.before(hooks, input, &self.hook_grants, self.wd()) => r,
             };
             if self
@@ -497,9 +542,9 @@ impl TurnNestedTools {
                 .as_ref()
                 .is_some_and(|h| !h.is_healthy())
             {
-                return Err(ToolError::Cancelled);
+                return Err(ToolError::Cancelled.into());
             }
-            rw.map_err(|r| super::super::tool_error::plugin_blocked(&r))?
+            rw.map_err(|r| ToolError::from(super::super::tool_error::plugin_blocked(&r)))?
         } else {
             input
         };
@@ -510,7 +555,7 @@ impl TurnNestedTools {
             }];
             tokio::select! {
                 biased;
-                () = self.base.cancel.cancelled() => return Err(ToolError::Cancelled),
+                () = self.base.cancel.cancelled() => return Err(ToolError::Cancelled.into()),
                 r = q.query(self.wd(), &cands) => r?.pop(),
             }
         } else {
@@ -558,6 +603,7 @@ impl TurnNestedTools {
         let started = std::time::Instant::now();
         let exec = ExecutionContext::default();
         let mut footprint_guard: Option<FootprintGuard> = None;
+        let mut unavailable = false;
         let (result, mut capture) = loop {
             let (slot, cap, queried) =
                 prepare_capture(&self.binding, &resolved, &input, &ctx, reported.as_deref())
@@ -602,6 +648,15 @@ impl TurnNestedTools {
                             true,
                         )?
                     };
+                    // As for a call of the turn, the last chance to fall back.
+                    if let Some(provider) = provider
+                        && !self
+                            .provider_ready(provider, &resolved, &self.base.cancel)
+                            .await?
+                    {
+                        unavailable = true;
+                        return Err(ToolError::Cancelled);
+                    }
                     *lock(&leaf) = permit;
                     let result = staged_guard
                         .scope(execute_body(
@@ -629,6 +684,9 @@ impl TurnNestedTools {
                 authorize_tool_call(&resolved, &input, &perm, self.message, call, false).await?;
             ef = nested_call.admit(&self.base.cancel).await?;
         };
+        if unavailable {
+            return Err(NestedError::Unavailable);
+        }
         exec.finish_capture(&mut capture, Some(&ef)).await;
         if matches!(&result, Err(ToolError::Overloaded(_))) {
             self.overloaded.store(true, Ordering::Relaxed);
@@ -707,7 +765,7 @@ impl TurnNestedTools {
             .await
             .extend(stamps.into_iter().map(|f| (f.path.clone(), f)));
         drop(footprint_guard.take());
-        result
+        Ok(result?)
     }
 
     async fn run_agent_inner(

@@ -4,27 +4,16 @@
 //! `effect_guard` never import back from `@root` (`mount_table/mod.rs`),
 //! preserving strict sibling module acyclicity.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub use hya_domain::domain::bus_mount::{
     EffectCeiling, ExecutionMode, MountPoint, MountTopology, ScopeTier,
 };
 use hya_domain::domain::effects::EffectClass;
 
-/// Per-mount-point policy overrides from `[bus.mounts."<point>"]` and `$HYA_BUS_POLICY`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MountPolicyOverride {
-    /// Highest-precedence administrator environment lock (`$HYA_BUS_POLICY`).
-    pub admin_owner: Option<String>,
-    /// User-configured active owner for an exclusive stack.
-    pub owner: Option<String>,
-    /// Explicit numeric priority per provider (higher ranks earlier/above).
-    pub priority: BTreeMap<String, i32>,
-    /// Explicit provider ordering (front ranks highest/runs first).
-    pub order: Vec<String>,
-    /// Providers explicitly disabled on this mount point.
-    pub disable: BTreeSet<String>,
-}
+/// The user's order of the providers of each tool name (`[tools.priority]`).
+/// The first listed provider that is present ranks highest.
+pub type ToolPriority = BTreeMap<String, Vec<String>>;
 
 /// A single registered mount candidate before adjudication.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +48,11 @@ pub struct MountNode {
     pub canonical_name: Option<String>,
     /// Optional schema digest (for contracts and `hya.reducer/<ns>` takeover checks).
     pub contract_digest: Option<[u8; 32]>,
+    /// When the provider was first installed, in milliseconds. It orders `hya.tool/*`.
+    pub installed_at: i64,
+    /// Whether the provider can be called. One that cannot keeps its place in
+    /// the stack of a tool, but the next one serves.
+    pub available: bool,
 }
 
 impl MountNode {
@@ -87,6 +81,8 @@ impl MountNode {
             needs_start: false,
             canonical_name: None,
             contract_digest: None,
+            installed_at: 0,
+            available: true,
         }
     }
 }
@@ -107,7 +103,7 @@ pub enum MountStatus {
 /// Reason an exclusive mount point experienced a conflict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictReason {
-    /// Two or more providers at the same effective rank had neither policy order nor `replaces`.
+    /// Two or more providers at the same effective rank did not declare `replaces`.
     UndeclaredSameTierTie,
     /// Providers formed a cycle in their `replaces` declarations.
     ReplacesCycle,
@@ -127,16 +123,24 @@ pub struct ResolvedExclusiveStack {
 }
 
 impl ResolvedExclusiveStack {
-    /// Return the active owner at the top of the stack, if any.
-    #[must_use]
-    pub fn active(&self) -> Option<&MountNode> {
-        self.stack.first()
+    /// The layers that may serve a call, highest first: those of available
+    /// providers, or every layer if no provider is available.
+    pub fn candidates(&self) -> impl Iterator<Item = (usize, &MountNode)> {
+        let any = self.stack.iter().any(|node| node.available);
+        let layers = self.stack.iter().enumerate();
+        layers.filter(move |(_, node)| node.available || !any)
     }
 
-    /// Return the next fallback provider below `current_cursor` for `bus::invoke_next`.
+    /// Return the layer that serves the mount point, if any.
     #[must_use]
-    pub fn next_after(&self, current_cursor: usize) -> Option<&MountNode> {
-        self.stack.get(current_cursor.checked_add(1)?)
+    pub fn active(&self) -> Option<&MountNode> {
+        self.candidates().next().map(|(_, node)| node)
+    }
+
+    /// The layers below `current_cursor` that `bus::invoke_next` may reach.
+    pub fn below(&self, current_cursor: usize) -> impl Iterator<Item = (usize, &MountNode)> {
+        let layers = self.stack.iter().enumerate();
+        layers.filter(move |(cursor, node)| *cursor > current_cursor && node.available)
     }
 
     /// Look up a provider explicitly by ID within the resolved active stack.
@@ -199,6 +203,15 @@ impl ResolvedMount {
         }
     }
 
+    /// Return the stack of an exclusive mount.
+    #[must_use]
+    pub const fn exclusive(&self) -> Option<&ResolvedExclusiveStack> {
+        match self {
+            Self::Exclusive(stack) => Some(stack),
+            _ => None,
+        }
+    }
+
     /// Return the topology of this resolved mount.
     #[must_use]
     pub const fn topology(&self) -> MountTopology {
@@ -231,7 +244,7 @@ pub enum MountDiagnostic {
         point: String,
         cycle_members: Vec<String>,
     },
-    /// Multiple mutable pipeline nodes share a tier with no `before`/`after` or policy order.
+    /// Multiple mutable pipeline nodes share a tier with no `before`/`after`.
     UnlockedPipelineOrder {
         point: String,
         tier: ScopeTier,
@@ -283,15 +296,9 @@ impl MountDiagnostic {
 }
 
 /// Deduplicate candidates by `provider_id`, retaining the highest `ScopeTier`.
-pub(crate) fn dedupe_by_provider(
-    nodes: Vec<MountNode>,
-    disable: Option<&BTreeSet<String>>,
-) -> Vec<MountNode> {
+pub(crate) fn dedupe_by_provider(nodes: Vec<MountNode>) -> Vec<MountNode> {
     let mut best: BTreeMap<String, MountNode> = BTreeMap::new();
     for node in nodes {
-        if disable.is_some_and(|d| d.contains(&node.provider_id)) {
-            continue;
-        }
         match best.get(&node.provider_id) {
             Some(existing) if existing.tier >= node.tier => {}
             _ => {

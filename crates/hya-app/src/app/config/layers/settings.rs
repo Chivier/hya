@@ -20,7 +20,7 @@ use crate::app::provider_sources::StartupProviders;
 use crate::bundle::BuiltinBundleSelection;
 use crate::engine::{
     AgentModelConfiguration, CatalogScopeCacheConfig, CategoryRegistry, StreamGovernorPolicy,
-    TokenAccountingMode,
+    TokenAccountingMode, mount_table::ToolPriority,
 };
 use crate::plugin::mcp::McpServerConfig;
 use crate::provider::ReasoningEffort;
@@ -66,7 +66,7 @@ getters!(EngineSettings {
     pub permission_preset -> Option<&str> : |s| s.file.permission_preset.as_deref();
     pub(crate) resolved_config_file -> PathBuf : |s| s.config_file.clone().unwrap_or_else(active_config_path);
     pub builtin_bundles -> &BuiltinBundleSelection : |s| &s.file.bundles.builtin;
-    pub bus_config -> &super::BusConfigFile : |s| &s.file.bus;
+    pub tool_priority -> ToolPriority : |s| s.file.tools.as_ref().map(|t| t.priority.clone()).unwrap_or_default();
     pub bundle_session_idle -> Duration : |s| Duration::from_secs(s.file.bundles.session_idle_secs);
     pub reasoning -> Option<ReasoningEffort> : |s| s.file.reasoning.as_deref().and_then(ReasoningEffort::parse);
     pub code_mode -> CodeMode : |s| s.file.tools.as_ref().map_or_else(CodeMode::default, |t| t.code.mode);
@@ -403,5 +403,33 @@ mod tests {
             assert!(parse_config(&format!("schema_version = 3\n[admission]\n{bad}")).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn tool_priority_belongs_to_the_user_and_names_providers() -> anyhow::Result<()> {
+        let table = |body: &str| format!("schema_version = 3\n[tools.priority]\n{body}");
+        let good = r#"grep = ["acme/search", "plugin:local", "builtin"]"#;
+        let settings = EngineSettings {
+            file: parse_config(&table(good))?,
+            ..Default::default()
+        };
+        assert_eq!(
+            settings.tool_priority()["grep"],
+            ["acme/search", "plugin:local", "builtin"]
+        );
+        for bad in [
+            r#"grep = "acme/search""#,
+            r#"grep = ["search"]"#,
+            r#"grep = ["plugin:"]"#,
+            r#""hya.tool/grep" = ["builtin"]"#,
+        ] {
+            assert!(parse_config(&table(bad)).is_err(), "{bad}");
+        }
+        let removed = "schema_version = 3\n[bus.mounts]\n";
+        assert!(parse_config(removed).is_err());
+        let file = std::path::Path::new("config.toml");
+        let project = toml::from_str(&format!("[tools.priority]\n{good}"))?;
+        assert!(super::super::validate_project(file, &project).is_err());
+        super::super::validate_project(file, &toml::from_str("[tools.code]\n")?)
     }
 }
