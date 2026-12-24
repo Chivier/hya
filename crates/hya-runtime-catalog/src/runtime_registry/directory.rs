@@ -6,6 +6,7 @@ use crate::bundle_apis::SourceApis;
 use crate::hooks::HookEntry;
 use crate::hya_bus::{
     Discovery, Endpoint, Error, MAX_ACCEPT, MAX_MATCHES, Match, MountHandler, Offer, Spec,
+    StreamHandler,
 };
 use std::collections::{HashMap, hash_map::Entry};
 use std::hash::BuildHasher;
@@ -18,6 +19,7 @@ pub(super) struct SourceSlot {
     pub(super) apis: Option<Arc<SourceApis>>,
     pub(super) offers: Arc<[Offer]>,
     pub(super) handlers: Arc<[MountHandler]>,
+    pub(super) streams: Arc<[StreamHandler]>,
 }
 
 #[derive(Clone, Copy)]
@@ -137,6 +139,12 @@ impl SnapshotDirectory {
             .iter()
             .find(|h| h.point == point)
             .map(|h| &h.endpoint)
+    }
+
+    pub(super) fn streams(&self, id: &str) -> &[StreamHandler] {
+        self.active
+            .get(id)
+            .map_or(&[], |s| &self.sources[s.index].streams)
     }
 
     pub(super) fn is_caller(&self, id: &str, instance: u64) -> bool {
@@ -317,6 +325,7 @@ mod tests {
                 offer("test/text", "normalize"),
             ]),
             handlers: Arc::default(),
+            streams: Arc::default(),
         });
         let bucket = Bucket {
             first: Slot { source: 0, row: 0 },

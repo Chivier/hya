@@ -1,9 +1,12 @@
 //! hya-bus transport boundary (`CapabilityDirectory 16@2`).
 //! Handles exact contract calls, mount-point routing, `InvokeNext` stack
 //! delegation from a mounted capability, API or tool, `PreparedEventCapability`
-//! minting, and Slab-backed `OpenStream` conduits.
+//! minting, and `OpenStream` between two native bundles or to a JS process.
 mod drivers;
+mod process;
 mod provider;
+mod stream;
+pub(crate) use process::streams as process_streams;
 pub(crate) use provider::{Generation, offers};
 
 use std::collections::BTreeMap;
@@ -12,8 +15,9 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+use crate::app::bus_bridge::{self, NativeSide};
 use crate::app::host_runtime::bus::Dispatch;
-use crate::engine::hya_bus::{self as bus, Access, Error, LayerReply};
+use crate::engine::hya_bus::{self as bus, Access, Error, LayerReply, StreamRequest, StreamTarget};
 use crate::engine::mount_table::{MountStatus, ResolvedMount};
 use crate::tool::host_runtime::{BundleApiInvocation, ports::ExtensionDispatch as _};
 use crate::tool_loader::{Attachment, BusCallPort, BusContext, BusFrame, BusHost, BusLayer};
@@ -37,6 +41,7 @@ use crate::app::host_runtime::bus::RouteDecision;
 use crate::app::native_rpc::LazyLoaded;
 
 use crate::app::native_generation::bus::{read_spec, write_spec};
+use stream::{conduit, conduit_ref, stream_limits};
 
 static NEXT_BUS_STREAM_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -66,7 +71,10 @@ fn status(error: Error) -> CallError {
         Error::Invalid => STATUS_INVALID_ARGUMENT,
         Error::Limit => STATUS_RESOURCE_EXHAUSTED,
         Error::Missing => STATUS_NOT_FOUND,
-        Error::Incompatible | Error::Ambiguous | Error::Conflict => STATUS_FAILED_PRECONDITION,
+        Error::Incompatible | Error::Ambiguous | Error::Conflict | Error::Refused => {
+            STATUS_FAILED_PRECONDITION
+        }
+        Error::Unsupported => STATUS_UNIMPLEMENTED,
         Error::Denied => STATUS_PERMISSION_DENIED,
         Error::Unavailable => STATUS_UNAVAILABLE,
         Error::Cancelled => STATUS_CANCELLED,
@@ -910,79 +918,92 @@ impl BusHost for Directory {
     ) -> BoxFuture<'a, Result<h::OpenBusStreamResponse, CallError>> {
         Box::pin(self.host.on_host(async move {
             let caller = self.authorize(&ctx)?;
-            let id = &caller.description.bundle_id;
-            let point = if let Some(p) = &req.mount_point {
-                p.clone()
-            } else if let Some(spec) = &req.exact {
-                format!("{}/{}", spec.namespace, spec.operation)
-            } else {
-                return Err(status(Error::Invalid));
+            let session = ctx.session.ok_or(STATUS_PERMISSION_DENIED)?;
+            let limits = stream_limits(&req);
+            let exact = req.exact.map(read_spec).transpose().map_err(status)?;
+            let target = match (&exact, req.mount_point.as_deref()) {
+                (Some(exact), Some(point))
+                    if point != format!("{}/{}", exact.namespace, exact.operation) =>
+                {
+                    return Err(refused(
+                        STATUS_INVALID_ARGUMENT,
+                        "mount point does not name the requested contract",
+                    ));
+                }
+                (Some(exact), _) => StreamTarget::Contract(exact),
+                (None, Some(point)) => {
+                    MountPoint::parse(point).map_err(|_| status(Error::Invalid))?;
+                    StreamTarget::Point(point)
+                }
+                (None, None) => return Err(status(Error::Invalid)),
             };
-            let policy = self.host.bus.policy.snapshot();
-            if policy.route_decision(id, &point, false) != RouteDecision::Allow {
+            if self.host.bus.policy.snapshot().discover_only {
                 return Err(status(Error::Denied));
             }
-            let session = ctx.session.ok_or(STATUS_PERMISSION_DENIED)?;
+            let lifetime = port.call_lifetime().ok_or(STATUS_CANCELLED)?;
+            // They close if anything below fails.
+            let (recv, to_bundle) = port.open_bus_conduit(conduit(&limits, HOST_TO_BUNDLE))?;
+            let (send, from_bundle) = port.open_bus_conduit(conduit(&limits, BUNDLE_TO_HOST))?;
+            let request = StreamRequest {
+                stream_id: NEXT_BUS_STREAM_ID.fetch_add(1, Ordering::Relaxed),
+                limits,
+                metadata: req.metadata,
+            };
+            let stream_id = request.stream_id;
+            let access = match target {
+                StreamTarget::Contract(_) => Access::Contract,
+                StreamTarget::Point(_) => Access::Point,
+            };
+            let call = Self::call_context(&ctx, &caller, session, access);
+            let (cancel, authority) = (call.cancel.clone(), call.clone());
             let engine = self.host.engine().map_err(|_| status(Error::Unavailable))?;
-            let binding = engine
-                .acquire_session_catalog(session)
-                .await
-                .map_err(|_| status(Error::Unavailable))?;
-            let stack = binding
-                .mount_table()
-                .exclusive(&point)
-                .ok_or_else(|| status(Error::Missing))?;
-            if stack.status == MountStatus::Conflict {
-                return Err(status(Error::Conflict));
-            }
-            let target = match req.preferred_provider.as_deref() {
-                Some(p) => stack.by_provider(p).map(|(_, n)| n),
-                None => stack.active(),
-            }
-            .ok_or_else(|| status(Error::Missing))?;
-            if !target.supports_stream {
-                return Err(status(Error::Incompatible));
-            }
-
-            let session_cap = req.session_byte_cap.clamp(1024, 16 * 1024 * 1024);
-            let global_cap = req.global_byte_cap.max(session_cap);
-            let session_recs = req.session_record_cap.clamp(16, 4096);
-            let global_recs = req.global_record_cap.max(session_recs);
-            let delivery_class = match req.delivery_class {
-                1..=3 => req.delivery_class as u32,
-                _ => DELIVERY_LOSSLESS_ORDERED,
+            let open = engine.open_bus_stream(
+                call,
+                target,
+                req.preferred_provider.as_deref(),
+                request,
+                |provider, spec| {
+                    let point = match target {
+                        StreamTarget::Contract(_) => "",
+                        StreamTarget::Point(point) => point,
+                    };
+                    self.permits(&authority, point, provider, spec)
+                },
+            );
+            let opened = Self::until_retired(&caller, &cancel, open).await?;
+            ctx.check()?;
+            let provider = opened
+                .peer
+                .downcast::<bus_bridge::Provider>()
+                .map_err(|_| status(Error::BadReply))?;
+            let (caller_retired, provider_retired) = (caller.bus.retirement(), provider.retired());
+            let work = opened.work;
+            let ended = async move {
+                tokio::select! {
+                    () = lifetime.cancelled() => "the caller's call ended",
+                    () = caller_retired.cancelled() => "the caller retired",
+                    () = provider_retired.cancelled() => "the provider retired",
+                    () = work.cancellation().cancelled() => "the session's work was cancelled",
+                }
             };
-            let max_record = session_cap.saturating_sub(size_of::<ConduitRecordHeader>() as u64);
-
-            let send_cfg = ConduitConfig {
-                struct_size: size_of::<ConduitConfig>() as u32,
-                direction: BUNDLE_TO_HOST,
-                delivery_class,
-                record_kind: CONDUIT_RECORD_DATA,
-                session_byte_cap: session_cap,
-                global_byte_cap: global_cap,
-                session_record_cap: session_recs as usize,
-                global_record_cap: global_recs as usize,
+            let caller_side = NativeSide {
+                to_bundle,
+                from_bundle,
             };
-            let recv_cfg = ConduitConfig {
-                direction: HOST_TO_BUNDLE,
-                ..send_cfg
+            tokio::spawn(bus_bridge::run(stream_id, caller_side, *provider, ended));
+            let conduit = |id| {
+                Some(w::ConduitRef {
+                    id,
+                    ..conduit_ref(&limits)
+                })
             };
-            let (send_id, _send_conduit) = port.open_bus_conduit(send_cfg)?;
-            let (recv_id, _recv_conduit) = port.open_bus_conduit(recv_cfg)?;
-            let stream_id = NEXT_BUS_STREAM_ID.fetch_add(1, Ordering::Relaxed);
             Ok(h::OpenBusStreamResponse {
-                served_by: Some(mount_match(target.provider_id.clone())),
-                send_conduit: Some(w::ConduitRef {
-                    id: send_id,
-                    conduit_cap: global_cap,
-                    max_record_bytes: max_record,
+                served_by: Some(h::CapabilityMatch {
+                    provider: opened.provider,
+                    spec: opened.spec.map(write_spec),
                 }),
-                recv_conduit: Some(w::ConduitRef {
-                    id: recv_id,
-                    conduit_cap: global_cap,
-                    max_record_bytes: max_record,
-                }),
+                send_conduit: conduit(send),
+                recv_conduit: conduit(recv),
                 stream_id,
             })
         }))

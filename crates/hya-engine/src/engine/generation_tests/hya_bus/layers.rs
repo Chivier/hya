@@ -1,6 +1,9 @@
 //! Calls by mount point and delegation below the layer that a caller owns.
 use super::*;
-use crate::engine::hya_bus::{Access, LayerReply, MountHandler};
+use crate::engine::hya_bus::{
+    Access, LayerReply, MountHandler, StreamEndpoint, StreamHandler, StreamLimits, StreamPeer,
+    StreamRequest, StreamTarget,
+};
 use crate::engine::mount_table::{
     ExecutionMode, MountNode, MountPolicyOverride, MountTopology, ScopeTier,
 };
@@ -33,6 +36,18 @@ impl Endpoint for Layer {
     ) -> BoxFuture<'a, Result<Vec<u8>, Error>> {
         self.0.lock().unwrap().push(ctx);
         Box::pin(async move { Ok(body) })
+    }
+}
+
+impl StreamEndpoint for Layer {
+    fn open_stream<'a>(
+        &'a self,
+        ctx: CallContext,
+        _: Option<&'a Spec>,
+        request: StreamRequest,
+    ) -> BoxFuture<'a, Result<StreamPeer, Error>> {
+        self.0.lock().unwrap().push(ctx);
+        Box::pin(async move { Ok(Box::new(request.stream_id) as StreamPeer) })
     }
 }
 
@@ -365,4 +380,97 @@ async fn a_lower_tool_layer_above_the_agents_ceiling_is_not_run_or_skipped() {
             ),
         })
     );
+}
+
+/// Streams select a layer like calls do, and never skip one that cannot stream.
+#[tokio::test]
+async fn streams_open_on_the_selected_layer_and_pin_no_generation() {
+    let (engine, runtime, _store) = make_engine(Arc::new(ProviderRouter::new())).await;
+    let (a, b) = (Arc::new(Layer::default()), Arc::new(Layer::default()));
+    let stream = |point: &str, revision: Option<u32>| StreamHandler {
+        point: point.into(),
+        spec: revision.map(contract),
+        endpoint: b.clone(),
+    };
+    runtime
+        .refresh(|c| {
+            c.replace_catalog(catalog(&[USER, A, B]));
+            c.replace_bus_policies(order(&[POINT, FILES]));
+            c.upsert_sources(vec![
+                source(USER, &Arc::new(Probe::default()), &[]),
+                layer(A, &a, &[1, 3], true),
+                layer(B, &b, &[1, 2], true).with_stream_handlers(vec![
+                    stream(POINT, Some(1)),
+                    stream(POINT, Some(2)),
+                    stream(FILES, None),
+                ]),
+            ])
+        })
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let id = engine.create(create_spec(None, dir.path())).await.unwrap();
+    let open = async |ctx: CallContext, target: StreamTarget<'_>, preferred, allowed: bool| {
+        let request = StreamRequest {
+            stream_id: 5,
+            limits: StreamLimits {
+                delivery_class: 1,
+                session_bytes: 1024,
+                total_bytes: 2048,
+                session_records: 16,
+                total_records: 32,
+            },
+            metadata: Vec::new(),
+        };
+        engine
+            .open_bus_stream(ctx, target, preferred, request, |_, _| allowed)
+            .await
+    };
+    let (one, two, four) = (contract(1), contract(2), contract(4));
+    let exact = StreamTarget::Contract;
+
+    // Only B offers revision 2. Both offer 1, and A comes first.
+    let opened = open(context(id), exact(&two), None, true).await.unwrap();
+    assert_eq!((&*opened.provider, &opened.spec), (B, &Some(contract(2))));
+    assert_eq!(opened.peer.downcast_ref::<u64>(), Some(&5));
+    let seen = b.last();
+    assert_eq!((seen.access, seen.stack_cursor), (Access::Contract, 1));
+    assert_eq!(seen.mount_point.as_deref(), Some(POINT));
+    assert_eq!(seen.call_chain.hops.last().unwrap().instance_id, 9);
+    let point = open(context(id), StreamTarget::Point(POINT), Some(B), true)
+        .await
+        .unwrap();
+    assert_eq!(point.spec, Some(contract(2)), "the newest contract");
+    assert_eq!(b.last().access, Access::Point);
+
+    let error = async |target, preferred, allowed| {
+        let opened = open(context(id), target, preferred, allowed).await;
+        opened.err().unwrap()
+    };
+    assert_eq!(error(exact(&one), None, true).await, Error::Unsupported);
+    assert!(open(context(id), exact(&one), Some(B), true).await.is_ok());
+    assert_eq!(error(exact(&four), None, true).await, Error::Incompatible);
+    assert_eq!(error(exact(&one), None, false).await, Error::Missing);
+    let files = StreamTarget::Point(FILES);
+    assert_eq!(error(files, None, true).await, Error::Unsupported);
+    assert_eq!(error(files, Some(B), false).await, Error::Denied);
+    let nobody = StreamTarget::Point("hya.api/nobody");
+    assert_eq!(error(nobody, None, true).await, Error::Missing);
+    // A provider cannot open its own layer, nor one already on the chain.
+    let own = CallContext::new(id, B, 9, 0, CancellationToken::new());
+    let refused = open(own, files, None, true).await.err();
+    assert_eq!(refused, Some(Error::Unsupported), "A is on top");
+    let own = CallContext::new(id, B, 9, 0, CancellationToken::new());
+    let refused = open(own, files, Some(B), true).await.err();
+    assert_eq!(refused, Some(Error::Denied));
+    let mut looped = context(id);
+    looped.call_chain = looped.call_chain.enter_hop(9, FILES).unwrap();
+    let refused = open(looped, files, Some(B), true).await.err();
+    assert_eq!(refused, Some(Error::Unavailable));
+
+    // An open stream counts as session work, which revokes it.
+    assert!(engine.has_active_service_work(id));
+    engine.cancel_service_work(id).await;
+    assert!(opened.work.cancellation().is_cancelled());
+    drop((opened, point));
+    assert!(!engine.has_active_service_work(id));
 }

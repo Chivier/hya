@@ -326,6 +326,21 @@ mod execute_bounds;
 #[path = "layers.rs"]
 mod layers;
 
+#[path = "streams.rs"]
+mod streams;
+
+fn monotonic_ns() -> u64 {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: clock_gettime writes a timespec on success.
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) },
+        0
+    );
+    // SAFETY: the call above succeeded.
+    let now = unsafe { time.assume_init() };
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+}
+
 /// A provider already inside foreign code may outlive the caller's deadline.
 async fn check_slow_provider(
     client: &dyn NativeDriver,
@@ -335,15 +350,7 @@ async fn check_slow_provider(
     let marker = root.join("slow-provider");
     let mut request = input.clone();
     request.payload = format!("slow:{}", marker.display()).into_bytes();
-    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
-    // SAFETY: clock_gettime writes a timespec on success.
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) },
-        0
-    );
-    // SAFETY: the call above succeeded.
-    let now = unsafe { time.assume_init() };
-    request.deadline_mono_ns = now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64 + 50_000_000;
+    request.deadline_mono_ns = monotonic_ns() + 50_000_000;
     let start = std::time::Instant::now();
     let result = tokio::time::timeout(
         Duration::from_secs(3),

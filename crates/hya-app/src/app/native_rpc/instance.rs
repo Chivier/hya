@@ -74,6 +74,11 @@ impl Instance {
         self.retired.cancelled().await;
     }
 
+    /// Observe retirement without keeping this instance alive.
+    pub(in crate::app) fn retirement(&self) -> tokio_util::sync::CancellationToken {
+        self.retired.clone()
+    }
+
     /// A native endpoint may ignore cancellation. Detach cleanup after the
     /// normal teardown budget, keeping its generation alive until the last
     /// callback. Never send STOP concurrently with an admitted execution.

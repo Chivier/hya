@@ -2,7 +2,7 @@
 use super::directory::{Resolution, SourceSlot};
 use super::{RefRes, RuntimeSource, RuntimeSourceKind, TurnBinding, inv};
 use crate::hooks::HookChain;
-use crate::hya_bus::{Endpoint, Error, MAX_OFFERS, MountHandler, Offer, Spec};
+use crate::hya_bus::{Endpoint, Error, MAX_OFFERS, MountHandler, Offer, Spec, StreamHandler};
 use crate::mount_table::{MountNode, MountStatus};
 use std::{collections::HashSet, sync::Arc};
 
@@ -22,6 +22,7 @@ impl RuntimeSource {
             apis: self.apis.clone(),
             offers: Arc::clone(self.offers.as_ref().ok()?),
             handlers: Arc::clone(&self.mount_handlers),
+            streams: Arc::clone(&self.stream_handlers),
         })
     }
 
@@ -38,6 +39,11 @@ impl RuntimeSource {
         self
     }
 
+    pub fn with_stream_handlers(mut self, handlers: Vec<StreamHandler>) -> Self {
+        self.stream_handlers = handlers.into();
+        self
+    }
+
     pub(super) fn validate_bus(&self) -> RefRes<()> {
         self.offers
             .as_ref()
@@ -50,6 +56,7 @@ impl RuntimeSource {
             return false;
         };
         let (m, n) = (&self.mount_handlers, &other.mount_handlers);
+        let (s, t) = (&self.stream_handlers, &other.stream_handlers);
         (Arc::ptr_eq(a, b)
             || (a.len() == b.len()
                 && a.iter()
@@ -59,6 +66,10 @@ impl RuntimeSource {
             && m.iter()
                 .zip(n.iter())
                 .all(|(a, b)| a.point == b.point && Arc::ptr_eq(&a.endpoint, &b.endpoint))
+            && s.len() == t.len()
+            && s.iter().zip(t.iter()).all(|(a, b)| {
+                a.point == b.point && a.spec == b.spec && Arc::ptr_eq(&a.endpoint, &b.endpoint)
+            })
     }
 }
 
@@ -177,6 +188,48 @@ impl TurnBinding {
         Ok((cursor, node))
     }
 
+    /// Find the highest layer, or the `preferred` one, that offers exactly
+    /// `spec`. A layer that offers it for calls only is not skipped.
+    pub fn resolve_mount_contract(
+        &self,
+        caller: &str,
+        caller_instance: u64,
+        spec: &Spec,
+        preferred: Option<&str>,
+        allow: impl Fn(&str) -> bool,
+    ) -> Result<(usize, &MountNode), Error> {
+        spec.validate()?;
+        self.admit_caller(caller, caller_instance)?;
+        let point = format!("{}/{}", spec.namespace, spec.operation);
+        let stack = self
+            .snapshot
+            .mount_table
+            .exclusive(&point)
+            .ok_or(Error::Missing)?;
+        if stack.status == MountStatus::Conflict {
+            return Err(Error::Conflict);
+        }
+        let mut visible = false;
+        for (cursor, node) in stack.stack.iter().enumerate() {
+            let id = node.provider_id.as_str();
+            if id == caller || preferred.is_some_and(|p| p != id) || !self.trusts(id) || !allow(id)
+            {
+                continue;
+            }
+            visible = true;
+            if self.bus_offers(id).iter().any(|o| o.spec == *spec)
+                || self.stream_handler(id, &point, Some(spec)).is_some()
+            {
+                return Ok((cursor, node));
+            }
+        }
+        Err(if visible {
+            Error::Incompatible
+        } else {
+            Error::Missing
+        })
+    }
+
     /// Advance `stack_cursor` by one along the pinned `ExclusiveStack` for `bus::invoke_next`.
     ///
     /// The caller must own the layer at `current_cursor`. Returns
@@ -217,5 +270,21 @@ impl TurnBinding {
     /// The capability handler `provider` exports for a system mount point.
     pub fn mount_handler(&self, provider: &str, point: &str) -> Option<&Arc<dyn Endpoint>> {
         self.snapshot.directory.handler(provider, point)
+    }
+
+    /// How `provider` opens streams on a mount point: at the `exact` contract
+    /// if there is one, otherwise at its newest.
+    pub fn stream_handler(
+        &self,
+        provider: &str,
+        point: &str,
+        exact: Option<&Spec>,
+    ) -> Option<&StreamHandler> {
+        self.snapshot
+            .directory
+            .streams(provider)
+            .iter()
+            .filter(|h| h.point == point && (exact.is_none() || h.spec.as_ref() == exact))
+            .max_by_key(|h| h.spec.as_ref().map(|s| (s.major, s.revision)))
     }
 }

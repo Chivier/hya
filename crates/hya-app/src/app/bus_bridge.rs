@@ -1,122 +1,224 @@
-//! Bidirectional async bridge between Native ABI v3 Slab Conduits
-//! (`conduit_*_batch`) and JS `ProcessBus` v2 64-frame credit-window stdio streams.
-
-#![cfg(all(unix, feature = "native-v3"))]
-
+//! Join the two sides of an accepted bus stream. Each side is a pair of native
+//! conduits or a `ProcessBus` v2 stdio stream.
+//!
+//! The directions run independently, and every buffer between them is bounded,
+//! so a peer that stops reading only stalls its own sender.
 use std::collections::VecDeque;
 
-use crate::plugin::{BusStreamEvent, BusStreamHandle};
-use crate::tool_loader::{Conduit, ConduitItem, Slab};
+use crate::plugin::{
+    BusStreamEvent, BusStreamFrame, BusStreamHandle, BusStreamReceiver, BusStreamSender,
+    PluginError,
+};
+use crate::tool_loader::{Conduit, ConduitEnd, ConduitItem, Slab};
 use hya_native_v3_wire::ffi::{
-    CONDUIT_RECORD_DATA, ConduitRecordHeader, MEDIA_OPAQUE, STATUS_OK, STATUS_TRY_AGAIN,
+    CONDUIT_RECORD_DATA, ConduitRecordHeader, MEDIA_OPAQUE, STATUS_CLOSED, STATUS_OK, StatusCode,
 };
 use tokio_util::sync::CancellationToken;
 
-/// Pump frames transparently between a Native ABI v3 Slab Conduit pair
-/// (`host_to_native` / `native_to_host`) and a JS `ProcessBus` v2
-/// 64-frame credit-window [`BusStreamHandle`].
-///
-/// - Native -> JS frames are drained via `drain_batch` and sent through
-///   `js_stream.send` respecting the 64-frame sliding credit window.
-/// - JS -> Native frames are received via `js_stream.recv` (replenishing JS
-///   credits via `bus/stream_credit`) and pushed into `host_to_native` via
-///   `push_batch` / `wait_writable`.
-pub async fn bridge_native_conduits_and_js_stream(
-    host_to_native: Option<Conduit>,
-    native_to_host: Option<Conduit>,
-    mut js_stream: BusStreamHandle,
-    session_key: u64,
+/// Host ends of one bundle's conduits.
+pub(crate) struct NativeSide {
+    /// Records for the bundle.
+    pub(crate) to_bundle: Conduit,
+    /// Records from the bundle.
+    pub(crate) from_bundle: Conduit,
+}
+
+/// The side of a provider that accepted the stream.
+pub(crate) enum Provider {
+    Native {
+        side: NativeSide,
+        retired: CancellationToken,
+    },
+    Process(BusStreamHandle),
+}
+
+impl Provider {
+    /// Resolves when the provider's generation retires. A process ends its
+    /// stream itself, because its connection closes.
+    pub(crate) fn retired(&self) -> CancellationToken {
+        match self {
+            Self::Native { retired, .. } => retired.clone(),
+            Self::Process(_) => CancellationToken::new(),
+        }
+    }
+}
+
+/// Carry records both ways until both directions have closed or `ended`
+/// resolves with a reason. Every conduit is closed on return.
+pub(crate) async fn run(
     stream_id: u64,
-    cancel: CancellationToken,
+    caller: NativeSide,
+    provider: Provider,
+    ended: impl Future<Output = &'static str>,
 ) {
-    let mut seq: u64 = 0;
-    loop {
-        let native_readable = async {
-            match &native_to_host {
-                Some(conduit) => conduit.wait_readable(session_key).await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                let _ = js_stream.close(Some("cancelled")).await;
-                break;
-            }
-            js_ev = js_stream.recv() => {
-                match js_ev {
-                    Some(BusStreamEvent::Data(payload)) => {
-                        let Some(conduit) = &host_to_native else {
-                            continue;
-                        };
-                        seq = seq.saturating_add(1);
-                        let payload_len = payload.len();
-                        let slab = Slab::new(MEDIA_OPAQUE, payload.into_boxed_slice());
-                        let header = ConduitRecordHeader {
-                            header_size: size_of::<ConduitRecordHeader>() as u32,
-                            kind: CONDUIT_RECORD_DATA,
-                            flags: 0,
-                            session_id: session_key,
-                            stream_id,
-                            conflation_key: 0,
-                            seq,
-                            slab_id: 0,
-                            slab_offset: 0,
-                            payload_len,
-                        };
-                        let mut queue = VecDeque::from([ConduitItem {
-                            header,
-                            payload: Some(slab),
-                        }]);
-                        while !queue.is_empty() {
-                            let (status, _) = conduit.push_batch(&mut queue);
-                            if status == STATUS_OK {
-                                break;
-                            }
-                            if status == STATUS_TRY_AGAIN {
-                                if let Some(front) = queue.front()
-                                    && conduit.wait_writable(front).await.is_err()
-                                {
-                                    let _ = js_stream.close(Some("native conduit closed")).await;
-                                    return;
-                                }
-                                continue;
-                            }
-                            let _ = js_stream.close(Some("native conduit push failed")).await;
-                            return;
-                        }
-                    }
-                    Some(BusStreamEvent::Closed(_)) | None => {
-                        break;
-                    }
-                }
-            }
-            ready = native_readable => {
-                if ready.is_err() {
-                    let _ = js_stream.close(None).await;
-                    break;
-                }
-                let Some(conduit) = &native_to_host else {
-                    continue;
-                };
-                match conduit.drain_batch(session_key, 32) {
-                    Ok(items) => {
-                        for item in items {
-                            let bytes = item
-                                .payload
-                                .as_ref()
-                                .map_or(&[][..], Slab::bytes);
-                            if js_stream.send(bytes).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        let _ = js_stream.close(None).await;
-                        break;
-                    }
-                }
+    match provider {
+        Provider::Native { side, .. } => {
+            tokio::select! {
+                biased;
+                _ = ended => {}
+                _ = async {
+                    tokio::join!(
+                        forward(&caller.from_bundle, &side.to_bundle),
+                        forward(&side.from_bundle, &caller.to_bundle),
+                    )
+                } => {}
             }
         }
+        Provider::Process(stream) => {
+            let (sender, mut receiver) = stream.split();
+            let reason = tokio::select! {
+                biased;
+                reason = ended => Some(reason),
+                _ = async {
+                    tokio::join!(
+                        send_frames(&caller, &sender),
+                        receive_frames(stream_id, &caller, &sender, &mut receiver),
+                    )
+                } => None,
+            };
+            sender.close(0, reason);
+        }
+    }
+}
+
+/// One direction between native peers. The reader still gets the records
+/// already in its queue after the writer closes.
+async fn forward(from: &Conduit, to: &Conduit) {
+    match from.forward_to(to).await {
+        ConduitEnd::Source => {
+            to.wait_drained().await;
+            to.close();
+        }
+        ConduitEnd::Target => {
+            from.close();
+        }
+    }
+}
+
+async fn next(conduit: &Conduit) -> Result<ConduitItem, StatusCode> {
+    loop {
+        conduit.wait_readable(0).await?;
+        if let Some(item) = conduit.drain_batch(0, 1)?.pop() {
+            return Ok(item);
+        }
+    }
+}
+
+/// A frame has no session, kind or conflation key. The first and last are lost,
+/// but the child would misread a record of another kind.
+async fn send_frames(caller: &NativeSide, sender: &BusStreamSender) {
+    while let Ok(item) = next(&caller.from_bundle).await {
+        let header = item.header;
+        let sent = if header.kind == CONDUIT_RECORD_DATA {
+            let frame = BusStreamFrame {
+                seq: header.seq,
+                flags: header.flags,
+                payload: item.payload.map(Slab::into_bytes).unwrap_or_default(),
+            };
+            match sender.send(&frame).await {
+                // `receive_frames` reports why the child ended the stream.
+                Err(PluginError::Closed) => break,
+                sent => sent.map_err(|e| e.to_string()),
+            }
+        } else {
+            Err(format!(
+                "a process stream cannot carry record kind {}",
+                header.kind
+            ))
+        };
+        if let Err(reason) = sent {
+            fail(sender, &reason);
+            break;
+        }
+    }
+    sender.close(0, None);
+    caller.from_bundle.close();
+}
+
+async fn receive_frames(
+    stream_id: u64,
+    caller: &NativeSide,
+    sender: &BusStreamSender,
+    receiver: &mut BusStreamReceiver,
+) {
+    loop {
+        let event = tokio::select! {
+            biased;
+            () = caller.to_bundle.wait_closed() => None,
+            event = receiver.recv() => event,
+        };
+        match event {
+            Some(BusStreamEvent::Data(frame)) => {
+                match deliver(stream_id, &caller.to_bundle, frame).await {
+                    Ok(()) => {}
+                    Err(STATUS_CLOSED) => {
+                        sender.close(0, None);
+                        break;
+                    }
+                    Err(_) => {
+                        fail(sender, "frame exceeds the stream's record limit");
+                        break;
+                    }
+                }
+            }
+            Some(BusStreamEvent::Closed(end)) => {
+                // Conduits carry no close reason, so the log is its only place.
+                if end.code == 0 {
+                    tracing::debug!(stream_id, reason = ?end.reason, "process closed bus stream");
+                } else {
+                    tracing::warn!(
+                        stream_id,
+                        code = end.code,
+                        reason = ?end.reason,
+                        "process failed bus stream"
+                    );
+                }
+                break;
+            }
+            None => {
+                sender.close(0, None);
+                break;
+            }
+        }
+    }
+    // The child accepts nothing any more, but its last frames may be unread.
+    caller.from_bundle.close();
+    caller.to_bundle.wait_drained().await;
+    caller.to_bundle.close();
+}
+
+fn fail(sender: &BusStreamSender, reason: &str) {
+    tracing::warn!(stream_id = sender.stream_id(), reason, "bus stream failed");
+    let code = crate::plugin::protocol::codes::INTERNAL_ERROR;
+    sender.close(code, Some(reason));
+}
+
+/// A frame names no session, so it goes to the one the caller reads.
+async fn deliver(
+    stream_id: u64,
+    conduit: &Conduit,
+    frame: BusStreamFrame,
+) -> Result<(), StatusCode> {
+    let payload = (!frame.payload.is_empty())
+        .then(|| Slab::new(MEDIA_OPAQUE, frame.payload.into_boxed_slice()));
+    let item = ConduitItem {
+        header: ConduitRecordHeader {
+            header_size: size_of::<ConduitRecordHeader>() as u32,
+            kind: CONDUIT_RECORD_DATA,
+            flags: frame.flags,
+            session_id: conduit.wait_reader().await?.max(1),
+            stream_id,
+            conflation_key: 0,
+            seq: frame.seq,
+            slab_id: 0,
+            slab_offset: 0,
+            payload_len: 0,
+        },
+        payload,
+    };
+    conduit.wait_writable(&item).await?;
+    match conduit.push_batch(&mut VecDeque::from([item])).0 {
+        STATUS_OK => Ok(()),
+        code => Err(code),
     }
 }

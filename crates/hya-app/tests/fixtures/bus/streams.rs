@@ -1,0 +1,441 @@
+//! `test_bus_client` opens streams to `test_bus_stream` and to a Bun process.
+#![allow(clippy::expect_used)]
+use super::*;
+use crate::app::config::{BusConfigFile, BusRouteAction, BusRouteRuleFile};
+use crate::engine::hya_bus::{Access, CallContext, Error, StreamLimits, StreamRequest};
+
+const PROVIDER: &str = "test/bus-stream";
+const POINT: &str = "hya.api/stream";
+const CONTRACT: &str = "test/text/normalize";
+const JS: &str = "test/bus-js";
+const JS_POINT: &str = "hya.api/js-stream";
+const JS_CONTRACT: &str = "test/js/echo";
+
+fn js_bundle() -> PreparedCatalog {
+    let manifest = r#"kind: Bundle
+schema_version: 2
+identity: { id: test/bus-js, version: 1.0.0, publisher: test }
+namespace: bus-js
+runtime:
+  kind: js
+  mode: process
+  command: [bun, '${BUNDLE_ROOT}/stream.js']
+assets:
+  - { id: main, path: stream.js }
+"#;
+    crate::bundle::prepare::prepare_package(BundleSource::new(
+        "test-bus-js",
+        vec![
+            SourceFile::new("bundle.yaml", manifest),
+            SourceFile::new("stream.js", include_str!("stream.js")),
+        ],
+    ))
+    .unwrap()
+}
+
+struct Streams {
+    f: Fixture,
+    registry: BundleRegistry,
+    refresh: InstalledBundleRefresh,
+}
+
+impl Streams {
+    async fn new(providers: Vec<PreparedCatalog>) -> Self {
+        let f = Fixture::build_with_policy(Vec::new(), false, false, Vec::new(), None, None).await;
+        let path = f._dir.path().join("registry.sqlite3");
+        let registry = test_registry::connect(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let refresh = InstalledBundleRefresh::new(test_registry::source(path))
+            .with_config_file(f._dir.path().join("config.toml"))
+            .with_host_runtime(f.host.clone());
+        let all = [agent_only_catalog(), prepare("client", "drivers")]
+            .into_iter()
+            .chain(providers);
+        for (revision, catalog) in all.enumerate() {
+            install_host_peer(&registry, &catalog, revision as u8 + 1).await;
+        }
+        assert!(
+            refresh
+                .refresh_explicit(&f.engine.runtime_registry())
+                .await
+                .unwrap()
+        );
+        f.engine.refresh_session_bundles(f.root).await.unwrap();
+        let this = Self {
+            f,
+            registry,
+            refresh,
+        };
+        this.allow(&[
+            POINT,
+            CONTRACT,
+            "hya.api/legacy-stream",
+            "hya.api/layered",
+            JS_POINT,
+            JS_CONTRACT,
+        ]);
+        this
+    }
+
+    fn allow(&self, points: &[&str]) {
+        self.f.host.bus.policy.apply_config(BusConfigFile {
+            mounts: BTreeMap::new(),
+            routes: points
+                .iter()
+                .map(|point| BusRouteRuleFile {
+                    caller: "test/bus-client".into(),
+                    target: (*point).into(),
+                    action: BusRouteAction::Allow,
+                })
+                .collect(),
+        });
+    }
+
+    async fn run_until(&self, args: Value, cancel: CancellationToken) -> Result<Value, HostError> {
+        let driver = self
+            .f
+            .engine
+            .runtime_registry()
+            .native_driver("test/bus-client:normalize")
+            .unwrap();
+        let request = DriverRequest {
+            session: self.f.root,
+            agent: None,
+            model: None,
+            workdir: self.f._dir.path().into(),
+            args,
+        };
+        let report = tokio::time::timeout(Duration::from_secs(20), driver.run(request, cancel))
+            .await
+            .expect("the stream must not stall")?;
+        Ok(serde_json::from_str(&report.stdout).unwrap())
+    }
+
+    async fn run(&self, args: Value) -> Value {
+        self.run_until(args, CancellationToken::new())
+            .await
+            .unwrap()
+    }
+
+    /// Counters of the native provider, once every stream has ended there.
+    async fn settled(&self) -> Value {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let reply = self.run(json!({ "point": POINT, "payload": {} })).await;
+                let stats: Value =
+                    serde_json::from_str(reply["payload"].as_str().unwrap()).unwrap();
+                if stats["opened"] == stats["ended"] {
+                    return stats;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the provider's conduits must close")
+    }
+}
+
+async fn appears(path: &std::path::Path) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("marker");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hya_bus_native_streams_carry_records_both_ways() {
+    let s = Streams::new(vec![prepare("stream", "apis, services")]).await;
+    // Far more records than a window, first with the default limits.
+    for (window, count, size) in [(0, 2000, 10), (16, 500, 0), (16, 200, 40_000)] {
+        let echoed = s
+            .run(json!({
+                "own_contract": true, "metadata": { "mode": "echo" }, "then": "echo",
+                "window": window, "count": count, "size": size, "vary": true,
+            }))
+            .await;
+        let want = json!({
+            "provider": PROVIDER, "revision": 1, "ordered": true, "pushed": null,
+            "received": count, "same": true, "end": STATUS_CLOSED,
+        });
+        assert_eq!(echoed, want);
+    }
+    // Both directions fill up before either side reads.
+    let full = s
+        .run(json!({
+            "stream": POINT, "metadata": { "mode": "duplex", "count": 300, "size": 9 },
+            "then": "duplex", "window": 16, "count": 300,
+        }))
+        .await;
+    assert_eq!(
+        full,
+        json!({ "provider": PROVIDER, "revision": 0, "pushed": null, "received": 300 })
+    );
+    let other = json!({ "namespace": "test/text", "operation": "normalize", "schema": 9 });
+    assert_eq!(
+        s.run(json!({ "exact": other, "metadata": {} })).await["error"],
+        STATUS_FAILED_PRECONDITION
+    );
+    // The provider closes, so pushing fails too.
+    let closed = s
+        .run(json!({
+            "stream": POINT, "preferred": PROVIDER, "then": "wait",
+            "metadata": { "mode": "close", "count": 0 }, "window": 16,
+        }))
+        .await;
+    assert_eq!(
+        closed,
+        json!({
+            "provider": PROVIDER, "revision": 0, "received": 0, "end": STATUS_CLOSED,
+            "pushed": STATUS_CLOSED,
+        })
+    );
+    s.settled().await;
+    s.f.engine.runtime_registry().shutdown_sources().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hya_bus_streams_open_only_with_an_accepting_provider() {
+    let s = Streams::new(vec![
+        prepare("stream", "apis, services"),
+        prepare("a", "apis, hooks"),
+    ])
+    .await;
+    // Both bundles offer the contract at the same rank.
+    let error = async |args: Value| {
+        let mut args = args;
+        args.as_object_mut()
+            .unwrap()
+            .entry("metadata")
+            .or_insert_with(|| json!({ "mode": "echo" }));
+        s.run(args).await["error"].clone()
+    };
+    assert_eq!(
+        error(json!({ "own_contract": true })).await,
+        STATUS_FAILED_PRECONDITION
+    );
+    for (metadata, code) in [
+        (json!({ "mode": "refuse" }), STATUS_FAILED_PRECONDITION),
+        (json!({ "mode": "wrong" }), STATUS_DATA_LOSS),
+    ] {
+        let args = json!({ "stream": POINT, "metadata": metadata });
+        assert_eq!(error(args).await, code);
+    }
+    for point in ["hya.api/legacy-stream", "hya.api/layered"] {
+        assert_eq!(
+            error(json!({ "stream": point })).await,
+            STATUS_UNIMPLEMENTED,
+            "{point}"
+        );
+    }
+    assert_eq!(
+        error(json!({ "stream": "hya.api/nobody" })).await,
+        STATUS_NOT_FOUND
+    );
+
+    // The provider answers only when it is cancelled.
+    let cancel = CancellationToken::new();
+    let hang = json!({ "stream": POINT, "metadata": { "mode": "hang" } });
+    let (result, ()) = tokio::join!(s.run_until(hang, cancel.clone()), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel.cancel();
+    });
+    assert_eq!(result.unwrap()["error"], STATUS_CANCELLED);
+
+    s.allow(&[POINT]);
+    assert_eq!(error(json!({ "stream": POINT })).await, Value::Null);
+    s.allow(&["hya.api/other"]);
+    assert_eq!(
+        error(json!({ "stream": POINT })).await,
+        STATUS_PERMISSION_DENIED
+    );
+    s.allow(&[POINT]);
+    // Refused and abandoned streams have closed their conduits too.
+    assert_eq!(s.settled().await["opened"], 4);
+    s.f.engine.runtime_registry().shutdown_sources().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hya_bus_streams_end_with_the_call_or_either_generation() {
+    let s = Streams::new(vec![prepare("stream", "apis, services")]).await;
+    let hold = |opened: Option<&std::path::Path>| {
+        json!({
+            "stream": POINT, "metadata": { "mode": "hold" }, "count": 3,
+            "then": opened.map(|_| "wait"), "opened": opened,
+        })
+    };
+    // The call returns without closing anything.
+    assert_eq!(s.run(hold(None)).await["pushed"], Value::Null);
+    assert_eq!(s.settled().await["opened"], 1);
+
+    let marker = s.f._dir.path().join("cancelled");
+    let cancel = CancellationToken::new();
+    let (result, ()) = tokio::join!(s.run_until(hold(Some(&marker)), cancel.clone()), async {
+        appears(&marker).await;
+        cancel.cancel();
+    });
+    assert_eq!(result.unwrap()["end"], STATUS_CLOSED);
+    assert_eq!(s.settled().await["opened"], 2);
+
+    // Retiring the provider ends the stream at once and waits for nothing.
+    let marker = s.f._dir.path().join("retired");
+    let (result, ()) = tokio::join!(s.run(hold(Some(&marker))), async {
+        appears(&marker).await;
+        s.registry.uninstall(PROVIDER).await.unwrap();
+        let retire = async {
+            let runtime = s.f.engine.runtime_registry();
+            s.refresh.refresh_explicit(&runtime).await.unwrap()
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_secs(8), retire)
+                .await
+                .expect("an open stream must not delay retirement")
+        );
+    });
+    assert_eq!(result["end"], STATUS_CLOSED);
+    assert_eq!(result["pushed"], STATUS_CLOSED);
+    s.f.engine.runtime_registry().shutdown_sources().await;
+}
+
+/// The endpoint itself bounds the handshake, and dropping an accepted peer
+/// closes the provider's conduits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hya_bus_stream_acceptance_ends_at_the_deadline() {
+    let catalog = prepare("stream", "apis, services");
+    let s = Streams::new(vec![prepare("stream", "apis, services")]).await;
+    let bundle = &catalog.bundles()[0];
+    let file = s.refresh.config_file().to_path_buf();
+    let resolver = BundleConfigResolver::new(file, BTreeMap::new());
+    let config = BundleRuntimeConfig::capture(bundle, None, resolver.location(PROVIDER).unwrap());
+    let key = (
+        PROVIDER.to_owned(),
+        fingerprint(bundle, &config, false).unwrap(),
+        false,
+    );
+    let native = s.refresh.source_cache().get(&key).unwrap().native.unwrap();
+    let streams = bus::offers(&native, &s.f.host).unwrap().streams;
+    assert_eq!(streams.len(), 2, "revision 1 cannot open streams");
+    let stream = streams.iter().find(|h| h.point == POINT).unwrap();
+    let open = async |mode: &str, deadline_mono_ns: u64| {
+        let cancel = CancellationToken::new();
+        let mut ctx = CallContext::new(s.f.root, "test/bus-client", 1, deadline_mono_ns, cancel);
+        ctx.access = Access::Point;
+        ctx.mount_point = Some(POINT.into());
+        let request = StreamRequest {
+            stream_id: 1,
+            limits: StreamLimits {
+                delivery_class: DELIVERY_LOSSLESS_ORDERED,
+                session_bytes: 1024,
+                total_bytes: 2048,
+                session_records: 4,
+                total_records: 8,
+            },
+            metadata: json!({ "mode": mode }).to_string().into_bytes(),
+        };
+        stream.endpoint.open_stream(ctx, None, request).await.err()
+    };
+    let start = std::time::Instant::now();
+    let deadline = monotonic_ns() + 200_000_000;
+    assert_eq!(open("hang", deadline).await, Some(Error::Deadline));
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(open("hold", 1).await, Some(Error::Deadline));
+    assert_eq!(open("hold", 0).await, None);
+    assert_eq!(s.settled().await["opened"], 2);
+    s.f.engine.runtime_registry().shutdown_sources().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hya_bus_native_streams_reach_a_process() {
+    let s = Streams::new(vec![js_bundle()]).await;
+    let dir = s.f._dir.path();
+    let contract = json!({ "namespace": "test/js", "operation": "echo", "schema": 3 });
+    // The caller reads one session of its choice, larger than both windows.
+    let marker = dir.join("echo");
+    let echoed = s
+        .run(json!({
+            "exact": contract, "then": "echo", "count": 500, "size": 100,
+            "session": 9, "read": 9, "window": 16, "metadata": { "marker": marker },
+        }))
+        .await;
+    assert_eq!(
+        echoed,
+        json!({
+            "provider": JS, "revision": 1, "ordered": true, "pushed": null,
+            "received": 500, "same": true, "end": STATUS_CLOSED,
+        })
+    );
+    let end = async |marker: &std::path::Path| {
+        appears(marker).await;
+        serde_json::from_slice::<Value>(&std::fs::read(marker).unwrap()).unwrap()
+    };
+    let closed = end(&marker).await;
+    assert_eq!((&closed["code"], &closed["seen"]), (&json!(0), &json!(500)));
+
+    // The child sends more than a window and closes, normally or not.
+    for code in [0, -32603] {
+        let pushed = s
+            .run(json!({
+                "stream": JS_POINT, "then": "wait", "read": 7,
+                "metadata": { "push": 150, "code": code },
+            }))
+            .await;
+        assert_eq!(
+            pushed,
+            json!({
+                "provider": JS, "revision": 0, "received": 150, "end": STATUS_CLOSED,
+                "pushed": STATUS_CLOSED,
+            })
+        );
+    }
+    for (metadata, code) in [
+        (json!({ "mode": "refuse" }), STATUS_FAILED_PRECONDITION),
+        (json!({ "mode": "missing" }), STATUS_UNIMPLEMENTED),
+    ] {
+        let reply = s
+            .run(json!({ "stream": JS_POINT, "metadata": metadata }))
+            .await;
+        assert_eq!(reply["error"], code);
+    }
+    // The call ends while the child's window is full.
+    let marker = dir.join("sink");
+    let left = s
+        .run(json!({
+            "stream": JS_POINT, "count": 20,
+            "metadata": { "mode": "sink", "marker": marker },
+        }))
+        .await;
+    assert_eq!(left["pushed"], Value::Null);
+    let closed = end(&marker).await;
+    assert_eq!(closed["reason"], "the caller's call ended");
+    assert!(closed["seen"].as_u64().unwrap() <= 4);
+    // A record that no frame can describe fails the stream on both sides.
+    let marker = dir.join("kind");
+    let vary = s
+        .run(json!({
+            "stream": JS_POINT, "then": "echo", "count": 5, "vary": true,
+            "metadata": { "marker": marker },
+        }))
+        .await;
+    assert_eq!(vary["received"], 0, "{vary}");
+    assert_eq!(end(&marker).await["code"], -32603);
+
+    // Removing the bundle stops its process and the stream.
+    let marker = dir.join("retired");
+    let (result, ()) = tokio::join!(
+        s.run(json!({
+            "stream": JS_POINT, "then": "wait", "opened": marker, "metadata": { "mode": "sink" },
+        })),
+        async {
+            appears(&marker).await;
+            s.registry.uninstall(JS).await.unwrap();
+            let runtime = s.f.engine.runtime_registry();
+            assert!(s.refresh.refresh_explicit(&runtime).await.unwrap());
+            s.f.engine.refresh_session_bundles(s.f.root).await.unwrap();
+        }
+    );
+    assert_eq!(result["end"], STATUS_CLOSED);
+    s.f.engine.runtime_registry().shutdown_sources().await;
+}

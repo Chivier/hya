@@ -530,14 +530,30 @@ impl Incoming {
         })
     }
 
-    /// Reserve a host-managed Slab conduit on this bundle generation for `OpenStream`.
+    /// Open a host-managed Slab conduit on this bundle generation for `OpenStream`.
+    /// It closes if this request fails.
     pub(super) fn open_bus_conduit(
         &self,
         cfg: ffi::ConduitConfig,
     ) -> Result<(ffi::ConduitHandle, super::Conduit), ffi::StatusCode> {
-        let id = self.endpoint.conduits.reserve(cfg)?;
-        let conduit = self.endpoint.conduits.take(id)?;
+        let mut st = lock(&self.inner.state);
+        if st.cancelled || st.terminal {
+            return Err(ffi::STATUS_CANCELLED);
+        }
+        let (id, conduit) = self
+            .endpoint
+            .conduits
+            .open_host(cfg, &self.endpoint.runtime)?;
+        st.provisional_conduits.push(id);
         Ok((id, conduit))
+    }
+
+    /// Lifetime of the native call this request borrows. Unlike the token of
+    /// [`Self::bus_context`], it outlives the request.
+    pub(super) fn call_lifetime(&self) -> Option<CancellationToken> {
+        lock(&self.endpoint.scopes)
+            .get_mut(&self.options.context_token)
+            .map(|s| s.bus_lifetime.get_or_insert_default().child_token())
     }
 
     /// Wait for advisory cancellation.

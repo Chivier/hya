@@ -120,8 +120,13 @@ pub trait BusCallPort: Send + Sync {
         event: hya_domain::domain::Event,
     ) -> Result<PreparedEvent, CallError>;
 
-    /// Reserve a host-managed Slab conduit on this bundle generation for `OpenStream`.
+    /// Open a host-managed Slab conduit on this bundle generation for `OpenStream`.
+    /// It closes if the request fails.
     fn open_bus_conduit(&self, cfg: ConduitConfig) -> Result<(ConduitHandle, Conduit), StatusCode>;
+
+    /// Token that ends with the native call this request borrows, or `None`
+    /// if that call is over. The request itself may end long before.
+    fn call_lifetime(&self) -> Option<CancellationToken>;
 
     /// Mount point of the tool call this request borrows, if it borrows one.
     fn tool_point(&self) -> Option<String>;

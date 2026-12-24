@@ -1,10 +1,26 @@
 //! Keep the lifetime of an invocation inside one session work admission.
-use super::{SessionEngine, scope_binding::session_workdir, scope_work::SessionScopeWorkLease};
+use super::{
+    SessionEngine,
+    scope_binding::session_workdir,
+    scope_work::{SessionScopeWorkLease, SessionWork},
+};
 use crate::engine::TurnBinding;
 use crate::engine::hya_bus::{
     Access, CallContext, Discovery, Endpoint, Error, LayerReply, MAX_PAYLOAD, Match, Spec,
+    StreamPeer, StreamRequest, StreamTarget,
 };
 use hya_domain::domain::SessionId;
+
+/// A stream that its provider has accepted.
+pub struct OpenedStream {
+    pub provider: String,
+    /// The contract served, or `None` for a system mount.
+    pub spec: Option<Spec>,
+    pub peer: StreamPeer,
+    /// Hold it while the stream is open. Its token revokes the stream together
+    /// with the session's other work.
+    pub work: SessionWork,
+}
 
 impl SessionEngine {
     /// Resolve metadata without a work lease, activation, or session hook sync.
@@ -224,5 +240,76 @@ impl SessionEngine {
             return Err(Error::Limit);
         }
         Ok(response)
+    }
+
+    /// Resolve and authorize one layer like a call, then ask that instance to
+    /// accept a stream. Nothing but the returned guard outlives this call.
+    pub async fn open_bus_stream(
+        &self,
+        mut ctx: CallContext,
+        target: StreamTarget<'_>,
+        preferred: Option<&str>,
+        request: StreamRequest,
+        allow: impl Fn(&str, Option<&Spec>) -> bool,
+    ) -> Result<OpenedStream, Error> {
+        if ctx.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let lease = self
+            .admit_bus_work(ctx.session)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        let binding = lease.binding();
+        let (caller, instance) = (&ctx.caller, ctx.caller_instance);
+        let (point, exact, (cursor, node)) = match target {
+            StreamTarget::Contract(exact) => (
+                format!("{}/{}", exact.namespace, exact.operation),
+                Some(exact),
+                binding.resolve_mount_contract(caller, instance, exact, preferred, |id| {
+                    allow(id, Some(exact))
+                })?,
+            ),
+            StreamTarget::Point(point) => (
+                point.to_owned(),
+                None,
+                binding.resolve_mount_point(caller, instance, point, preferred, |_| true)?,
+            ),
+        };
+        let provider = node.provider_id.clone();
+        let handler = binding.stream_handler(&provider, &point, exact);
+        let spec = exact.or_else(|| handler?.spec.as_ref());
+        if !allow(&provider, spec) {
+            return Err(Error::Denied);
+        }
+        let handler = handler.ok_or(Error::Unsupported)?;
+        ctx.access = match target {
+            StreamTarget::Contract(_) => Access::Contract,
+            StreamTarget::Point(_) => Access::Point,
+        };
+        ctx.stack_cursor = cursor;
+        ctx.call_chain = ctx
+            .call_chain
+            .enter_hop(binding.bus_instance(&provider), point.as_str())?;
+        ctx.mount_point = Some(point);
+        let handoff = self.scope_service_handoff(ctx.session, binding);
+        let cancel = ctx.cancel.child_token();
+        ctx.cancel = cancel.clone();
+        let mut open = handler.endpoint.open_stream(ctx, spec, request);
+        let peer = tokio::select! {
+            biased;
+            () = lease.cancellation().cancelled() => {
+                cancel.cancel();
+                let _ = open.await;
+                return Err(Error::Cancelled);
+            }
+            peer = &mut open => peer?,
+        };
+        drop((open, handoff));
+        Ok(OpenedStream {
+            provider,
+            spec: spec.cloned(),
+            peer,
+            work: lease.into_work(),
+        })
     }
 }

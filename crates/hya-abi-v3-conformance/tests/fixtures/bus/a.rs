@@ -33,7 +33,10 @@ impl BundleAuthor for Basic {
         bus::offer(&mut d, 42, "normalize", false, [contract::spec(1)]);
         bus::mount(
             &mut d,
-            MountBuilder::exclusive("hya.api/layered", 43).pure_mode(),
+            // Advertised, but without an `open_stream` handler.
+            MountBuilder::exclusive("hya.api/layered", 43)
+                .pure_mode()
+                .with_streams(),
         );
         d
     }

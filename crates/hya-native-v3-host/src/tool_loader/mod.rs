@@ -5,8 +5,8 @@ mod tool_descriptors;
 mod v3;
 
 pub use v3::{
-    ABI_V3_REVISIONS, ABI_VERSION_V3, Call, CallOptions, Conduit, ConduitItem, EventStager,
-    HOST_MESSAGE_BYTES, HostRpc, Incoming, LazyV3Loader, LoadedV3, NativeTools,
+    ABI_V3_REVISIONS, ABI_VERSION_V3, Call, CallOptions, Conduit, ConduitEnd, ConduitItem,
+    EventStager, HOST_MESSAGE_BYTES, HostRpc, Incoming, LazyV3Loader, LoadedV3, NativeTools,
     PACKET_INLINE_TEXT_BUDGET, Payload, PreparedApi, PreparedApiReply, RUNTIME_HOST_INTERFACES,
     Reply, ShutdownReport, Slab, V3Client, V3LoadError, check_bundle_v3_compatibility,
     decode_v3_event, decode_v3_message, encode_v3_message, encode_v3_message_with_budget,

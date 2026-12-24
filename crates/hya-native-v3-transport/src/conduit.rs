@@ -189,6 +189,42 @@ impl Conduit {
         }
     }
 
+    /// Move records to `to`, a host-to-bundle conduit, until one of the two
+    /// closes, and return the one that did. Records go from queue to queue,
+    /// so a full session holds back its own sender and no other session.
+    pub async fn forward_to(&self, to: &Self) -> ConduitEnd {
+        loop {
+            let readable = self.queue.changed.notified();
+            let writable = to.queue.changed.notified();
+            match self.queue.transfer(&to.queue) {
+                Err(end) => return end,
+                Ok(FORWARD_BATCH) => {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                Ok(_) => {}
+            }
+            tokio::select! {
+                () = readable => {}
+                () = writable => {}
+            }
+        }
+    }
+
+    /// Wait until the bundle has read every record, or either side closed.
+    pub async fn wait_drained(&self) {
+        let _ = self.queue.wait(HOST_TO_BUNDLE, |s| s.records == 0).await;
+    }
+
+    /// Wait until the bundle reads, and return the session it asked for last.
+    /// Zero means that it reads all sessions.
+    pub async fn wait_reader(&self) -> Result<u64, StatusCode> {
+        self.queue
+            .wait(HOST_TO_BUNDLE, |s| s.reader.is_some())
+            .await?;
+        lock(&self.queue.state).reader.ok_or(STATUS_CLOSED)
+    }
+
     pub async fn wait_closed(&self) {
         wait_notify(&self.queue.changed, || {
             lock(&self.queue.state).closed.then_some(())
@@ -206,6 +242,18 @@ impl Drop for Conduit {
         self.close();
     }
 }
+
+/// Which conduit ended [`Conduit::forward_to`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConduitEnd {
+    /// The conduit that records are read from.
+    Source,
+    /// The conduit that records are written to.
+    Target,
+}
+
+/// Records moved before other tasks get a turn.
+const FORWARD_BATCH: usize = 64;
 
 #[derive(Clone, Copy)]
 struct Peer {
@@ -301,6 +349,16 @@ impl Conduits {
         Ok(id)
     }
 
+    /// Open a conduit on an activated generation and take its host endpoint.
+    pub fn open_host(
+        self: &Arc<Self>,
+        cfg: ConduitConfig,
+        rt: &tokio::runtime::Handle,
+    ) -> Result<(ConduitHandle, Conduit), StatusCode> {
+        let id = self.open(cfg, rt)?;
+        Ok((id, self.take(id)?))
+    }
+
     pub fn spawn_host<F, Fut>(
         self: &Arc<Self>,
         cfg: ConduitConfig,
@@ -311,8 +369,7 @@ impl Conduits {
         F: FnOnce(Conduit) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
-        let id = self.open(cfg, rt)?;
-        let conduit = self.take(id)?;
+        let (id, conduit) = self.open_host(cfg, rt)?;
         self.workers.spawn_on(produce(conduit), rt);
         Ok(id)
     }
@@ -384,6 +441,8 @@ struct State {
     edge: bool,
     closed: bool,
     claimed: bool,
+    /// Session named by the bundle's last read.
+    reader: Option<u64>,
 }
 
 struct Session {
@@ -404,6 +463,12 @@ impl Records {
         match self {
             Self::Ordered(r) => r.len(),
             Self::Conflatable(r) => r.len(),
+        }
+    }
+    fn front(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Ordered(r) => r.front().map(|(i, b)| (i.header.conflation_key, *b)),
+            Self::Conflatable(r) => r.front().map(|(&k, (_, b))| (k, *b)),
         }
     }
     fn prev_bytes(&self, key: u64) -> Option<u64> {
@@ -561,9 +626,70 @@ impl ConduitQueue {
         res
     }
 
+    /// Take the oldest record of a session. `rotate` moves on to the next one.
+    fn pop(st: &mut State, id: u64, rotate: bool) -> Option<ConduitItem> {
+        let s = st.sessions.get_mut(&id)?;
+        let Some((item, bytes)) = s.records.pop() else {
+            unreachable!("ready session has a record")
+        };
+        s.bytes -= bytes;
+        if s.records.len() == 0 {
+            if let Some(obs) = s.observation_session {
+                st.observation_routes.remove(&obs);
+            }
+            st.sessions.remove(&id);
+        } else if rotate {
+            st.sessions.to_back(&id);
+        }
+        st.records -= 1;
+        st.bytes -= bytes;
+        Some(item)
+    }
+
+    /// Move records that fit to `to`, at most [`FORWARD_BATCH`]. The two locks
+    /// are always taken in the direction of travel, bundle-to-host first.
+    fn transfer(&self, to: &Self) -> Result<usize, ConduitEnd> {
+        let mut src = lock(&self.state);
+        self.check(&src, BUNDLE_TO_HOST)
+            .map_err(|_| ConduitEnd::Source)?;
+        let mut dst = lock(&to.state);
+        to.check(&dst, HOST_TO_BUNDLE)
+            .map_err(|_| ConduitEnd::Target)?;
+        let (mut moved, mut blocked) = (0, 0);
+        while moved < FORWARD_BATCH && blocked < src.sessions.len() {
+            let Some((&session, s)) = src.sessions.front() else {
+                break;
+            };
+            let Some((key, bytes)) = s.records.front() else {
+                unreachable!("ready session has a record")
+            };
+            let next = Candidate {
+                session,
+                key,
+                bytes,
+            };
+            if !to.fits(&dst, next) {
+                src.sessions.to_back(&session);
+                blocked += 1;
+                continue;
+            }
+            blocked = 0;
+            let item = Self::pop(&mut src, session, true);
+            to.push(&mut dst, item.map(|i| (next, i)), |i| i);
+            moved += 1;
+        }
+        if moved != 0 {
+            self.capacity_edge(&mut src);
+        }
+        Ok(moved)
+    }
+
     fn drain(&self, dir: u32, session_id: u64, cap: usize) -> Result<Vec<ConduitItem>, StatusCode> {
         let mut st = lock(&self.state);
         self.check(&st, dir)?;
+        if dir == HOST_TO_BUNDLE && st.reader.replace(session_id).is_none() {
+            self.changed.notify_waiters();
+        }
         let mut items = Vec::with_capacity(cap.min(st.records));
         for _ in 0..cap {
             let id = if session_id == 0 {
@@ -574,23 +700,9 @@ impl ConduitQueue {
             } else {
                 session_id
             };
-            let Some(s) = st.sessions.get_mut(&id) else {
+            let Some(item) = Self::pop(&mut st, id, session_id == 0) else {
                 break;
             };
-            let Some((item, bytes)) = s.records.pop() else {
-                unreachable!("ready session has a record")
-            };
-            s.bytes -= bytes;
-            if s.records.len() == 0 {
-                if let Some(obs) = s.observation_session {
-                    st.observation_routes.remove(&obs);
-                }
-                st.sessions.remove(&id);
-            } else if session_id == 0 {
-                st.sessions.to_back(&id);
-            }
-            st.records -= 1;
-            st.bytes -= bytes;
             items.push(item);
         }
         if !items.is_empty() {

@@ -14,6 +14,8 @@ use hya_native_v3_wire::{
     },
 };
 
+use tokio_util::sync::CancellationToken;
+
 use super::{HOST_MESSAGE_BYTES, HostRpc, Incoming, Reply};
 use crate::tool::NextTool;
 use crate::tool_loader::v3::{
@@ -42,6 +44,10 @@ impl BusCallPort for DirectoryPort {
 
     fn open_bus_conduit(&self, cfg: ConduitConfig) -> Result<(ConduitHandle, Conduit), StatusCode> {
         self.incoming.open_bus_conduit(cfg)
+    }
+
+    fn call_lifetime(&self) -> Option<CancellationToken> {
+        self.incoming.call_lifetime()
     }
 
     fn tool_point(&self) -> Option<String> {

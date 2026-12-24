@@ -1105,6 +1105,23 @@ pub(crate) async fn prepare_source(
         }
     }
     #[cfg(all(unix, feature = "native-v3"))]
+    let mut stream_handlers = match (&owner.plugin, parts.host_runtime) {
+        (Some(plugin), Some(host)) if host.bus_enabled() => plugin
+            .plugins()
+            .iter()
+            .flat_map(|conn| {
+                crate::app::native_v3::bus::process_streams(
+                    id,
+                    conn,
+                    &eff_mounts.exports,
+                    &mount_nodes,
+                    host,
+                )
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    #[cfg(all(unix, feature = "native-v3"))]
     if let Some(n) = &native {
         let inst = n.loaded.bus.id();
         for node in &mut mount_nodes {
@@ -1140,6 +1157,12 @@ pub(crate) async fn prepare_source(
         }
     }
 
+    #[cfg(all(unix, feature = "native-v3"))]
+    let streaming: BTreeSet<String> = mount_nodes
+        .iter()
+        .filter(|n| n.supports_stream)
+        .map(|n| n.point.clone())
+        .collect();
     let mut source = RuntimeSource::new(
         RuntimeSourceId::bundle(id),
         decl.finalize().into(),
@@ -1170,10 +1193,17 @@ pub(crate) async fn prepare_source(
         {
             let offers = crate::app::native_v3::bus::offers(n, host)
                 .map_err(|e| CoreError::Invalid(e.to_string()))?;
+            stream_handlers.extend(
+                offers
+                    .streams
+                    .into_iter()
+                    .filter(|s| streaming.contains(&s.point)),
+            );
             source = source
                 .with_bus(offers.contracts)
                 .with_mount_handlers(offers.mounts);
         }
+        source = source.with_stream_handlers(stream_handlers);
         source = source.with_native_integrations(
             native_hooks,
             regs.rewriters,

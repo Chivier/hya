@@ -4,16 +4,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
+use crate::plugin::bus_stream::BusStreamHandle;
 use crate::plugin::child_io::{io_tasks, lock};
 use crate::plugin::client::{
     ChildGuard, DEFAULT_CALL_TIMEOUT, HostCapabilityHandler, PluginClient, ProviderStreamHandle,
 };
 use crate::plugin::config::{PluginSpec, ProcessLaunch};
 use crate::plugin::messages::{
-    ApiInfo, ApiRequestParams, ApiRequestResult, ChatParamsScope, EventNotificationParams,
-    FULL_HISTORY_FRAME_BYTES, HookId, HookName, HostInfo, InitializeResult, METHOD_EVENT,
-    PROTOCOL_VERSION, PluginContributionSet, PluginKindWire, ProviderKindInfo,
-    ProviderModelsParams, ProviderModelsResult, ProviderOAuthExchangeParams,
+    ApiInfo, ApiRequestParams, ApiRequestResult, BusStreamOpenParams, ChatParamsScope,
+    EventNotificationParams, FULL_HISTORY_FRAME_BYTES, HookId, HookName, HostInfo,
+    InitializeResult, METHOD_EVENT, PROTOCOL_VERSION, PluginContributionSet, PluginKindWire,
+    ProviderKindInfo, ProviderModelsParams, ProviderModelsResult, ProviderOAuthExchangeParams,
     ProviderOAuthRefreshParams, ProviderOAuthResult, ProviderOAuthRevokeParams,
     ProviderOAuthRevokeResult, ProviderOAuthStartParams, ProviderOAuthStartResult,
     ProviderStreamStartParams, ToolCallReply, ToolInfo,
@@ -337,6 +338,17 @@ impl PluginConn {
             .map(|l| l.client.clone())
             .ok_or(PluginError::Closed)?;
         client.cancel_provider_stream(stream_id).await
+    }
+
+    /// Ask this process to accept a bus stream. The stream ends with the
+    /// connection that accepted it.
+    pub async fn open_bus_stream(
+        &self,
+        params: BusStreamOpenParams,
+        timeout: Duration,
+    ) -> Result<BusStreamHandle, PluginError> {
+        self.with_client(|c| async move { c.open_bus_stream(params, timeout).await })
+            .await
     }
 
     async fn request_api(&self, req: ApiRequestParams) -> Result<ApiRequestResult, PluginError> {

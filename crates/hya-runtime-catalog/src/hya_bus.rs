@@ -37,6 +37,10 @@ pub enum Error {
     Deadline,
     #[error("invalid capability reply")]
     BadReply,
+    #[error("the provider does not accept streams on this mount")]
+    Unsupported,
+    #[error("the provider refused the stream")]
+    Refused,
 }
 
 impl From<ChainRefused> for Error {
@@ -153,6 +157,54 @@ pub struct Offer {
 pub struct MountHandler {
     pub point: String,
     pub endpoint: Arc<dyn Endpoint>,
+}
+
+/// How a caller names the target of a stream.
+#[derive(Clone, Copy, Debug)]
+pub enum StreamTarget<'a> {
+    Contract(&'a Spec),
+    Point(&'a str),
+}
+
+/// Per-direction limits of a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamLimits {
+    pub delivery_class: u32,
+    pub session_bytes: u64,
+    pub total_bytes: u64,
+    pub session_records: usize,
+    pub total_records: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct StreamRequest {
+    pub stream_id: u64,
+    pub limits: StreamLimits,
+    pub metadata: Vec<u8>,
+}
+
+/// The provider's side of an accepted stream. Its type belongs to the
+/// adapters, which join it to the caller's side. Dropping it ends the stream.
+pub type StreamPeer = Box<dyn std::any::Any + Send>;
+
+/// Opens streams on one mount of one provider instance. Like [`Endpoint`], it
+/// owns activation and authorization at the dispatch boundary. It returns only
+/// after the provider has accepted.
+pub trait StreamEndpoint: Send + Sync {
+    fn open_stream<'a>(
+        &'a self,
+        ctx: CallContext,
+        spec: Option<&'a Spec>,
+        request: StreamRequest,
+    ) -> BoxFuture<'a, Result<StreamPeer, Error>>;
+}
+
+/// Stream support of one mount point, at one contract revision if it has any.
+#[derive(Clone)]
+pub struct StreamHandler {
+    pub point: String,
+    pub spec: Option<Spec>,
+    pub endpoint: Arc<dyn StreamEndpoint>,
 }
 
 /// Outcome of calling one layer of an exclusive stack.

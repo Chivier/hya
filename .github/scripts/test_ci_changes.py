@@ -755,7 +755,7 @@ class WorkflowTests(unittest.TestCase):
                 tests = next(cmd for cmd in cmds if "cargo test -p hya-app " in cmd)
                 self.assertIn("-p hya-abi-v3-conformance", build)
                 self.assertLess(cmds.index(build), cmds.index(tests))
-                for peer in ("test_v3_host_peer", "test_v3_provider_peer", "test_bus_client", "test_bus_a", "test_bus_b", "test_bus_layer"):
+                for peer in ("test_v3_host_peer", "test_v3_provider_peer", "test_bus_client", "test_bus_a", "test_bus_b", "test_bus_layer", "test_bus_stream"):
                     self.assertIn(f"--example {peer}", build)
                     self.assertIn(f"--example {peer}", ci)
 

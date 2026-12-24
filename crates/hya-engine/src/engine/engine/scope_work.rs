@@ -24,10 +24,15 @@ pub(super) struct ScopeInvalidations {
 #[must_use = "dropping the lease ends the work's scope and busy admission"]
 pub struct SessionScopeWorkLease {
     binding: TurnBinding,
+    work: SessionWork,
+    _bundle_work: BundleWork,
+}
+/// Cancellable work that counts for its session but pins no catalog.
+#[must_use = "dropping the guard ends the work's busy admission"]
+pub struct SessionWork {
     session: Sid,
     work: WorkMap,
     cancel: CancellationToken,
-    _bundle_work: BundleWork,
 }
 impl ScopeInvalidations {
     pub(crate) fn new() -> Self {
@@ -44,10 +49,19 @@ impl SessionScopeWorkLease {
         &self.binding
     }
     pub fn cancellation(&self) -> &CancellationToken {
+        self.work.cancellation()
+    }
+    /// Release the binding, so that its generations can retire.
+    pub(super) fn into_work(self) -> SessionWork {
+        self.work
+    }
+}
+impl SessionWork {
+    pub fn cancellation(&self) -> &CancellationToken {
         &self.cancel
     }
 }
-impl Drop for SessionScopeWorkLease {
+impl Drop for SessionWork {
     fn drop(&mut self) {
         let done = {
             let mut w = mlock(&self.work);
@@ -118,9 +132,11 @@ impl ScopeInvalidations {
         };
         SessionScopeWorkLease {
             binding,
-            session,
-            work: Arc::clone(work),
-            cancel,
+            work: SessionWork {
+                session,
+                work: Arc::clone(work),
+                cancel,
+            },
             _bundle_work: bw,
         }
     }
