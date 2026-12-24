@@ -1081,7 +1081,7 @@ async fn finite_job_with_residual_process_completes_on_shell_exit() {
                 tool_step(
                     "bash",
                     json!({
-                        "command": "sleep 120 >/dev/null 2>&1 & echo $! > residual.pid; echo main-done; exit 7",
+                        "command": "sleep 120 >/dev/null 2>&1 & echo $! > residual.pid; echo main-done; sleep 2; exit 7",
                         "background": true
                     }),
                 ),

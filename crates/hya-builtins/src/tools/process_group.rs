@@ -469,6 +469,13 @@ impl BudgetGroup {
     }
 }
 
+#[cfg(target_os = "linux")]
+use tool_owner::tracked::EnvReader;
+/// Only Linux reads another process's environment through a helper.
+#[cfg(not(target_os = "linux"))]
+#[derive(Default)]
+struct EnvReader {}
+
 /// Wait until no process of the job is left besides its exited leader.
 async fn wait_for_residual_exit(
     pgid: u32,
@@ -477,23 +484,37 @@ async fn wait_for_residual_exit(
     scope_marker: Option<u64>,
 ) {
     let mut poll = POLL;
-    while tokio::task::spawn_blocking(move || {
-        group_live(pgid)
-            || !collect_residual_processes(
-                pgid,
-                #[cfg(target_os = "linux")]
-                leader_start,
-                #[cfg(target_os = "macos")]
-                since,
-                scope_marker,
-            )
-            .is_empty()
-    })
-    .await
-    .unwrap_or(false)
-    {
-        tokio::time::sleep(poll).await;
-        poll = (poll * 2).min(MAX_HOLD_POLL);
+    // One reader for the whole hold, so its limit on stuck reads covers it.
+    let mut reader = EnvReader::default();
+    // A process in the middle of `exec` shows an empty environment, so one
+    // empty scan is not enough.
+    let mut empty_scans = 0;
+    while empty_scans < 2 {
+        let scan = tokio::task::spawn_blocking(move || {
+            let live = group_live(pgid)
+                || !collect_residual_processes(
+                    pgid,
+                    #[cfg(target_os = "linux")]
+                    leader_start,
+                    &mut reader,
+                    #[cfg(target_os = "macos")]
+                    since,
+                    scope_marker,
+                )
+                .is_empty();
+            (live, reader)
+        })
+        .await;
+        let Ok((live, returned)) = scan else { return };
+        reader = returned;
+        if live {
+            empty_scans = 0;
+            tokio::time::sleep(poll).await;
+            poll = (poll * 2).min(MAX_HOLD_POLL);
+        } else {
+            empty_scans += 1;
+            tokio::time::sleep(POLL).await;
+        }
     }
 }
 
@@ -519,6 +540,7 @@ async fn finish_background(
                     pgid,
                     #[cfg(target_os = "linux")]
                     leader_start,
+                    &mut EnvReader::default(),
                     #[cfg(target_os = "macos")]
                     since,
                     scope_marker,
@@ -659,6 +681,7 @@ async fn stop_background_group_and_scope(
             pgid,
             #[cfg(target_os = "linux")]
             leader_start,
+            &mut EnvReader::default(),
             #[cfg(target_os = "macos")]
             since,
             scope_marker,
@@ -673,11 +696,13 @@ async fn stop_background_group_and_scope(
 fn collect_residual_processes(
     pgid: u32,
     #[cfg(target_os = "linux")] leader_start: u64,
+    reader: &mut EnvReader,
     #[cfg(target_os = "macos")] since: u64,
     scope_marker: Option<u64>,
 ) -> Vec<ResidualProcess> {
     #[cfg(target_os = "macos")]
     {
+        let _ = reader;
         super::darwin::list_residual_processes(pgid, since, scope_marker)
     }
     #[cfg(target_os = "linux")]
@@ -688,12 +713,12 @@ fn collect_residual_processes(
             leader_start,
             scope_marker,
             tool_owner::tracked::Identity::current(),
-            true,
+            Some(reader),
         )
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (pgid, scope_marker);
+        let _ = (pgid, reader, scope_marker);
         Vec::new()
     }
 }
@@ -705,11 +730,11 @@ fn list_residual_processes_in(
     leader_start: u64,
     scope_marker: Option<u64>,
     me: Option<tool_owner::tracked::Identity>,
-    use_timeout_reader: bool,
+    mut reader: Option<&mut EnvReader>,
 ) -> Vec<ResidualProcess> {
     use std::collections::BTreeMap;
     use std::os::unix::fs::MetadataExt as _;
-    use tool_owner::tracked::{EnvReader, Owner, PF_EXITING};
+    use tool_owner::tracked::{Owner, PF_EXITING};
 
     let Ok(entries) = std::fs::read_dir(proc_root) else {
         return Vec::new();
@@ -727,7 +752,6 @@ fn list_residual_processes_in(
             )
         })
     });
-    let mut reader = EnvReader::default();
     let mut found: BTreeMap<u32, String> = BTreeMap::new();
     for entry in entries.flatten() {
         let Some(pid) = entry
@@ -758,10 +782,9 @@ fn list_residual_processes_in(
         let matched = if stat.group == pgid {
             true
         } else if let Some((owner, ref scope_kv)) = wanted_scope {
-            let vars = if use_timeout_reader {
-                reader.read(&path)
-            } else {
-                std::fs::read(path.join("environ")).ok()
+            let vars = match reader.as_deref_mut() {
+                Some(reader) => reader.read(&path),
+                None => std::fs::read(path.join("environ")).ok(),
             };
             vars.is_some_and(|vars| {
                 Owner::in_environ(&vars) == Some(owner)
@@ -773,10 +796,9 @@ fn list_residual_processes_in(
         if !matched {
             continue;
         }
-        let cmdline = if use_timeout_reader {
-            reader.read_file(path.join("cmdline"))
-        } else {
-            std::fs::read(path.join("cmdline")).ok()
+        let cmdline = match reader.as_deref_mut() {
+            Some(reader) => reader.read_file(path.join("cmdline")),
+            None => std::fs::read(path.join("cmdline")).ok(),
         };
         let cmd = cmdline
             .as_deref()
@@ -805,7 +827,7 @@ fn format_linux_cmdline(bytes: &[u8]) -> Option<String> {
 #[cfg(target_os = "linux")]
 fn stop_scope_linux(pgid: u32, leader_start: u64, scope_marker: u64) {
     use std::os::unix::fs::MetadataExt as _;
-    use tool_owner::tracked::{EnvReader, Identity, Owner, PF_EXITING};
+    use tool_owner::tracked::{Identity, Owner, PF_EXITING};
 
     let Some(me) = Identity::current() else {
         return;
@@ -916,7 +938,7 @@ impl WriterScope {
 
     fn has_live_descendants(&self) -> bool {
         use std::os::unix::fs::MetadataExt as _;
-        use tool_owner::tracked::{EnvReader, Identity, Owner, PF_EXITING};
+        use tool_owner::tracked::{Identity, Owner, PF_EXITING};
 
         let Some(me) = Identity::current() else {
             return false;
@@ -1689,7 +1711,7 @@ sleep 30"#;
             other_env.as_bytes(),
         );
 
-        let found = list_residual_processes_in(p, 100, 500, Some(77), Some(me), false);
+        let found = list_residual_processes_in(p, 100, 500, Some(77), Some(me), None);
         assert_eq!(
             found,
             vec![
