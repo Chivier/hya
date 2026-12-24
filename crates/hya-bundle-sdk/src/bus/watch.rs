@@ -8,7 +8,7 @@ use crate::{CANCELLED, CLOSED, CallContext, NOT_FOUND, PRECOND, Res};
 /// Current result of a watched operation within this call's session.
 #[derive(Debug, PartialEq)]
 pub enum Availability {
-    /// No visible providers, including any hidden by policy.
+    /// No visible providers.
     Missing,
     /// A provider is visible but none match an accepted exact specification.
     Incompatible,

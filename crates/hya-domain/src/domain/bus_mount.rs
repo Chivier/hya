@@ -223,7 +223,7 @@ impl fmt::Display for ExecutionMode {
     }
 }
 
-/// Precedence tier of a mount source from lowest (`Builtin`) to highest (`AdminEnvLock`).
+/// Precedence tier of a mount source from lowest (`Builtin`) to highest (`Session`).
 #[derive(
     Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
 )]
@@ -240,10 +240,6 @@ pub enum ScopeTier {
     Project,
     /// Per-session override layer.
     Session,
-    /// Explicit `[bus.mounts]` owner/priority pin from configuration.
-    PolicyPin,
-    /// Unoverridable administrator lock from `$HYA_BUS_POLICY`.
-    AdminEnvLock,
 }
 
 impl ScopeTier {
@@ -256,8 +252,6 @@ impl ScopeTier {
             Self::Profile => "profile",
             Self::Project => "project",
             Self::Session => "session",
-            Self::PolicyPin => "policy_pin",
-            Self::AdminEnvLock => "admin_env_lock",
         }
     }
 }
@@ -594,9 +588,6 @@ pub struct CapabilitySpecDecl {
     /// Exact revision offered by an export.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u32>,
-    /// Minimum compatible revision required by a consumer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_revision: Option<u32>,
     /// Optional hex-encoded SHA-256 of the agreed contract schema.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_sha256: Option<String>,
@@ -642,54 +633,20 @@ pub struct MountExportDecl {
     pub schema_sha256: Option<String>,
 }
 
-/// One consumed mount dependency in a prepared bundle's `mounts.consumes`.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct MountConsumeDecl {
-    /// Target mount point (used for system mounts or direct contract references).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub point: Option<MountPoint>,
-    /// Typed contract requirement (used for `<ns>/<op>` versioned contracts).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub contract: Option<CapabilitySpecDecl>,
-    /// Whether the consuming bundle can function when this mount is absent.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub optional: bool,
-}
-
-impl MountConsumeDecl {
-    /// Effective [`MountPoint`] referenced by this declaration.
-    pub fn effective_point(&self) -> Result<MountPoint, MountPointError> {
-        if let Some(point) = &self.point {
-            return Ok(point.clone());
-        }
-        if let Some(contract) = &self.contract {
-            return contract.mount_point();
-        }
-        Err(MountPointError::Invalid {
-            raw: String::new(),
-            reason: "consume entry must specify either `point` or `contract`",
-        })
-    }
-}
-
-/// Prepared bundle mount declarations (`mounts: { exports, consumes }`).
+/// Prepared bundle mount declarations (`mounts: { exports }`).
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PreparedBundleMounts {
     /// Mount points exported by this bundle.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exports: Vec<MountExportDecl>,
-    /// Mount points consumed by this bundle.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub consumes: Vec<MountConsumeDecl>,
 }
 
 impl PreparedBundleMounts {
-    /// Whether no exports and no consumes are declared.
+    /// Whether no exports are declared.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.exports.is_empty() && self.consumes.is_empty()
+        self.exports.is_empty()
     }
 }
 
@@ -881,8 +838,6 @@ mod tests {
         assert!(ScopeTier::Global < ScopeTier::Profile);
         assert!(ScopeTier::Profile < ScopeTier::Project);
         assert!(ScopeTier::Project < ScopeTier::Session);
-        assert!(ScopeTier::Session < ScopeTier::PolicyPin);
-        assert!(ScopeTier::PolicyPin < ScopeTier::AdminEnvLock);
 
         let ro = EffectCeiling::read_only();
         assert!(ro.allows(EffectClass::ReadOnly));

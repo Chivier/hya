@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hya_domain::domain::AgentName;
 use hya_domain::domain::bus_mount::{
-    CapabilitySpecDecl, ExecutionMode, MountConsumeDecl, MountExportDecl, MountPoint,
-    MountTopology, PreparedBundleMounts,
+    CapabilitySpecDecl, ExecutionMode, MountExportDecl, MountPoint, MountTopology,
+    PreparedBundleMounts,
 };
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::Value;
@@ -96,7 +96,6 @@ manifest_dto! {
     #[derive(Default)] #[serde(default)]
     struct SourceMounts {
         exports: Vec<SourceMountExport>,
-        consumes: Vec<SourceMountConsume>,
     }
     struct SourceMountExport {
         point: MountPoint,
@@ -109,11 +108,6 @@ manifest_dto! {
         #[serde(default)] streams: bool,
         #[serde(default)] schema_version: Option<u32>,
         #[serde(default)] schema_sha256: Option<String>,
-    }
-    struct SourceMountConsume {
-        #[serde(default)] point: Option<MountPoint>,
-        #[serde(default)] contract: Option<CapabilitySpecDecl>,
-        #[serde(default)] optional: bool,
     }
     #[derive(Default)] #[serde(default)]
     struct SourceRuntime {
@@ -855,15 +849,6 @@ fn prepare_bundle(
                             schema_version: e.schema_version,
                             schema_sha256: e.schema_sha256,
                         }
-                    })
-                    .collect(),
-                consumes: raw
-                    .consumes
-                    .into_iter()
-                    .map(|c| MountConsumeDecl {
-                        point: c.point,
-                        contract: c.contract,
-                        optional: c.optional,
                     })
                     .collect(),
             };
