@@ -183,6 +183,9 @@ impl Job {
 struct Delivery {
     info: JobInfo,
     finished: bool,
+    /// The output that a completion notice shows. The watcher skips matches in
+    /// it, so a process that keeps writing must not change it before delivery.
+    tail: Option<String>,
     lines: Vec<String>,
     dropped: usize,
 }
@@ -190,7 +193,7 @@ struct Delivery {
 impl Delivery {
     fn text(&self) -> String {
         let mut out = if self.finished {
-            finished_notice(&self.info)
+            finished_notice(&self.info, self.tail.as_deref())
         } else {
             format!(
                 "[BACKGROUND JOB {} OUTPUT MATCHED · {} · after {} · `{}`]\nFull output: {}",
@@ -657,14 +660,19 @@ impl JobHub {
             .filter(|(id, j)| j.pending() && only.is_none_or(|w| w.contains(id)))
             .map(|(id, j)| {
                 let finished = j.end.is_some() && !j.notified;
+                let mut shown = None;
                 if finished {
                     j.notified = true;
-                    j.noticed = tail_bytes(&j.output_path)
-                        .map_or(0..0, |(at, tail)| at..at + tail.len() as u64);
+                    j.noticed = 0..0;
+                    if let Some((at, tail)) = tail_bytes(&j.output_path) {
+                        j.noticed = at..at + tail.len() as u64;
+                        shown = Some(String::from_utf8_lossy(&tail).into_owned());
+                    }
                 }
                 Delivery {
                     info: j.info(id),
                     finished,
+                    tail: shown,
                     lines: std::mem::take(&mut j.matches),
                     dropped: std::mem::take(&mut j.dropped_matches),
                 }
@@ -1093,7 +1101,7 @@ fn read_from(path: &Path, off: u64, max: u64) -> std::io::Result<Vec<u8>> {
 
 /// The completion notice for a finished job, with the end of its output.
 #[must_use]
-pub fn finished_notice(i: &JobInfo) -> String {
+fn finished_notice(i: &JobInfo, tail: Option<&str>) -> String {
     let mut out = format!(
         "[BACKGROUND JOB {} FINISHED · {} · after {} · `{}`]\nFull output: {}",
         i.id,
@@ -1102,7 +1110,7 @@ pub fn finished_notice(i: &JobInfo) -> String {
         one_line(&i.command),
         i.output_path.display()
     );
-    let tail = output_tail(&i.output_path);
+    let tail = tail.map(|t| t.lines().collect::<Vec<_>>().join("\n"));
     if let Some(ref t) = tail
         && t.trim().is_empty()
     {
@@ -1146,14 +1154,6 @@ fn tail_bytes(path: &Path) -> Option<(u64, Vec<u8>)> {
     let cut: usize = lines.iter().take(skip).sum();
     buf.drain(..cut);
     Some((start + cut as u64, buf))
-}
-
-/// The last lines of a job's output, bounded for notices.
-#[must_use]
-pub fn output_tail(path: &Path) -> Option<String> {
-    let (_, tail) = tail_bytes(path)?;
-    let text = String::from_utf8_lossy(&tail);
-    Some(text.lines().collect::<Vec<_>>().join("\n"))
 }
 
 #[cfg(test)]
@@ -1302,6 +1302,78 @@ mod tests {
         assert_eq!(matches(), ["READY 1", "READY 2", "partial READY 3"]);
     }
 
+    /// A leftover process that writes while the notice is being recorded.
+    struct NoisySink(PathBuf);
+
+    impl JobSink for NoisySink {
+        #[allow(clippy::unwrap_used)]
+        fn record(&self, _: SessionId, event: Event) -> BoxFuture<'static, ()> {
+            use std::io::Write as _;
+            if matches!(event, Event::JobNotified { .. }) {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&self.0)
+                    .unwrap()
+                    .write_all("noise\n".repeat(NOTICE_TAIL_LINES + 5).as_bytes())
+                    .unwrap();
+            }
+            Box::pin(async {})
+        }
+        fn busy(&self, _: SessionId) -> BoxFuture<'static, bool> {
+            Box::pin(async { true })
+        }
+        fn wake(&self, _: SessionId, _: String) -> BoxFuture<'static, WakeOutcome> {
+            Box::pin(async { WakeOutcome::Busy })
+        }
+    }
+
+    #[allow(clippy::unwrap_used)]
+    #[tokio::test]
+    async fn output_written_during_delivery_does_not_push_a_match_out_of_the_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("out.log");
+        std::fs::write(&log, "READY\n").unwrap();
+        let hub = Arc::new(JobHub::default());
+        let session = SessionId::new();
+        let (finish, done) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        finish
+            .send(JobEnd::simple(Some(0), JobEndReason::Exited))
+            .unwrap();
+        hub.register(NewJob {
+            session,
+            root: true,
+            service: false,
+            id: "job".into(),
+            call: None,
+            command: "test".into(),
+            cwd: String::new(),
+            pgid: 0,
+            output_path: log.clone(),
+            stop: CancellationToken::new(),
+            done,
+            released,
+            sink: Some(Arc::new(NoisySink(log))),
+            input: None,
+            notify: Some(regex::Regex::new("READY").unwrap()),
+        })
+        .await;
+        while hub.running(session) > 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(hub.has_live_processes(session), "the shell left a process");
+        let notice = hub.take_notices(session).await.unwrap();
+        assert!(notice.contains("FINISHED"), "{notice}");
+        assert!(
+            notice.contains("READY\n") || notice.ends_with("READY"),
+            "{notice}"
+        );
+        release.send(Vec::new()).unwrap();
+        while hub.has_live_processes(session) {
+            tokio::task::yield_now().await;
+        }
+    }
+
     #[allow(clippy::unwrap_used)]
     #[tokio::test]
     async fn held_job_keeps_matching_without_repeating_its_notice() {
@@ -1446,7 +1518,7 @@ mod tests {
             notify: None,
         };
         assert_eq!(info.status(), "exited 137 (likely out of memory)");
-        let notice = finished_notice(&info);
+        let notice = finished_notice(&info, Some("step 1\nstep 2\n"));
         assert!(
             notice.contains("[BACKGROUND JOB j000001 FINISHED · exited 137 (likely out of memory) · after 12s · `python heavy.py`]"),
             "{notice}"
@@ -1469,7 +1541,7 @@ mod tests {
         let mut empty_info = info;
         empty_info.output_path = empty.clone();
         empty_info.residual_processes.clear();
-        let empty_notice = finished_notice(&empty_info);
+        let empty_notice = finished_notice(&empty_info, Some(""));
         assert!(
             empty_notice.contains(&format!(
                 "Full output: {} (no output)\nCause: likely the OS out-of-memory (OOM) killer",
