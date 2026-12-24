@@ -333,6 +333,7 @@ impl Rules {
 
     /// Build effective `BusMountTable` policy overrides combining `[bus.mounts]`
     /// with highest-precedence `$HYA_BUS_POLICY` admin locks.
+    /// An invalid policy file keeps the locks of the last valid one.
     pub(in crate::app) fn mount_policies(&self) -> BTreeMap<String, MountPolicyOverride> {
         let mut merged = self.config_mounts.clone();
         for (point, (admin_owner, admin_disable)) in &self.admin_mounts {
@@ -343,6 +344,11 @@ impl Rules {
             entry.disable.extend(admin_disable.iter().cloned());
         }
         merged
+    }
+
+    /// Whether `$HYA_BUS_POLICY` is set but could not be read or parsed.
+    pub(in crate::app) fn failed_closed(&self) -> bool {
+        self.admin_failed_closed
     }
 }
 
@@ -436,6 +442,8 @@ impl Policy {
                     Rules {
                         admin_failed_closed: true,
                         admin_active: true,
+                        // A disabled provider must not return with a broken file.
+                        admin_mounts: self.rules.load().admin_mounts.clone(),
                         ..Rules::default()
                     }
                 })
@@ -519,6 +527,37 @@ mod tests {
         policy.reload();
         assert!(!check(&policy.snapshot()));
         assert!(check(&initial));
+        Ok(())
+    }
+
+    #[test]
+    fn a_broken_policy_file_keeps_the_last_mount_locks() -> anyhow::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let lock = |owner: &str| {
+            let locks = json!({"hya.tool/read": {"owner": owner, "disable": ["acme/read"]}});
+            std::fs::write(file.path(), json!({ "mounts": locks }).to_string())
+        };
+        lock("builtin")?;
+        let policy = Policy::from_path(Some(file.path().to_owned()));
+        let locked = |owner: &str, failed: bool| {
+            // As a configuration reload does it.
+            policy.apply_config(BusConfigFile::default());
+            let rules = policy.snapshot();
+            let read = &rules.mount_policies()["hya.tool/read"];
+            assert_eq!(read.admin_owner.as_deref(), Some(owner));
+            assert!(read.disable.contains("acme/read"));
+            assert_eq!(rules.failed_closed(), failed);
+        };
+        locked("builtin", false);
+        std::fs::write(file.path(), "{")?;
+        locked("builtin", true);
+        locked("builtin", true);
+        lock("acme/other")?;
+        locked("acme/other", false);
+        // A valid file without locks lifts them.
+        std::fs::write(file.path(), "{}")?;
+        policy.reload();
+        assert!(policy.snapshot().mount_policies().is_empty());
         Ok(())
     }
 

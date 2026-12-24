@@ -22,7 +22,7 @@ use crate::app::RunFlags;
 use crate::app::{ProjectScopeRefresh, ProviderManager, config};
 use crate::cli_args::RelayFlags;
 use crate::daemon_handoff::{DEFAULT_UPDATE_FREEZE_TTL_SECS, MAX_UPDATE_FREEZE_TTL_SECS};
-use crate::server::{AppState, ServerReloadControl};
+use crate::server::{AppState, BUS_POLICY_RELOAD_FAILED, ServerReloadControl};
 
 // Keep existing user log filters working after moving reload orchestration.
 const LOG_TARGET: &str = "hya_backend::app::reload";
@@ -248,7 +248,16 @@ impl ServerReloader {
             if let Err(err) = self.state.engine.publish_bus_policy_reload(bus_mounts) {
                 errors.push(pb::BundleRefreshError {
                     bundle_id: String::new(),
-                    message: format!("bus policy reload failed: {err}"),
+                    message: format!("{BUS_POLICY_RELOAD_FAILED}: {err}"),
+                });
+            }
+            if self.catalog_refresh.installed().bus_policy_failed() {
+                errors.push(pb::BundleRefreshError {
+                    bundle_id: String::new(),
+                    message:
+                        "$HYA_BUS_POLICY is unreadable or invalid: every bus route is denied, \
+                              and the last valid mount locks stay in force"
+                            .into(),
                 });
             }
             if !self.flags.runtime.pure

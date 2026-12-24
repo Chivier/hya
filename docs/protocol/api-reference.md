@@ -1802,7 +1802,7 @@ Add or update a `[[bus.routes]]` rule.
 | `body` (5) | `google.protobuf.Value` | JSON request body; absent for none (at most 512 KiB). |
 | `body_json` (6) | `optional bytes` | Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field. |
 | `provider` (7) | `string` | Optional explicit provider bundle id (`?provider=<bundle_id>`) bypassing the stack top to address a shadowed candidate directly. |
-| `directory` (8) | `string` | Optional directory scope (absolute). |
+| `directory` (8) | `string` | Optional directory scope (absolute). It selects the catalog and is also forwarded as the `directory` query parameter unless `query` already has one. |
 
 ### `InvokeSessionLogicalApiRequest`
 

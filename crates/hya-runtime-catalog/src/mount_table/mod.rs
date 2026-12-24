@@ -29,6 +29,8 @@ pub use types::{
 pub struct BusMountTable {
     entries: BTreeMap<String, ResolvedMount>,
     diagnostics: Vec<MountDiagnostic>,
+    policies: BTreeMap<String, MountPolicyOverride>,
+    disabled: BTreeMap<String, Vec<MountNode>>,
 }
 
 impl BusMountTable {
@@ -42,6 +44,7 @@ impl BusMountTable {
 
         let mut entries = BTreeMap::new();
         let mut diagnostics = Vec::new();
+        let mut disabled = BTreeMap::new();
 
         for (point, raw_nodes) in grouped {
             let policy = policies.get(&point);
@@ -58,6 +61,13 @@ impl BusMountTable {
                     continue;
                 }
                 matching.push(node);
+            }
+            if let Some(off) = policy.map(|p| &p.disable).filter(|off| !off.is_empty()) {
+                let nodes = matching.iter().filter(|n| off.contains(&n.provider_id));
+                let nodes = types::dedupe_by_provider(nodes.cloned().collect(), None);
+                if !nodes.is_empty() {
+                    disabled.insert(point.clone(), nodes);
+                }
             }
 
             let resolved = match expected_topology {
@@ -80,7 +90,21 @@ impl BusMountTable {
         Self {
             entries,
             diagnostics,
+            policies: policies.clone(),
+            disabled,
         }
+    }
+
+    /// The policy that resolved a mount point, including administrator locks.
+    #[must_use]
+    pub fn policy(&self, point: &str) -> Option<&MountPolicyOverride> {
+        self.policies.get(point)
+    }
+
+    /// The providers of a mount point that its policy disables.
+    #[must_use]
+    pub fn disabled(&self, point: &str) -> &[MountNode] {
+        self.disabled.get(point).map_or(&[], Vec::as_slice)
     }
 
     /// Look up a resolved mount entry by mount point.

@@ -7,6 +7,7 @@ use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use hya_api::error::Code;
 use hya_api::protobuf::Value as PbValue;
 use hya_api::v2 as pb;
 use hya_domain::domain::SessionId;
@@ -19,19 +20,24 @@ use crate::app::config::bus_policy::{BusPolicyEdit, EnforcedRoute, apply_bus_pol
 use crate::app::config::{
     BusConfigFile, BusRouteAction as CfgRouteAction, active_config_path, load_effective_config,
 };
-use crate::app::enforced_bus::enforced_routes;
+use crate::app::enforced_bus::{enforced_mounts, enforced_routes};
 use crate::engine::mount_table::{
     BusMountTable, ConflictReason, MountDiagnostic, MountNode, MountPolicyOverride, MountStatus,
-    ResolvedMount,
+    ResolvedExclusiveStack, ResolvedMount,
 };
 use crate::engine::{
-    ApiMethod, BundleApiCall, BundleApiError, CatalogScope, MAX_BUNDLE_API_BODY_BYTES,
+    ApiMethod, BundleApiCall, BundleApiError, BundleApiOutcome, CatalogScope,
+    MAX_BUNDLE_API_BODY_BYTES, TurnBinding,
 };
 use crate::server::{ServerState, SharedState};
 
 use super::convert::to_pb_value;
 use super::scope::{catalog_scope, request_scope, scope_session};
 use super::{QMap, V2Error, ep, parse_session};
+
+/// Starts the `ReloadServerResponse.errors` entry of a reload that could not
+/// publish the mount policies.
+pub const BUS_POLICY_RELOAD_FAILED: &str = "bus policy reload failed";
 
 fn pb_topology(t: MountTopology) -> i32 {
     match t {
@@ -125,12 +131,24 @@ fn candidate_pb(
     active: bool,
     shadowed: bool,
     disabled: bool,
-    priority: i32,
+    policy: Option<&MountPolicyOverride>,
 ) -> pb::BusMountCandidate {
+    let id = &node.provider_id;
+    let owns = |owner: Option<&String>| !disabled && owner == Some(id);
+    let tier = if node.topology != MountTopology::ExclusiveStack {
+        node.tier
+    } else if owns(policy.and_then(|p| p.admin_owner.as_ref())) {
+        ScopeTier::AdminEnvLock
+    } else if owns(policy.and_then(|p| p.owner.as_ref())) {
+        ScopeTier::PolicyPin
+    } else {
+        node.tier
+    };
+    let priority = policy.and_then(|p| p.priority.get(id).copied());
     pb::BusMountCandidate {
         provider_id: node.provider_id.clone(),
         runtime_kind: runtime_kind_of(node).to_owned(),
-        tier: pb_tier(node.tier),
+        tier: pb_tier(tier),
         mode: pb_mode(node.mode),
         effect_class: node
             .effect_class
@@ -144,7 +162,7 @@ fn candidate_pb(
         } else {
             node.instance_id.to_string()
         },
-        priority,
+        priority: priority.unwrap_or(0),
         replaces: node.replaces.clone(),
         before: node.before.clone(),
         after: node.after.clone(),
@@ -294,19 +312,18 @@ pub fn diagnostics_to_pb(
 
 pub fn entry_to_pb(
     resolved: &ResolvedMount,
-    bus_cfg: &BusConfigFile,
+    table: &BusMountTable,
     conflicts: &[pb::BusMountConflict],
     diags: &[pb::BusDiagnostic],
 ) -> pb::BusMountEntry {
     let point = resolved.point();
     let (domain, kind) = point_domain_and_kind(point);
-    let policy = bus_cfg.mounts.get(point);
+    let policy = table.policy(point);
     let pinned_owner = policy.and_then(|p| p.owner.clone()).unwrap_or_default();
-    let priority_of = |pid: &str| {
-        policy
-            .and_then(|p| p.priority.get(pid).copied())
-            .unwrap_or(0)
-    };
+    let disabled = table
+        .disabled(point)
+        .iter()
+        .map(|node| candidate_pb(node, false, false, true, policy));
     let point_diags: Vec<String> = diags
         .iter()
         .filter(|d| d.point == point)
@@ -322,23 +339,12 @@ pub fn entry_to_pb(
         ResolvedMount::Exclusive(stack) => {
             let mut candidates = Vec::with_capacity(stack.conflicted.len() + stack.stack.len());
             for node in &stack.conflicted {
-                candidates.push(candidate_pb(
-                    node,
-                    false,
-                    false,
-                    false,
-                    priority_of(&node.provider_id),
-                ));
+                candidates.push(candidate_pb(node, false, false, false, policy));
             }
             for (idx, node) in stack.stack.iter().enumerate() {
-                candidates.push(candidate_pb(
-                    node,
-                    idx == 0,
-                    idx > 0,
-                    false,
-                    priority_of(&node.provider_id),
-                ));
+                candidates.push(candidate_pb(node, idx == 0, idx > 0, false, policy));
             }
+            candidates.extend(disabled);
             pb::BusMountEntry {
                 point: point.to_owned(),
                 domain,
@@ -364,23 +370,12 @@ pub fn entry_to_pb(
         ResolvedMount::Pipeline(pipe) => {
             let mut candidates = Vec::with_capacity(pipe.chain.len() + pipe.rejected_cyclic.len());
             for node in &pipe.chain {
-                candidates.push(candidate_pb(
-                    node,
-                    true,
-                    false,
-                    false,
-                    priority_of(&node.provider_id),
-                ));
+                candidates.push(candidate_pb(node, true, false, false, policy));
             }
             for node in &pipe.rejected_cyclic {
-                candidates.push(candidate_pb(
-                    node,
-                    false,
-                    false,
-                    true,
-                    priority_of(&node.provider_id),
-                ));
+                candidates.push(candidate_pb(node, false, false, true, policy));
             }
+            candidates.extend(disabled);
             let status = if !pipe.rejected_cyclic.is_empty() && pipe.chain.is_empty() {
                 pb::BusMountStatus::Conflict as i32
             } else if pipe.chain.is_empty() {
@@ -411,7 +406,8 @@ pub fn entry_to_pb(
             let candidates: Vec<_> = fan
                 .providers
                 .iter()
-                .map(|node| candidate_pb(node, true, false, false, priority_of(&node.provider_id)))
+                .map(|node| candidate_pb(node, true, false, false, policy))
+                .chain(disabled)
                 .collect();
             let status = if fan.providers.is_empty() {
                 pb::BusMountStatus::Empty as i32
@@ -438,22 +434,26 @@ pub fn entry_to_pb(
 
 /// The base and profile layers. The host has one bus policy for all projects,
 /// so a project's `[bus]` table never applies.
-fn load_effective_bus_config(st: &ServerState) -> BusConfigFile {
+fn load_effective_bus_config(st: &ServerState) -> anyhow::Result<BusConfigFile> {
     let base = st
         .user_settings
         .get()
         .map(|ctx| ctx.config_path().to_path_buf())
         .unwrap_or_else(active_config_path);
-    load_effective_config(&base, &[])
-        .map(|r| r.settings.bus_config().clone())
-        .unwrap_or_default()
+    Ok(load_effective_config(&base, &[])?
+        .settings
+        .bus_config()
+        .clone())
 }
 
 /// The routes the running host enforces. A state without an application has no
-/// live policy, so it reports what `cfg` would enforce.
-fn live_routes(st: &ServerState, cfg: &BusConfigFile) -> Vec<pb::BusRouteRule> {
+/// live policy, so it reports what the configuration would enforce.
+fn live_routes(st: &ServerState) -> Vec<pb::BusRouteRule> {
     let live = st.installed.get().and_then(|i| i.bus_routes());
-    routes_to_pb(&live.unwrap_or_else(|| enforced_routes(cfg)))
+    routes_to_pb(
+        &live
+            .unwrap_or_else(|| enforced_routes(&load_effective_bus_config(st).unwrap_or_default())),
+    )
 }
 
 pub fn routes_to_pb(routes: &[EnforcedRoute]) -> Vec<pb::BusRouteRule> {
@@ -490,50 +490,45 @@ async fn scoped_mount_table(
     Ok(Arc::new(binding.mount_table().clone()))
 }
 
-fn mount_overrides(
-    cfg: &BusConfigFile,
-    current_table: &BusMountTable,
-) -> BTreeMap<String, MountPolicyOverride> {
-    let mut out: BTreeMap<String, MountPolicyOverride> = cfg
-        .mounts
-        .iter()
-        .map(|(point, file)| {
-            (
-                point.clone(),
-                MountPolicyOverride {
-                    admin_owner: None,
-                    owner: file.owner.clone(),
-                    priority: file.priority.clone(),
-                    order: file.order.clone(),
-                    disable: file.disable.iter().cloned().collect(),
-                },
-            )
-        })
-        .collect();
-    // Preserve any active `$HYA_BUS_POLICY` admin-env owner locks across config reloads.
-    for (point, resolved) in current_table.entries() {
-        if let ResolvedMount::Exclusive(stack) = resolved
-            && let Some(active) = stack.active()
-            && active.tier == ScopeTier::AdminEnvLock
-        {
-            out.entry(point.clone()).or_default().admin_owner = Some(active.provider_id.clone());
-        }
+/// Enforce the policy that was just written. A daemon's reload is the only
+/// thing that publishes it, so administrator locks are never lifted meanwhile.
+async fn enforce_bus_config(st: &ServerState) -> Result<(), String> {
+    if let Some(ctrl) = st.reload_control() {
+        let reloaded = ctrl
+            .reload_server(None, false)
+            .await
+            .map_err(|e| e.message)?;
+        let failed = reloaded
+            .errors
+            .into_iter()
+            .find(|e| e.message.starts_with(BUS_POLICY_RELOAD_FAILED));
+        return failed.map_or(Ok(()), |e| Err(e.message));
     }
-    out
+    let cfg = load_effective_bus_config(st).map_err(|e| format!("{e:#}"))?;
+    let mounts = match st.installed.get() {
+        Some(installed) => installed.apply_bus_config(&cfg),
+        None => enforced_mounts(&cfg),
+    };
+    st.engine
+        .publish_bus_policy_reload(mounts)
+        .map_err(|e| format!("{BUS_POLICY_RELOAD_FAILED}: {e}"))?;
+    let next_gen = st.server_generation().saturating_add(1);
+    st.set_server_generation(next_gen);
+    st.notify_catalog_updated_with_generation(None, next_gen, false);
+    Ok(())
 }
 
 // --- Control RPCs ---
 
 ep!(list_mounts(st, query req: pb::ListMountsRequest) -> pb::ListMountsResponse {
     let table = scoped_mount_table(&st, &req.session, &req.directory).await?;
-    let bus_cfg = load_effective_bus_config(&st);
     let (conflicts, diagnostics) = diagnostics_to_pb(table.diagnostics(), &table);
-    let routes = live_routes(&st, &bus_cfg);
+    let routes = live_routes(&st);
     let kind_filter = req.kind.trim().to_ascii_lowercase();
     let mounts: Vec<pb::BusMountEntry> = table
         .entries()
         .values()
-        .map(|resolved| entry_to_pb(resolved, &bus_cfg, &conflicts, &diagnostics))
+        .map(|resolved| entry_to_pb(resolved, &table, &conflicts, &diagnostics))
         .filter(|entry| {
             if !kind_filter.is_empty() && entry.kind != kind_filter {
                 return false;
@@ -563,10 +558,9 @@ ep!(inspect_mount(st, path point as "point", query req: pb::InspectMountRequest)
     let resolved = table
         .get(point)
         .ok_or_else(|| V2Error::not_found(format!("mount point not found: {point}")))?;
-    let bus_cfg = load_effective_bus_config(&st);
     let (all_conflicts, all_diags) = diagnostics_to_pb(table.diagnostics(), &table);
-    let mount = entry_to_pb(resolved, &bus_cfg, &all_conflicts, &all_diags);
-    let routes = live_routes(&st, &bus_cfg)
+    let mount = entry_to_pb(resolved, &table, &all_conflicts, &all_diags);
+    let routes = live_routes(&st)
         .into_iter()
         .filter(|r| route_matches_point(r, point))
         .collect();
@@ -678,32 +672,17 @@ ep!(update_mount_policy(st, json req: pb::UpdateMountPolicyRequest) -> pb::Updat
     .map_err(|e| V2Error::internal(format!("bus policy task failed: {e}")))?
     .map_err(|e| V2Error::invalid_argument(format!("{e:#}")))?;
 
-    let reloaded_cfg = load_effective_bus_config(&st);
-    let current_table = st.engine.bus_mount_table();
-    let overrides = mount_overrides(&reloaded_cfg, &current_table);
-    st.engine
-        .publish_bus_policy_reload(overrides)
-        .map_err(|e| V2Error::internal(format!("publish bus policy reload: {e}")))?;
-
-    if let Some(ctrl) = st.reload_control() {
-        let _ = ctrl
-            .reload_server(
-                dir.as_ref().map(|d| d.to_string_lossy().into_owned()),
-                false,
-            )
-            .await;
-    } else {
-        let next_gen = st.server_generation().saturating_add(1);
-        st.set_server_generation(next_gen);
-        st.notify_catalog_updated_with_generation(None, next_gen, false);
-    }
+    enforce_bus_config(&st).await.map_err(|e| {
+        let path = written.display();
+        V2Error::failed_precondition(format!("`{path}` was saved but not applied: {e}"))
+    })?;
 
     let table = st.engine.bus_mount_table();
     let (conflicts, diagnostics) = diagnostics_to_pb(table.diagnostics(), &table);
     let mount = affected_point
         .as_deref()
         .and_then(|pt| table.get(pt))
-        .map(|resolved| entry_to_pb(resolved, &reloaded_cfg, &conflicts, &diagnostics));
+        .map(|resolved| entry_to_pb(resolved, &table, &conflicts, &diagnostics));
 
     pb::UpdateMountPolicyResponse {
         applied: true,
@@ -716,114 +695,174 @@ ep!(update_mount_policy(st, json req: pb::UpdateMountPolicyRequest) -> pb::Updat
 
 // --- Logical API & Backward-Compatible Bundle API Resolution ---
 
+fn conflict_error(stack: &ResolvedExclusiveStack) -> V2Error {
+    let tied: Vec<_> = stack
+        .conflicted
+        .iter()
+        .map(|n| n.provider_id.as_str())
+        .collect();
+    V2Error::failed_precondition(format!(
+        "mount `{}` is frozen in conflict ({}); pin an owner with `hya bus pin` or pass `?provider=<bundle_id>`",
+        stack.point,
+        tied.join(", ")
+    ))
+}
+
+/// Whether `provider` is an enabled candidate, active, shadowed or tied.
+fn is_candidate(stack: &ResolvedExclusiveStack, provider: &str) -> bool {
+    stack.by_provider(provider).is_some()
+        || stack.conflicted.iter().any(|n| n.provider_id == provider)
+}
+
+fn explicit_candidate(
+    table: &BusMountTable,
+    point: &str,
+    provider: String,
+) -> Result<String, V2Error> {
+    if table
+        .exclusive(point)
+        .is_some_and(|stack| is_candidate(stack, &provider))
+    {
+        return Ok(provider);
+    }
+    Err(V2Error::not_found(format!(
+        "provider `{provider}` is not mounted on `{point}`"
+    )))
+}
+
 /// Resolve a legacy `/v2/.../bundles/{bundle}/...` target through the
 /// corresponding `hya.api/<service>` mount stack, honoring an optional
-/// `?provider=<bundle_id>` override in `query`.
+/// `?provider=<bundle_id>` candidate of that stack in `query`.
 pub(super) async fn resolve_bundle_api_target(
     st: &ServerState,
     bundle: &str,
     session: Option<SessionId>,
     query: &mut BTreeMap<String, String>,
 ) -> Result<String, V2Error> {
-    if let Some(provider) = query.remove("provider").filter(|p| !p.trim().is_empty()) {
-        return Ok(provider);
-    }
-    let service = bundle.rsplit_once('/').map_or(bundle, |(_, s)| s);
-    let mount_point = format!("hya.api/{service}");
+    let explicit = query.remove("provider").filter(|p| !p.trim().is_empty());
     let table = match session {
         Some(sid) => match st.engine.session_bus_mount_table(sid).await {
             Ok(t) => t,
-            Err(_) => return Ok(bundle.to_owned()),
+            // The call reports why the session cannot serve it.
+            Err(_) if explicit.is_none() => return Ok(bundle.to_owned()),
+            Err(e) => return Err(e.into()),
         },
-        None => st.engine.bus_mount_table(),
+        None => st.engine.refreshed_bus_mount_table().await,
     };
-    let Some(stack) = table.exclusive(&mount_point) else {
-        return Ok(bundle.to_owned());
-    };
-    if stack.status == MountStatus::Conflict {
-        let tied: Vec<_> = stack
-            .conflicted
-            .iter()
-            .map(|n| n.provider_id.as_str())
-            .collect();
-        return Err(V2Error::failed_precondition(format!(
-            "mount `{mount_point}` is frozen in conflict ({}); pin an owner with `hya bus pin` or pass `?provider=<bundle_id>`",
-            tied.join(", ")
-        )));
-    }
-    Ok(stack
-        .active()
-        .map_or_else(|| bundle.to_owned(), |n| n.provider_id.clone()))
+    legacy_target(&table, bundle, explicit)
 }
 
+/// The bundle that serves a request for exactly `bundle`. Another one does so
+/// only if it replaces that bundle or a policy puts it above.
+fn legacy_target(
+    table: &BusMountTable,
+    bundle: &str,
+    explicit: Option<String>,
+) -> Result<String, V2Error> {
+    let service = bundle.rsplit_once('/').map_or(bundle, |(_, s)| s);
+    let point = format!("hya.api/{service}");
+    if let Some(provider) = explicit {
+        return explicit_candidate(table, &point, provider);
+    }
+    let Some(stack) = table.exclusive(&point) else {
+        return Ok(bundle.to_owned());
+    };
+    // A tie does not matter to a request that already names one side of it.
+    if stack.conflicted.iter().any(|n| n.provider_id == bundle) {
+        return Ok(bundle.to_owned());
+    }
+    let disabled = table.disabled(&point);
+    stack
+        .active()
+        .filter(|owner| {
+            stack.by_provider(bundle).is_some()
+                || owner.replaces.iter().any(|id| id == bundle)
+                || disabled.iter().any(|n| n.provider_id == bundle)
+        })
+        .map(|owner| owner.provider_id.clone())
+        .ok_or_else(|| {
+            V2Error::new(
+                Code::BundleApiNotFound,
+                format!("bundle `{bundle}` is not mounted on `{point}`"),
+            )
+        })
+}
+
+/// The provider of a logical API, and the directory's catalog it comes from.
+/// Without a catalog, the engine finds it in the session's or the global one.
 async fn resolve_logical_api_target(
     st: &ServerState,
     service: &str,
     session: Option<SessionId>,
     directory: Option<&str>,
-    explicit_provider: Option<&str>,
-) -> Result<String, V2Error> {
+    explicit_provider: Option<String>,
+) -> Result<(String, Option<TurnBinding>), V2Error> {
     let mount_point = if service.starts_with("hya.api/") {
         service.to_owned()
     } else {
         format!("hya.api/{service}")
     };
-    let table = match session {
-        Some(sid) => st.engine.session_bus_mount_table(sid).await?,
-        None => {
-            let dir = directory.unwrap_or_default();
-            if dir.is_empty() {
-                st.engine.bus_mount_table()
-            } else {
-                let place = catalog_scope(st, dir).await?;
-                if matches!(place.scope(), CatalogScope::Global) {
-                    st.engine.bus_mount_table()
-                } else {
-                    Arc::new(
-                        place
-                            .bind(st.command_catalog())
-                            .await?
-                            .mount_table()
-                            .clone(),
-                    )
-                }
+    let mut binding = None;
+    let shared;
+    let table = if let Some(sid) = session {
+        shared = st.engine.session_bus_mount_table(sid).await?;
+        &*shared
+    } else {
+        let place = match directory.filter(|d| !d.is_empty()) {
+            Some(dir) => Some(catalog_scope(st, dir).await?),
+            None => None,
+        };
+        match place.filter(|p| !matches!(p.scope(), CatalogScope::Global)) {
+            Some(place) => binding
+                .insert(place.bind(st.command_catalog()).await?)
+                .mount_table(),
+            None => {
+                shared = st.engine.refreshed_bus_mount_table().await;
+                &*shared
             }
         }
     };
-    let Some(stack) = table.exclusive(&mount_point) else {
-        if let Some(provider) = explicit_provider.filter(|p| !p.trim().is_empty()) {
-            return Ok(provider.to_owned());
-        }
-        return Err(V2Error::not_found(format!(
-            "logical API service not mounted: {mount_point}"
-        )));
-    };
-    if let Some(provider) = explicit_provider.filter(|p| !p.trim().is_empty()) {
-        if let Some((_, node)) = stack.by_provider(provider) {
-            return Ok(node.provider_id.clone());
-        }
-        if let Some(node) = stack.conflicted.iter().find(|n| n.provider_id == provider) {
-            return Ok(node.provider_id.clone());
-        }
-        return Err(V2Error::not_found(format!(
-            "provider `{provider}` is not mounted on `{mount_point}`"
-        )));
+    let provider = logical_target(table, &mount_point, explicit_provider)?;
+    Ok((provider, binding))
+}
+
+fn logical_target(
+    table: &BusMountTable,
+    point: &str,
+    explicit: Option<String>,
+) -> Result<String, V2Error> {
+    if let Some(provider) = explicit.filter(|p| !p.trim().is_empty()) {
+        return explicit_candidate(table, point, provider);
     }
+    let stack = table
+        .exclusive(point)
+        .ok_or_else(|| V2Error::not_found(format!("logical API service not mounted: {point}")))?;
     if stack.status == MountStatus::Conflict {
-        let tied: Vec<_> = stack
-            .conflicted
-            .iter()
-            .map(|n| n.provider_id.as_str())
-            .collect();
-        return Err(V2Error::failed_precondition(format!(
-            "mount `{mount_point}` is frozen in conflict ({}); pin an owner with `hya bus pin` or pass `?provider=<bundle_id>`",
-            tied.join(", ")
-        )));
+        return Err(conflict_error(stack));
     }
     stack
         .active()
         .map(|n| n.provider_id.clone())
-        .ok_or_else(|| V2Error::not_found(format!("no active provider mounted on `{mount_point}`")))
+        .ok_or_else(|| V2Error::not_found(format!("no active provider mounted on `{point}`")))
+}
+
+/// Call the provider in the catalog that selected it.
+async fn invoke_logical_api(
+    st: &ServerState,
+    binding: Option<TurnBinding>,
+    call: BundleApiCall,
+) -> Result<BundleApiOutcome, BundleApiError> {
+    let Some(binding) = binding else {
+        return st.engine.invoke_bundle_api(call).await;
+    };
+    let apis = binding
+        .bundle_apis(&call.bundle)
+        .ok_or_else(|| BundleApiError::NotFound {
+            bundle: call.bundle.clone(),
+            scope: call.scope(),
+            path: call.path.clone(),
+        })?;
+    apis.invoke(call).await
 }
 
 fn decode_json_body(bytes: &[u8]) -> Result<Value, BundleApiError> {
@@ -902,16 +941,16 @@ async fn serve_logical_http(
     };
     let explicit_provider = query.remove("provider");
     let directory = query.get("directory").cloned();
-    let bundle = match resolve_logical_api_target(
+    let (bundle, binding) = match resolve_logical_api_target(
         st,
         &service,
         session,
         directory.as_deref(),
-        explicit_provider.as_deref(),
+        explicit_provider,
     )
     .await
     {
-        Ok(b) => b,
+        Ok(target) => target,
         Err(e) => return e.into_response(),
     };
     let Ok(bytes) = axum::body::to_bytes(body, MAX_BUNDLE_API_BODY_BYTES).await else {
@@ -928,18 +967,15 @@ async fn serve_logical_http(
         .splitn(tail_idx + 1, '/')
         .nth(tail_idx)
         .unwrap_or_default();
-    match st
-        .engine
-        .invoke_bundle_api(BundleApiCall {
-            bundle,
-            method,
-            session,
-            path: format!("/{tail}"),
-            query,
-            body,
-        })
-        .await
-    {
+    let call = BundleApiCall {
+        bundle,
+        method,
+        session,
+        path: format!("/{tail}"),
+        query,
+        body,
+    };
+    match invoke_logical_api(st, binding, call).await {
         Ok(out) => {
             let status = StatusCode::from_u16(out.status).unwrap_or(StatusCode::BAD_GATEWAY);
             if out.body.is_null() {
@@ -997,23 +1033,31 @@ pub(super) async fn invoke_logical_api_grpc(
         (None, None) => Value::Null,
     };
     let mut query: BTreeMap<String, String> = query.into_iter().collect();
+    // As over HTTP, the provider sees the directory and routing sees the query.
+    if let Some(dir) = directory {
+        query
+            .entry("directory".into())
+            .or_insert_with(|| dir.to_owned());
+    }
+    let directory = directory
+        .map(str::to_owned)
+        .or_else(|| query.get("directory").cloned());
+    let in_query = query.remove("provider");
     let explicit = provider
         .filter(|p| !p.trim().is_empty())
         .map(str::to_owned)
-        .or_else(|| query.remove("provider"));
-    let bundle =
-        resolve_logical_api_target(st, &service, session, directory, explicit.as_deref()).await?;
-    let out = st
-        .engine
-        .invoke_bundle_api(BundleApiCall {
-            bundle: bundle.clone(),
-            method,
-            session,
-            path,
-            query,
-            body,
-        })
-        .await?;
+        .or(in_query);
+    let (bundle, binding) =
+        resolve_logical_api_target(st, &service, session, directory.as_deref(), explicit).await?;
+    let call = BundleApiCall {
+        bundle: bundle.clone(),
+        method,
+        session,
+        path,
+        query,
+        body,
+    };
+    let out = invoke_logical_api(st, binding, call).await?;
     let (content_type, body, body_json) = if out.body.is_null() {
         (String::new(), None, None)
     } else {
@@ -1112,10 +1156,9 @@ mod tests {
         assert_eq!(conflicts[0].fallback_owner, "builtin");
         assert_eq!(conflicts[0].status, pb::BusMountStatus::Fallback as i32);
 
-        let cfg = BusConfigFile::default();
         let read_entry = entry_to_pb(
             table.get("hya.tool/read").unwrap(),
-            &cfg,
+            &table,
             &conflicts,
             &diags,
         );
@@ -1126,7 +1169,7 @@ mod tests {
 
         let hook_entry = entry_to_pb(
             table.get("hya.hook/tool.execute.before").unwrap(),
-            &cfg,
+            &table,
             &conflicts,
             &diags,
         );
@@ -1134,7 +1177,7 @@ mod tests {
 
         let events_entry = entry_to_pb(
             table.get("hya.events/turn").unwrap(),
-            &cfg,
+            &table,
             &conflicts,
             &diags,
         );
@@ -1142,5 +1185,119 @@ mod tests {
         assert_eq!(events_entry.kind, "events");
         assert_eq!(events_entry.topology, pb::BusMountTopology::FanOut as i32);
         assert_eq!(events_entry.candidates[0].provider_id, "acme/observer");
+    }
+
+    fn api_node(provider: &str) -> MountNode {
+        MountNode::new(
+            "hya.api/files",
+            provider,
+            MountTopology::ExclusiveStack,
+            ExecutionMode::Scoped,
+            ScopeTier::Global,
+        )
+    }
+
+    fn api_table(nodes: Vec<MountNode>, policy: MountPolicyOverride) -> BusMountTable {
+        BusMountTable::build(nodes, &BTreeMap::from([("hya.api/files".into(), policy)]))
+    }
+
+    fn disabling(ids: &[&str]) -> MountPolicyOverride {
+        MountPolicyOverride {
+            disable: ids.iter().map(|&id| id.to_owned()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_named_bundle_is_served_by_itself_unless_it_is_replaced() {
+        let pair = || vec![api_node("acme/files"), api_node("hya/files")];
+        let target = |table: &BusMountTable, bundle: &str| {
+            legacy_target(table, bundle, None).map_err(|e| e.code)
+        };
+        // Both sides of a tie stay reachable by their own ID.
+        let tied = api_table(pair(), Default::default());
+        for id in ["acme/files", "hya/files"] {
+            assert_eq!(target(&tied, id).unwrap(), id);
+            assert_eq!(
+                logical_target(&tied, "hya.api/files", Some(id.into())).unwrap(),
+                id
+            );
+        }
+        let frozen = logical_target(&tied, "hya.api/files", None).unwrap_err();
+        assert_eq!(frozen.code, Code::FailedPrecondition);
+        // An uninstalled bundle is not served by one that shares its name.
+        assert_eq!(target(&tied, "other/files"), Err(Code::BundleApiNotFound));
+
+        let pinned = MountPolicyOverride {
+            owner: Some("acme/files".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            target(&api_table(pair(), pinned), "hya/files").unwrap(),
+            "acme/files"
+        );
+        let mut replacer = api_node("acme/files");
+        replacer.replaces = vec!["hya/files".into()];
+        let alone = api_table(vec![replacer], Default::default());
+        assert_eq!(target(&alone, "hya/files").unwrap(), "acme/files");
+        assert_eq!(target(&alone, "other/files"), Err(Code::BundleApiNotFound));
+    }
+
+    #[test]
+    fn only_enabled_candidates_of_the_mount_can_be_named() {
+        let pair = || vec![api_node("acme/files"), api_node("hya/files")];
+        let one = api_table(pair(), disabling(&["acme/files"]));
+        let none = api_table(pair(), disabling(&["acme/files", "hya/files"]));
+        let empty = BusMountTable::default();
+        for (table, provider) in [
+            (&one, "acme/files"),
+            (&one, "hya/workflow"),
+            (&none, "acme/files"),
+            (&empty, "acme/files"),
+        ] {
+            let named = Some(provider.to_owned());
+            let legacy = legacy_target(table, "acme/files", named.clone()).unwrap_err();
+            assert_eq!(legacy.code, Code::NotFound, "{provider}");
+            let logical = logical_target(table, "hya.api/files", named).unwrap_err();
+            assert_eq!(logical.code, Code::NotFound, "{provider}");
+        }
+        // The other provider takes over, but an empty stack serves nothing.
+        assert_eq!(
+            legacy_target(&one, "acme/files", None).unwrap(),
+            "hya/files"
+        );
+        assert!(legacy_target(&none, "acme/files", None).is_err());
+        // The engine reports a bundle that has no API mount at all.
+        assert_eq!(
+            legacy_target(&empty, "acme/files", None).unwrap(),
+            "acme/files"
+        );
+    }
+
+    #[test]
+    fn inspection_shows_locks_pins_and_disabled_providers() {
+        let policy = MountPolicyOverride {
+            admin_owner: Some("hya/files".into()),
+            owner: Some("acme/files".into()),
+            ..disabling(&["noisy/files"])
+        };
+        let nodes = ["acme/files", "hya/files", "noisy/files"].map(api_node);
+        let table = api_table(nodes.into(), policy);
+        let entry = entry_to_pb(table.get("hya.api/files").unwrap(), &table, &[], &[]);
+        assert_eq!(entry.active_owner, "hya/files");
+        assert_eq!(entry.pinned_owner, "acme/files");
+        let shown: Vec<_> = entry
+            .candidates
+            .iter()
+            .map(|c| (c.provider_id.as_str(), c.tier(), c.active, c.disabled))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("hya/files", pb::BusScopeTier::AdminEnvLock, true, false),
+                ("acme/files", pb::BusScopeTier::PolicyPin, false, false),
+                ("noisy/files", pb::BusScopeTier::Global, false, true),
+            ]
+        );
     }
 }

@@ -410,6 +410,74 @@ fn tier1_reload_enforces_bus_routes_and_reports_them_in_order() -> TestResult {
 }
 
 #[test]
+fn tier1_failed_bus_policy_update_keeps_administrator_locks() -> TestResult {
+    let scratch = Scratch::new("hya-hr-bus-lock")?;
+    let mut daemons = Daemons(Vec::new());
+    let db = scratch.db();
+    let dir = scratch.0.join("config/hya");
+    std::fs::create_dir_all(&dir)?;
+    let policy = scratch.0.join("bus-policy.json");
+    let admin = json!({"mounts": {
+        "hya.tool/grep": {"disable": ["builtin"]},
+        "hya.tool/read": {"owner": "builtin"},
+    }});
+    std::fs::write(&policy, admin.to_string())?;
+    let started = run_bounded(
+        serve(&scratch, &db, &["start", "--json"]).env("HYA_BUS_POLICY", &policy),
+        Duration::from_secs(60),
+    )?;
+    assert_success("server start", &started);
+    let info = json_out(&started)?;
+    daemons.0.push(pid_of(&info)?);
+    let url = info["url"].as_str().ok_or("no url")?;
+
+    let locked = || -> TestResult {
+        for (point, tier, disabled) in [
+            ("grep", "BUS_SCOPE_TIER_BUILTIN", true),
+            ("read", "BUS_SCOPE_TIER_ADMIN_ENV_LOCK", false),
+        ] {
+            let path = format!("/v2/bus/mounts/hya.tool%2F{point}");
+            let (st, live) = http_json(url, "GET", &path, None)?;
+            assert_eq!(st, 200, "{live}");
+            let builtin = &live["mount"]["candidates"][0];
+            assert_eq!(builtin["tier"], tier, "{live}");
+            assert_eq!(builtin["disabled"] == json!(true), disabled, "{live}");
+        }
+        Ok(())
+    };
+    locked()?;
+
+    // A broken neighbour file makes the reload fail after the edit is saved.
+    let permissions = dir.join("permissions.toml");
+    std::fs::write(&permissions, "invalid = [toml\n")?;
+    let pin = json!({"pinOwner": {"point": "hya.tool/read", "owner": "acme/read"}});
+    let (st, refused) = http_json(url, "POST", "/v2/bus/policy", Some(&pin))?;
+    assert_eq!(st, 409, "{refused}");
+    assert!(
+        refused.to_string().contains("saved but not applied"),
+        "{refused}"
+    );
+    assert!(std::fs::read_to_string(dir.join("config.toml"))?.contains("acme/read"));
+    locked()?;
+
+    std::fs::write(&permissions, "schema_version = 1\n")?;
+    let (st, applied) = http_json(url, "POST", "/v2/bus/policy", Some(&pin))?;
+    assert_eq!(st, 200, "{applied}");
+    assert_eq!(applied["mount"]["pinnedOwner"], "acme/read");
+    locked()?;
+
+    // A broken policy file keeps its last locks, and the reload says so.
+    std::fs::write(&policy, "{")?;
+    let (st, reloaded) = http_json(url, "POST", "/v2/server:reload", Some(&json!({})))?;
+    assert_eq!(st, 200, "{reloaded}");
+    assert!(
+        reloaded["errors"].to_string().contains("HYA_BUS_POLICY"),
+        "{reloaded}"
+    );
+    locked()
+}
+
+#[test]
 fn tier2_online_binary_upgrade_transfers_fd_keeps_same_url_and_exits_idle_predecessor() -> TestResult
 {
     let scratch = Scratch::new("hya-hr-t2-idle")?;

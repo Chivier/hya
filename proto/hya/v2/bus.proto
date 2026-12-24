@@ -391,7 +391,8 @@ message InvokeGlobalLogicalApiRequest {
   // Optional explicit provider bundle id (`?provider=<bundle_id>`) bypassing
   // the stack top to address a shadowed candidate directly.
   string provider = 7;
-  // Optional directory scope (absolute).
+  // Optional directory scope (absolute). It selects the catalog and is also
+  // forwarded as the `directory` query parameter unless `query` already has one.
   string directory = 8;
 }
 

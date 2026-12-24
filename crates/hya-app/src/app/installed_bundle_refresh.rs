@@ -788,6 +788,16 @@ impl InstalledBundleRefresh {
         }
         mount_overrides(config)
     }
+    /// Whether the last read of `$HYA_BUS_POLICY` failed. All routes are then
+    /// denied, and the mount locks of the last valid file stay in force.
+    #[must_use]
+    pub fn bus_policy_failed(&self) -> bool {
+        #[cfg(all(unix, feature = "native-v3"))]
+        if let Some(host) = self.host_runtime() {
+            return host.bus.policy.snapshot().failed_closed();
+        }
+        false
+    }
     /// The routes this application enforces now, or `None` without a bus host.
     #[must_use]
     pub fn bus_routes(&self) -> Option<Vec<EnforcedRoute>> {

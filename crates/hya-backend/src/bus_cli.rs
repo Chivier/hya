@@ -81,14 +81,17 @@ async fn build_offline_table(
             && let Some(path_str) = reg_path.to_str()
             && let Ok(reg) = crate::app::bundle_registry::BundleRegistry::connect(path_str).await
         {
+            let selection = crate::app::builtin_selection_for(rt.bare, rt.bundles.as_deref())?;
             let profile = config::state_profile().unwrap_or_else(|_| "default".to_owned());
             if let Ok(snap) = reg.verified_profile(&profile).await {
                 for prepared in &snap.bundles {
                     let bundle = prepared.bundle();
-                    if !snap.profile_overrides.allows_bundle(&profile, bundle) {
+                    let id = bundle.identity().id.as_str();
+                    if !selection.is_enabled(id)
+                        || !snap.profile_overrides.allows_bundle(&profile, bundle)
+                    {
                         continue;
                     }
-                    let id = bundle.identity().id.as_str();
                     let eff = crate::bundle::effective_mounts(bundle);
                     for decl in eff.exports {
                         let mut node = MountNode::new(
@@ -461,7 +464,7 @@ pub(crate) async fn cmd_bus(
                 let mounts = table
                     .entries()
                     .values()
-                    .map(|resolved| bus_entry_to_pb(resolved, &cfg, &all_conflicts, &diags))
+                    .map(|resolved| bus_entry_to_pb(resolved, &table, &all_conflicts, &diags))
                     .filter(|e| {
                         if !kind_filter.is_empty() && e.kind != kind_filter {
                             return false;
@@ -510,7 +513,7 @@ pub(crate) async fn cmd_bus(
                     bail!("mount point not found: {point}");
                 };
                 let (all_conflicts, all_diags) = bus_diagnostics_to_pb(table.diagnostics(), &table);
-                let mount = bus_entry_to_pb(resolved, &cfg, &all_conflicts, &all_diags);
+                let mount = bus_entry_to_pb(resolved, &table, &all_conflicts, &all_diags);
                 pb::InspectMountResponse {
                     mount: Some(mount),
                     routes: bus_routes_to_pb(&enforced_routes(&cfg))
