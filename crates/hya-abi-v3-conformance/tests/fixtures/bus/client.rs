@@ -203,7 +203,7 @@ async fn stream(ctx: &CallContext<'_>, args: &Value) -> Result<Value, CallError>
         direction: 0,
         delivery_class: 0,
         record_kind: 0,
-        session_byte_cap: 0,
+        session_byte_cap: args["session_bytes"].as_u64().unwrap_or(0),
         global_byte_cap: 0,
         session_record_cap: args["window"].as_u64().unwrap_or(0) as usize,
         global_record_cap: 0,
@@ -275,6 +275,25 @@ async fn stream(ctx: &CallContext<'_>, args: &Value) -> Result<Value, CallError>
             });
             out["pushed"] = json!(pushed);
             out["received"] = json!(got.len());
+        }
+        // Close the sending direction at once, then read to the end.
+        Some("finish") => {
+            out["pushed"] = json!(push(&mut sent).await);
+            let _ = stream.send_conduit().close();
+            let (got, end) = read(&stream, session, u64::MAX).await;
+            out["received"] = json!(got.len());
+            out["bytes"] = json!(got.iter().map(|r| r.payload.len()).sum::<usize>());
+            out["end"] = json!(end);
+        }
+        // Close both directions, then keep the call open until the other side
+        // has seen the end.
+        Some("leave") => {
+            out["pushed"] = json!(push(&mut sent).await);
+            stream.close()?;
+            let marker = args["metadata"]["marker"].as_str().unwrap_or_default();
+            while !std::path::Path::new(marker).exists() {
+                tokio::task::yield_now().await;
+            }
         }
         // The other side closes.
         Some("wait") => {

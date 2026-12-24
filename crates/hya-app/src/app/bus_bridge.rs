@@ -2,7 +2,12 @@
 //! conduits or a `ProcessBus` v2 stdio stream.
 //!
 //! The directions run independently, and every buffer between them is bounded,
-//! so a peer that stops reading only stalls its own sender.
+//! so a peer that stops reading only stalls its own sender. A bundle closes one
+//! direction at a time, and the records it had already sent still arrive.
+//!
+//! `ProcessBus` v2 can only close a whole stream. A child therefore hears of the
+//! end once its caller has closed both directions, and one that waits for the
+//! end of its input holds the stream until then or until the call ends.
 use std::collections::VecDeque;
 
 use crate::plugin::{
@@ -66,13 +71,17 @@ pub(crate) async fn run(
         }
         Provider::Process(stream) => {
             let (sender, mut receiver) = stream.split();
+            let sent = CancellationToken::new();
             let reason = tokio::select! {
                 biased;
                 reason = ended => Some(reason),
                 _ = async {
                     tokio::join!(
-                        send_frames(&caller, &sender),
-                        receive_frames(stream_id, &caller, &sender, &mut receiver),
+                        async {
+                            send_frames(&caller, &sender).await;
+                            sent.cancel();
+                        },
+                        receive_frames(stream_id, &caller, &sender, &mut receiver, &sent),
                     )
                 } => None,
             };
@@ -104,6 +113,7 @@ async fn next(conduit: &Conduit) -> Result<ConduitItem, StatusCode> {
     }
 }
 
+/// Ends when the caller has closed and its records are sent, or on a failure.
 /// A frame has no session, kind or conflation key. The first and last are lost,
 /// but the child would misread a record of another kind.
 async fn send_frames(caller: &NativeSide, sender: &BusStreamSender) {
@@ -131,30 +141,37 @@ async fn send_frames(caller: &NativeSide, sender: &BusStreamSender) {
             break;
         }
     }
-    sender.close(0, None);
     caller.from_bundle.close();
 }
 
+/// Ends when the child closes, on a failure, or when the caller has closed both
+/// directions. `sent` tells that it sends no more.
 async fn receive_frames(
     stream_id: u64,
     caller: &NativeSide,
     sender: &BusStreamSender,
     receiver: &mut BusStreamReceiver,
+    sent: &CancellationToken,
 ) {
+    let mut reading = true;
     loop {
         let event = tokio::select! {
             biased;
-            () = caller.to_bundle.wait_closed() => None,
+            () = caller.to_bundle.wait_closed(), if reading => {
+                reading = false;
+                continue;
+            }
+            () = sent.cancelled(), if !reading => break,
             event = receiver.recv() => event,
         };
         match event {
+            // Taking the frame grants credit, so the child does not stall on
+            // its output while the caller still sends.
+            Some(BusStreamEvent::Data(_)) if !reading => {}
             Some(BusStreamEvent::Data(frame)) => {
                 match deliver(stream_id, &caller.to_bundle, frame).await {
                     Ok(()) => {}
-                    Err(STATUS_CLOSED) => {
-                        sender.close(0, None);
-                        break;
-                    }
+                    Err(STATUS_CLOSED) => reading = false,
                     Err(_) => {
                         fail(sender, "frame exceeds the stream's record limit");
                         break;
@@ -175,10 +192,7 @@ async fn receive_frames(
                 }
                 break;
             }
-            None => {
-                sender.close(0, None);
-                break;
-            }
+            None => break,
         }
     }
     // The child accepts nothing any more, but its last frames may be unread.

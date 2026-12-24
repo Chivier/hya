@@ -8,6 +8,13 @@ const streams = new Map();
 const send = (frame) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
 const note = (method, params) => send({ method, params });
 
+/** Tell the test how a stream ended. */
+function ended(s, params) {
+  if (!s?.meta.marker) return;
+  writeFileSync(s.meta.marker + ".tmp", JSON.stringify({ ...params, seen: s.seen }));
+  renameSync(s.meta.marker + ".tmp", s.meta.marker);
+}
+
 function flush(id) {
   const s = streams.get(id);
   while (s && s.credit > 0 && s.queue.length > 0) {
@@ -16,7 +23,9 @@ function flush(id) {
   }
   if (s && s.closing !== undefined && s.queue.length === 0) {
     streams.delete(id);
-    note("bus/stream_close", { stream_id: id, code: s.closing, reason: "finished" });
+    const close = { stream_id: id, code: s.closing, reason: "finished" };
+    note("bus/stream_close", close);
+    ended(s, close);
   }
 }
 
@@ -30,7 +39,17 @@ function open(id, params) {
   streams.set(key, s);
   send({ id, result: { stream_id: key, initial_credit: WINDOW } });
   for (let seq = 1; seq <= (meta.push ?? 0); seq++) {
-    s.queue.push({ seq, flags: 2, payload_base64: Buffer.from(`push ${seq}`).toString("base64") });
+    const payload = meta.bytes ? Buffer.alloc(meta.bytes) : Buffer.from(`push ${seq}`);
+    s.queue.push({ seq, flags: 2, payload_base64: payload.toString("base64") });
+  }
+  if (meta.release) {
+    // Every other stream gets one more frame and a normal end.
+    for (const [other, o] of streams) {
+      if (other === key) continue;
+      o.queue.push({ seq: 1, payload_base64: "" });
+      o.closing = 0;
+      flush(other);
+    }
   }
   s.closing = meta.code;
   flush(key);
@@ -74,24 +93,28 @@ createInterface({ input: process.stdin, terminal: false }).on("line", (line) => 
       s.seen += 1;
       s.consumed += 1;
       if (s.meta.mode !== "sink") {
-        s.queue.push({ seq: params.seq, flags: params.flags, payload_base64: params.payload_base64 });
+        const last = s.seen === s.meta.expect;
+        const reply = () => {
+          s.queue.push({ seq: params.seq, flags: params.flags, payload_base64: params.payload_base64 });
+          // Nothing tells a child that its peer sends no more, so it counts.
+          if (last) s.closing = 0;
+          flush(params.stream_id);
+        };
+        if (s.meta.delay) setTimeout(reply, s.meta.delay);
+        else reply();
       }
       // An idle sink stops granting credit, so its window stays full.
       if (s.meta.mode !== "sink" && s.consumed >= WINDOW / 2) {
         note("bus/stream_credit", { stream_id: params.stream_id, credit: s.consumed });
         s.consumed = 0;
       }
-      return flush(params.stream_id);
+      return;
     case "bus/stream_credit":
       if (s) s.credit += params.credit;
       return flush(params.stream_id);
     case "bus/stream_close":
       streams.delete(params.stream_id);
-      if (s?.meta.marker) {
-        writeFileSync(s.meta.marker + ".tmp", JSON.stringify({ ...params, seen: s.seen }));
-        renameSync(s.meta.marker + ".tmp", s.meta.marker);
-      }
-      return;
+      return ended(s, params);
     default:
       if (id !== undefined) send({ id, error: { code: -32601, message: "unknown method" } });
   }

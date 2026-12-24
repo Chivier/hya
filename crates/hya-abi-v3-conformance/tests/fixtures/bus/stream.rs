@@ -138,6 +138,12 @@ async fn serve(ctx: &CallContext<'_>, stats: &Stats, job: Job) -> Result<(), Cal
                 drain.await;
             });
         }
+        // The reader has not seen most of the records when this side closes.
+        Some("burst") => {
+            let _ = send.push(&mut records(job.stream, &job.args)).await;
+            let _ = send.close();
+            drain.await;
+        }
         Some("close") => {
             let _ = recv.close();
             let _ = send.close();

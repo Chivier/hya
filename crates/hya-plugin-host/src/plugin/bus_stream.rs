@@ -204,24 +204,19 @@ impl BusStreamHandle {
 impl BusStreamReceiver {
     /// Receive the next frame from the JS child, automatically replenishing
     /// the 64-frame sliding credit window via `bus/stream_credit`.
+    /// Cancelling it loses neither a frame nor credit.
     pub async fn recv(&mut self) -> Option<BusStreamEvent> {
+        if self.unacked >= (self.window / 2).max(1) {
+            let params = json!({ "stream_id": self.stream_id, "credit": self.unacked });
+            let grant = JsonRpcNotification::new(METHOD_BUS_STREAM_CREDIT, params);
+            // Done as soon as it is queued. A write that waits for its
+            // acknowledgement is dropped with the waiter.
+            let _ = self.io.writer.reply(&grant).await;
+            self.unacked = 0;
+        }
         let ev = self.rx.recv().await?;
         if let BusStreamEvent::Data(_) = &ev {
             self.unacked = self.unacked.saturating_add(1);
-            let threshold = (self.window / 2).max(1);
-            if self.unacked >= threshold {
-                let grant = std::mem::take(&mut self.unacked);
-                let _ = self
-                    .io
-                    .notify(
-                        METHOD_BUS_STREAM_CREDIT,
-                        json!({
-                            "stream_id": self.stream_id,
-                            "credit": grant,
-                        }),
-                    )
-                    .await;
-            }
         }
         Some(ev)
     }

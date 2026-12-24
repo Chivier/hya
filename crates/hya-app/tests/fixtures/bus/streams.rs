@@ -357,7 +357,8 @@ async fn hya_bus_native_streams_reach_a_process() {
     let echoed = s
         .run(json!({
             "exact": contract, "then": "echo", "count": 500, "size": 100,
-            "session": 9, "read": 9, "window": 16, "metadata": { "marker": marker },
+            "session": 9, "read": 9, "window": 16,
+            "metadata": { "marker": marker, "expect": 500 },
         }))
         .await;
     assert_eq!(
@@ -437,5 +438,115 @@ async fn hya_bus_native_streams_reach_a_process() {
         }
     );
     assert_eq!(result["end"], STATUS_CLOSED);
+    s.f.engine.runtime_registry().shutdown_sources().await;
+}
+
+/// A writer may close right after its last accepted record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hya_bus_streams_deliver_what_was_accepted_before_a_close() {
+    let s = Streams::new(vec![prepare("stream", "apis, services"), js_bundle()]).await;
+    let dir = s.f._dir.path();
+    // The provider closes, with more records than both windows hold.
+    let burst = s
+        .run(json!({
+            "stream": POINT, "then": "wait", "window": 16,
+            "metadata": { "mode": "burst", "count": 300, "size": 9 },
+        }))
+        .await;
+    assert_eq!(
+        (&burst["received"], &burst["end"]),
+        (&json!(300), &json!(STATUS_CLOSED))
+    );
+    // The caller closes, and the provider answers what it still receives.
+    let finish = async |target: &str, count: u64, metadata: Value| {
+        s.run(json!({
+            "stream": target, "then": "finish", "window": 16,
+            "count": count, "size": 7, "metadata": metadata,
+        }))
+        .await
+    };
+    let whole = |provider: &str, count: u64| {
+        json!({
+            "provider": provider, "revision": 0, "pushed": null,
+            "received": count, "bytes": count * 7, "end": STATUS_CLOSED,
+        })
+    };
+    let before = s.settled().await["received"].as_u64().unwrap();
+    let echo = json!({ "mode": "echo" });
+    assert_eq!(finish(POINT, 40, echo).await, whole(PROVIDER, 40));
+    let received = s.settled().await["received"].as_u64().unwrap() - before;
+    assert_eq!(received, 40);
+    // The child answers each record only after the caller has closed.
+    let late = json!({ "expect": 20, "delay": 200 });
+    assert_eq!(finish(JS_POINT, 20, late).await, whole(JS, 20));
+
+    // Closing both directions keeps the accepted records too.
+    let marker = dir.join("left");
+    let left = s
+        .run(json!({
+            "stream": JS_POINT, "then": "leave", "count": 200, "metadata": { "marker": marker },
+        }))
+        .await;
+    assert_eq!(left["pushed"], Value::Null, "{left}");
+    let closed: Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+    assert_eq!((&closed["code"], &closed["seen"]), (&json!(0), &json!(200)));
+    s.f.engine.runtime_registry().shutdown_sources().await;
+}
+
+/// One child serves every stream here, and must survive all of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hya_bus_process_streams_fail_alone_on_an_oversized_record() {
+    let s = Streams::new(vec![js_bundle()]).await;
+    let marker = s.f._dir.path().join("held");
+    let hold = s.run(json!({
+        "stream": JS_POINT, "then": "wait", "opened": marker, "metadata": { "mode": "sink" },
+    }));
+    let (held, ()) = tokio::join!(hold, async {
+        appears(&marker).await;
+        // The largest record that the default limits advertise.
+        let size = (1 << 20) - size_of::<ConduitRecordHeader>();
+        let echoed = s
+            .run(json!({
+                "stream": JS_POINT, "then": "finish", "count": 2, "size": size,
+                "metadata": { "expect": 2 },
+            }))
+            .await;
+        assert_eq!(
+            echoed,
+            json!({
+                "provider": JS, "revision": 0, "pushed": null,
+                "received": 2, "bytes": 2 * size, "end": STATUS_CLOSED,
+            })
+        );
+        // The child sends more, by a little or beyond any line limit.
+        for bytes in [size + 1, 2 << 20, 17 << 20] {
+            let pushed = s
+                .run(json!({
+                    "stream": JS_POINT, "then": "wait",
+                    "metadata": { "push": 1, "bytes": bytes },
+                }))
+                .await;
+            assert_eq!(
+                (&pushed["received"], &pushed["end"]),
+                (&json!(0), &json!(STATUS_CLOSED)),
+                "{bytes}: {pushed}"
+            );
+        }
+        // So does the caller, whose conduit admits it.
+        let sent = s
+            .run(json!({
+                "stream": JS_POINT, "then": "finish", "session_bytes": 16 << 20,
+                "count": 1, "size": 13 << 20, "metadata": { "expect": 1 },
+            }))
+            .await;
+        assert_eq!(
+            (&sent["received"], &sent["end"]),
+            (&json!(0), &json!(STATUS_CLOSED)),
+            "{sent}"
+        );
+        s.run(json!({ "stream": JS_POINT, "metadata": { "release": true } }))
+            .await;
+    });
+    assert_eq!(held["received"], 1, "the connection must survive: {held}");
     s.f.engine.runtime_registry().shutdown_sources().await;
 }
