@@ -58,6 +58,9 @@ A first line such as `// @options: {"timeout_ms": 60000}` changes the limits of 
 | `max_output_chars` | `3000` | `3600` | Output returned to the model. Longer output keeps its start and end. |
 | `max_concurrency` | `32` | `256` | Calls running at once. Further calls wait for a free slot. |
 
+A script can have up to 10,000 unfinished calls. One more throws an error, because it
+usually means that a loop is missing an `await`.
+
 ### Files, ordering and undo
 
 The `read` tool pages UTF-8 regular files under `local://` and `artifact://` using

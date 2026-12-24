@@ -601,7 +601,7 @@ fn run_vm(
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    // The sandbox memory limit bounds what a script can queue.
+    // The bridge bounds the calls a script can leave unfinished.
     let (fin, (req_tx, req_rx), (upd_tx, mut upd_rx), mut seen) = (
         CancellationToken::new(),
         mpsc::unbounded_channel(),

@@ -407,6 +407,13 @@ return [
         r#"[{"echoed":{}},{"echoed":{"path":"by-id"}},{"echoed":{"value":"spread"}},{"echoed":{"pattern":"real tool"}},1,{"echoed":{"value":"twice"}},{"echoed":{"value":"twice"}},"tools.call: unknown tool `missing`"]"#,
     );
     assert!(!f.host.methods().contains(&"missing".to_owned()));
+    for call in [
+        "tools.echo({value: 'x'})",
+        "tools.call('echo', {value: 'x'})",
+    ] {
+        let err = failure(f.script(&format!("while (true) {call};")).await);
+        contains(&err, "is an `await` missing? (line 1)");
+    }
     assert!(f.host.methods().contains(&"mcp__srv__read-file".to_owned()));
 }
 

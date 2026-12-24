@@ -55,6 +55,8 @@
   const display = (value) =>
     typeof value === "string" ? value : stringify(value) ?? "undefined";
   const schedule = (kind, name, input) => {
+    // Queued arguments and results live outside the sandbox memory limit.
+    if (pending.size >= 10000) throw new ScriptError("too many unfinished calls (10000); is an `await` missing?");
     const site = locate(new ScriptError().stack);
     if (!site) throw new ScriptError("could not locate the script call site");
     const raw = stringify(input);
@@ -70,7 +72,10 @@
     if (tool === undefined) throw new TypeError(`tools.${method}: unknown tool \`${String(name)}\``);
     return tool;
   };
-  const callTool = async (name, input) => schedule("tool", resolve("call", name), input).promise;
+  // Not async: a full queue must stop a loop that never awaits. An unknown name still rejects.
+  const callTool = (name, input) => canonical.has(name)
+    ? schedule("tool", canonical.get(name), input).promise
+    : (async () => resolve("call", name))();
   const callAsync = (name, input) => {
     const { seq, promise } = schedule("tool", resolve("call_async", name), input);
     const handle = `code-mode-call:${seq}`;
