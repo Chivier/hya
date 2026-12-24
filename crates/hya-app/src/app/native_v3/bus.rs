@@ -18,7 +18,7 @@ use std::sync::{
 use crate::app::bus_bridge::{self, NativeSide};
 use crate::engine::SourceApis;
 use crate::engine::hya_bus::{self as bus, Error, LayerReply, StreamRequest, StreamTarget};
-use crate::engine::mount_table::{MountStatus, ResolvedMount};
+use crate::engine::mount_table::{MountStatus, ResolvedExclusiveStack, ResolvedMount};
 use crate::tool::host_runtime::{BundleApiInvocation, ports::ExtensionDispatch as _};
 use crate::tool_loader::{Attachment, BusCallPort, BusContext, BusFrame, BusHost, BusLayer};
 use futures::future::BoxFuture;
@@ -66,6 +66,35 @@ fn mount_match(provider: String) -> h::CapabilityMatch {
         provider,
         spec: None,
     }
+}
+
+/// The providers of an exclusive mount. The selected one serves a call, also
+/// while one above it is unavailable.
+fn discover_stack(
+    stack: &ResolvedExclusiveStack,
+    preferred: Option<&str>,
+) -> Result<Option<h::DiscoverCapabilitiesResponse>, CallError> {
+    if stack.status == MountStatus::Conflict {
+        return Err(status(Error::Conflict));
+    }
+    let (selected, providers) = match preferred {
+        Some(id) => (
+            0,
+            stack.by_provider(id).map(|(_, n)| n).into_iter().collect(),
+        ),
+        None => {
+            let first = stack.candidates().next();
+            let providers: Vec<_> = stack.stack.iter().collect();
+            (first.map_or(0, |(cursor, _)| cursor), providers)
+        }
+    };
+    let matches = providers.iter().map(|n| mount_match(n.provider_id.clone()));
+    Ok(
+        (!providers.is_empty()).then(|| h::DiscoverCapabilitiesResponse {
+            matches: matches.collect(),
+            selected_index: u32::try_from(selected).ok(),
+        }),
+    )
 }
 
 fn status(error: Error) -> CallError {
@@ -195,7 +224,7 @@ fn parse_http_method(raw: &str) -> Result<ApiMethod, CallError> {
     }
 }
 
-pub(super) struct Directory {
+pub(in crate::app) struct Directory {
     pub host: Arc<AppHostRuntime>,
     pub caller: Weak<LazyLoaded>,
 }
@@ -211,7 +240,7 @@ impl Directory {
             .ok_or_else(|| STATUS_UNAVAILABLE.into())
     }
 
-    async fn discover_mount_point(
+    pub(in crate::app) async fn discover_mount_point(
         &self,
         ctx: &BusContext,
         point: &str,
@@ -266,22 +295,10 @@ impl Directory {
                 kind: SystemMountKind::Api,
                 target,
             } => {
-                if let Some(stack) = mount_table.exclusive(point) {
-                    if stack.status == MountStatus::Conflict {
-                        return Err(status(Error::Conflict));
-                    }
-                    let mut matches: Vec<h::CapabilityMatch> = stack
-                        .stack
-                        .iter()
-                        .filter(|n| preferred.is_none_or(|p| p == n.provider_id))
-                        .map(|n| mount_match(n.provider_id.clone()))
-                        .collect();
-                    if !matches.is_empty() {
-                        return Ok(h::DiscoverCapabilitiesResponse {
-                            selected_index: Some(0),
-                            matches: std::mem::take(&mut matches),
-                        });
-                    }
+                if let Some(stack) = mount_table.exclusive(point)
+                    && let Some(found) = discover_stack(stack, preferred)?
+                {
+                    return Ok(found);
                 }
                 // Fallback to published bundle API matching logical service name or bundle ID.
                 let published = match &binding {
@@ -310,22 +327,7 @@ impl Directory {
                 }
                 match mount_table.get(point) {
                     Some(ResolvedMount::Exclusive(stack)) => {
-                        if stack.status == MountStatus::Conflict {
-                            return Err(status(Error::Conflict));
-                        }
-                        let matches: Vec<_> = stack
-                            .stack
-                            .iter()
-                            .filter(|n| preferred.is_none_or(|p| p == n.provider_id))
-                            .map(|n| mount_match(n.provider_id.clone()))
-                            .collect();
-                        if matches.is_empty() {
-                            return Err(status(Error::Missing));
-                        }
-                        Ok(h::DiscoverCapabilitiesResponse {
-                            matches,
-                            selected_index: Some(0),
-                        })
+                        discover_stack(stack, preferred)?.ok_or_else(|| status(Error::Missing))
                     }
                     Some(ResolvedMount::Pipeline(pipe)) => {
                         let matches: Vec<_> = pipe

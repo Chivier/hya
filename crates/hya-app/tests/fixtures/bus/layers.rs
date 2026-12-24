@@ -1,5 +1,6 @@
 //! `test_bus_layer` owns the top of several stacks and delegates below itself.
 use super::*;
+use crate::app::native_v3::bus::Directory;
 use crate::tool::host_runtime::DriverReport;
 
 const LAYER: &str = "test/bus-layer";
@@ -339,10 +340,32 @@ async fn a_native_library_that_does_not_load_leaves_the_call_to_the_next_provide
         let stack = table.exclusive("hya.tool/read").unwrap();
         stack.active().unwrap().provider_id.clone()
     };
+    // What discovery tells a bundle that asks for the providers of `read`.
+    let directory = Directory {
+        host: f.host.clone(),
+        caller: std::sync::Weak::new(),
+    };
+    let selected = async |preferred: Option<&str>| {
+        let ctx = crate::tool_loader::BusContext {
+            session: Some(f.root),
+            deadline_mono_ns: 0,
+            cancel: CancellationToken::new(),
+            layer: None,
+            call_chain: Default::default(),
+        };
+        let found = directory.discover_mount_point(&ctx, "hya.tool/read", preferred);
+        let found = found.await.unwrap();
+        let index = usize::try_from(found.selected_index.unwrap()).unwrap();
+        (found.matches[index].provider.clone(), found.matches.len())
+    };
     assert_eq!(owner(), LAYER);
+    assert_eq!(selected(None).await, (LAYER.into(), 2));
     // Output of the builtin, which no layer wrapped.
     assert_eq!(read(&f).await, [Value::Null]);
     assert_eq!(owner(), "builtin");
+    f.engine.refresh_session_bundles(f.root).await.unwrap();
+    assert_eq!(selected(None).await, ("builtin".into(), 2));
+    assert_eq!(selected(Some(LAYER)).await, (LAYER.into(), 1));
     generation.loaded.shutdown().await;
     runtime.shutdown_sources().await;
 }
