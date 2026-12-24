@@ -76,10 +76,11 @@ pub fn bare_model_id(model: &ModelRef) -> &str {
         .rsplit_once('#')
         .filter(|(_, v)| !v.is_empty())
         .map_or(s, |(h, _)| h);
+    // An `@` that starts a path segment belongs to the id, as in `@cf/qwen/qwq-32b`.
     let head = head
-        .split_once('@')
-        .filter(|(h, _)| !h.is_empty())
-        .map_or(head, |(h, _)| h);
+        .match_indices('@')
+        .find(|&(at, _)| at > 0 && !head[..at].ends_with('/'))
+        .map_or(head, |(at, _)| &head[..at]);
     head.rsplit_once('/').map_or(head, |(_, tail)| tail)
 }
 /// Whether two model references identify the same upstream model.

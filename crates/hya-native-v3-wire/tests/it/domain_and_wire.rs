@@ -43,6 +43,12 @@ fn context_replay_policies_and_marker_criteria() {
         )),
         "deepseek-v4.1-flash-1017"
     );
+    let cf = ModelRef::new("workers-ai/@cf/qwen/qwq-32b");
+    assert_eq!(bare_model_id(&cf), "qwq-32b");
+    assert!(!same_model_id(
+        &cf,
+        &ModelRef::new("workers-ai/@cf/meta/llama-4")
+    ));
     assert!(same_model_id(
         &ModelRef::new("anthropic/claude-4#max"),
         &ModelRef::new("claude-4")
