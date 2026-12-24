@@ -147,6 +147,10 @@ impl Drop for ServiceScopeHandoff {
 }
 impl SessionEngine {
     pub fn forget_deleted_session_scopes(&self, ss: &[Sid]) {
+        for &s in ss {
+            // Released work does not keep a session from being deleted.
+            self.cancel_admitted_scope_work(s);
+        }
         self.turn_gate.bundle_sessions.forget(ss);
         self.store.unpin_session_reducers(ss);
     }

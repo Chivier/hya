@@ -679,28 +679,72 @@ async fn hya_bus_streams_drain_after_the_callers_call_has_ended() {
     let dir = s.f._dir.path();
     let release = dir.join("release");
     // Both conduits hold records, and the provider has read none of them.
-    let upload = json!({
-        "stream": POINT, "then": "upload", "window": 16, "count": 30,
-        "metadata": { "mode": "late", "release": release },
-    });
-    assert_eq!(s.run(upload).await["pushed"], Value::Null);
+    let upload = async |release: &std::path::Path| {
+        let upload = json!({
+            "stream": POINT, "then": "upload", "window": 16, "count": 30,
+            "metadata": { "mode": "late", "release": release },
+        });
+        assert_eq!(s.run(upload).await["pushed"], Value::Null);
+        // The drain lasts longer than this, but the session is free.
+        let idle = s.f.engine.wait_service_work_idle(s.f.root);
+        tokio::time::timeout(Duration::from_secs(1), idle)
+            .await
+            .expect("a drain must not keep the session busy")
+            .unwrap();
+        let runs = crate::app::runs::RunRegistry::default();
+        assert!(runs.for_engine(&s.f.engine).start_run(s.f.root).is_some());
+    };
+    upload(&release).await;
     std::fs::write(&release, "").unwrap();
     assert_eq!(s.settled().await["received"], 30);
+
+    // Cancelling the session's work still ends the drain at once.
+    let release = dir.join("cancelled");
+    upload(&release).await;
+    s.f.engine.cancel_service_work(s.f.root).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    std::fs::write(&release, "").unwrap();
+    assert_eq!(s.settled().await["received"], 30);
+
+    // The provider replies to every record, and nobody reads the replies. They
+    // fill both windows before it has read the whole upload.
+    let echo = |then: &str, marker: &std::path::Path| {
+        json!({
+            "stream": POINT, "then": then, "window": 16, "count": 60,
+            "metadata": { "mode": "echo", "marker": marker },
+        })
+    };
+    let marker = dir.join("closed");
+    assert_eq!(s.run(echo("upload", &marker)).await["pushed"], Value::Null);
+    assert_eq!(s.settled().await["received"], 90);
+    // Here the call goes on after the caller has closed both directions.
+    let (left, ()) = tokio::join!(s.run(echo("leave", &marker)), async {
+        while s.settled().await["received"] != 150 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        std::fs::write(&marker, "").unwrap();
+    });
+    assert_eq!(left["pushed"], Value::Null);
 
     let marker = async |name: &str, args: Value| {
         let marker = dir.join(name);
         let mut args = args;
         args["stream"] = json!(JS_POINT);
         args["metadata"]["marker"] = json!(marker);
-        let reply = s.run(args).await;
+        let reply = s.run(args.clone()).await;
         appears(&marker).await;
         let closed: Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
         assert_eq!(closed["code"], 0, "{closed}");
+        assert_eq!(closed["end"], args["count"].as_u64().unwrap() + 1);
         (reply, closed["seen"].clone())
     };
     let upload = json!({ "then": "upload", "count": 200, "metadata": {} });
     let (reply, seen) = marker("uploaded", upload).await;
     assert_eq!((&reply["pushed"], seen), (&Value::Null, json!(200)));
+    // The record with the highest number overtakes those of the other session.
+    let upload = json!({ "then": "upload", "count": 6, "last_session": 2, "metadata": {} });
+    let (reply, seen) = marker("sessions", upload).await;
+    assert_eq!((&reply["pushed"], seen), (&Value::Null, json!(6)));
 
     // The child ends its own direction first, and still gets every record.
     let answer = json!({

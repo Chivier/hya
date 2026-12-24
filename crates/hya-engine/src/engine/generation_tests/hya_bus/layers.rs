@@ -691,4 +691,27 @@ async fn streams_open_on_the_selected_layer_and_pin_no_generation() {
     assert!(opened.work.cancellation().is_cancelled());
     drop((opened, point));
     assert!(!engine.has_active_service_work(id));
+
+    // Released work leaves the session idle, but ends with it all the same.
+    let start = async || {
+        let opened = open(context(id), exact(&two), None, true).await;
+        opened.unwrap().work
+    };
+    let (mut work, other) = (start().await, start().await);
+    work.release();
+    work.release();
+    assert!(engine.has_active_service_work(id), "the other one counts");
+    drop(other);
+    assert!(!engine.has_active_service_work(id));
+    engine.wait_service_work_idle(id).await.unwrap();
+    engine.cancel_service_work(SessionId::new()).await;
+    assert!(!work.cancellation().is_cancelled());
+    assert!(!engine.cancel_service_work(id).await, "nothing was busy");
+    assert!(work.cancellation().is_cancelled());
+    let mut next = start().await;
+    assert!(!next.cancellation().is_cancelled());
+    next.release();
+    drop(work);
+    engine.forget_deleted_session_scopes(&[id]);
+    assert!(next.cancellation().is_cancelled());
 }

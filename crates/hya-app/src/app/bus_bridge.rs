@@ -8,8 +8,9 @@
 //!
 //! The stream ends with the caller's call. If the caller had closed its sending
 //! direction by then, the records in it get up to [`DRAIN`] to reach the
-//! provider. Everything else is discarded, and so are all records when either
-//! generation retires or the session's work is cancelled.
+//! provider, which may still reply although nobody reads it. That time does not
+//! keep the session busy. Everything else is discarded, and so are all records
+//! when either generation retires or the session's work is cancelled.
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -52,7 +53,7 @@ impl Provider {
 }
 
 /// How long records may take to reach the provider after the caller's call has
-/// ended. Until then the stream counts as work of its session.
+/// ended.
 const DRAIN: Duration = Duration::from_secs(2);
 
 /// Resolves with the reason to tear the stream down: at once when it is
@@ -101,7 +102,7 @@ pub(crate) async fn run(
                 _ = async {
                     tokio::join!(
                         forward(&caller.from_bundle, &side.to_bundle),
-                        forward(&side.from_bundle, &caller.to_bundle),
+                        forward_replies(&side, &caller),
                     )
                 } => {}
             }
@@ -127,10 +128,34 @@ pub(crate) async fn run(
     }
 }
 
+/// The provider's direction. A caller may stop reading once it has sent its
+/// last record. The provider's sending then stays open until it has read them
+/// all, because a failed reply could make it stop reading.
+async fn forward_replies(provider: &NativeSide, caller: &NativeSide) {
+    let replies = &provider.from_bundle;
+    let end = replies.forward_to(&caller.to_bundle).await;
+    if end == ConduitEnd::Target && caller.from_bundle.is_finished() {
+        let discard = async {
+            while replies.wait_readable(0).await.is_ok() && replies.drain_batch(0, 64).is_ok() {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            () = provider.to_bundle.wait_closed() => {}
+            () = discard => {}
+        }
+    }
+    finish(end, replies, &caller.to_bundle).await;
+}
+
 /// One direction between native peers. The reader still gets the records
 /// already in its queue after the writer closes.
 async fn forward(from: &Conduit, to: &Conduit) {
-    match from.forward_to(to).await {
+    finish(from.forward_to(to).await, from, to).await;
+}
+
+async fn finish(end: ConduitEnd, from: &Conduit, to: &Conduit) {
+    match end {
         ConduitEnd::Source => {
             to.wait_drained().await;
             to.close();
@@ -162,7 +187,8 @@ async fn send_frames(caller: &NativeSide, sender: &BusStreamSender) {
             break caller.from_bundle.is_finished();
         };
         let header = item.header;
-        last = header.seq;
+        // Sessions take turns, so the last record may not have the highest one.
+        last = last.max(header.seq);
         let sent = if header.kind == CONDUIT_RECORD_DATA {
             let frame = BusStreamFrame {
                 seq: header.seq,
