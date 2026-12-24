@@ -476,7 +476,7 @@ async fn lossy_notices_from_an_existing_transcript_are_idempotent() -> Result<()
 }
 
 #[tokio::test]
-async fn eviction_stops_as_soon_as_tokens_drop_within_threshold() -> Result<(), CallError> {
+async fn eviction_stops_at_half_the_threshold() -> Result<(), CallError> {
     let parts = (0..4)
         .map(|index| tool("read", format!("{} {index}", "old output ".repeat(220))))
         .collect();
@@ -484,11 +484,69 @@ async fn eviction_stops_as_soon_as_tokens_drop_within_threshold() -> Result<(), 
     round.context.pressure_used = Some(1_300);
     round.context.pressure_threshold = Some(1_000);
     round.read(0)?;
-    round.spill("only-oldest")?;
+    round.spill("first")?;
+    round.spill("second")?;
     let events = round.plan(1).await?;
     let evicted = required_eviction(&events);
-    assert_eq!(evicted.evicted_parts, 1);
-    assert!(evicted.tokens_after <= 1_000);
+    assert_eq!(evicted.evicted_parts, 2, "the third stale output stays");
+    assert!(evicted.tokens_after <= 500);
     assert_eq!(events.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_eviction_leaves_room_for_many_rounds() -> Result<(), CallError> {
+    let output = |index: usize| tool("read", format!("{} {index}", "old output ".repeat(220)));
+    let count = |message: &Message| -> u64 {
+        let Message::Assistant { parts, .. } = message else {
+            unreachable!()
+        };
+        parts
+            .iter()
+            .map(|part| match part {
+                Part::Tool {
+                    state: ToolPartState::Completed { output, .. },
+                    ..
+                } => CalibratedTokenizer.count_text(&tool_result_text(output)) as u64,
+                _ => 0,
+            })
+            .sum()
+    };
+    let mut message = assistant((0..40).map(output).collect());
+    let threshold = count(&message) * 98 / 100;
+    let mut rewrites = 0;
+    for index in 0..12 {
+        let used = count(&message);
+        if used > threshold {
+            let mut round = Round::new(vec![message.clone()]);
+            round.context.pressure_used = Some(used);
+            round.context.pressure_threshold = Some(threshold);
+            round.read(0)?;
+            for spill in 0..40 {
+                round.spill(&format!("{index}-{spill}"))?;
+            }
+            let evicted = required_eviction(&round.plan(6).await?);
+            let Message::Assistant { parts, .. } = &mut message else {
+                unreachable!()
+            };
+            for part in parts {
+                if let Part::Tool {
+                    id,
+                    state: ToolPartState::Completed { output, .. },
+                    ..
+                } = part
+                    && let Some(done) = evicted.parts.iter().find(|done| done.part == *id)
+                {
+                    *output = Value::String(done.notice.clone());
+                }
+            }
+            rewrites += 1;
+        }
+        let Message::Assistant { parts, .. } = &mut message else {
+            unreachable!()
+        };
+        parts.push(output(40 + index));
+    }
+    assert_eq!(rewrites, 1);
     Ok(())
 }

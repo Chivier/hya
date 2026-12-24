@@ -102,8 +102,11 @@ async fn plan(
         decode_body(&previous, &previous.message.value)?.unwrap_or_default();
     let mut evicted = Vec::new();
     let mut candidate = None;
+    // Each pass changes an old part of the prompt, which drops the provider's
+    // cache from there on. Free half the threshold so the next pass is far away.
+    let target = threshold / 2;
     for (index, part) in stale_outputs(&messages, config.keep_recent, &previous) {
-        if tokens <= threshold {
+        if tokens <= target {
             break;
         }
         let reply = match &usage_message {
