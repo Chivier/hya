@@ -194,7 +194,9 @@ async fn measure(
             &rendered
         }
     };
-    let acct = TokenAccounting::new(cx.token_accounting).with_tool_images(w.sends_tool_images);
+    let acct = TokenAccounting::new(cx.token_accounting)
+        .with_tool_images(w.sends_tool_images)
+        .for_model(cx.model);
     let count = if stale {
         acct.estimate_with_reasoning_policy(msgs, w.reasoning_replay)
     } else {
@@ -396,6 +398,7 @@ fn est_post(cx: &RewriteCtx<'_>, plan: &Plan<'_>, body: String, w: ModelWindow) 
     }
     TokenAccounting::new(TokenAccountingMode::Estimate)
         .with_tool_images(w.sends_tool_images)
+        .for_model(cx.model)
         .estimate_with_reasoning_policy(&msgs, w.reasoning_replay)
         .saturating_add(cx.overhead_tokens) as u64
 }
@@ -1121,6 +1124,53 @@ mod tests {
             assert_eq!(recorded.used, 5_000);
             assert_eq!(measured.used, recorded.used);
         }
+    }
+
+    #[tokio::test]
+    async fn a_model_switch_drops_unsent_signed_thinking_from_the_estimate() {
+        use super::super::request::{RequestTokenEstimate, request_with_messages};
+        use crate::tool::rewrite::Transcript as _;
+        use hya_domain::domain::context::ReasoningReplayPolicy;
+        let session = SessionId::new();
+        let log = MemLog(Mutex::new(Projection::default()));
+        let (_, message) = seed_two_turns(session, &log);
+        let (old, new) = (ModelRef::new("a/claude-opus-4-8"), ModelRef::new("a/new"));
+        let part = PartId::new();
+        log.push(Event::ReasoningStart {
+            session,
+            message,
+            part,
+            reason: None,
+        });
+        log.push(Event::ReasoningEnd {
+            session,
+            message,
+            part,
+            provider_data: Some(json!({"type": "thinking", "signature": "Ab42".repeat(5_000)})),
+        });
+        let proj = log.snap();
+        let transcript = MemTranscript(old.clone());
+        let window = ModelWindow {
+            reasoning_replay: ReasoningReplayPolicy::SignedCurrentTurn,
+            ..model_window(10_000, false)
+        };
+        let mut used = Vec::new();
+        for model in [&old, &new] {
+            let cx = RewriteCtx {
+                window: Some(window),
+                ..context(session, message, model, &proj, &log, &transcript)
+            };
+            used.push(pressure(&cx).await);
+        }
+        assert!(used[0].over() && !used[1].over(), "{used:?}");
+
+        // A fallback route reuses the same request estimate.
+        let messages = transcript.messages(&proj).await.unwrap();
+        let req = request_with_messages("", vec![], &old, messages, None);
+        let mut estimate = RequestTokenEstimate::default();
+        let before = estimate.estimate(&req, &old, window);
+        let after = estimate.estimate(&req, &new, window);
+        assert!(before > 10_000 && after < 1_000, "{before} {after}");
     }
 
     #[test]

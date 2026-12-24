@@ -682,7 +682,7 @@ fn pack_rows(field: &mut Value) -> bool {
 #[derive(Default)]
 pub struct RequestTokenEstimate {
     overhead: Option<usize>,
-    cached: Vec<(ReasoningReplayPolicy, bool, usize)>,
+    cached: Vec<(ModelRef, ReasoningReplayPolicy, bool, usize)>,
 }
 
 /// Adapt only a kernel-authored advisory, before hooks see the request.
@@ -719,7 +719,7 @@ pub(crate) fn fit_tool_feedback(req: &mut CompletionRequest, proj: &Projection, 
     }
     let fits = |r: &CompletionRequest| {
         RequestTokenEstimate::default()
-            .estimate(r, w)
+            .estimate(r, &r.model, w)
             .saturating_add(r.max_output_tokens.unwrap_or(0) as usize)
             <= w.max_context as usize
     };
@@ -739,17 +739,24 @@ pub(crate) fn fit_tool_feedback(req: &mut CompletionRequest, proj: &Projection, 
 }
 
 impl RequestTokenEstimate {
-    pub fn estimate(&mut self, req: &CompletionRequest, w: ModelWindow) -> usize {
+    /// `model` is the route's model, which differs from `req.model` on a fallback.
+    pub fn estimate(&mut self, req: &CompletionRequest, model: &ModelRef, w: ModelWindow) -> usize {
         let (p, img) = (w.reasoning_replay, w.sends_tool_images);
-        if let Some(&(_, _, c)) = self.cached.iter().find(|(r, i, _)| *r == p && *i == img) {
-            return c;
+        if let Some((.., c)) = self
+            .cached
+            .iter()
+            .find(|(m, r, i, _)| m == model && *r == p && *i == img)
+        {
+            return *c;
         }
-        let a = TokenAccounting::default().with_tool_images(img);
+        let a = TokenAccounting::default()
+            .with_tool_images(img)
+            .for_model(model);
         let c = match self.overhead {
             Some(o) => o + a.estimate_with_reasoning_policy(&req.messages, p),
             None => a.estimate_request(&req.messages, req.system.as_deref(), &req.tools, p),
         };
-        self.cached.push((p, img, c));
+        self.cached.push((model.clone(), p, img, c));
         c
     }
 }
@@ -1369,7 +1376,7 @@ mod tests {
                 if text.starts_with("[hya] Reasoning replay notice: ") && text.ends_with(&notice)))
         );
         w.reasoning_replay = ReasoningReplayPolicy::None;
-        w.max_context = RequestTokenEstimate::default().estimate(&req, w) as u32;
+        w.max_context = RequestTokenEstimate::default().estimate(&req, &req.model, w) as u32;
         let original = req.messages.clone();
         if let Message::User { parts, .. } = &mut req.messages[0]
             && let [P::Text { text, .. }] = parts.as_mut_slice()
@@ -1701,7 +1708,7 @@ mod tests {
             reasoning_replay: ReasoningReplayPolicy::None,
             sends_tool_images: false,
         };
-        assert!(est.estimate(&req, w) > 0);
+        assert!(est.estimate(&req, &model, w) > 0);
         assert_eq!(
             cache.request_sha256(&req, Some(1), 1).unwrap(),
             request_sha256(&req).unwrap()

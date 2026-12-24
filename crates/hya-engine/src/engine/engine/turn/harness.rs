@@ -600,10 +600,11 @@ impl EngineHarness<'_> {
             .resolve(model)
             .ok_or_else(|| ProviderError::UnknownModel(model.to_string()))?;
         let caps = route.capabilities();
-        let est = self
-            .s
-            .request_tokens
-            .estimate(view.request(), rewrite_host::resolved_window(&route, 0));
+        let est = self.s.request_tokens.estimate(
+            view.request(),
+            model,
+            rewrite_host::resolved_window(&route, 0),
+        );
         let req_toks = est.saturating_add(view.request().max_output_tokens.unwrap_or(0) as usize);
         if caps.max_context > 0 && req_toks > caps.max_context as usize {
             return Err(ProviderError::Incompatible(format!(
@@ -1572,7 +1573,7 @@ impl Harness for EngineHarness<'_> {
                     });
                 let remaining = window.filter(|w| w.max_context != 0).map_or(16000, |w| {
                     (w.max_context as usize)
-                        .saturating_sub(self.s.request_tokens.estimate(&req, w))
+                        .saturating_sub(self.s.request_tokens.estimate(&req, &self.model, w))
                         .saturating_sub(req.max_output_tokens.unwrap_or_default() as usize)
                 });
                 crate::core_kernel::output_cap::ModelResults::new(remaining, &req.messages)

@@ -27,6 +27,9 @@ New in this release:
   and `hya.v2.BackgroundJob` add `oom_killed`, `signal`, and
   `residual_processes` (all additive and skipped/defaulted when empty on the
   wire and in event journals).
+- `hya_domain::domain::context_tokens::TokenAccounting::for_model` names the
+  model a request goes to. Its estimate then skips signed thinking from other
+  models, which is not sent.
 
 # 3.1.0 (minor)
 

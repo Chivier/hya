@@ -4,10 +4,10 @@ use serde_json::Value;
 
 use crate::domain::context::{
     COMPACT_CONTEXT_MARKER, ReasoningReplayPolicy as Policy, ToolImageReplay, current_turn_start,
-    tool_attachment_limit_notice, tool_result_text,
+    same_model_id, tool_attachment_limit_notice, tool_result_text,
 };
 pub use crate::domain::tokens::{TokenAccountingMode, TokenSource};
-use crate::domain::{Message, Part, ToolPartState, ToolSchema};
+use crate::domain::{Message, ModelRef, Part, ToolPartState, ToolSchema};
 
 /// Counts tokens for a text fragment.
 pub trait Tokenizer: Send + Sync {
@@ -104,6 +104,7 @@ pub struct TokenAccounting {
     mode: TokenAccountingMode,
     tokenizer: CalibratedTokenizer,
     sends_tool_images: bool,
+    target: Option<ModelRef>,
 }
 impl Default for TokenAccounting {
     fn default() -> Self {
@@ -127,6 +128,7 @@ impl TokenAccounting {
             mode,
             tokenizer: CalibratedTokenizer,
             sends_tool_images: true,
+            target: None,
         }
     }
     /// Estimate tool results using the route's image-attachment capability.
@@ -134,6 +136,15 @@ impl TokenAccounting {
     pub fn with_tool_images(&self, sends_tool_images: bool) -> Self {
         Self {
             sends_tool_images,
+            ..self.clone()
+        }
+    }
+    /// Estimate a request to `model`. Signed thinking from another model is
+    /// not counted, because the encoder does not send it.
+    #[must_use]
+    pub fn for_model(&self, model: &ModelRef) -> Self {
+        Self {
+            target: Some(model.clone()),
             ..self.clone()
         }
     }
@@ -230,6 +241,7 @@ impl TokenAccounting {
             .zip(r)
             .rev()
             .map(|(m, idx)| {
+                let mut unsent_thinking = false;
                 let parts = match m {
                     Message::System { content, .. } => {
                         assistant = None;
@@ -241,8 +253,17 @@ impl TokenAccounting {
                         parts
                     }
                     Message::Assistant {
-                        id, parts, tokens, ..
+                        id,
+                        model,
+                        parts,
+                        tokens,
+                        ..
                     } => {
+                        unsent_thinking = pol == Some(Policy::SignedCurrentTurn)
+                            && self
+                                .target
+                                .as_ref()
+                                .is_some_and(|target| !same_model_id(model, target));
                         if assistant != Some(*id) {
                             assistant = Some(*id);
                             reasoning = tokens
@@ -259,6 +280,7 @@ impl TokenAccounting {
                 parts
                     .iter()
                     .map(|p| match (p, pol) {
+                        (Part::Reasoning { .. }, _) if unsent_thinking => 0,
                         (Part::Reasoning { .. }, Some(pl)) if !pl.replays(turn, idx, p) => 0,
                         (
                             Part::Reasoning {
