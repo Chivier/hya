@@ -103,7 +103,6 @@ async fn install(registry_path: &Path, source: hya_backend::bundle::BundleSource
                 source_digest: [digest; 32],
                 prepared_digest: prepared.digest().to_owned(),
                 prepared_bytes: prepared.bytes().to_vec(),
-                installed_at: 1,
             },
         )
         .await
@@ -912,7 +911,7 @@ async fn providers_of_one_tool_follow_the_install_order_across_scopes() {
     let registry = BundleRegistry::connect(state.join("registry.db").to_str().unwrap())
         .await
         .unwrap();
-    let install = async |name: &str, version: &str, installed_at: i64| {
+    let install = async |name: &str, version: &str| {
         let file = hya_backend::bundle::SourceFile::new;
         let source = hya_backend::bundle::BundleSource::new(
             name,
@@ -927,15 +926,14 @@ async fn providers_of_one_tool_follow_the_install_order_across_scopes() {
             source_digest: Sha256::digest(prepared.bytes()).into(),
             prepared_digest: prepared.digest().to_owned(),
             prepared_bytes: prepared.bytes().to_vec(),
-            installed_at,
         };
         registry
             .install(&[], NamespaceInstallPolicy::DenyConflicts, candidate)
             .await
             .unwrap();
     };
-    install("alpha", "1.0.0", 1).await;
-    install("beta", "1.0.0", 2).await;
+    install("alpha", "1.0.0").await;
+    install("beta", "1.0.0").await;
     let (h, refresh) = project_harness(&state, &[&root]).await;
     let grep = hya_builtins::tools::builtin();
     let grep = grep.into_iter().find(|t| t.name() == "grep").unwrap();
@@ -979,10 +977,10 @@ async fn providers_of_one_tool_follow_the_install_order_across_scopes() {
         projects("acme/proj-new", "acme/proj-old")
     );
 
-    install("alpha", "2.0.0", 3).await;
+    install("alpha", "2.0.0").await;
     assert_eq!(global().await, installed, "an update keeps the place");
     registry.uninstall("acme/alpha").await.unwrap();
-    install("alpha", "2.0.0", 4).await;
+    install("alpha", "2.0.0").await;
     assert_eq!(global().await, ["acme/alpha", "acme/beta", "builtin"]);
     registry
         .set_bundle_enabled("default", "acme/alpha", false)
