@@ -99,6 +99,21 @@ impl SessionStore {
             tx.commit().await?;
             return Ok(Some((prompt, Vec::new())));
         }
+        let interrupted_turn = projection
+            .session
+            .messages
+            .iter()
+            .position(|message| message.id == interrupted.id)
+            .and_then(|index| {
+                projection
+                    .session
+                    .messages
+                    .iter()
+                    .take(index)
+                    .rev()
+                    .find(|message| message.role == Role::User)
+            })
+            .map(|message| message.id.to_string());
         let unfinished = interrupted
             .parts
             .iter()
@@ -128,6 +143,14 @@ impl SessionStore {
         let message = MessageId::new();
         let part = PartId::new();
         let events = [
+            // Link the new turn to its interrupted assistant atomically. Clients
+            // must not infer recovery from the text of a user message.
+            Event::Extension {
+                session,
+                bundle: "hya.restart".into(),
+                kind: "restored".into(),
+                payload: serde_json::json!({"interruptedMessageId": interrupted.id, "interruptedTurnId": interrupted_turn, "turnId": message}),
+            },
             Event::MessageStarted {
                 session,
                 message,

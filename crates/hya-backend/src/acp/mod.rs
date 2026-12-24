@@ -704,6 +704,9 @@ struct Session {
     workdir: PathBuf,
     observed: Mutex<(SessionMirror, Updates)>,
     active: Mutex<Option<Arc<ActivePrompt>>>,
+    /// Only this open editor admitted the interrupted turn. Its ID and replay
+    /// position let the next prompt check the daemon's restore before admission.
+    interrupted: Mutex<Option<(String, u64)>>,
     /// Written and read under `active`: set once a handler has removed this
     /// session from `Agent::sessions`. No prompt starts on it afterwards.
     closed: AtomicBool,
@@ -927,7 +930,7 @@ impl Session {
         if matches!(s.reason.as_str(), "upgrade" | "handoff") {
             return Ok(());
         }
-        if (w & 4) != 0 && !self.stopping.swap(true, Relaxed) {
+        if !self.stopping.swap(true, Relaxed) && (w & 4) != 0 {
             let n = Notice::new(NoticeSeverity::Warning, "The hya daemon is stopping")
                 .description(&*s.reason);
             self.send(c, SessionUpdate::Notice(n))?;
@@ -1122,7 +1125,8 @@ impl Agent {
                 self.ready().map_or(0, wants_of),
                 self.shutdown.child_token(),
             );
-            let steerable = matches!(kind, pb::create_turn_request::Kind::Prompt(_));
+            let steerable = lock(&s.interrupted).is_none()
+                && matches!(kind, pb::create_turn_request::Kind::Prompt(_));
             let prompt = ActivePrompt::new(cancel.clone(), steerable);
             if !s.install(&prompt)? {
                 return Err(Error::new(-32010, "Session is busy"));
@@ -1498,6 +1502,7 @@ impl Agent {
                 sdk: Mutex::new((url.clone(), sdk.clone())),
                 id: id.clone(),
                 active: Mutex::default(),
+                interrupted: Mutex::default(),
                 closed: AtomicBool::default(),
                 steer_order: Mutex::default(),
                 steer_wake: Notify::new(),
@@ -2290,6 +2295,28 @@ async fn steer_request(
     }
 }
 
+/// Follow only the restart link for our admitted turn. Another user turn,
+/// even one with identical text, ends ownership.
+async fn restored_turn(sdk: &Sdk, sid: &str, original: &str) -> Result<Option<String>> {
+    let mut since = 0;
+    while let Some((next, events)) = ok(read_during_turn(|| next_events(sdk, sid, since)).await)? {
+        for ev in events {
+            if let Some(P::ExtensionEvent(x)) = ev.payload
+                && x.bundle == "hya.restart"
+                && x.kind == "restored"
+            {
+                let payload =
+                    serde_json::to_value(x.payload).map_err(Error::into_internal_error)?;
+                if payload["interruptedTurnId"].as_str() == Some(original) {
+                    return Ok(payload["turnId"].as_str().map(str::to_owned));
+                }
+            }
+        }
+        since = next;
+    }
+    Ok(None)
+}
+
 async fn run_turn(
     session: &Session,
     client: Editor,
@@ -2299,11 +2326,40 @@ async fn run_turn(
     prompt: &ActivePrompt,
 ) -> Result<PromptResponse> {
     let cancelled = || Ok(PromptResponse::new(StopReason::Cancelled));
+    let sdk = session.sdk();
+    let (sid, wm) = (&session.id, session.wm());
+    let interrupted = lock(&session.interrupted).clone();
+    if let Some((original, _since)) = interrupted {
+        let recovered = tokio::select! {
+            () = cancel.cancelled() => return cancelled(),
+            result = restored_turn(&sdk, sid, &original) => result?,
+        };
+        let Some(turn) = recovered else {
+            lock(&session.interrupted).take();
+            return Err(failed_turn("restore_unavailable".into(),
+                "No matching restored turn was found. This prompt was not submitted. Check the session in Hya before sending new work.".into()));
+        };
+        prompt.bind(&turn);
+        let live = ok(read_during_turn(|| sdk.stream_session(sid, wm)).await)?;
+        let mut out = Output::new(session, client, turn.clone(), wm, wants);
+        out.18 = true;
+        out.3 = true;
+        session.send(&out.1, SessionUpdate::AgentMessageChunk(ContentChunk::new(
+            "Reconnected to the restored turn. This prompt was not submitted. Use Stop to cancel the restored turn.\n".into(),
+        )))?;
+        let result = out.drive(live, cancel).await;
+        if result.is_ok()
+            || result
+                .as_ref()
+                .is_err_and(|e| e.code != Error::internal_error().code)
+        {
+            lock(&session.interrupted).take();
+        }
+        return result.map(|reason| PromptResponse::new(reason).usage(out.10));
+    }
     if matches!(&kind, pb::create_turn_request::Kind::Command(c) if c.command == "compact") {
         return run_compact(session, client, wants, cancel).await;
     }
-    let sdk = session.sdk();
-    let (sid, wm) = (&session.id, session.wm());
     let mut live = ok(read_during_turn(|| sdk.stream_session(sid, wm)).await)?;
     let (mut seen, mut not_ans, mut backoff) = (wm, HashSet::new(), BUSY_MS.as_slice());
     let turn = 'admit: loop {
@@ -2384,6 +2440,17 @@ async fn run_turn(
         };
         let _ = out.finish_compaction(status, detail);
         let _ = sdk.cancel_matching_turn(sid, &turn.id).await;
+    }
+    if !cancel.is_cancelled()
+        && !turn.id.is_empty()
+        && (res
+            .as_ref()
+            .is_err_and(|e| e.code == Error::internal_error().code)
+            || matches!(res, Ok(StopReason::Cancelled)) && session.stopping.load(Relaxed))
+    {
+        *lock(&session.interrupted) = Some((turn.id.clone(), wm));
+        return Err(failed_turn("turn_interrupted".into(),
+            "Connection to the turn was interrupted. Hya may restore it. The next prompt here checks for recovery without submitting new work.".into()));
     }
     res.map(|reason| PromptResponse::new(reason).usage(out.10))
 }
@@ -2580,6 +2647,7 @@ struct Output<'a>(
     HashSet<String>,      // Assistant messages of this turn, wake-up turns included.
     bool,                 // The turn awaits background work: wake-up turns belong to this prompt.
     HashSet<String>,      // Steered user message IDs (`hya.steer` applied) inside this turn.
+    bool,                 // Reattached to a restore already streamed by the idle watcher.
 );
 impl<'a> Output<'a> {
     fn new(session: &'a Session, client: Editor, turn: String, wm: u64, wants: u8) -> Self {
@@ -2602,6 +2670,7 @@ impl<'a> Output<'a> {
             HashSet::new(),
             false,
             HashSet::new(),
+            false,
         )
     }
 
@@ -2733,7 +2802,22 @@ impl<'a> Output<'a> {
                 live = ok(read_during_turn(|| sdk.stream_session(&sid, self.4.last_seq)).await)?;
                 self.replay().await?;
             }
-            if self.3 && !cancelling {
+            if self.18 && !cancelling {
+                let pending = ok(read_during_turn(|| sdk.list_session_interactions(&sid)).await)?;
+                // A later turn could have started between WaitTurn and the list.
+                // Validate the target *after* taking the snapshot before asking.
+                if !pending.is_empty() {
+                    let state = ok(read_during_turn(|| {
+                        sdk.wait_turn(&sid, &turn, Duration::from_millis(1))
+                    })
+                    .await)?;
+                    if state.state() == TurnState::Running {
+                        for a in pending {
+                            self.ask(a);
+                        }
+                    }
+                }
+            } else if self.3 && !cancelling {
                 for a in ok(read_during_turn(|| sdk.list_interactions()).await)? {
                     if self.9.belongs(&sdk, &a.session).await {
                         self.ask(a);
@@ -2827,12 +2911,12 @@ impl<'a> Output<'a> {
                 self.11 = Some(m.message.clone());
                 self.15.insert(m.message.clone());
             }
-            Some(P::PermissionRequested(p)) if self.3 => {
+            Some(P::PermissionRequested(p)) if self.3 && !self.18 => {
                 if let Some(a) = &p.interaction {
                     self.ask(a.clone());
                 }
             }
-            Some(P::QuestionRequested(q)) if self.3 => {
+            Some(P::QuestionRequested(q)) if self.3 && !self.18 => {
                 if let Some(a) = &q.interaction {
                     self.ask(a.clone());
                 }
@@ -2860,6 +2944,10 @@ impl<'a> Output<'a> {
         }
         if let Some(P::ServerStopping(s)) = &ev.payload {
             self.0.stop_notice(&self.1, self.6, s)?;
+        }
+        if self.18 {
+            self.4.last_seq = self.4.last_seq.max(ev.seq);
+            return self.0.observe(&self.1, ev);
         }
         if manual {
             // Compaction needs its own summary mirror, but does not own the running turn.
@@ -4335,6 +4423,7 @@ mod tests {
                     Updates("/w".into(), HashMap::new(), HashMap::new()),
                 )),
                 active: Mutex::new(Some(ActivePrompt::new(cancel.clone(), true))),
+                interrupted: Mutex::default(),
                 closed: AtomicBool::default(),
                 steer_order: Mutex::default(),
                 steer_wake: Notify::new(),
@@ -4714,6 +4803,7 @@ mod tests {
                 Updates("/w".into(), HashMap::new(), HashMap::new()),
             )),
             active: Mutex::new(active),
+            interrupted: Mutex::default(),
             closed: AtomicBool::default(),
             steer_order: Mutex::default(),
             steer_wake: Notify::new(),
@@ -5754,6 +5844,7 @@ mod tests {
                 Updates("/w".into(), HashMap::new(), HashMap::new()),
             )),
             active: Mutex::default(),
+            interrupted: Mutex::default(),
             closed: AtomicBool::default(),
             steer_order: Mutex::default(),
             steer_wake: Notify::new(),

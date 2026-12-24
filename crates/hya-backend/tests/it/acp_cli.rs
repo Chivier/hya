@@ -1,7 +1,7 @@
 //! `hya acp` over stdio and MCP startup errors.
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -15,7 +15,6 @@ mod steer_fixture;
 
 pub(super) struct Acp {
     child: Child,
-    stdin: ChildStdin,
     lines: mpsc::Receiver<String>,
     next: u64,
     init: Value,
@@ -34,7 +33,6 @@ impl Acp {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let stdin = child.stdin.take().ok_or("no stdin")?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let (tx, lines) = mpsc::channel();
         std::thread::spawn(move || {
@@ -46,7 +44,6 @@ impl Acp {
         });
         let mut acp = Self {
             child,
-            stdin,
             lines,
             next: 0,
             init: Value::Null,
@@ -79,8 +76,7 @@ impl Acp {
         self.next += 1;
         let id = self.next;
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        writeln!(self.stdin, "{req}")?;
-        self.stdin.flush()?;
+        self.send(&req)?;
         loop {
             let line = self.lines.recv_timeout(Duration::from_secs(60))?;
             let msg: Value = serde_json::from_str(&line)?;
@@ -304,8 +300,13 @@ struct Reply {
 #[cfg(unix)]
 impl Acp {
     fn send(&mut self, msg: &Value) -> std::io::Result<()> {
-        writeln!(self.stdin, "{msg}")?;
-        self.stdin.flush()
+        let stdin = self
+            .child
+            .stdin
+            .as_mut()
+            .ok_or(std::io::ErrorKind::BrokenPipe)?;
+        writeln!(stdin, "{msg}")?;
+        stdin.flush()
     }
 
     /// Send `session/prompt`, allow permission requests, and collect the
@@ -706,6 +707,142 @@ mod steering_tests {
 
     fn text_blocks(text: &str) -> Vec<Value> {
         vec![json!({"type": "text", "text": text})]
+    }
+
+    #[test]
+    fn interrupted_prompt_recovers_two_permissions_only_for_its_editor() -> ConvResult<()> {
+        let timeout = Duration::from_secs(20);
+        let gate = Gate::new();
+        let held = gate.clone();
+        let partial = Gate::new();
+        let written = partial.clone();
+        let model = ModelServer::start(move |req, reply| {
+            if req.is_title() {
+                reply.text("Recovery", None);
+            } else if req.tool_result("first").is_some() {
+                reply.text("RECOVERED", None);
+            } else if req.has_user_text("interrupted by a restart") {
+                let calls: Vec<_> = ["first", "second"].into_iter().enumerate().map(|(i, id)| {
+                    json!({"index":i, "id":id, "type":"function", "function":{"name":"bash",
+                        "arguments":json!({"command":format!("echo {id} >> {id}.ran")}).to_string()}})
+                }).collect();
+                let _ = reply.delta(json!({"role":"assistant", "tool_calls":calls}), None, None);
+                let _ = reply.delta(json!({}), Some("tool_calls"), None);
+            } else {
+                let _ = reply.delta(
+                    json!({"role":"assistant", "content":"Starting partial write"}),
+                    None,
+                    None,
+                );
+                let _ = reply.delta(
+                    json!({"tool_calls":[{"index":0,
+                    "id":"partial", "type":"function", "function":{"name":"write",
+                    "arguments":r#"{"path":"unfinished"#}}]}),
+                    None,
+                    None,
+                );
+                written.open();
+                held.wait(Duration::from_secs(40));
+            }
+        })?;
+        let scratch = Scratch::new("hya-acp-recover")?;
+        let work = scratch.0.join("work");
+        std::fs::create_dir_all(&work)?;
+        let cfg = crate::common::configure_mock(&scratch, &model.url)?;
+        std::fs::write(
+            cfg.join("permissions.toml"),
+            format!(
+                "schema_version = 1\ndefault_mode = 'default'\n[projects.{work:?}]\ntrust = 'all'\n"
+            ),
+        )?;
+        let db = scratch.0.join("acp.sqlite");
+        crate::common::create_db(&db)?;
+        let start = || {
+            let mut cmd = scratch.hya_with_runtime();
+            cmd.args(["server", "run", "--bind", "127.0.0.1:0", "--db"])
+                .arg(&db);
+            ForegroundServer::start(
+                cmd,
+                "hya server listening on ",
+                Some(&scratch.0.join("acp.sqlite.server.json")),
+            )
+        };
+        let mut server = start()?;
+        let mut a = Conversation::start(&scratch, &db)?;
+        let cwd = work.to_str().ok_or("utf-8 workdir")?;
+        let session = a.new_session(cwd, json!([]), timeout)?;
+        let load = json!({"sessionId":session, "cwd":work, "mcpServers":[]});
+        let mut b = Acp::start(&scratch, &db)?;
+        assert!(b.call("session/load", load.clone())?["result"].is_object());
+        let prompt = |text| json!({"sessionId":session,"prompt":text_blocks(text)});
+        let original = a.request("session/prompt", prompt("original task"))?;
+        assert!(partial.wait(timeout), "no streamed tool input");
+        assert!(b.call("session/close", json!({"sessionId":session}))?["result"].is_object());
+        drop(b.child.stdin.take());
+        crate::common::wait_until("observer exits", timeout, || {
+            b.child.try_wait().is_ok_and(|status| status.is_some())
+        })?;
+        assert!(b.child.wait()?.success());
+        assert_eq!(
+            http_json(&server.url, "GET", &format!("/v2/sessions/{session}"), None)?.1["busy"],
+            true
+        );
+        assert!(server.terminate()?.success());
+        gate.open();
+        let failure = a.wait_response(original, timeout)?;
+        let server = start()?;
+        let pending = || -> ConvResult<usize> {
+            let (status, list) = http_json(
+                &server.url,
+                "GET",
+                &format!("/v2/interactions?session={session}"),
+                None,
+            )?;
+            assert_eq!(status, 200, "{list}");
+            Ok(list["interactions"].as_array().map_or(0, Vec::len))
+        };
+        crate::common::wait_until("both restored approvals", timeout, || {
+            pending().is_ok_and(|count| count == 2)
+        })?;
+        let mut other = Conversation::start(&scratch, &db)?;
+        let loaded = other.request("session/load", load)?;
+        assert!(other.wait_response(loaded, timeout)?["result"].is_object());
+        let competing = other.request("session/prompt", prompt("competing"))?;
+        assert_eq!(
+            other.wait_response(competing, timeout)?["error"]["code"],
+            -32010
+        );
+        assert_eq!(pending()?, 2);
+        let retry = a.request("session/prompt", prompt("do not submit"))?;
+        let result = a.wait_response(retry, timeout)?;
+        assert_eq!(
+            result["result"]["stopReason"], "end_turn",
+            "{result}, prior response {failure}"
+        );
+        assert_eq!(
+            failure["error"]["data"]["code"], "turn_interrupted",
+            "{failure}"
+        );
+        assert_eq!(
+            a.frames
+                .iter()
+                .filter(|f| f["method"] == "session/request_permission")
+                .count(),
+            2
+        );
+        assert_eq!(pending()?, 0);
+        for id in ["first", "second"] {
+            assert_eq!(
+                std::fs::read_to_string(work.join(format!("{id}.ran")))?,
+                format!("{id}\n")
+            );
+        }
+        assert!(!work.join("unfinished").exists());
+        let transcript = session_messages(&server.url, &session)?.to_string();
+        assert!(!transcript.contains("do not submit"));
+        assert_eq!(transcript.matches("original task").count(), 1);
+        assert_eq!(transcript.matches("RECOVERED").count(), 1);
+        Ok(())
     }
 
     fn steer_params(

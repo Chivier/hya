@@ -501,6 +501,14 @@ impl Sdk {
         Ok(!page.interactions.is_empty())
     }
 
+    /// List all pending permissions and questions for one session.
+    pub async fn list_session_interactions(&self, session: &str) -> SRes<Vec<pb::Interaction>> {
+        let query = format!("session={}&page.limit=500", enc(session));
+        let page: pb::ListInteractionsResponse =
+            self.1.get("/v2/interactions", Some(&query)).await?;
+        Ok(page.interactions)
+    }
+
     pub async fn respond_interaction(&self, id: &str, r: Ir) -> SRes<bool> {
         let bad = matches!(r, Ir::PermissionGroup(_));
         let req = pb::RespondInteractionRequest {

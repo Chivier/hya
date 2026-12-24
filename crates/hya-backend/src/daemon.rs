@@ -1125,7 +1125,7 @@ pub(crate) async fn cmd_serve(
 
         let brk = tokio::select! {
             biased;
-            _ = signals.recv_sig() => {
+            signal = signals.recv_sig() => {
                 ctl_stop.cancel();
                 let reason = stop_path
                     .as_ref()
@@ -1138,6 +1138,13 @@ pub(crate) async fn cmd_serve(
                         ShutdownReason::parse(v["reason"].as_str()?)
                     })
                     .unwrap_or(ShutdownReason::Signal);
+                let name = match signal {
+                    libc::SIGINT => "SIGINT",
+                    libc::SIGTERM => "SIGTERM",
+                    libc::SIGHUP => "SIGHUP",
+                    _ => "unknown",
+                };
+                eprintln!("hya: daemon shutdown reason={} signal={name} ({signal})", reason.as_str());
                 draining_peers.shutdown().await;
                 rt.drain(reason, || stopping.cancel()).await;
                 LoopBreak::Signal
