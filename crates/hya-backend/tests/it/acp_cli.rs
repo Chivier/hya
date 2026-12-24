@@ -195,6 +195,11 @@ fn acp_session_new_reports_mcp_startup_failures() -> crate::common::TestResult {
             )?;
             assert!(loaded.get("error").is_none(), "{status}: {loaded}");
         }
+        // Servers after the skipped one are still started.
+        let dead =
+            json!({"type": "http", "name": "dead", "url": "http://127.0.0.1:1/mcp", "headers": []});
+        let refused = acp.new_session(cwd, json!([locked, dead]))?;
+        assert_eq!(refused["error"]["code"], -32012, "{status}: {refused}");
     }
     Ok(())
 }

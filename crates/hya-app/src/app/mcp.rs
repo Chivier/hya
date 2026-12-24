@@ -239,11 +239,7 @@ pub async fn open_session(
         let client = match connect_mcp_peer(&peer).await {
             Ok(client) => client,
             Err(error) if error.code() == Code::Unavailable => {
-                tracing::warn!(
-                    server = %peer.name,
-                    error = %error.message,
-                    "MCP server unavailable during session startup; continuing without it"
-                );
+                eprintln!("hya: {}; continuing without it", error.message);
                 continue;
             }
             Err(error) => return Err(error),
@@ -251,11 +247,9 @@ pub async fn open_session(
         let prep = match manager::prepare_peer(peer.name.clone(), client).await {
             Ok(prep) => prep,
             Err(error) if can_continue_without_peer(&error) => {
-                tracing::warn!(
-                    server = %peer.name,
-                    phase = error.phase,
-                    error = %error.error,
-                    "MCP server unavailable during session startup; continuing without it"
+                eprintln!(
+                    "hya: MCP server `{}` failed during {error}; continuing without it",
+                    peer.name
                 );
                 continue;
             }
