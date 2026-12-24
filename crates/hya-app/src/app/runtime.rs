@@ -194,6 +194,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         )
     };
     let defer_mcp = options.defer_mcp && !mcp.is_empty();
+    let whole = !options.pure && settings.has_whole_installation();
     let tools = settings
         .take_base_tools()
         .unwrap_or_else(bare_tool_registry);
@@ -206,7 +207,6 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         rt_reg
     };
     let runtime = Arc::new(rt_reg.with_pure_skills(options.pure));
-    runtime.publish_tool_priority(settings.tool_priority())?;
     let reconciler =
         Arc::new(RuntimeReconciler::new(runtime.clone()).with_io_tasks(lifecycle.io_tasks.clone()));
     let mcp_control = Arc::new(RuntimeMcpControl::new(reconciler.clone()));
@@ -267,6 +267,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         ProjectScopeRefresh::new(Arc::clone(&installed_refresh))
             .with_project_plugins(project_plugins)
             .with_permissions(permissions)
+            .with_tool_priority_updates(whole)
             .with_config_plugins(reconciler.clone(), options.pure)?,
     );
     let (interaction, questions) = InteractionPlane::new();
@@ -429,6 +430,9 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         .await
     {
         eprintln!("hya: startup runtime reconciliation rejected ({e})");
+    }
+    if !options.pure {
+        catalog_refresh.refresh_tool_priority(&engine.runtime_registry());
     }
     startup_trace::mark("engine_runtime", None);
     let (weak_eng, stop) = (Arc::downgrade(&engine), lifecycle.work.stop.clone());

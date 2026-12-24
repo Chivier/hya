@@ -75,6 +75,8 @@ pub(crate) struct BaseCatalogs {
     pub(crate) revision: u64,
     pub(crate) installed: Vec<Arc<PreparedCatalog>>,
     pub(crate) profile_overrides: BundleProfileOverrides,
+    /// Everything installed, whether this runtime uses it or not.
+    pub(crate) registry: Option<Arc<VerifiedRegistrySnapshot>>,
     unreadable_errors: Vec<(String, String)>,
 }
 pub(crate) struct Composition {
@@ -759,6 +761,7 @@ impl InstalledBundleRefresh {
                 revision: 0,
                 installed: Vec::new(),
                 profile_overrides: BundleProfileOverrides::default(),
+                registry: None,
                 unreadable_errors: Vec::new(),
             })),
             host_reads: None,
@@ -921,6 +924,7 @@ impl InstalledBundleRefresh {
                 .collect()
         });
         let (installed, installed_at) = loaded
+            .as_ref()
             .map(|l| (l.bundles.clone(), l.installed_at.clone()))
             .unwrap_or_default();
         let known_tools = known_bundle_tools(installed.iter().map(Arc::as_ref));
@@ -1293,6 +1297,7 @@ impl InstalledBundleRefresh {
                 revision: base.revision + 1,
                 installed: published,
                 profile_overrides,
+                registry: loaded,
                 unreadable_errors: errors.clone(),
             });
         }

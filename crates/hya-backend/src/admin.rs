@@ -458,6 +458,7 @@ pub(crate) async fn cmd_config(
         };
         Ok((rep, roots))
     };
+    let tool_priority = hya_app::app::tool_priority::tool_priority_path(&cfg);
     match cmd {
         ConfigCommand::Schema { .. } => unreachable!(),
         ConfigCommand::Validate { dir, json } => {
@@ -466,6 +467,7 @@ pub(crate) async fn cmd_config(
                 let (rep, _) = load(dir, false).await?;
                 rep.validate(&cfg)?;
                 validate_models_file(&models_path_from_report(&cfg, &rep))?;
+                hya_app::app::tool_priority::validate_tool_priority_file(&tool_priority)?;
                 config::validate_tui_file(&tui)
             }
             .await;
@@ -532,7 +534,7 @@ pub(crate) async fn cmd_config(
                 "hya_home": env_path("HYA_HOME"), "config_dir": paths.config_dir, "data_dir": paths.data_dir,
                 "state_dir": state, "profile_state_dir": prof_state, "cache_dir": paths.cache_dir, "config_file": cfg,
                 "models_file": models_path_from_report(&cfg, &rep), "permissions_file": config::permissions_path_from_report(&cfg, &rep),
-                "profiles_dir": cfg.with_file_name("profiles"), "active_profile": ap, "active_profile_file": profile_path(&cfg, ap)?,
+                "tool_priority_file": tool_priority, "profiles_dir": cfg.with_file_name("profiles"), "active_profile": ap, "active_profile_file": profile_path(&cfg, ap)?,
                 "auth_file": auth::auth_file_path(), "tui_config_file": tui, "tui_state_file": tui_st,
                 "models_registry_cache": paths.cache_dir.as_ref().map(|p| p.join("models-registry.json")),
                 "models_discovered_dir": paths.cache_dir.as_ref().map(|p| p.join("models-discovered")),

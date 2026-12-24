@@ -23,7 +23,7 @@ pub use runtime_registry::{
     AgentModelConfiguration, AgentResourcePolicy, BundleCommandTemplate, CatalogPublisher,
     RuntimeCandidate, RuntimeEffectiveManifest, RuntimeInput, RuntimeRefreshError, RuntimeRegistry,
     RuntimeSnapshot, RuntimeSource, RuntimeSourceExport, RuntimeSourceId, RuntimeSourceKind,
-    RuntimeSourceManifest, ScopeOverlay, SourceSchema, TurnBinding,
+    RuntimeSourceManifest, ScopeOverlay, SourceSchema, ToolOffer, TurnBinding,
 };
 pub use source::{PushService, RuntimeSourceOwner};
 

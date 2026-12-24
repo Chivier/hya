@@ -36,8 +36,8 @@ use crate::{
     hooks::{HookChain, HookEntry, NativeHook},
     mount_table::effect_allowed,
     mount_table::{
-        BusMountTable, ExecutionMode, MountDiagnostic, MountNode, MountTopology, ScopeTier,
-        ToolPriority,
+        BusMountTable, ExecutionMode, MountDiagnostic, MountNode, MountTopology, ResolvedMount,
+        ScopeTier, ToolPriority,
     },
     permission_mode::{PublishedPermissionMode, RuntimePermissionMode},
 };
@@ -281,7 +281,55 @@ pub struct RuntimeSnapshot {
     stateful_hooks: Option<Arc<HookChain>>,
 }
 
+/// A tool that a globally installed provider has, whether it is active or not.
+pub struct ToolOffer {
+    /// Bundle ID or `plugin:<id>`.
+    pub provider: String,
+    pub tool: String,
+    pub installed_at: i64,
+    /// What a native tool declares to override.
+    pub overrides: Option<String>,
+}
+
 impl RuntimeSnapshot {
+    /// The default order of the providers of each tool name: the builtins and
+    /// plugins of this snapshot together with `offers`, and no other bundles.
+    #[must_use]
+    pub fn default_tool_order(&self, offers: Vec<ToolOffer>) -> ToolPriority {
+        let mounts = self.mount_table.entries().values();
+        let layers = mounts.filter_map(ResolvedMount::exclusive);
+        let mut nodes: Vec<_> = layers
+            .filter(|stack| stack.point.starts_with("hya.tool/"))
+            .flat_map(|stack| &stack.stack)
+            .filter(|n| n.provider_id == "builtin" || n.provider_id.starts_with("plugin:"))
+            .cloned()
+            .collect();
+        for offer in offers {
+            if crate::tool::is_reserved_kernel_tool(&offer.tool)
+                || keeps_protected(&self.source_tools, &offer.tool, offer.overrides.as_deref())
+            {
+                continue;
+            }
+            let mut node = MountNode::new(
+                format!("hya.tool/{}", offer.tool),
+                offer.provider,
+                MountTopology::ExclusiveStack,
+                ExecutionMode::Scoped,
+                ScopeTier::Global,
+            );
+            node.installed_at = offer.installed_at;
+            nodes.push(node);
+        }
+        let table = BusMountTable::build(nodes, &ToolPriority::new());
+        let mounts = table.entries().iter();
+        mounts
+            .filter_map(|(point, mount)| {
+                let name = point.strip_prefix("hya.tool/")?.to_owned();
+                let stack = &mount.exclusive()?.stack;
+                Some((name, stack.iter().map(|n| n.provider_id.clone()).collect()))
+            })
+            .collect()
+    }
     fn provider(&self, label: &str) -> Option<&RuntimeSource> {
         self.sources.values().find(|s| s.provider_label() == label)
     }
@@ -4053,6 +4101,14 @@ fn is_private(src: &RuntimeSource, directory: &SnapshotDirectory) -> bool {
     src.id.kind == RuntimeSourceKind::Bundle && !directory.agentless(src.id.configured_id())
 }
 
+/// Whether the builtin `name` stays. Only a tool that declares it as such
+/// replaces a protected one.
+fn keeps_protected(tools: &ToolRegistrySnapshot, name: &str, declared: Option<&str>) -> bool {
+    tools.is_protected(name)
+        && tools.resolve(name).is_some()
+        && (declared.is_none() || declared != tools.builtin_bundle_origin(name))
+}
+
 /// Every provider of every tool name. A source that declares the mount of a
 /// tool without exporting one is no provider of it.
 fn tool_nodes(
@@ -4094,12 +4150,7 @@ fn tool_nodes(
             continue;
         };
         for (name, _) in native.canonical_tools() {
-            // Only a tool that declares it as such replaces a protected one.
-            let declared = native.declared_override(&name);
-            if registered.is_protected(&name)
-                && registered.resolve(&name).is_some()
-                && (declared.is_none() || declared != registered.builtin_bundle_origin(&name))
-            {
+            if keeps_protected(registered, &name, native.declared_override(&name)) {
                 tracing::warn!(source = %src.id, tool = name, "ignoring a tool with a protected name");
                 continue;
             }

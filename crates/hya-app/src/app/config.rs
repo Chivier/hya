@@ -7,7 +7,7 @@ mod layers;
 mod model_file;
 mod profiles;
 mod toml_input;
-pub(super) use toml_input::parse_toml_err;
+pub(in crate::app) use toml_input::parse_toml_err;
 pub(crate) use toml_input::{format_toml_error, resolve_secret};
 mod permission_edits;
 mod permission_policy;
