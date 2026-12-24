@@ -104,7 +104,7 @@ disable = ["hya/network", "hya/session-title"]
 
 ### `bus`
 
-Control target-level mount ownership, priorities, pipeline order, disabled providers, and cross-bundle route overrides for the unified [hya-bus](../developers/hya-bus.md) mount table. `[bus]` merges recursively across base `config.toml`, `profiles/*.toml`, and trusted project `.hya/config.toml` / `.hya/config.local.toml` and hot-reloads on save. When `$HYA_BUS_POLICY` points to an absolute JSON policy file on the host, its rules act as the highest-priority administrator lock above `[bus]`.
+Control target-level mount ownership, priorities, pipeline order, disabled providers, and cross-bundle route overrides for the unified [hya-bus](../developers/hya-bus.md) mount table. `[bus]` merges across base `config.toml` and the active `profiles/*.toml`, and a running daemon applies changes on save. The daemon has one policy for all projects, so it does not apply `[bus]` from a project's `.hya/config.toml`. An administrator can put a [policy file](#bus-route-rules) above `[bus]`.
 
 ```toml
 #:schema https://hya.ed-aisys.com/schema/v3/config.json
@@ -132,10 +132,40 @@ action = "allow" # "allow" | "deny" | "discover_only"
 | `bus.mounts."<point>".owner` | `string` | — | Explicitly pin a provider ID (`publisher/name` or `builtin`) to the top of an `ExclusiveStack` mount point. |
 | `bus.mounts."<point>".priority` | `map<string, i32>` | `{}` | Per-provider priority overrides within an `ExclusiveStack` mount point (higher wins). |
 | `bus.mounts."<point>".order` | `string[]` | `[]` | Explicit execution order for an `OrderedPipeline` mount point. |
-| `bus.mounts."<point>".disable` | `string[]` | `[]` | Provider IDs disabled on this mount point. |
-| `bus.routes[].caller` | `string` | **Required** | Calling bundle ID or glob pattern. |
-| `bus.routes[].target` | `string` | **Required** | Target mount point or glob pattern. |
-| `bus.routes[].action` | `"allow" \| "deny" \| "discover_only"` | **Required** | Authorization decision (`deny` pierces active session snapshots immediately). |
+| `bus.mounts."<point>".disable` | `string[]` | `[]` | Provider IDs removed from this mount point. Calls and streams by mount point, and contract streams, no longer reach them. Calls and discovery by exact contract still do; use a `deny` route to block those. |
+| `bus.routes[].caller` | `string` | **Required** | Calling bundle ID or [pattern](#bus-route-rules). |
+| `bus.routes[].target` | `string` | **Required** | Target mount point or `<namespace>/<operation>` contract, or a [pattern](#bus-route-rules). |
+| `bus.routes[].action` | `"allow" \| "deny" \| "discover_only"` | **Required** | Authorization decision. It applies from the next call, also in active sessions. `discover_only` allows discovery but no calls or streams. |
+
+#### Bus route rules
+
+- **Patterns:** In `caller` and `target`, `*` matches any characters, including `/`, at any position. Every other character is literal. `hya.api/*` matches `hya.api/files` but not `hya.apix/files`.
+- **Precedence:** Any matching `deny` wins. Otherwise the last matching rule wins. Without a match, only targets that the caller declares in `mounts.consumes` are allowed.
+
+`$HYA_BUS_POLICY` names the absolute path of a JSON policy file. The daemon reads it at start and on every configuration reload:
+
+```json
+{
+  "discover_only": false,
+  "routes": [{ "caller": "acme/*", "target": "hya.api/*", "action": "allow" }],
+  "rules": [{
+    "caller": "acme/client", "provider": "acme/server",
+    "namespace": "demo.text", "operation": "normalize", "major": 1, "revision": 2,
+    "schema_sha256": "0101010101010101010101010101010101010101010101010101010101010101"
+  }],
+  "mounts": { "hya.tool/read": { "owner": "builtin", "disable": ["acme/read"] } }
+}
+```
+
+While it is set:
+
+- Only `routes` and `rules` in the file grant access. `mounts.consumes` grants nothing, and `[[bus.routes]]` can only narrow what the file allows.
+- An entry in `rules` allows one exact contract of one provider, optionally for one `session`. It outranks a `discover_only` route, but not a `deny` route from either source.
+- `discover_only: true` blocks every call and stream.
+- `mounts` locks an owner above `[bus.mounts]` and disables further providers.
+- An unreadable or invalid file denies everything.
+
+`hya bus routes` and `hya bus inspect` list the rules in the order in which they apply. The source is `config`, `admin_env` (a route in the file, or its final deny), `admin_rule` (an exact rule), or `config_limit` (a `[[bus.routes]]` rule that can only narrow the file).
 
 ### Roles & `agents.<id>`
 
