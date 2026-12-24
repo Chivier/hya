@@ -11,5 +11,5 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-hya-bus = { version = "2.1", path = "../../../../.abi-sdk-v3/crates/hya-bus" }
+hya-bus = { path = "../../../../.abi-sdk-v3/crates/hya-bus" }
 hya-bundle-loop-contract = { path = "../../../../shared/loop-contract" }
