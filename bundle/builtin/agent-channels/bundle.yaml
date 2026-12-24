@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/agent-channels
-  version: "0.2.9"
+  version: "0.2.8"
   publisher: hya
 namespace: agent-channels
 runtime:
@@ -58,9 +58,6 @@ mounts:
       mode: scoped
     - point: hya.uri/channel
       topology: exclusive
-      mode: scoped
-    - point: hya.hook/tool.visibility
-      topology: pipeline
       mode: scoped
     - point: hya.hook/tool.execute.after
       topology: pipeline

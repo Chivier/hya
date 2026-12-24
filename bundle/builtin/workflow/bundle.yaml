@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/workflow
-  version: "0.2.9"
+  version: "0.2.8"
   publisher: hya
 namespace: workflow
 runtime:
@@ -18,7 +18,6 @@ runtime:
   crate_dir: native
   capabilities:
     - tools
-    - hooks
     - services
     - apis
 resources:
@@ -161,9 +160,6 @@ mounts:
   exports:
     - point: hya.tool/workflow
       topology: exclusive
-      mode: scoped
-    - point: hya.hook/tool.visibility
-      topology: pipeline
       mode: scoped
     - point: hya.api/workflow
       topology: exclusive

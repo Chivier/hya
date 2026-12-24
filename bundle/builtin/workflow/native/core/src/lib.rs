@@ -76,7 +76,7 @@ fn validate_own_workflows() -> Result<(), String> {
 }
 
 use hya_bus::dispatch::bundle::{
-    bundle_api, hook as hook_api, reducer as reducer_api, service as service_api, tool as tool_api,
+    bundle_api, reducer as reducer_api, service as service_api, tool as tool_api,
 };
 use hya_bus::reducer::Reducers;
 use hya_bus::tools::Tools;
@@ -168,18 +168,6 @@ impl BundleAuthor for Workflow {
                         observed_bundles: Vec::new(),
                     })),
                 },
-                Registration {
-                    handle: 5,
-                    interface_id: hook_api::ID,
-                    descriptor: Some(Descriptor::Hook(b::HookRegistration {
-                        interests: vec![b::HookInterest {
-                            point: b::HookPoint::ToolVisibility as i32,
-                            mode: b::HookMode::Intercept as i32,
-                            ..Default::default()
-                        }],
-                        ..Default::default()
-                    })),
-                },
             ],
             ..Default::default()
         }
@@ -194,7 +182,6 @@ impl BundleAuthor for Workflow {
     fn route(router: &mut Router<Self>) {
         Tools::register(router, |bundle| &bundle.tool);
         Reducers::register(router, |bundle| &bundle.reducers);
-        hya_bus::register_interface!(router, hook_api);
         hya_bus::register_interface!(router, service_api);
         router.register(bundle_api::ID, |bundle, ctx, req, packet| {
             Box::pin(bundle_api::dispatch(
@@ -260,31 +247,6 @@ impl service_api::Handler<CallContext<'_>, AttachmentData> for Workflow {
         let session = rpc::parse_session(&request.message.session)?;
         self.service.wait_session_idle(session).await?;
         Ok(Packet::default())
-    }
-}
-
-impl hook_api::Handler<CallContext<'_>, AttachmentData> for Workflow {
-    async fn intercept(
-        &self,
-        host: &CallContext<'_>,
-        request: Packet<b::InterceptRequest, AttachmentData>,
-    ) -> Reply<b::InterceptResponse> {
-        let mut reply = Packet::<b::InterceptResponse, AttachmentData>::default();
-        if let Some(b::intercept_request::Input::Visibility(input)) = &request.message.input
-            && input.candidate_tools.iter().any(|tool| tool == "workflow")
-            && !self
-                .service
-                .should_expose_tool(host, request.message.session.as_deref())
-                .await?
-        {
-            reply.message.outcome = Some(b::intercept_response::Outcome::Visibility(
-                b::VisibilityOutcome {
-                    decision: b::VisibilityDecision::Hide as i32,
-                    tools: vec!["workflow".into()],
-                },
-            ));
-        }
-        Ok(reply)
     }
 }
 
