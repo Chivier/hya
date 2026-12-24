@@ -49,7 +49,6 @@ async fn install(
                 source_digest: [digest_byte; 32],
                 prepared_digest: prepared.digest().to_owned(),
                 prepared_bytes: prepared.bytes().to_vec(),
-                installed_at: i64::from(digest_byte),
             },
         )
         .await
@@ -356,7 +355,6 @@ async fn failed_process_start_and_old_format_retain_healthy_sources() {
                 source_digest: [0x42; 32],
                 prepared_digest: prepared.digest().to_owned(),
                 prepared_bytes: prepared.bytes().to_vec(),
-                installed_at: 1,
             },
         )
         .await

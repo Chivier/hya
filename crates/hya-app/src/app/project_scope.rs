@@ -22,7 +22,7 @@ use crate::app::project_bundles::{
     prepare_project_bundle_dir, project_roots_digest, root_bundles_dir,
 };
 use crate::app::project_plugins::{ProjectPluginSettings, ProjectPlugins};
-use crate::app::tool_priority::{ToolOrder, ToolPriorityFile};
+use crate::app::tool_priority::{CONFIRM_EMPTY_AFTER, ToolOrder, ToolPriorityFile};
 use crate::app::{runtime_reconcile::RuntimeReconciler, runtime_source::ReconcileError};
 use crate::bundle::installed::BundleProfileOverrides;
 use crate::bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
@@ -332,8 +332,30 @@ impl ProjectScopeRefresh {
     }
     fn sync_tool_priority(&self, runtime: &RuntimeRegistry, force: bool) -> bool {
         let base = self.installed.base_catalogs();
-        self.tool_priority
-            .refresh(runtime, base.registry.as_deref(), base.revision, force)
+        let unconfirmed = self.tool_priority.unconfirmed();
+        let known = unconfirmed();
+        let changed =
+            self.tool_priority
+                .refresh(runtime, base.registry.as_deref(), base.revision, force);
+        if !known
+            && unconfirmed()
+            && let Ok(tokio) = tokio::runtime::Handle::try_current()
+        {
+            let look_again = self.changes.invalidator();
+            tokio.spawn(async move {
+                // A pass that runs now may miss the call, so repeat it.
+                let mut delay = CONFIRM_EMPTY_AFTER;
+                loop {
+                    tokio::time::sleep(delay).await;
+                    if !unconfirmed() {
+                        break;
+                    }
+                    look_again();
+                    delay *= 2;
+                }
+            });
+        }
+        changed
     }
     pub(crate) fn with_permissions(mut self, permissions: Option<RuntimePermissions>) -> Self {
         self.permissions = permissions;

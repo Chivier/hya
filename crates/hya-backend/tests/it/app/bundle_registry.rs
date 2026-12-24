@@ -22,7 +22,6 @@ fn agent_candidate(
     namespace: Option<&str>,
     version: &str,
     source_digest: [u8; 32],
-    installed_at: i64,
 ) -> BundleInstallCandidate {
     let ns = namespace
         .map(|value| format!("namespace: {value}\n"))
@@ -42,7 +41,6 @@ fn agent_candidate(
         source_digest,
         prepared_digest: prepared.digest().to_owned(),
         prepared_bytes: prepared.bytes().to_vec(),
-        installed_at,
     }
 }
 
@@ -84,7 +82,6 @@ flowchart TD
         source_digest,
         prepared_digest: prepared.digest().to_owned(),
         prepared_bytes: prepared.bytes().to_vec(),
-        installed_at: 1_725_000_010,
     }
 }
 
@@ -126,7 +123,7 @@ async fn install_plan_idempotency_conflict_upgrade_and_downgrade_lifecycle() {
     assert_eq!(empty.generation, 0);
     assert!(empty.bundles.is_empty());
 
-    let v1 = agent_candidate("hya/pkg", "pkg-lead", Some("pkg"), "1.0.0", [0x11; 32], 100);
+    let v1 = agent_candidate("hya/pkg", "pkg-lead", Some("pkg"), "1.0.0", [0x11; 32]);
     let plan = registry.plan_install(&[], deny, &v1).await.unwrap();
     assert_eq!(plan.action, BundleInstallAction::Install);
     assert!(plan.displaced.is_empty());
@@ -147,7 +144,7 @@ async fn install_plan_idempotency_conflict_upgrade_and_downgrade_lifecycle() {
     );
 
     // Same version, different digest -> content conflict without mutation.
-    let v1_mutated = agent_candidate("hya/pkg", "pkg-lead", Some("pkg"), "1.0.0", [0x22; 32], 101);
+    let v1_mutated = agent_candidate("hya/pkg", "pkg-lead", Some("pkg"), "1.0.0", [0x22; 32]);
     assert!(matches!(
         registry.install(&[], deny, v1_mutated).await,
         Err(BundleRegistryError::BundleContentConflict { ref bundle_id, ref version })
@@ -156,7 +153,7 @@ async fn install_plan_idempotency_conflict_upgrade_and_downgrade_lifecycle() {
     assert_eq!(registry.snapshot().await.unwrap().generation, 1);
 
     // Reserved agent rejection leaves state intact.
-    let v2 = agent_candidate("hya/pkg", "pkg-lead", Some("pkg"), "2.0.0", [0x33; 32], 102);
+    let v2 = agent_candidate("hya/pkg", "pkg-lead", Some("pkg"), "2.0.0", [0x33; 32]);
     assert!(matches!(
         registry.plan_install(&["pkg-lead"], deny, &v2).await,
         Err(BundleRegistryError::BundleAgentIdReserved { ref agent_id, .. })
@@ -179,7 +176,7 @@ async fn install_plan_idempotency_conflict_upgrade_and_downgrade_lifecycle() {
     assert_eq!(snap.bundles[0].version, "2.0.0");
 
     // Downgrade requires explicit overwrite.
-    let v0 = agent_candidate("hya/pkg", "pkg-lead", Some("pkg"), "0.9.0", [0x44; 32], 103);
+    let v0 = agent_candidate("hya/pkg", "pkg-lead", Some("pkg"), "0.9.0", [0x44; 32]);
     assert!(matches!(
         registry.install(&[], deny, v0.clone()).await,
         Err(BundleRegistryError::BundleDowngradeRequired {
@@ -230,12 +227,11 @@ async fn namespace_conflicts_duplicate_agents_and_distinct_namespaces() {
         Some("acme"),
         "1.0.0",
         [1; 32],
-        10,
     );
     registry.install(&[], deny, first).await.unwrap();
 
     // Duplicate stable agent ID from a different bundle fails without mutating incumbent.
-    let dup_agent = agent_candidate("hya/dup", "acme-lead", Some("other"), "1.0.0", [2; 32], 11);
+    let dup_agent = agent_candidate("hya/dup", "acme-lead", Some("other"), "1.0.0", [2; 32]);
     assert!(matches!(
         registry.install(&[], deny, dup_agent).await,
         Err(BundleRegistryError::Bundle(BundleError::DuplicateStableAgentId { ref stable_id }))
@@ -243,14 +239,7 @@ async fn namespace_conflicts_duplicate_agents_and_distinct_namespaces() {
     ));
 
     // Cross-bundle namespace collision fails under DenyConflicts, displaces incumbent under Overwrite.
-    let rival = agent_candidate(
-        "hya/rival",
-        "rival-lead",
-        Some("acme"),
-        "1.0.0",
-        [3; 32],
-        12,
-    );
+    let rival = agent_candidate("hya/rival", "rival-lead", Some("acme"), "1.0.0", [3; 32]);
     assert!(matches!(
         registry.install(&[], deny, rival.clone()).await,
         Err(BundleRegistryError::NamespaceConflict {
@@ -270,7 +259,7 @@ async fn namespace_conflicts_duplicate_agents_and_distinct_namespaces() {
     ));
 
     // Distinct namespace installs alongside cleanly.
-    let second = agent_candidate("hya/two", "two-lead", Some("two"), "1.0.0", [4; 32], 13);
+    let second = agent_candidate("hya/two", "two-lead", Some("two"), "1.0.0", [4; 32]);
     registry.install(&[], deny, second).await.unwrap();
     let ids: Vec<_> = registry
         .snapshot()
@@ -329,7 +318,7 @@ async fn uninstall_and_disabled_bundle_set_advance_generation() {
         Err(BundleRegistryError::BundleNotFound { ref bundle_id }) if bundle_id == "hya/missing"
     ));
 
-    let candidate = agent_candidate("hya/pkg", "pkg-lead", None, "1.0.0", [0x55; 32], 10);
+    let candidate = agent_candidate("hya/pkg", "pkg-lead", None, "1.0.0", [0x55; 32]);
     registry
         .install(&[], NamespaceInstallPolicy::DenyConflicts, candidate)
         .await
@@ -421,7 +410,7 @@ async fn corrupted_prepared_blob_is_reported_as_unreadable_snapshot_row() {
         .install(
             &[],
             NamespaceInstallPolicy::DenyConflicts,
-            agent_candidate("hya/pkg", "pkg-lead", None, "1.0.0", [0x88; 32], 10),
+            agent_candidate("hya/pkg", "pkg-lead", None, "1.0.0", [0x88; 32]),
         )
         .await
         .unwrap();
@@ -463,7 +452,7 @@ async fn writer_busy_and_concurrent_registry_opens() {
         .install(
             &[],
             NamespaceInstallPolicy::DenyConflicts,
-            agent_candidate("hya/pkg", "pkg-lead", None, "1.0.0", [0x44; 32], 10),
+            agent_candidate("hya/pkg", "pkg-lead", None, "1.0.0", [0x44; 32]),
         )
         .await;
     let toggled = registry

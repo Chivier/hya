@@ -127,12 +127,14 @@ impl BundleRegistry {
             staged.push((inc, cand, prov));
         }
         validate_install_catalog(cat.values(), None, &[], None)?;
-        for (inc, cand, prov) in staged {
+        let first_time = next_install_time(&mut tx).await?;
+        for ((inc, cand, prov), installed_at) in staged.into_iter().zip(first_time..) {
             let _ = extract_native_library(&self.native_cache_dir, &inc);
             let record = match BundleRegistryRecord::from_candidate(
                 &inc,
                 cand,
                 prov,
+                installed_at,
                 self.archive_cache_dir(),
             ) {
                 Ok(record) => record,

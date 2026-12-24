@@ -206,18 +206,12 @@ pub(crate) fn install_candidate(p: &PublicPackageInspection) -> BundleInstallCan
         source_digest: p.source_digest,
         prepared_digest: p.prepared.digest().into(),
         prepared_bytes: p.prepared.bytes().to_vec(),
-        installed_at: hya_domain::domain::now_millis(),
     }
 }
 pub(crate) fn verified_install_candidate(
     p: &PublicPackageInspection,
 ) -> Result<VerifiedInstallCandidate, BundleControlError> {
-    VerifiedInstallCandidate::from_prepared(
-        p.source_digest,
-        &p.prepared,
-        hya_domain::domain::now_millis(),
-    )
-    .map_err(store_error)
+    VerifiedInstallCandidate::from_prepared(p.source_digest, &p.prepared).map_err(store_error)
 }
 pub(crate) fn project_bundle(dir: &Path, id: &str) -> Result<ProjectBundle, BundleControlError> {
     find_project_bundle(dir, id).map_err(project_error)

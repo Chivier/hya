@@ -2016,7 +2016,8 @@ fn bundle(scratch: &Scratch, args: &[&str]) -> TestResult {
 fn tool_priority_file_is_maintained_and_edited_live() -> TestResult {
     let scratch = Scratch::new("hya-hr-priority")?;
     let mut daemons = Daemons(Vec::new());
-    let db = scratch.db();
+    // The default database, where `hya bundle` finds the daemon.
+    let db = scratch.0.join("state/hya/sessions.db");
     // What the model is told about `grep`, by prompt.
     let offered = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
     let seen = Arc::clone(&offered);
@@ -2143,6 +2144,29 @@ fn tool_priority_file_is_maintained_and_edited_live() -> TestResult {
     assert_eq!(serving(&url)?, "from acme/a");
     expect(mine, "user")?;
 
+    // An editor that empties the file before it writes loses nothing.
+    let text = read();
+    let mut editor = std::fs::File::create(&file)?;
+    std::thread::sleep(Duration::from_millis(400));
+    std::io::Write::write_all(&mut editor, text.as_bytes())?;
+    drop(editor);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(read(), text);
+    // Deleting it returns every tool, without any other request.
+    std::fs::remove_file(&file)?;
+    expect(r#""acme/a", "builtin""#, "auto")?;
+    // Hya knows the entry again once its record names only that version.
+    let record = dir.join(".tool-priority.json");
+    let recorded = |set_by: &str, not: &str| {
+        wait_until("the record settles", Duration::from_secs(10), || {
+            let has = |r: &String, v: &str| r.contains(&format!("\"{v}\""));
+            std::fs::read_to_string(&record).is_ok_and(|r| has(&r, set_by) && !has(&r, not))
+        })
+    };
+    recorded("auto", "user")?;
+    std::fs::write(&file, &text)?;
+    recorded("user", "auto")?;
+
     // Back to hya, which puts the bundle that was installed last first.
     edit("\"user\"\n", "\"auto\"\n")?;
     expect(r#""acme/a", "builtin""#, "auto")?;
@@ -2153,16 +2177,22 @@ fn tool_priority_file_is_maintained_and_edited_live() -> TestResult {
     assert_eq!(serving(&url)?, "from acme/b");
     assert_success("server stop", &run(&scratch, &db, &["stop"])?);
 
-    // Reduced runs leave the file alone.
+    // Reduced runs leave the file alone. A full one brings it up to date.
     bundle(&scratch, &["remove", "-y", "acme/b"])?;
     let before = read();
-    for reduced in [&["--bare"][..], &["--bundles", "minimal"]] {
+    let exec = |args: &[&str]| -> TestResult {
         let mut command = scratch.hya();
-        command.args(reduced).args(["exec", "reduced run"]);
-        run_bounded(&mut command, Duration::from_secs(60))?;
+        command.args(args).args(["exec", "a run"]);
+        let out = run_bounded(&mut command, Duration::from_secs(60))?;
+        assert_success("hya exec", &out);
+        Ok(())
+    };
+    for reduced in [&["--bare"][..], &["--bundles", "core"]] {
+        exec(reduced)?;
         assert_eq!(read(), before, "{reduced:?}");
     }
-    Ok(())
+    exec(&[])?;
+    expect(r#""acme/a", "builtin""#, "auto")
 }
 
 /// A model that calls `grep` once in each turn and adds what it got to `seen`.
