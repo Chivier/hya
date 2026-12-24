@@ -180,7 +180,8 @@ The environment variable `HYA_JOB_ID` holds the job id.
   shutdown end them as they would end the job itself, and `notify` keeps matching their
   output. The job is already finished, so stopping them sends no second completion notice.
   The exception is a service's child that starts its own session, for example with
-  `setsid`: stop it yourself.
+  `setsid`: stop it yourself. `hya exec` does not wait for processes a finished job left
+  behind, so do not put `&` inside a background command whose result you need.
   For example, after `npm run dev & echo started` reports `exited 0`, stopping that job id
   stops the server.
 - **Services.** Use `{"command":"npm run dev","background":true,"service":true}` for a

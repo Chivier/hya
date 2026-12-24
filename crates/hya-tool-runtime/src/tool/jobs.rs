@@ -126,8 +126,8 @@ struct Job {
     /// Supervision is over: no process of the job is left to stop or watch.
     /// The shell's end sets only `end`; processes it left behind stay held.
     released: bool,
-    /// Output length when the completion notice was taken.
-    noticed_len: u64,
+    /// Output bytes that the completion notice showed.
+    noticed: std::ops::Range<u64>,
     // The process can exit before the sink finishes appending JobFinished.
     finish_recorded: bool,
     notified: bool,
@@ -392,7 +392,7 @@ impl JobHub {
                 stop_reason: None,
                 end: None,
                 released: false,
-                noticed_len: 0,
+                noticed: 0..0,
                 finish_recorded: false,
                 notified: false,
                 input: input.map(Arc::new),
@@ -575,8 +575,9 @@ impl JobHub {
                     };
                     let Some(j) = s.jobs.get_mut(&id) else { return };
                     if j.stop_reason.is_none() {
-                        // The completion notice's tail covered earlier lines.
-                        for (_, h) in hits.into_iter().filter(|(at, _)| *at > j.noticed_len) {
+                        // The completion notice already showed the lines of its tail.
+                        let shown = |at: u64| at > j.noticed.start && at <= j.noticed.end;
+                        for (_, h) in hits.into_iter().filter(|(at, _)| !shown(*at)) {
                             if j.matches.len() < MAX_PENDING_MATCHES {
                                 j.matches.push(h);
                             } else {
@@ -658,7 +659,8 @@ impl JobHub {
                 let finished = j.end.is_some() && !j.notified;
                 if finished {
                     j.notified = true;
-                    j.noticed_len = std::fs::metadata(&j.output_path).map_or(0, |m| m.len());
+                    j.noticed = tail_bytes(&j.output_path)
+                        .map_or(0..0, |(at, tail)| at..at + tail.len() as u64);
                 }
                 Delivery {
                     info: j.info(id),
@@ -676,7 +678,7 @@ impl JobHub {
                 if let Some(j) = s.jobs.get_mut(&d.info.id) {
                     if d.finished {
                         j.notified = false;
-                        j.noticed_len = 0;
+                        j.noticed = 0..0;
                     }
                     let later = std::mem::replace(&mut j.matches, d.lines);
                     j.matches.extend(later);
@@ -1111,24 +1113,35 @@ pub fn finished_notice(i: &JobInfo) -> String {
             let _ = write!(out, "\n  - pid {}: {}", p.pid, one_line(&p.command));
         }
         out.push_str("\n`job` op `stop` ends them.");
+        if !i.service {
+            out.push_str(" They also end when Hya exits: wait for any work you still need.");
+        }
     }
     out
+}
+
+/// The last lines of a job's output, bounded for notices, and their offset.
+fn tail_bytes(path: &Path) -> Option<(u64, Vec<u8>)> {
+    let len = std::fs::metadata(path).ok()?.len();
+    let start = len.saturating_sub(NOTICE_TAIL_BYTES);
+    let mut buf = read_from(path, start, NOTICE_TAIL_BYTES).ok()?;
+    let lines: Vec<usize> = buf
+        .split_inclusive(|&b| b == b'\n')
+        .map(<[u8]>::len)
+        .collect();
+    let skip = lines.len().saturating_sub(NOTICE_TAIL_LINES)
+        + usize::from(start > 0 && lines.len() <= NOTICE_TAIL_LINES);
+    let cut: usize = lines.iter().take(skip).sum();
+    buf.drain(..cut);
+    Some((start + cut as u64, buf))
 }
 
 /// The last lines of a job's output, bounded for notices.
 #[must_use]
 pub fn output_tail(path: &Path) -> Option<String> {
-    let mut f = std::fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    let start = len.saturating_sub(NOTICE_TAIL_BYTES);
-    f.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = Vec::new();
-    f.take(NOTICE_TAIL_BYTES).read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    let lines: Vec<&str> = text.lines().collect();
-    let skip = lines.len().saturating_sub(NOTICE_TAIL_LINES)
-        + usize::from(start > 0 && lines.len() <= NOTICE_TAIL_LINES);
-    Some(lines[skip.min(lines.len())..].join("\n"))
+    let (_, tail) = tail_bytes(path)?;
+    let text = String::from_utf8_lossy(&tail);
+    Some(text.lines().collect::<Vec<_>>().join("\n"))
 }
 
 #[cfg(test)]
@@ -1283,7 +1296,9 @@ mod tests {
         use std::io::Write as _;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("out.log");
-        std::fs::write(&log, "READY 1\n").unwrap();
+        // The notice's 20-line tail shows `READY 1` but not `READY 0`.
+        let noise = "noise\n".repeat(NOTICE_TAIL_LINES);
+        std::fs::write(&log, format!("READY 0\n{noise}READY 1\n")).unwrap();
         let hub = Arc::new(JobHub::default());
         let session = SessionId::new();
         let (finish, done) = oneshot::channel();
@@ -1323,7 +1338,13 @@ mod tests {
         }
         let first = wait().await.0.join("");
         assert!(first.contains("FINISHED") && first.contains("pid 7: server"));
-        // Let the watcher read `READY 1`, which the notice's tail showed.
+        assert!(first.contains("They also end when Hya exits"), "{first}");
+        let early = if first.contains("READY 0") {
+            first
+        } else {
+            wait().await.0.join("")
+        };
+        assert!(early.contains("`READY`:\nREADY 0"), "{early}");
         tokio::time::sleep(WATCH_POLL * 2).await;
         std::fs::OpenOptions::new()
             .append(true)
