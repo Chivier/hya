@@ -35,8 +35,8 @@ use crate::{
     catalog_scope::{CatalogScope, ScopeCache, ScopeKey, ScopePin},
     hooks::{HookChain, HookEntry, NativeHook},
     mount_table::{
-        BusMountTable, ExecutionMode, MountDiagnostic, MountNode, MountPolicyOverride,
-        MountTopology, ScopeTier,
+        BusMountTable, ExecutionMode, MountDiagnostic, MountNode, MountTopology, ScopeTier,
+        ToolPriority,
     },
     permission_mode::{PublishedPermissionMode, RuntimePermissionMode},
 };
@@ -248,7 +248,7 @@ pub struct RuntimeCandidate {
     sources: BTreeMap<RuntimeSourceId, RuntimeSource>,
     masks: SMap,
     schemes: BTreeMap<String, SchemeBinding>,
-    bus_policies: BTreeMap<String, MountPolicyOverride>,
+    tool_priority: ToolPriority,
 }
 #[derive(Clone)]
 /// Immutable base catalog. Only the registry may derive and publish a new generation.
@@ -265,7 +265,7 @@ pub struct RuntimeSnapshot {
     global_plugin_hooks: Option<Arc<HookChain>>,
     directory: Arc<SnapshotDirectory>,
     mount_table: Arc<BusMountTable>,
-    bus_policies: Arc<BTreeMap<String, MountPolicyOverride>>,
+    tool_priority: Arc<ToolPriority>,
     masks: Arc<SMap>,
     schemes: Arc<BTreeMap<String, SchemeBinding>>,
     rewriters: Vec<Arc<dyn Rewriter>>,
@@ -298,7 +298,7 @@ impl RuntimeSnapshot {
             global_plugin_hooks: None,
             directory: Arc::default(),
             mount_table,
-            bus_policies: Arc::default(),
+            tool_priority: Arc::default(),
             masks: Arc::default(),
             schemes: Arc::default(),
             rewriters: Vec::new(),
@@ -676,6 +676,28 @@ impl RuntimeSource {
             }
         }
     }
+    /// The mount of a native tool, which its manifest need not declare.
+    fn native_tool_node(&self, name: &str) -> Option<MountNode> {
+        let tools = self.owner.native_tools()?;
+        tools.resolve(name)?;
+        let point = format!("hya.tool/{name}");
+        let declared = self.mount_nodes.iter().find(|m| m.point == point);
+        let mut node = declared.cloned().unwrap_or_else(|| {
+            let mut node = MountNode::new(
+                point,
+                self.provider_label(),
+                MountTopology::ExclusiveStack,
+                ExecutionMode::Scoped,
+                self.scope_tier,
+            );
+            node.replaces.extend(tools.declared_override(name));
+            node
+        });
+        node.instance_id = self.bus_instance;
+        node.canonical_name = Some(name.to_owned());
+        node.effect_class = node.effect_class.or_else(|| self.tool_effect_class(name));
+        Some(node)
+    }
     /// The tool this source exports under the slot name of a `hya.tool/*` point.
     fn mounted_tool(&self, slot: &str) -> Option<ResolvedTool> {
         self.exports
@@ -787,8 +809,8 @@ impl RuntimeCandidate {
             self.replace_skills(w, d(Some(w), &[]).skills);
         }
     }
-    pub fn replace_bus_policies(&mut self, policies: BTreeMap<String, MountPolicyOverride>) {
-        self.bus_policies = policies;
+    pub fn replace_tool_priority(&mut self, priority: ToolPriority) {
+        self.tool_priority = priority;
         self.masks = self.adjudicate_names(&[]).1;
         self.schemes = self.adjudicate_schemes(&[]).1;
     }
@@ -802,7 +824,7 @@ impl RuntimeCandidate {
             sources: s.sources.clone(),
             masks: s.masks.as_ref().clone(),
             schemes: s.schemes.as_ref().clone(),
-            bus_policies: s.bus_policies.as_ref().clone(),
+            tool_priority: s.tool_priority.as_ref().clone(),
         }
     }
     fn replace_skills(&mut self, w: &Path, skills: Vec<SkillCatalogEntry>) {
@@ -847,7 +869,7 @@ impl RuntimeCandidate {
         self.catalog.bundles().bundles() == s.catalog.bundles().bundles()
             && self.tools.logically_matches(&s.source_tools)
             && self.skills == s.skills
-            && self.bus_policies == *s.bus_policies
+            && self.tool_priority == *s.tool_priority
             && self.sources.len() == s.sources.len()
             && self.sources.iter().all(|(id, a)| {
                 s.sources.get(id).is_some_and(|b| {
@@ -893,12 +915,12 @@ impl RuntimeCandidate {
             sources,
             masks,
             schemes,
-            bus_policies,
+            tool_priority,
             ..
         } = self;
         let (source_tools, same) = (tools.snapshot(), tools.logically_matches(&base_tools));
         let basic = ToolRegistry::from_snapshot(&base_tools);
-        let mount_table = Arc::new(build_mount_table(&base_tools, &sources, &bus_policies));
+        let mount_table = Arc::new(build_mount_table(&base_tools, &sources, &tool_priority));
         let ordered_sources = |point: &str| -> Vec<&RuntimeSource> {
             let mut by_label: HashMap<String, &RuntimeSource> = sources
                 .values()
@@ -958,9 +980,30 @@ impl RuntimeCandidate {
                     .map_err(|e| inv(e.to_string()))?;
             }
         }
+        // Whether another provider serves the tool name, or a conflict bars `label`.
+        let yields = |label: &str, name: &str| {
+            let Some(stack) = mount_table.exclusive(&format!("hya.tool/{name}")) else {
+                return false;
+            };
+            let has_tool = |id: &str| {
+                id == "builtin"
+                    || sources
+                        .values()
+                        .any(|s| s.provider_label() == id && s.mounted_tool(name).is_some())
+            };
+            match stack.by_provider(label) {
+                Some((cursor, _)) => stack.stack[..cursor]
+                    .iter()
+                    .any(|above| has_tool(&above.provider_id)),
+                None => stack.conflicted.iter().any(|n| n.provider_id == label),
+            }
+        };
         let apply = |reg: &ToolRegistry| -> RefRes<()> {
             for src in sources.values() {
-                src.owner.register_native_tools(reg).map_err(inv)?;
+                let label = src.provider_label();
+                src.owner
+                    .register_native_tools(reg, &|name| !yields(&label, name))
+                    .map_err(inv)?;
             }
             if let Some(cfg) = &configure_tools {
                 cfg(reg)?;
@@ -983,7 +1026,7 @@ impl RuntimeCandidate {
                 sources.values().filter_map(RuntimeSource::directory_slot),
             )),
             mount_table,
-            bus_policies: Arc::new(bus_policies),
+            tool_priority: Arc::new(tool_priority),
             generation,
             catalog,
             base_tools,
@@ -1206,6 +1249,20 @@ impl RuntimeCandidate {
             .into_iter()
             .map(|(n, _)| n)
             .collect();
+        for src in self
+            .sources
+            .iter()
+            .filter(|(id, _)| !replaced.contains(id))
+            .map(|(_, s)| s)
+            .chain(incoming)
+        {
+            let label = src.provider_label();
+            for (name, nodes) in &mut claims {
+                if nodes.iter().all(|node| node.provider_id != label) {
+                    nodes.extend(src.native_tool_node(name));
+                }
+            }
+        }
         let mut masks = SMap::new();
         for (name, mut nodes) in claims {
             let point = format!("hya.tool/{name}");
@@ -1232,7 +1289,7 @@ impl RuntimeCandidate {
                 nodes.push(node);
             }
             if nodes.len() >= 2 {
-                let table = BusMountTable::build(nodes, &self.bus_policies);
+                let table = BusMountTable::build(nodes, &self.tool_priority);
                 if let Some(stack) = table.exclusive(&point) {
                     if let Some(winner) = stack.active() {
                         if let Some(canon) = &winner.canonical_name {
@@ -1308,7 +1365,7 @@ impl RuntimeCandidate {
         for (scheme, candidates) in claims {
             let point = format!("hya.uri/{scheme}");
             let nodes: Vec<MountNode> = candidates.iter().map(|(n, _)| n.clone()).collect();
-            let table = BusMountTable::build(nodes, &self.bus_policies);
+            let table = BusMountTable::build(nodes, &self.tool_priority);
             if let Some(winner) = table.exclusive(&point).and_then(|s| s.active())
                 && let Some((_, binding)) = candidates
                     .into_iter()
@@ -1404,12 +1461,9 @@ impl RuntimeRegistry {
     pub fn mount_table(&self) -> Arc<BusMountTable> {
         Arc::clone(&self.active().mount_table)
     }
-    pub fn publish_bus_policies(
-        &self,
-        policies: BTreeMap<String, MountPolicyOverride>,
-    ) -> RefRes<ConfigGeneration> {
+    pub fn publish_tool_priority(&self, priority: ToolPriority) -> RefRes<ConfigGeneration> {
         self.refresh(|cand| {
-            cand.replace_bus_policies(policies);
+            cand.replace_tool_priority(priority);
             Ok(())
         })
     }
@@ -2013,6 +2067,12 @@ impl RuntimeRegistry {
         let next = last_gen.checked_next().ok_or(RRE::GenerationExhausted)?;
         let mut snap = cand.into_snapshot(next, cur.base_tools.clone())?;
         snap.global_plugin_hooks = (!ghooks.is_empty()).then(|| Arc::new(HookChain::new(ghooks)));
+        for conflict in snap.mount_table.conflicts() {
+            if !cur.mount_table.diagnostics().contains(conflict) {
+                let hint = conflict.hint();
+                tracing::warn!(?conflict, hint, "mount providers conflict");
+            }
+        }
         let snap = Arc::new(snap);
         {
             self.publisher.validate(&snap)?;
@@ -3918,7 +3978,7 @@ fn permission_effect_class(permission: ToolPermission) -> EffectClass {
 fn build_mount_table(
     base_tools: &ToolRegistrySnapshot,
     sources: &BTreeMap<RuntimeSourceId, RuntimeSource>,
-    policies: &BTreeMap<String, MountPolicyOverride>,
+    priority: &ToolPriority,
 ) -> BusMountTable {
     let mut nodes = Vec::new();
     for (name, res) in base_tools.canonical_tools() {
@@ -3979,6 +4039,16 @@ fn build_mount_table(
                 node.canonical_name = Some(ex.canonical_name.clone());
                 node.effect_class = Some(eff);
                 nodes.push(node);
+            }
+        }
+        for (name, _) in src
+            .owner
+            .native_tools()
+            .into_iter()
+            .flat_map(|t| t.canonical_tools())
+        {
+            if !declared_points.contains(format!("hya.tool/{name}").as_str()) {
+                nodes.extend(src.native_tool_node(&name));
             }
         }
         for sc in &src.schemas {
@@ -4082,7 +4152,7 @@ fn build_mount_table(
         }
     }
 
-    BusMountTable::build(nodes, policies)
+    BusMountTable::build(nodes, priority)
 }
 
 fn dispatch_id(src: &RuntimeSource, ex: &RuntimeSourceExport) -> [u8; 32] {
@@ -4657,35 +4727,18 @@ mod tests {
         assert_eq!(b.masks().get("edit").map(String::as_str), Some("edit"));
         assert!(b.schemes().get("db").is_none());
         assert_eq!(b.scheme_chain("db").len(), 2);
-        // Pinning `plugin:beta` via `[bus.mounts]` deterministically resolves both.
-        reg.publish_bus_policies(BTreeMap::from([
-            (
-                "hya.tool/edit".into(),
-                MountPolicyOverride {
-                    owner: Some("plugin:beta".into()),
-                    ..MountPolicyOverride::default()
-                },
-            ),
-            (
-                "hya.uri/db".into(),
-                MountPolicyOverride {
-                    owner: Some("plugin:beta".into()),
-                    ..MountPolicyOverride::default()
-                },
-            ),
-        ]))
+        // The user's order settles the tool. A scheme has no such setting.
+        reg.publish_tool_priority(BTreeMap::from([(
+            "edit".into(),
+            vec!["plugin:beta".into()],
+        )]))
         .unwrap();
         let b = reg.bind_turn(Path::new(".")).unwrap();
         assert_eq!(
             b.masks().get("edit").map(String::as_str),
             Some("beta__edit")
         );
-        assert_eq!(
-            b.schemes()
-                .get("db")
-                .map(|s| (s.canonical_tool(), s.writable())),
-            Some(("beta__edit", true))
-        );
+        assert!(b.schemes().get("db").is_none());
         let bad = RuntimeSource::new(
             RuntimeSourceId::plugin("gamma"),
             [3; 32],

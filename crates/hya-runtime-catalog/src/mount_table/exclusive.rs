@@ -1,76 +1,37 @@
 //! Deterministic `ExclusiveStack` adjudication.
 //!
 //! Precedence order:
-//! 1. Administrator environment lock (`$HYA_BUS_POLICY`)
-//! 2. User mount policy (`owner`, explicit `order`, numeric `priority`)
-//! 3. `ScopeTier` (`Session > Project > Profile > Global > Builtin`)
-//! 4. Intra-tier `replaces` DAG
+//! 1. The user's order of the tool's providers (`[tools.priority]`)
+//! 2. `ScopeTier` (`Session > Project > Profile > Global > Builtin`)
+//! 3. Intra-tier `replaces` DAG
 //!
 //! Undeclared same-tier ties NEVER elect a winner by alphabetical order or
 //! installation timestamp: they emit a structured `MountConflict` and fall back
 //! to the highest conflict-free lower layer, or freeze as `MountStatus::Conflict`.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::types::{
-    ConflictReason, MountDiagnostic, MountNode, MountPolicyOverride, MountStatus,
-    ResolvedExclusiveStack, ScopeTier, dedupe_by_provider,
+    ConflictReason, MountDiagnostic, MountNode, MountStatus, ResolvedExclusiveStack, ScopeTier,
+    dedupe_by_provider,
 };
 
 /// Effective rank bucket ordered from lowest to highest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct RankKey {
-    admin_lock: u8,
-    policy_owner: u8,
-    policy_order: Option<usize>,
-    policy_priority: i32,
+    /// Position in the user's order. Unlisted providers rank below all others.
+    listed: Option<Reverse<usize>>,
     tier: ScopeTier,
-}
-
-fn rank_of(node: &MountNode, policy: Option<&MountPolicyOverride>) -> RankKey {
-    let Some(policy) = policy else {
-        return RankKey {
-            admin_lock: 0,
-            policy_owner: 0,
-            policy_order: None,
-            policy_priority: 0,
-            tier: node.tier,
-        };
-    };
-    let admin_lock = u8::from(
-        policy
-            .admin_owner
-            .as_deref()
-            .is_some_and(|o| o == node.provider_id),
-    );
-    let policy_owner = u8::from(
-        policy
-            .owner
-            .as_deref()
-            .is_some_and(|o| o == node.provider_id),
-    );
-    let policy_order = policy
-        .order
-        .iter()
-        .position(|p| p == &node.provider_id)
-        .map(|idx| usize::MAX - idx);
-    let policy_priority = policy.priority.get(&node.provider_id).copied().unwrap_or(0);
-    RankKey {
-        admin_lock,
-        policy_owner,
-        policy_order,
-        policy_priority,
-        tier: node.tier,
-    }
 }
 
 pub(super) fn resolve(
     point: &str,
     nodes: Vec<MountNode>,
-    policy: Option<&MountPolicyOverride>,
+    order: &[String],
     diagnostics: &mut Vec<MountDiagnostic>,
 ) -> ResolvedExclusiveStack {
-    let deduped = dedupe_by_provider(nodes, policy.map(|p| &p.disable));
+    let deduped = dedupe_by_provider(nodes);
     if deduped.is_empty() {
         return ResolvedExclusiveStack {
             point: point.to_owned(),
@@ -83,7 +44,13 @@ pub(super) fn resolve(
     // Group by rank key; BTreeMap iterates ascending, so `.rev()` yields highest rank first.
     let mut buckets: BTreeMap<RankKey, Vec<MountNode>> = BTreeMap::new();
     for node in deduped {
-        let key = rank_of(&node, policy);
+        let key = RankKey {
+            listed: order
+                .iter()
+                .position(|id| *id == node.provider_id)
+                .map(Reverse),
+            tier: node.tier,
+        };
         buckets.entry(key).or_default().push(node);
     }
 

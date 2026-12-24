@@ -1,8 +1,6 @@
 //! Streams to the mounts of a JS `ProcessBus` v2 child.
 use super::stream::{accept_budget, conduit_ref, process_credit};
 use crate::app::bus_bridge;
-use crate::app::host_runtime::AppHostRuntime;
-use crate::app::host_runtime::bus::{Access, Dispatch};
 use crate::engine::hya_bus::{
     CallContext, Error, Spec, StreamEndpoint, StreamHandler, StreamPeer, StreamRequest,
 };
@@ -16,11 +14,7 @@ use hya_domain::domain::bus_mount::{
 use serde_json::Value;
 use std::sync::{Arc, Weak};
 
-struct Process {
-    conn: Weak<PluginConn>,
-    access: Arc<Access>,
-    provider: String,
-}
+struct Process(Weak<PluginConn>);
 
 /// The contract that a declaration identifies completely.
 fn contract(decl: &CapabilitySpecDecl) -> Option<Spec> {
@@ -37,17 +31,11 @@ fn contract(decl: &CapabilitySpecDecl) -> Option<Spec> {
 
 /// Handlers for the mounts in `nodes` that accept streams.
 pub(crate) fn streams(
-    provider: &str,
     conn: &Arc<PluginConn>,
     declared: &[MountExportDecl],
     nodes: &[MountNode],
-    host: &AppHostRuntime,
 ) -> Vec<StreamHandler> {
-    let endpoint = Arc::new(Process {
-        conn: Arc::downgrade(conn),
-        access: host.bus.clone(),
-        provider: provider.to_owned(),
-    });
+    let endpoint = Arc::new(Process(Arc::downgrade(conn)));
     nodes
         .iter()
         .filter(|node| node.supports_stream && !is_tool(&node.point))
@@ -101,17 +89,7 @@ impl StreamEndpoint for Process {
         request: StreamRequest,
     ) -> BoxFuture<'a, Result<StreamPeer, Error>> {
         Box::pin(async move {
-            let conn = self.conn.upgrade().ok_or(Error::Unavailable)?;
-            let target = Dispatch {
-                access: ctx.access,
-                caller: &ctx.caller,
-                provider: &self.provider,
-                point: ctx.mount_point.as_deref(),
-                session: ctx.session,
-            };
-            if !self.access.policy.snapshot().permits(target, spec) {
-                return Err(Error::Denied);
-            }
+            let conn = self.0.upgrade().ok_or(Error::Unavailable)?;
             let metadata = if request.metadata.is_empty() {
                 Value::Null
             } else {

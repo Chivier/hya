@@ -4,27 +4,16 @@
 //! `effect_guard` never import back from `@root` (`mount_table/mod.rs`),
 //! preserving strict sibling module acyclicity.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub use hya_domain::domain::bus_mount::{
     EffectCeiling, ExecutionMode, MountPoint, MountTopology, ScopeTier,
 };
 use hya_domain::domain::effects::EffectClass;
 
-/// Per-mount-point policy overrides from `[bus.mounts."<point>"]` and `$HYA_BUS_POLICY`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MountPolicyOverride {
-    /// Highest-precedence administrator environment lock (`$HYA_BUS_POLICY`).
-    pub admin_owner: Option<String>,
-    /// User-configured active owner for an exclusive stack.
-    pub owner: Option<String>,
-    /// Explicit numeric priority per provider (higher ranks earlier/above).
-    pub priority: BTreeMap<String, i32>,
-    /// Explicit provider ordering (front ranks highest/runs first).
-    pub order: Vec<String>,
-    /// Providers explicitly disabled on this mount point.
-    pub disable: BTreeSet<String>,
-}
+/// The user's order of the providers of each tool name (`[tools.priority]`).
+/// The first listed provider that is present ranks highest.
+pub type ToolPriority = BTreeMap<String, Vec<String>>;
 
 /// A single registered mount candidate before adjudication.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,7 +96,7 @@ pub enum MountStatus {
 /// Reason an exclusive mount point experienced a conflict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictReason {
-    /// Two or more providers at the same effective rank had neither policy order nor `replaces`.
+    /// Two or more providers at the same effective rank had neither a user order nor `replaces`.
     UndeclaredSameTierTie,
     /// Providers formed a cycle in their `replaces` declarations.
     ReplacesCycle,
@@ -231,7 +220,7 @@ pub enum MountDiagnostic {
         point: String,
         cycle_members: Vec<String>,
     },
-    /// Multiple mutable pipeline nodes share a tier with no `before`/`after` or policy order.
+    /// Multiple mutable pipeline nodes share a tier with no `before`/`after`.
     UnlockedPipelineOrder {
         point: String,
         tier: ScopeTier,
@@ -268,6 +257,20 @@ impl MountDiagnostic {
         )
     }
 
+    /// How to settle a conflict on an exclusive mount point.
+    #[must_use]
+    pub fn hint(&self) -> Option<String> {
+        let Self::MountConflict { point, .. } = self else {
+            return None;
+        };
+        Some(match point.strip_prefix("hya.tool/") {
+            Some(tool) => {
+                format!("list the providers under `tools.priority.{tool}` in config.toml")
+            }
+            None => "disable one of the bundles, or let one declare `replaces`".to_owned(),
+        })
+    }
+
     /// Return the mount point associated with this diagnostic.
     #[must_use]
     pub fn point(&self) -> &str {
@@ -283,15 +286,9 @@ impl MountDiagnostic {
 }
 
 /// Deduplicate candidates by `provider_id`, retaining the highest `ScopeTier`.
-pub(crate) fn dedupe_by_provider(
-    nodes: Vec<MountNode>,
-    disable: Option<&BTreeSet<String>>,
-) -> Vec<MountNode> {
+pub(crate) fn dedupe_by_provider(nodes: Vec<MountNode>) -> Vec<MountNode> {
     let mut best: BTreeMap<String, MountNode> = BTreeMap::new();
     for node in nodes {
-        if disable.is_some_and(|d| d.contains(&node.provider_id)) {
-            continue;
-        }
         match best.get(&node.provider_id) {
             Some(existing) if existing.tier >= node.tier => {}
             _ => {

@@ -642,6 +642,9 @@ impl ToolRegistrySnapshot {
             .or_else(|| self.inner.aliases.get(n))
             .cloned()
     }
+    pub fn declared_override(&self, c: &str) -> Option<String> {
+        self.inner.overrides.get(c).cloned()
+    }
     pub fn prompt_line(&self, c: &str) -> Option<&str> {
         self.inner.prompt_lines.get(c).map(String::as_str)
     }

@@ -101,19 +101,6 @@ pub struct CallContext {
     /// Mount point whose layer is called. `None` for a provider that is
     /// callable by contract but has no layer in the stack.
     pub mount_point: Option<String>,
-    /// Why this caller may reach the layer.
-    pub access: Access,
-}
-
-/// How a call was addressed. Each way needs a different authorization.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Access {
-    /// By exact contract, chosen among all visible providers.
-    Contract,
-    /// By mount point.
-    Point,
-    /// From the layer directly above, which the caller owns.
-    Next,
 }
 
 impl CallContext {
@@ -135,7 +122,6 @@ impl CallContext {
             call_chain: CallChain::new(),
             stack_cursor: 0,
             mount_point: None,
-            access: Access::Contract,
         }
     }
 }
@@ -158,7 +144,7 @@ impl From<Vec<u8>> for Reply {
     }
 }
 
-/// An adapter owns activation, authorization at the dispatch boundary and
+/// An adapter owns activation, the checks at the dispatch boundary and
 /// validation of the provider response. It must not rebind by logical name.
 /// A system mount is called without a contract.
 pub trait Endpoint: Send + Sync {
@@ -212,7 +198,7 @@ pub struct StreamRequest {
 pub type StreamPeer = Box<dyn std::any::Any + Send>;
 
 /// Opens streams on one mount of one provider instance. Like [`Endpoint`], it
-/// owns activation and authorization at the dispatch boundary. It returns only
+/// owns activation and the checks at the dispatch boundary. It returns only
 /// after the provider has accepted.
 pub trait StreamEndpoint: Send + Sync {
     fn open_stream<'a>(

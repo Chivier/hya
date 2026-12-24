@@ -8,14 +8,12 @@ enum Outcome {
     AllCancel,
     SenderLost,
     StartFailure,
-    Revoke,
     Retire,
     Expired,
 }
 
 async fn deferred(catalog: &PreparedCatalog, outcome: Outcome) {
-    let f = Fixture::build_with_policy(Vec::new(), false, false, Vec::new(), None, Some(&policy()))
-        .await;
+    let f = Fixture::build_without_direct_load().await;
     let db = f._dir.path().join("registry.sqlite3");
     let registry = test_registry::connect(db.to_str().unwrap()).await.unwrap();
     let refresh = InstalledBundleRefresh::new(test_registry::source(db))
@@ -28,7 +26,7 @@ async fn deferred(catalog: &PreparedCatalog, outcome: Outcome) {
     let mut pending = refresh.take_deferred_services();
     assert_eq!(pending.len(), 1);
     let (generation, ready) = pending.pop().unwrap();
-    let offers = bus::offers(&generation, &f.host).unwrap().contracts;
+    let offers = bus::offers(&generation).unwrap().contracts;
     let offer = &offers[0];
     let mut calls = Vec::new();
     let mut cancels = Vec::new();
@@ -72,7 +70,7 @@ async fn deferred(catalog: &PreparedCatalog, outcome: Outcome) {
         }
         Outcome::StartFailure => {
             // Put the real fixture into its duplicate-start error state. Even
-            // a positive readiness notification cannot turn this into a grant.
+            // a positive readiness notification cannot make this callable.
             let loaded = generation.loaded.get_or_load_async().await.unwrap();
             let start = hya_native_v3_wire::dispatch::bundle::service::START.id;
             let _: Packet<w::Empty, _> = relay(
@@ -93,18 +91,14 @@ async fn deferred(catalog: &PreparedCatalog, outcome: Outcome) {
             drop(ready);
             Err(Error::Unavailable)
         }
-        Outcome::PartialCancel | Outcome::Revoke | Outcome::Expired => {
+        Outcome::PartialCancel | Outcome::Expired => {
             generation.start_services().await.unwrap();
             assert!(generation.loaded.get_if_loaded().is_some());
-            if matches!(outcome, Outcome::Revoke) {
-                std::fs::write(f._dir.path().join("bus-policy.json"), r#"{"rules":[]}"#).unwrap();
-                f.host.bus.policy.reload();
-            }
             ready.send(true).unwrap();
-            match outcome {
-                Outcome::Revoke => Err(Error::Denied),
-                Outcome::Expired => Err(Error::Deadline),
-                _ => Ok(br#"{"normalized":"ready"}"#.to_vec().into()),
+            if matches!(outcome, Outcome::Expired) {
+                Err(Error::Deadline)
+            } else {
+                Ok(br#"{"normalized":"ready"}"#.to_vec().into())
             }
         }
     };
@@ -130,7 +124,6 @@ async fn hya_bus_deferred_service_rechecks_every_waiter() {
         Outcome::AllCancel,
         Outcome::SenderLost,
         Outcome::StartFailure,
-        Outcome::Revoke,
         Outcome::Retire,
         Outcome::Expired,
     ] {
@@ -144,7 +137,7 @@ async fn hya_bus_activation_rejects_stale_cached_contract_and_permissions() {
     cache_host_peer_descriptor(&catalog).await;
     let bundle = catalog.runtime_bundle();
     for drift in 0..3 {
-        let mut generation = Negotiated::try_load_cached(bundle, false).unwrap().unwrap();
+        let mut generation = Negotiated::cached(bundle, false).unwrap().unwrap();
         let lazy = Arc::get_mut(&mut generation.loaded).unwrap();
         let desc = Arc::make_mut(&mut lazy.description);
         match drift {
@@ -164,7 +157,7 @@ async fn hya_bus_activation_rejects_stale_cached_contract_and_permissions() {
         assert!(generation.loaded.bus.stale());
         assert!(generation.loaded.get_if_loaded().is_none());
     }
-    let repaired = Negotiated::try_load_cached(bundle, false).unwrap().unwrap();
+    let repaired = Negotiated::cached(bundle, false).unwrap().unwrap();
     repaired
         .loaded
         .get_or_load_async()

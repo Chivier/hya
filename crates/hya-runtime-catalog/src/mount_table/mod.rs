@@ -4,8 +4,8 @@
 //! chaining with deterministic adjudication across three mount topologies:
 //! - [`MountTopology::ExclusiveStack`]: single active owner with active fallback
 //!   stack (`invoke_next`) and conflict fallback/freeze.
-//! - [`MountTopology::OrderedPipeline`]: deterministic ordered chain via user
-//!   policy or per-tier Kahn topological sorting (`before`/`after`).
+//! - [`MountTopology::OrderedPipeline`]: deterministic ordered chain via
+//!   per-tier Kahn topological sorting (`before`/`after`).
 //! - [`MountTopology::FanOut`]: parallel broadcast to all enabled providers.
 
 pub mod effect_guard;
@@ -20,8 +20,8 @@ use hya_domain::domain::effects::EffectClass;
 pub use effect_guard::{EffectSelection, effect_allowed, select_within_ceiling};
 pub use types::{
     ConflictReason, EffectCeiling, ExecutionMode, MountDiagnostic, MountNode, MountPoint,
-    MountPolicyOverride, MountStatus, MountTopology, ResolvedExclusiveStack, ResolvedFanOut,
-    ResolvedMount, ResolvedPipeline, ScopeTier,
+    MountStatus, MountTopology, ResolvedExclusiveStack, ResolvedFanOut, ResolvedMount,
+    ResolvedPipeline, ScopeTier, ToolPriority,
 };
 
 /// Immutable adjudicated mount table for a catalog snapshot.
@@ -32,9 +32,10 @@ pub struct BusMountTable {
 }
 
 impl BusMountTable {
-    /// Build a deterministic mount table from candidate nodes and policy overrides.
+    /// Build a deterministic mount table from candidate nodes and the user's order
+    /// of tool providers.
     #[must_use]
-    pub fn build(nodes: Vec<MountNode>, policies: &BTreeMap<String, MountPolicyOverride>) -> Self {
+    pub fn build(nodes: Vec<MountNode>, priority: &ToolPriority) -> Self {
         let mut grouped: BTreeMap<String, Vec<MountNode>> = BTreeMap::new();
         for node in nodes {
             grouped.entry(node.point.clone()).or_default().push(node);
@@ -44,7 +45,6 @@ impl BusMountTable {
         let mut diagnostics = Vec::new();
 
         for (point, raw_nodes) in grouped {
-            let policy = policies.get(&point);
             let expected_topology = canonical_topology_for_point(&point, &raw_nodes);
             let mut matching = Vec::with_capacity(raw_nodes.len());
             for node in raw_nodes {
@@ -62,15 +62,19 @@ impl BusMountTable {
 
             let resolved = match expected_topology {
                 MountTopology::ExclusiveStack => {
-                    let stack = exclusive::resolve(&point, matching, policy, &mut diagnostics);
+                    let order = point
+                        .strip_prefix("hya.tool/")
+                        .and_then(|tool| priority.get(tool))
+                        .map_or(&[][..], Vec::as_slice);
+                    let stack = exclusive::resolve(&point, matching, order, &mut diagnostics);
                     ResolvedMount::Exclusive(stack)
                 }
                 MountTopology::OrderedPipeline => {
-                    let chain = pipeline::resolve(&point, matching, policy, &mut diagnostics);
+                    let chain = pipeline::resolve(&point, matching, &mut diagnostics);
                     ResolvedMount::Pipeline(chain)
                 }
                 MountTopology::FanOut => {
-                    let fan_out = resolve_fan_out(&point, matching, policy);
+                    let fan_out = resolve_fan_out(&point, matching);
                     ResolvedMount::FanOut(fan_out)
                 }
             };
@@ -158,13 +162,8 @@ impl BusMountTable {
     }
 }
 
-fn resolve_fan_out(
-    point: &str,
-    nodes: Vec<MountNode>,
-    policy: Option<&MountPolicyOverride>,
-) -> ResolvedFanOut {
-    let disable = policy.map(|p| &p.disable);
-    let mut providers = types::dedupe_by_provider(nodes, disable);
+fn resolve_fan_out(point: &str, nodes: Vec<MountNode>) -> ResolvedFanOut {
+    let mut providers = types::dedupe_by_provider(nodes);
     providers.sort_by(|a, b| {
         b.tier
             .cmp(&a.tier)
@@ -264,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn exclusive_replaces_dag_and_policy_override_establish_stack_order() {
+    fn exclusive_replaces_dag_establishes_stack_order() {
         let mut replacer = tool_node("hya.tool/read", "beta/read", ScopeTier::Global);
         replacer.replaces = vec!["alpha/read".into()];
         let nodes = vec![
@@ -293,28 +292,60 @@ mod tests {
     }
 
     #[test]
-    fn admin_lock_beats_user_owner_beats_priority_beats_tier() {
-        let nodes = vec![
-            tool_node("hya.tool/read", "builtin", ScopeTier::Builtin),
-            tool_node("hya.tool/read", "global/a", ScopeTier::Global),
-            tool_node("hya.tool/read", "project/b", ScopeTier::Project),
-            tool_node("hya.tool/read", "global/c", ScopeTier::Global),
-        ];
-        let mut policies = BTreeMap::new();
-        policies.insert(
-            "hya.tool/read".into(),
-            MountPolicyOverride {
-                admin_owner: Some("global/a".into()),
-                owner: Some("global/c".into()),
-                priority: BTreeMap::from([("project/b".into(), 10)]),
-                ..MountPolicyOverride::default()
-            },
+    fn tool_priority_orders_the_stack_above_every_default() {
+        let nodes = || {
+            let mut replacer = tool_node("hya.tool/read", "global/c", ScopeTier::Global);
+            replacer.replaces = vec!["global/a".into()];
+            vec![
+                tool_node("hya.tool/read", "builtin", ScopeTier::Builtin),
+                tool_node("hya.tool/read", "global/a", ScopeTier::Global),
+                tool_node("hya.tool/read", "project/b", ScopeTier::Project),
+                replacer,
+            ]
+        };
+        let ids = |order: &[&str]| -> Vec<String> {
+            let order = order.iter().map(|id| (*id).to_owned()).collect();
+            let table =
+                BusMountTable::build(nodes(), &ToolPriority::from([("read".to_owned(), order)]));
+            let stack = table.exclusive("hya.tool/read").expect("stack exists");
+            assert_eq!(stack.status, MountStatus::Active);
+            assert!(table.diagnostics().is_empty());
+            stack.stack.iter().map(|n| n.provider_id.clone()).collect()
+        };
+        assert_eq!(ids(&[]), ["project/b", "global/c", "global/a", "builtin"]);
+        assert_eq!(
+            ids(&["global/a", "builtin"]),
+            ["global/a", "builtin", "project/b", "global/c"]
         );
-        let table = BusMountTable::build(nodes, &policies);
-        let stack = table.exclusive("hya.tool/read").expect("stack exists");
-        assert_eq!(stack.status, MountStatus::Active);
-        let ids: Vec<_> = stack.stack.iter().map(|n| n.provider_id.as_str()).collect();
-        assert_eq!(ids, vec!["global/a", "global/c", "project/b", "builtin"]);
+        // Absent providers keep their place in the list, but not in the stack.
+        assert_eq!(
+            ids(&["gone/x", "builtin", "gone/y", "global/c"]),
+            ["builtin", "global/c", "project/b", "global/a"]
+        );
+    }
+
+    #[test]
+    fn tool_priority_settles_only_the_tool_it_names() {
+        let table = |priority: &ToolPriority| {
+            let tie =
+                |point: &str| ["a/x", "b/x"].map(|id| tool_node(point, id, ScopeTier::Global));
+            let points = ["hya.tool/read", "hya.tool/edit", "hya.uri/read"];
+            BusMountTable::build(points.into_iter().flat_map(tie).collect(), priority)
+        };
+        let tied = table(&ToolPriority::new());
+        let hints: Vec<_> = tied.conflicts().filter_map(MountDiagnostic::hint).collect();
+        assert_eq!(hints.len(), 3);
+        assert!(hints.iter().any(|h| h.contains("`tools.priority.read`")));
+        let settled = table(&ToolPriority::from([(
+            "read".to_owned(),
+            vec!["b/x".to_owned()],
+        )]));
+        let read = settled.exclusive("hya.tool/read").expect("stack exists");
+        assert_eq!(read.active().map(|n| n.provider_id.as_str()), Some("b/x"));
+        for point in ["hya.tool/edit", "hya.uri/read"] {
+            let stack = settled.exclusive(point).expect("stack exists");
+            assert_eq!(stack.status, MountStatus::Conflict, "{point}");
+        }
     }
 
     #[test]

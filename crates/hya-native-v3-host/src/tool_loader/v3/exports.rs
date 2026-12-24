@@ -462,8 +462,12 @@ impl NativeTools {
     pub fn exports(&self) -> &crate::tool::ToolRegistrySnapshot {
         &self.exports
     }
-    /// Apply this generation's exports to a candidate Harness registry.
-    pub fn register(&self, reg: &ToolRegistry) -> Result<(), String> {
+    /// Apply the exports that this generation `serves` to a candidate Harness registry.
+    pub fn register(
+        &self,
+        reg: &ToolRegistry,
+        serves: &dyn Fn(&str) -> bool,
+    ) -> Result<(), String> {
         let slots = self.tools.first().and_then(|t| t.permits.clone());
         let queries = self
             .tools
@@ -489,6 +493,7 @@ impl NativeTools {
             dyn_tools,
             queries,
             slots,
+            serves,
         )
     }
 }
@@ -588,7 +593,7 @@ fn prepare_tools(
         tools: list,
         exports: reg.snapshot(),
     };
-    nt.register(&reg)?;
+    nt.register(&reg, &|_| true)?;
     nt.exports = reg.snapshot();
     Ok(nt)
 }

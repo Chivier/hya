@@ -419,7 +419,7 @@ impl TurnNestedTools {
             .ok_or(NextToolError::NotMounted)?;
         let (_, node) = self
             .binding
-            .resolve_mount_next(provider, instance, &point, cursor, |_| true)
+            .resolve_mount_next(provider, instance, &point, cursor)
             .map_err(|e| match e {
                 BusError::Missing => NextToolError::Bottom {
                     point: point.clone(),

@@ -106,17 +106,14 @@ pub(crate) async fn load_generation_async(
 ) -> anyhow::Result<(Arc<Negotiated>, Registrations, Vec<Arc<Service>>)> {
     let gen_ = match preload {
         Some(g) => g,
-        None => match Negotiated::cached_for_host(source, official, host.bus_enabled())? {
+        None => match Negotiated::cached(source, official)? {
             Some(c) => Arc::new(c),
             None => {
                 let source = source.clone();
-                let offer_bus = host.bus_enabled();
-                tokio::task::spawn_blocking(move || {
-                    Negotiated::load_for_host(&source, official, offer_bus)
-                })
-                .await
-                .map_err(|e| anyhow::anyhow!("join native v3 load task: {e}"))??
-                .into()
+                tokio::task::spawn_blocking(move || Negotiated::load(&source, official))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("join native v3 load task: {e}"))??
+                    .into()
             }
         },
     };
@@ -152,30 +149,19 @@ fn attach_generation(
         Some(host.clone()),
         Some(Arc::new(move |i| ev.subscribe_native_events(i))),
     );
-    anyhow::ensure!(
-        host.bus_enabled()
-            || !gen_
-                .loaded
-                .description
-                .requires
-                .iter()
-                .any(|r| r.interface == crate::tool_loader::BUS_INTERFACE.0),
-        "required hya-bus interface is disabled"
-    );
-    let directory = (gen_
+    let directory = gen_
         .loaded
         .description
         .requires
         .iter()
         .chain(&gen_.loaded.description.optional)
         .any(|r| r.interface == crate::tool_loader::BUS_INTERFACE.0)
-        && host.bus_enabled())
-    .then(|| {
-        Arc::new(bus::Directory {
-            host: host.clone(),
-            caller: Arc::downgrade(&gen_.loaded),
-        })
-    });
+        .then(|| {
+            Arc::new(bus::Directory {
+                host: host.clone(),
+                caller: Arc::downgrade(&gen_.loaded),
+            })
+        });
     let rpc = if let Some(directory) = &directory {
         crate::tool_loader::with_bus(rpc, directory.clone())
     } else {

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::engine::TurnBinding;
 use crate::engine::hya_bus::{
-    Access, CallContext, Discovery, Endpoint, Error, LayerReply, MAX_PAYLOAD, Match, Reply, Spec,
+    CallContext, Discovery, Endpoint, Error, LayerReply, MAX_PAYLOAD, Match, Reply, Spec,
     StreamPeer, StreamRequest, StreamTarget,
 };
 use hya_domain::domain::SessionId;
@@ -31,7 +31,6 @@ impl SessionEngine {
         caller_instance: u64,
         accept: &[Spec],
         preferred: Option<&str>,
-        allow: impl Fn(&str, &Spec) -> bool,
     ) -> Result<Discovery, Error> {
         let p = self
             .store
@@ -44,19 +43,18 @@ impl SessionEngine {
             .await
             .map_err(|_| Error::Unavailable)?;
         Ok(binding
-            .resolve_bus(caller, caller_instance, accept, preferred, allow)?
+            .resolve_bus(caller, caller_instance, accept, preferred)?
             .discovery())
     }
 
-    /// A caller can bypass discovery but cannot bypass fresh authorization.
-    /// Use the exact revision for which the caller encoded the payload.
+    /// Call a contract, with or without discovery first. Use the exact
+    /// revision for which the caller encoded the payload.
     pub async fn invoke_bus(
         &self,
         mut ctx: CallContext,
         exact: &Spec,
         preferred: Option<&str>,
         payload: Vec<u8>,
-        allow: impl Fn(&str, &Spec) -> bool,
     ) -> Result<(Match, Reply), Error> {
         exact.validate()?;
         if payload.len() > MAX_PAYLOAD {
@@ -76,7 +74,6 @@ impl SessionEngine {
                 ctx.caller_instance,
                 std::slice::from_ref(exact),
                 preferred,
-                allow,
             )?
             .single()?;
         // The provider can only delegate from the layer it really occupies.
@@ -89,7 +86,6 @@ impl SessionEngine {
             Some((cursor, _)) => (cursor, Some(point.clone())),
             None => (0, None),
         };
-        ctx.access = Access::Contract;
         ctx.call_chain = ctx
             .call_chain
             .enter_hop(binding.bus_instance(&selected.provider), point)?;
@@ -107,10 +103,9 @@ impl SessionEngine {
         point: &str,
         preferred: Option<&str>,
         payload: Vec<u8>,
-        allow: impl Fn(&str, Option<&Spec>) -> bool,
     ) -> Result<LayerReply, Error> {
-        self.invoke_bus_layer(ctx, point, None, payload, Access::Point, allow, |b, c| {
-            b.resolve_mount_point(&c.caller, c.caller_instance, point, preferred, |_| true)
+        self.invoke_bus_layer(ctx, point, None, payload, |b, c| {
+            b.resolve_mount_point(&c.caller, c.caller_instance, point, preferred)
                 .map(|(cursor, node)| (cursor, node.provider_id.clone()))
         })
         .await
@@ -128,26 +123,20 @@ impl SessionEngine {
         point: &str,
         exact: Option<&Spec>,
         payload: Vec<u8>,
-        allow: impl Fn(&str, Option<&Spec>) -> bool,
     ) -> Result<LayerReply, Error> {
-        self.invoke_bus_layer(ctx, point, exact, payload, Access::Next, allow, |b, c| {
-            b.resolve_mount_next(&c.caller, c.caller_instance, point, c.stack_cursor, |_| {
-                true
-            })
-            .map(|(cursor, node)| (cursor, node.provider_id.clone()))
+        self.invoke_bus_layer(ctx, point, exact, payload, |b, c| {
+            b.resolve_mount_next(&c.caller, c.caller_instance, point, c.stack_cursor)
+                .map(|(cursor, node)| (cursor, node.provider_id.clone()))
         })
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn invoke_bus_layer(
         &self,
         mut ctx: CallContext,
         point: &str,
         exact: Option<&Spec>,
         payload: Vec<u8>,
-        access: Access,
-        allow: impl Fn(&str, Option<&Spec>) -> bool,
         select: impl FnOnce(&TurnBinding, &CallContext) -> Result<(usize, String), Error>,
     ) -> Result<LayerReply, Error> {
         if payload.len() > MAX_PAYLOAD {
@@ -164,20 +153,16 @@ impl SessionEngine {
         let (cursor, provider) = select(binding, &ctx)?;
         let (endpoint, spec) = if point.starts_with("hya.") {
             let Some(endpoint) = binding.mount_handler(&provider, point) else {
-                return if allow(&provider, None) {
-                    Ok(LayerReply::Unhandled {
-                        instance: binding.bus_instance(&provider),
-                        apis: point
-                            .starts_with("hya.api/")
-                            .then(|| binding.bundle_apis(&provider))
-                            .flatten(),
-                        provider,
-                        cursor,
-                        payload,
-                    })
-                } else {
-                    Err(Error::Denied)
-                };
+                return Ok(LayerReply::Unhandled {
+                    instance: binding.bus_instance(&provider),
+                    apis: point
+                        .starts_with("hya.api/")
+                        .then(|| binding.bundle_apis(&provider))
+                        .flatten(),
+                    provider,
+                    cursor,
+                    payload,
+                });
             };
             (endpoint, None)
         } else {
@@ -195,10 +180,6 @@ impl SessionEngine {
                 .ok_or(Error::Incompatible)?;
             (&offer.endpoint, Some(&offer.spec))
         };
-        if !allow(&provider, spec) {
-            return Err(Error::Denied);
-        }
-        ctx.access = access;
         ctx.stack_cursor = cursor;
         ctx.mount_point = Some(point.to_owned());
         ctx.call_chain = ctx
@@ -246,7 +227,7 @@ impl SessionEngine {
         Ok(reply)
     }
 
-    /// Resolve and authorize one layer like a call, then ask that instance to
+    /// Resolve one layer like a call, then ask that instance to
     /// accept a stream. Nothing but the returned guard outlives this call.
     pub async fn open_bus_stream(
         &self,
@@ -254,7 +235,6 @@ impl SessionEngine {
         target: StreamTarget<'_>,
         preferred: Option<&str>,
         request: StreamRequest,
-        allow: impl Fn(&str, Option<&Spec>) -> bool,
     ) -> Result<OpenedStream, Error> {
         if ctx.cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -269,29 +249,20 @@ impl SessionEngine {
             StreamTarget::Contract(exact) => (
                 format!("{}/{}", exact.namespace, exact.operation),
                 Some(exact),
-                binding.resolve_stream_contract(caller, instance, exact, preferred, |id, s| {
-                    allow(id, Some(s))
-                })?,
+                binding.resolve_stream_contract(caller, instance, exact, preferred)?,
             ),
             StreamTarget::Point(point) => (
                 point.to_owned(),
                 None,
                 binding
-                    .resolve_mount_point(caller, instance, point, preferred, |_| true)
+                    .resolve_mount_point(caller, instance, point, preferred)
                     .map(|(cursor, node)| (Some(cursor), node.provider_id.as_str()))?,
             ),
         };
         let provider = provider.to_owned();
         let handler = binding.stream_handler(&provider, &point, exact);
         let spec = exact.or_else(|| handler?.spec.as_ref());
-        if !allow(&provider, spec) {
-            return Err(Error::Denied);
-        }
         let handler = handler.ok_or(Error::Unsupported)?;
-        ctx.access = match target {
-            StreamTarget::Contract(_) => Access::Contract,
-            StreamTarget::Point(_) => Access::Point,
-        };
         ctx.call_chain = ctx
             .call_chain
             .enter_hop(binding.bus_instance(&provider), point.as_str())?;

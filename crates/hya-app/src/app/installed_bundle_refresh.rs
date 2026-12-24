@@ -1326,10 +1326,6 @@ impl RuntimeCatalogRefresh for InstalledBundleRefresh {
         runtime: &'a RuntimeRegistry,
     ) -> BoxFuture<'a, Result<bool, CoreError>> {
         Box::pin(async move {
-            #[cfg(all(unix, feature = "native-v3"))]
-            if let Some(host) = self.host_runtime() {
-                host.bus.policy.reload();
-            }
             let changed = self.refresh(runtime, true, true).await?;
             let base = self.base_catalogs();
             if base.unreadable_errors.is_empty() {

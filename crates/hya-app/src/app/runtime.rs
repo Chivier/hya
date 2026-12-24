@@ -44,7 +44,7 @@ pub use lifecycle::BuiltSessionEngine;
 use lifecycle::{RuntimeOwnerGuard, RuntimeTaskOwner};
 pub use selection::{
     OfflineNotice, RuntimeConfig, agent_for_runtime, installed_agent_catalog, offline_router,
-    offline_runtime, resolve_for_process, resolve_runtime, resolve_runtime_at, resolve_with_bus,
+    offline_runtime, resolve_runtime, resolve_runtime_at,
 };
 // Preserve the app::runtime path for callers of the server adapter.
 use super::host_info;
@@ -117,31 +117,6 @@ pub async fn build_session_engine<S: ApplicationStorage>(
     tool_config: (PermissionModel, config::EngineSettings),
     options: EngineBuild,
 ) -> anyhow::Result<BuiltSessionEngine<S>> {
-    build_session_engine_with_driver_policy(
-        store,
-        router,
-        agent,
-        mcp,
-        plugins,
-        tool_config,
-        options,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-/// Only an explicitly configured CLI driver may request the bus.
-pub async fn build_session_engine_with_driver_policy<S: ApplicationStorage>(
-    store: S,
-    router: ProviderRouter,
-    agent: &AgentSpec,
-    mcp: BTreeMap<String, McpServerConfig>,
-    plugins: Vec<PluginSpec>,
-    tool_config: (PermissionModel, config::EngineSettings),
-    options: EngineBuild,
-    driver_policy: Option<std::path::PathBuf>,
-) -> anyhow::Result<BuiltSessionEngine<S>> {
     build_session_engine_inner_excluding(
         store,
         router,
@@ -152,7 +127,6 @@ pub async fn build_session_engine_with_driver_policy<S: ApplicationStorage>(
         options,
         None,
         &HashSet::new(),
-        driver_policy,
     )
     .await
 }
@@ -168,7 +142,6 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
     options: EngineBuild,
     preloaded_bundles: Option<PreloadedRegistry>,
     exclude_recovery: &HashSet<SessionId>,
-    driver_policy: Option<std::path::PathBuf>,
 ) -> anyhow::Result<BuiltSessionEngine<S>> {
     let (process_model, mut settings) = tool_config;
     let code_mode = settings.code_mode();
@@ -207,21 +180,6 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
             options.process_kind,
         )?);
     }
-    #[cfg(all(unix, feature = "native-v3"))]
-    {
-        if !options.pure
-            && matches!(options.process_kind, HostProcessKind::Cli)
-            && let Some(path) = driver_policy
-        {
-            app_host_runtime = app_host_runtime.with_bus_policy(Some(path));
-        }
-        app_host_runtime
-            .bus
-            .policy
-            .apply_config(settings.bus_config().clone());
-    }
-    #[cfg(not(all(unix, feature = "native-v3")))]
-    let _ = driver_policy;
     let app_host_runtime = Arc::new(app_host_runtime);
     let host_runtime: Arc<dyn HostRuntime> = Arc::new(app_host_runtime.ports());
     let project_plugins = if options.pure || !options.project_plugins {
@@ -248,31 +206,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         rt_reg
     };
     let runtime = Arc::new(rt_reg.with_pure_skills(options.pure));
-    {
-        #[cfg(all(unix, feature = "native-v3"))]
-        let mount_policies = app_host_runtime.bus.policy.snapshot().mount_policies();
-        #[cfg(not(all(unix, feature = "native-v3")))]
-        let mount_policies: std::collections::BTreeMap<_, _> = settings
-            .bus_config()
-            .mounts
-            .iter()
-            .map(|(point, file)| {
-                (
-                    point.clone(),
-                    crate::engine::mount_table::MountPolicyOverride {
-                        admin_owner: None,
-                        owner: file.owner.clone(),
-                        priority: file.priority.clone(),
-                        order: file.order.clone(),
-                        disable: file.disable.iter().cloned().collect(),
-                    },
-                )
-            })
-            .collect();
-        if !mount_policies.is_empty() {
-            runtime.publish_bus_policies(mount_policies)?;
-        }
-    }
+    runtime.publish_tool_priority(settings.tool_priority())?;
     let reconciler =
         Arc::new(RuntimeReconciler::new(runtime.clone()).with_io_tasks(lifecycle.io_tasks.clone()));
     let mcp_control = Arc::new(RuntimeMcpControl::new(reconciler.clone()));
@@ -585,7 +519,6 @@ impl<S: ApplicationStorage> PreparedServer<S> {
             options,
             preloaded,
             exclude_recovery,
-            None,
         )
         .await?;
         Ok(Self {

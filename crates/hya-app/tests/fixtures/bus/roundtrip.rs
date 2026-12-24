@@ -52,19 +52,9 @@ runtime:
     .unwrap()
 }
 
-fn policy() -> String {
-    let rules=[("test/bus-a",1),("test/bus-b",2)].map(|(provider,revision)|{
-        let s=contract::spec(revision);
-        json!({"caller":"test/bus-client","provider":provider,"namespace":s.namespace,
-            "operation":s.operation,"major":s.major,"revision":s.revision,"schema_sha256":hex::encode(s.schema_sha256)})
-    });
-    json!({"rules":rules}).to_string()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hya_bus_driver_discovers_then_invokes_across_refresh() {
-    let f = Fixture::build_with_policy(Vec::new(), false, false, Vec::new(), None, Some(&policy()))
-        .await;
+    let f = Fixture::build_without_direct_load().await;
     let path = f._dir.path().join("registry.sqlite3");
     let registry = test_registry::connect(path.to_str().unwrap())
         .await
@@ -76,7 +66,7 @@ async fn hya_bus_driver_discovers_then_invokes_across_refresh() {
     // Preserve the session's original agent while replacing independent peers.
     install_host_peer(&registry, host_catalog(), 1).await;
     // The first binary call must activate a cached consumer. Its descriptor
-    // records exports, not a live directory grant.
+    // records exports, not a live directory interface.
     let consumer = prepare("client", "drivers");
     cache_host_peer_descriptor(&consumer).await;
     install_host_peer(&registry, &consumer, 2).await;
@@ -215,44 +205,9 @@ async fn hya_bus_driver_discovers_then_invokes_across_refresh() {
     {
         assert_eq!(response["value"], n.to_string());
     }
-    // A policy change must take effect even for an existing binding, without
-    // renegotiation, replacing the driver or reinstalling either provider.
-    let policy_path = f._dir.path().join("bus-policy.json");
-    let mut read_only: Value = serde_json::from_str(&policy()).unwrap();
-    read_only["discover_only"] = json!(true);
-    std::fs::write(&policy_path, read_only.to_string()).unwrap();
-    refresh.refresh_explicit(&runtime).await.unwrap();
-    // Discovery still selects B, but invocation is closed.
-    assert!(matches!(
-        binary().await,
-        Err(HostError::PermissionDenied(_))
-    ));
-    assert_eq!(
-        run(req.clone()).await,
-        json!({"error":STATUS_PERMISSION_DENIED})
-    );
-    std::fs::write(&policy_path, r#"{"rules":[]}"#).unwrap();
-    refresh.refresh_explicit(&runtime).await.unwrap();
-    assert_eq!(run(req.clone()).await, missing);
-    assert_eq!(run(exact.clone()).await, missing);
-    assert!(matches!(binary().await, Err(HostError::NotFound(_))));
-    std::fs::write(&policy_path, policy()).unwrap();
-    refresh.refresh_explicit(&runtime).await.unwrap();
-    assert_eq!(binary().await.unwrap(), normalized);
-    assert_eq!(run(req.clone()).await, b);
-    // The exact grant outranks this route, so NOT_FOUND here is the answer of
-    // the provider and not a refusal by the policy.
+    // This is the answer of the provider. The bus itself refuses nothing.
     let fail = json!({"text":"fail:5","provider":"test/bus-a","exact_v1":true});
-    assert_eq!(run(fail.clone()).await, missing);
-    let mut routed: Value = serde_json::from_str(&policy()).unwrap();
-    routed["routes"] =
-        json!([{"caller":"test/bus-client","target":"test/text/*","action":"discover_only"}]);
-    std::fs::write(&policy_path, routed.to_string()).unwrap();
-    f.host.bus.policy.reload();
-    assert_eq!(run(exact.clone()).await, a);
     assert_eq!(run(fail).await, missing);
-    std::fs::write(&policy_path, policy()).unwrap();
-    f.host.bus.policy.reload();
     registry
         .set_bundle_enabled("default", "test/bus-b", false)
         .await

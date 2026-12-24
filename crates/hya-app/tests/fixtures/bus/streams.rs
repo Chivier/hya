@@ -1,15 +1,12 @@
 //! `test_bus_client` opens streams to `test_bus_stream` and to a Bun process.
 #![allow(clippy::expect_used)]
 use super::*;
-use crate::app::config::{BusConfigFile, BusRouteAction, BusRouteRuleFile};
-use crate::engine::hya_bus::{Access, CallContext, Error, StreamLimits, StreamRequest};
+use crate::engine::hya_bus::{CallContext, Error, StreamLimits, StreamRequest};
 
 const PROVIDER: &str = "test/bus-stream";
 const POINT: &str = "hya.api/stream";
-const CONTRACT: &str = "test/text/normalize";
 const JS: &str = "test/bus-js";
 const JS_POINT: &str = "hya.api/js-stream";
-const JS_CONTRACT: &str = "test/js/echo";
 
 fn js_bundle() -> PreparedCatalog {
     let manifest = r#"kind: Bundle
@@ -41,7 +38,7 @@ struct Streams {
 
 impl Streams {
     async fn new(providers: Vec<PreparedCatalog>) -> Self {
-        let f = Fixture::build_with_policy(Vec::new(), false, false, Vec::new(), None, None).await;
+        let f = Fixture::build_without_direct_load().await;
         let path = f._dir.path().join("registry.sqlite3");
         let registry = test_registry::connect(path.to_str().unwrap())
             .await
@@ -62,38 +59,11 @@ impl Streams {
                 .unwrap()
         );
         f.engine.refresh_session_bundles(f.root).await.unwrap();
-        let this = Self {
+        Self {
             f,
             registry,
             refresh,
-        };
-        this.allow(&[
-            POINT,
-            CONTRACT,
-            "hya.api/legacy-stream",
-            "hya.api/layered",
-            JS_POINT,
-            JS_CONTRACT,
-        ]);
-        this
-    }
-
-    fn allow(&self, points: &[&str]) {
-        self.route(points, BusRouteAction::Allow);
-    }
-
-    fn route(&self, points: &[&str], action: BusRouteAction) {
-        self.f.host.bus.policy.apply_config(BusConfigFile {
-            mounts: BTreeMap::new(),
-            routes: points
-                .iter()
-                .map(|point| BusRouteRuleFile {
-                    caller: "test/bus-client".into(),
-                    target: (*point).into(),
-                    action,
-                })
-                .collect(),
-        });
+        }
     }
 
     async fn run_until(&self, args: Value, cancel: CancellationToken) -> Result<Value, HostError> {
@@ -256,63 +226,9 @@ async fn hya_bus_streams_open_only_with_an_accepting_provider() {
     });
     assert_eq!(result.unwrap()["error"], STATUS_CANCELLED);
 
-    s.allow(&[POINT]);
     assert_eq!(error(json!({ "stream": POINT })).await, Value::Null);
-    s.allow(&["hya.api/other"]);
-    assert_eq!(
-        error(json!({ "stream": POINT })).await,
-        STATUS_PERMISSION_DENIED
-    );
-    s.allow(&[POINT]);
     // Refused and abandoned streams have closed their conduits too.
     assert_eq!(s.settled().await["opened"], 5);
-    s.f.engine.runtime_registry().shutdown_sources().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn hya_bus_discover_only_route_blocks_calls_and_streams() {
-    let s = Streams::new(vec![
-        prepare("stream", "apis, services"),
-        prepare("a", "apis, hooks"),
-    ])
-    .await;
-    let targets = [
-        json!({ "own_contract": true, "preferred": PROVIDER, "metadata": { "mode": "echo" } }),
-        json!({ "text": "x", "provider": "test/bus-a", "exact_v1": true }),
-        // This one discovers the provider first.
-        json!({ "text": "x", "provider": "test/bus-a" }),
-    ];
-    s.route(&["test/text/*"], BusRouteAction::DiscoverOnly);
-    for args in &targets {
-        let reply = s.run(args.clone()).await;
-        assert_eq!(reply["error"], STATUS_PERMISSION_DENIED, "{args}: {reply}");
-    }
-    s.route(&["test/text/*"], BusRouteAction::Deny);
-    for args in &targets {
-        let reply = s.run(args.clone()).await;
-        assert_eq!(reply["error"], STATUS_NOT_FOUND, "{args}: {reply}");
-    }
-    s.route(&["test/text/*"], BusRouteAction::Allow);
-    for args in &targets {
-        let reply = s.run(args.clone()).await;
-        assert_eq!(reply["error"], Value::Null, "{args}: {reply}");
-    }
-    // By mount point, which only one bundle may serve here.
-    s.registry.uninstall("test/bus-a").await.unwrap();
-    let runtime = s.f.engine.runtime_registry();
-    assert!(s.refresh.refresh_explicit(&runtime).await.unwrap());
-    s.f.engine.refresh_session_bundles(s.f.root).await.unwrap();
-    let point = json!({ "stream": CONTRACT, "metadata": { "mode": "echo" } });
-    for (action, code) in [
-        (BusRouteAction::Allow, Value::Null),
-        (
-            BusRouteAction::DiscoverOnly,
-            json!(STATUS_PERMISSION_DENIED),
-        ),
-    ] {
-        s.route(&["test/text/*"], action);
-        assert_eq!(s.run(point.clone()).await["error"], code, "{action:?}");
-    }
     s.f.engine.runtime_registry().shutdown_sources().await;
 }
 
@@ -374,13 +290,12 @@ async fn hya_bus_stream_acceptance_ends_at_the_deadline() {
         false,
     );
     let native = s.refresh.source_cache().get(&key).unwrap().native.unwrap();
-    let streams = bus::offers(&native, &s.f.host).unwrap().streams;
+    let streams = bus::offers(&native).unwrap().streams;
     assert_eq!(streams.len(), 2, "revision 1 cannot open streams");
     let stream = streams.iter().find(|h| h.point == POINT).unwrap();
     let open = async |mode: &str, deadline_mono_ns: u64| {
         let cancel = CancellationToken::new();
         let mut ctx = CallContext::new(s.f.root, "test/bus-client", 1, deadline_mono_ns, cancel);
-        ctx.access = Access::Point;
         ctx.mount_point = Some(POINT.into());
         let request = StreamRequest {
             stream_id: 1,
