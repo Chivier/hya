@@ -15,7 +15,9 @@ use hya_domain::domain::{
     AgentName, ConfigGeneration, Event, ModelRef, ProjectId, Projection, SessionId as Sid,
     SessionKind, ToolSchema,
 };
-use hya_runtime_catalog::bundle_apis::{BundleApiCall, BundleApiOutcome, PublishedBundleApis};
+use hya_runtime_catalog::bundle_apis::{
+    ApiScope, BundleApiCall, BundleApiOutcome, PublishedBundleApis, SourceApis,
+};
 use tokio::sync::broadcast;
 
 type R<T> = Result<T, E>;
@@ -733,6 +735,28 @@ impl SessionEngine {
             .session
             .zip(b)
             .map(|(s, b)| self.scope_service_handoff(s, b));
+        apis.invoke(call).await
+    }
+
+    /// Call the bundle API that `invoke_bus_next` selected for `session`. The
+    /// generation behind `apis` serves it, whatever has been published since.
+    ///
+    /// The call inherits the session. One that names none, and that only a
+    /// global endpoint serves, reaches that endpoint like a direct call.
+    pub async fn invoke_bundle_api_layer(
+        &self,
+        mut call: BundleApiCall,
+        session: Sid,
+        apis: &SourceApis,
+    ) -> Result<BundleApiOutcome, BundleApiError> {
+        let work = self.admit_session_scope_work(session).await?;
+        let _h = self.scope_service_handoff(session, work.binding());
+        let global = call.session.is_none()
+            && !apis.serves(&call, ApiScope::Session)
+            && apis.serves(&call, ApiScope::Global);
+        if !global {
+            call.session = Some(session);
+        }
         apis.invoke(call).await
     }
 }

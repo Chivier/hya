@@ -75,6 +75,43 @@ async fn cancelling_one_reverse_call_preserves_sibling_borrowers() {
     );
 }
 
+/// A stream outlives the request that opened it, but not the call around it.
+#[tokio::test]
+async fn a_call_lifetime_outlives_its_requests() {
+    let mut opts = call_opts(bus::ID, bus::OPEN_STREAM.id.method, ffi::ENCODING_PROTOBUF);
+    opts.context_token = 23;
+    let call = Incoming::for_test(opts);
+    assert!(call.call_lifetime().is_none());
+    call.set_test_scope(Scope {
+        session: Some(SessionId::new()),
+        ..Default::default()
+    });
+    let request = call.bus_context().unwrap();
+    let lifetime = call.call_lifetime().unwrap();
+    request.cancel.cancel();
+    assert!(!lifetime.is_cancelled());
+    let scope = lock(&call.endpoint.scopes).remove(&23).unwrap();
+    scope.bus_lifetime.unwrap().cancel();
+    assert!(lifetime.is_cancelled());
+
+    // A finished request cannot leave a conduit behind.
+    call.inner.cancel();
+    let cfg = ffi::ConduitConfig {
+        struct_size: size_of::<ffi::ConduitConfig>() as u32,
+        direction: ffi::BUNDLE_TO_HOST,
+        delivery_class: ffi::DELIVERY_LOSSLESS_ORDERED,
+        record_kind: ffi::CONDUIT_RECORD_DATA,
+        session_byte_cap: 1024,
+        global_byte_cap: 2048,
+        session_record_cap: 1,
+        global_record_cap: 2,
+    };
+    assert!(matches!(
+        call.open_bus_conduit(cfg),
+        Err(ffi::STATUS_CANCELLED)
+    ));
+}
+
 #[tokio::test]
 async fn reverse_calls_continue_the_chain_and_layer_of_the_call_they_borrow() {
     use crate::tool::call_chain::CallChain;
@@ -110,24 +147,38 @@ async fn reverse_calls_continue_the_chain_and_layer_of_the_call_they_borrow() {
     let frame = BusFrame {
         call_chain: chain.clone(),
         api_layer: Some(("acme/files".into(), layer.clone())),
+        session: Some(SessionId::new()),
+        deadline_mono_ns: 50,
     };
     let served = |bundle: &'static str, interface| {
-        let mut scope = scope();
+        let (mut scope, mut opts) = (scope(), call_opts(interface, 1, ffi::ENCODING_PROTOBUF));
         frame.clone().scope(async move {
-            BusFrame::apply(&mut scope, bundle, interface);
-            (scope.layer, scope.call_chain)
+            BusFrame::apply(&mut scope, &mut opts, bundle);
+            (scope.layer, scope.call_chain, opts.deadline_mono_ns)
         })
     };
     let own = served("acme/files", bundle_api::ID).await;
-    assert_eq!(own, (Some(layer), Some(chain.clone())));
+    assert_eq!(own, (Some(layer), Some(chain.clone()), 50));
+    // A global endpoint keeps the session, and an earlier deadline stays.
+    let (session, deadline) = frame
+        .clone()
+        .scope(async {
+            let (mut scope, mut opts) = (Scope::default(), call_opts(bundle_api::ID, 1, 1));
+            opts.deadline_mono_ns = 40;
+            BusFrame::apply(&mut scope, &mut opts, "acme/files");
+            (scope.session, opts.deadline_mono_ns)
+        })
+        .await;
+    assert_eq!((session, deadline), (frame.session, 40));
     for other in [
         served("acme/files", hook::ID).await,
         served("acme/other", bundle_api::ID).await,
     ] {
-        assert_eq!(other, (None, Some(chain.clone())));
+        assert_eq!(other, (None, Some(chain.clone()), 0));
     }
     let mut root = scope();
-    BusFrame::apply(&mut root, "acme/files", bundle_api::ID);
+    let mut opts = call_opts(bundle_api::ID, 1, ffi::ENCODING_PROTOBUF);
+    BusFrame::apply(&mut root, &mut opts, "acme/files");
     assert!(root.layer.is_none() && root.call_chain.is_none());
 }
 

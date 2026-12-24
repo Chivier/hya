@@ -458,9 +458,9 @@ impl V3Client {
         &self,
         cfg: ffi::ConduitConfig,
     ) -> Result<(ffi::ConduitHandle, Conduit), ffi::StatusCode> {
-        let id = self.outbound.conduits.reserve(cfg)?;
-        let conduit = self.outbound.conduits.take(id)?;
-        Ok((id, conduit))
+        self.outbound
+            .conduits
+            .open_host(cfg, &self.outbound.runtime)
     }
     /// Run an explicitly requested unary binary driver. The host supplies both
     /// the session and the directory authenticated for this generation. Neither

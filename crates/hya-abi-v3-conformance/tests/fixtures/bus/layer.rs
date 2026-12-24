@@ -3,7 +3,7 @@ use hya_bus::bus::{
     self, ExecuteCapabilityRequest, ExecuteCapabilityResponse, InvokeNextRequest, MountBuilder,
     provider,
 };
-use hya_bus::dispatch::bundle::tool;
+use hya_bus::dispatch::bundle::{bundle_api, tool};
 use hya_bus::dispatch::host::capability_directory as directory;
 use hya_bus::status::*;
 use hya_bus::tools::{Tool, ToolOutput, ToolRequest, Tools};
@@ -20,6 +20,8 @@ const API: u64 = 10;
 const CONTRACT: u64 = 11;
 const ALONE: u64 = 12;
 const OVER_API: u64 = 13;
+const OVER_HOLD: u64 = 14;
+const OFFERED: u64 = 15;
 
 struct Read;
 struct Layer(Tools<Read>);
@@ -30,19 +32,34 @@ impl BundleAuthor for Layer {
     fn describe(&self) -> DescribeResponse {
         let mut d = DescribeResponse {
             optional: vec![bus::requirement_v2()],
-            registrations: vec![Registration {
-                handle: 1,
-                interface_id: tool::ID,
-                descriptor: Some(Descriptor::Tool(b::ToolRegistration {
-                    schema: Some(w::ToolSchema {
-                        name: "read".into(),
-                        description: "Read through the next layer.".into(),
+            registrations: vec![
+                Registration {
+                    handle: 1,
+                    interface_id: tool::ID,
+                    descriptor: Some(Descriptor::Tool(b::ToolRegistration {
+                        schema: Some(w::ToolSchema {
+                            name: "read".into(),
+                            description: "Read through the next layer.".into(),
+                            ..Default::default()
+                        }),
+                        conduit_completions: true,
                         ..Default::default()
-                    }),
-                    conduit_completions: true,
-                    ..Default::default()
-                })),
-            }],
+                    })),
+                },
+                Registration {
+                    handle: 2,
+                    interface_id: bundle_api::ID,
+                    descriptor: Some(Descriptor::Api(b::ApiRegistration {
+                        endpoints: vec![b::Endpoint {
+                            id: "again".into(),
+                            method: w::HttpMethod::Get as i32,
+                            scope: b::ApiScope::Global as i32,
+                            path: "/again".into(),
+                            ..Default::default()
+                        }],
+                    })),
+                },
+            ],
             ..Default::default()
         };
         let peer = ["test/bus-a"];
@@ -52,8 +69,10 @@ impl BundleAuthor for Layer {
                 .contract(contract::spec(1))
                 .replaces(peer),
             MountBuilder::exclusive("hya.api/alone", ALONE),
-            // The layer below serves this one through its bundle API.
+            MountBuilder::exclusive("hya.api/offered", OFFERED).replaces(peer),
+            // The layers below serve these through their bundle APIs.
             MountBuilder::exclusive("hya.api/host-peer", OVER_API).replaces(["test/host-peer"]),
+            MountBuilder::exclusive("hya.api/bus-a", OVER_HOLD).replaces(peer),
         ] {
             bus::mount(&mut d, mount.scoped_mode());
         }
@@ -61,12 +80,15 @@ impl BundleAuthor for Layer {
     }
     fn route(router: &mut Router<Self>) {
         hya_bus::register_interface!(router, provider);
+        hya_bus::register_interface!(router, bundle_api);
         Tools::register(router, |layer| &layer.0);
     }
 }
 
 /// `{"on": <point>}` names another mount point, `{"again": true}` re-enters
-/// the caller's own stack from the top. Anything else is passed down.
+/// the caller's own stack from the top. Anything else is passed down. With
+/// `{"raise": true}` a provider fails like the layer below it, and with
+/// `{"offer": <session>}` every provider offers an event of its own.
 async fn delegate(ctx: &CallContext<'_>, payload: Vec<u8>) -> Value {
     let args: Value = serde_json::from_slice(&payload).unwrap_or_default();
     let reply = if let Some(point) = args["on"].as_str() {
@@ -86,11 +108,20 @@ async fn delegate(ctx: &CallContext<'_>, payload: Vec<u8>) -> Value {
             .map(|_| json!("accepted"))
     } else {
         bus::invoke_next(ctx, payload).await.map(|r| {
-            json!({
+            let mut below = json!({
                 "provider": r.served_by.provider,
                 "revision": r.served_by.spec.revision,
                 "payload": String::from_utf8_lossy(&r.payload),
-            })
+            });
+            if !r.prepared_events.is_empty() {
+                below["events"] = json!(
+                    r.prepared_events
+                        .iter()
+                        .map(|e| &e.event)
+                        .collect::<Vec<_>>()
+                );
+            }
+            below
         })
     };
     reply.unwrap_or_else(|e| json!({ "error": e.code, "message": e.message }))
@@ -108,18 +139,72 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Layer {
             CONTRACT => ("test/text/normalize", Some(contract::spec(1))),
             ALONE => ("hya.api/alone", None),
             OVER_API => ("hya.api/host-peer", None),
+            OFFERED => ("hya.api/offered", None),
+            OVER_HOLD => ("hya.api/bus-a", None),
             _ => return Err(STATUS_INVALID_ARGUMENT.into()),
         };
         if msg.exact != exact || msg.mount_point.as_deref() != Some(point) || msg.stack_cursor != 0
         {
             return Err(STATUS_INVALID_ARGUMENT.into());
         }
+        let args: Value = serde_json::from_slice(&msg.payload).unwrap_or_default();
+        if let Some(code) = args["fail"].as_u64() {
+            return Err((code as u32).into());
+        }
         let below = delegate(ctx, msg.payload).await;
-        Ok(Packet::new(ExecuteCapabilityResponse {
+        if let (true, Some(code)) = (args["raise"] == true, below["error"].as_u64()) {
+            return Err((code as u32).into());
+        }
+        let mut reply = Packet::new(ExecuteCapabilityResponse {
             exact: msg.exact,
             payload: json!({ "below": below }).to_string().into_bytes(),
             prepared_event_offers: Vec::new(),
-        }))
+        });
+        if let Some(session) = args["offer"].as_str() {
+            let payload = hya_bus::conversion::json(&mut reply, &json!("layer"))?;
+            reply.message.prepared_event_offers = vec![w::PreparedEventOffer {
+                session: session.into(),
+                kind: "offered".into(),
+                payload: Some(payload),
+            }];
+        }
+        Ok(reply)
+    }
+}
+
+/// `GET /again` calls itself through the bus, without a session, until the
+/// host refuses or the calls are clearly unbounded.
+impl bundle_api::Handler<CallContext<'_>, AttachmentData> for Layer {
+    async fn handle(
+        &self,
+        ctx: &CallContext<'_>,
+        req: Packet<b::HandleRequest, AttachmentData>,
+    ) -> Result<Packet<w::BundleApiResult, AttachmentData>, CallError> {
+        let query = req.message.query.get("depth");
+        let depth: u32 = query.and_then(|d| d.parse().ok()).unwrap_or(0);
+        let mut body = json!({ "depth": depth });
+        if depth < 40 {
+            let next = json!({
+                "method": "GET",
+                "path": "/again",
+                "query": { "depth": (depth + 1).to_string() },
+            });
+            let point = "hya.api/bus-layer";
+            match bus::invoke_point(ctx, point, next.to_string().into_bytes()).await {
+                Ok(reply) => {
+                    let mut reply: Value =
+                        serde_json::from_slice(&reply.payload).map_err(|_| STATUS_DATA_LOSS)?;
+                    body = reply["body"].take();
+                }
+                Err(e) => body["error"] = json!(e.code),
+            }
+        }
+        let mut reply = Packet::new(w::BundleApiResult {
+            status: 200,
+            ..Default::default()
+        });
+        reply.message.body = Some(hya_bus::conversion::json(&mut reply, &body)?);
+        Ok(reply)
     }
 }
 

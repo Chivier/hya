@@ -1,10 +1,26 @@
 //! Keep the lifetime of an invocation inside one session work admission.
-use super::{SessionEngine, scope_binding::session_workdir, scope_work::SessionScopeWorkLease};
+use super::{
+    SessionEngine,
+    scope_binding::session_workdir,
+    scope_work::{SessionScopeWorkLease, SessionWork},
+};
 use crate::engine::TurnBinding;
 use crate::engine::hya_bus::{
-    Access, CallContext, Discovery, Endpoint, Error, LayerReply, MAX_PAYLOAD, Match, Spec,
+    Access, CallContext, Discovery, Endpoint, Error, LayerReply, MAX_PAYLOAD, Match, Reply, Spec,
+    StreamPeer, StreamRequest, StreamTarget,
 };
 use hya_domain::domain::SessionId;
+
+/// A stream that its provider has accepted.
+pub struct OpenedStream {
+    pub provider: String,
+    /// The contract served, or `None` for a system mount.
+    pub spec: Option<Spec>,
+    pub peer: StreamPeer,
+    /// Hold it while the stream is open. Its token revokes the stream together
+    /// with the session's other work.
+    pub work: SessionWork,
+}
 
 impl SessionEngine {
     /// Resolve metadata without a work lease, activation, or session hook sync.
@@ -41,7 +57,7 @@ impl SessionEngine {
         preferred: Option<&str>,
         payload: Vec<u8>,
         allow: impl Fn(&str, &Spec) -> bool,
-    ) -> Result<(Match, Vec<u8>), Error> {
+    ) -> Result<(Match, Reply), Error> {
         exact.validate()?;
         if payload.len() > MAX_PAYLOAD {
             return Err(Error::Limit);
@@ -77,10 +93,10 @@ impl SessionEngine {
         ctx.call_chain = ctx
             .call_chain
             .enter_hop(binding.bus_instance(&selected.provider), point)?;
-        let payload = self
+        let reply = self
             .dispatch_bus(&lease, ctx, &*offer.endpoint, Some(&offer.spec), payload)
             .await?;
-        Ok((selected, payload))
+        Ok((selected, reply))
     }
 
     /// Call the layer of the stack at `point` that is active or named by
@@ -151,6 +167,10 @@ impl SessionEngine {
                 return if allow(&provider, None) {
                     Ok(LayerReply::Unhandled {
                         instance: binding.bus_instance(&provider),
+                        apis: point
+                            .starts_with("hya.api/")
+                            .then(|| binding.bundle_apis(&provider))
+                            .flatten(),
                         provider,
                         cursor,
                         payload,
@@ -184,13 +204,13 @@ impl SessionEngine {
         ctx.call_chain = ctx
             .call_chain
             .enter_hop(binding.bus_instance(&provider), point)?;
-        let payload = self
+        let reply = self
             .dispatch_bus(&lease, ctx, &**endpoint, spec, payload)
             .await?;
         Ok(LayerReply::Served {
             provider,
             spec: spec.cloned(),
-            payload,
+            reply,
         })
     }
 
@@ -201,7 +221,7 @@ impl SessionEngine {
         endpoint: &dyn Endpoint,
         spec: Option<&Spec>,
         payload: Vec<u8>,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<Reply, Error> {
         if ctx.cancel.is_cancelled() || lease.cancellation().is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -209,7 +229,7 @@ impl SessionEngine {
         let cancel = ctx.cancel.child_token();
         ctx.cancel = cancel.clone();
         let mut call = endpoint.execute(ctx, spec, payload);
-        let response = tokio::select! {
+        let reply = tokio::select! {
             biased;
             () = lease.cancellation().cancelled() => {
                 // Never cancel siblings via the parent's token. Keep the
@@ -220,9 +240,82 @@ impl SessionEngine {
             }
             result = &mut call => result?,
         };
-        if response.len() > MAX_PAYLOAD {
+        if reply.payload.len() > MAX_PAYLOAD {
             return Err(Error::Limit);
         }
-        Ok(response)
+        Ok(reply)
+    }
+
+    /// Resolve and authorize one layer like a call, then ask that instance to
+    /// accept a stream. Nothing but the returned guard outlives this call.
+    pub async fn open_bus_stream(
+        &self,
+        mut ctx: CallContext,
+        target: StreamTarget<'_>,
+        preferred: Option<&str>,
+        request: StreamRequest,
+        allow: impl Fn(&str, Option<&Spec>) -> bool,
+    ) -> Result<OpenedStream, Error> {
+        if ctx.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let lease = self
+            .admit_bus_work(ctx.session)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        let binding = lease.binding();
+        let (caller, instance) = (&ctx.caller, ctx.caller_instance);
+        let (point, exact, (cursor, provider)) = match target {
+            StreamTarget::Contract(exact) => (
+                format!("{}/{}", exact.namespace, exact.operation),
+                Some(exact),
+                binding.resolve_stream_contract(caller, instance, exact, preferred, |id, s| {
+                    allow(id, Some(s))
+                })?,
+            ),
+            StreamTarget::Point(point) => (
+                point.to_owned(),
+                None,
+                binding
+                    .resolve_mount_point(caller, instance, point, preferred, |_| true)
+                    .map(|(cursor, node)| (cursor, node.provider_id.as_str()))?,
+            ),
+        };
+        let provider = provider.to_owned();
+        let handler = binding.stream_handler(&provider, &point, exact);
+        let spec = exact.or_else(|| handler?.spec.as_ref());
+        if !allow(&provider, spec) {
+            return Err(Error::Denied);
+        }
+        let handler = handler.ok_or(Error::Unsupported)?;
+        ctx.access = match target {
+            StreamTarget::Contract(_) => Access::Contract,
+            StreamTarget::Point(_) => Access::Point,
+        };
+        ctx.stack_cursor = cursor;
+        ctx.call_chain = ctx
+            .call_chain
+            .enter_hop(binding.bus_instance(&provider), point.as_str())?;
+        ctx.mount_point = Some(point);
+        let handoff = self.scope_service_handoff(ctx.session, binding);
+        let cancel = ctx.cancel.child_token();
+        ctx.cancel = cancel.clone();
+        let mut open = handler.endpoint.open_stream(ctx, spec, request);
+        let peer = tokio::select! {
+            biased;
+            () = lease.cancellation().cancelled() => {
+                cancel.cancel();
+                let _ = open.await;
+                return Err(Error::Cancelled);
+            }
+            peer = &mut open => peer?,
+        };
+        drop((open, handoff));
+        Ok(OpenedStream {
+            provider,
+            spec: spec.cloned(),
+            peer,
+            work: lease.into_work(),
+        })
     }
 }

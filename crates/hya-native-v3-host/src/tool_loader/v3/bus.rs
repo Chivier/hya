@@ -8,7 +8,10 @@ use futures::future::BoxFuture;
 use hya_domain::domain::SessionId;
 use hya_native_v3_transport::{conduit::Conduit, payload::Attachment};
 use hya_native_v3_wire::{
-    dispatch::{bundle::bundle_api, host::capability_directory as directory},
+    dispatch::{
+        bundle::{bundle_api, hook},
+        host::capability_directory as directory,
+    },
     ffi::*,
     rpc::{CallError, Packet},
     wire::host::{
@@ -54,6 +57,11 @@ pub struct BusFrame {
     /// Bundle ID and layer, when the request reaches a stack through
     /// that bundle's API.
     pub api_layer: Option<(String, BusLayer)>,
+    /// Session that a delegated API request keeps, even at a global endpoint,
+    /// so that its layer can delegate further.
+    pub session: Option<SessionId>,
+    /// Deadline of the request, or zero.
+    pub deadline_mono_ns: u64,
 }
 
 tokio::task_local! { static FRAME: BusFrame; }
@@ -65,18 +73,34 @@ impl BusFrame {
         FRAME.scope(self, future)
     }
 
+    /// A scope for a call that names no session but may serve the request.
+    /// Without one, its own bus calls would start a new chain.
+    pub(super) fn sessionless(opts: &CallOptions) -> Option<Scope> {
+        let serves = matches!(opts.interface_id, bundle_api::ID | hook::ID);
+        (serves && opts.context_token == 0 && FRAME.try_with(|_| ()).is_ok()).then(Scope::default)
+    }
+
     /// Fill what an ordinary call from `bundle`'s host adapter left open.
-    pub(super) fn apply(scope: &mut Scope, bundle: &str, interface: u32) {
+    pub(super) fn apply(scope: &mut Scope, opts: &mut CallOptions, bundle: &str) {
         if scope.call_chain.is_some() {
             return;
         }
         let _ = FRAME.try_with(|frame| {
             scope.call_chain = Some(frame.call_chain.clone());
-            scope.layer = frame
-                .api_layer
-                .as_ref()
-                .filter(|(id, _)| id == bundle && interface == bundle_api::ID)
-                .map(|(_, layer)| layer.clone());
+            // Serving the request can cause other calls, such as lifecycle hooks.
+            let serves = match &frame.api_layer {
+                Some((id, _)) => id == bundle && opts.interface_id == bundle_api::ID,
+                None => opts.interface_id == hook::ID,
+            };
+            if !serves {
+                return;
+            }
+            scope.layer = frame.api_layer.as_ref().map(|(_, layer)| layer.clone());
+            scope.session = scope.session.or(frame.session);
+            opts.deadline_mono_ns = match (opts.deadline_mono_ns, frame.deadline_mono_ns) {
+                (0, t) | (t, 0) => t,
+                (a, b) => a.min(b),
+            };
         });
     }
 }
@@ -120,8 +144,13 @@ pub trait BusCallPort: Send + Sync {
         event: hya_domain::domain::Event,
     ) -> Result<PreparedEvent, CallError>;
 
-    /// Reserve a host-managed Slab conduit on this bundle generation for `OpenStream`.
+    /// Open a host-managed Slab conduit on this bundle generation for `OpenStream`.
+    /// It closes if the request fails.
     fn open_bus_conduit(&self, cfg: ConduitConfig) -> Result<(ConduitHandle, Conduit), StatusCode>;
+
+    /// Token that ends with the native call this request borrows, or `None`
+    /// if that call is over. The request itself may end long before.
+    fn call_lifetime(&self) -> Option<CancellationToken>;
 
     /// Mount point of the tool call this request borrows, if it borrows one.
     fn tool_point(&self) -> Option<String>;

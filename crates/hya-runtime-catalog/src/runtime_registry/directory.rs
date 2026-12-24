@@ -6,6 +6,7 @@ use crate::bundle_apis::SourceApis;
 use crate::hooks::HookEntry;
 use crate::hya_bus::{
     Discovery, Endpoint, Error, MAX_ACCEPT, MAX_MATCHES, Match, MountHandler, Offer, Spec,
+    StreamHandler,
 };
 use std::collections::{HashMap, hash_map::Entry};
 use std::hash::BuildHasher;
@@ -18,6 +19,7 @@ pub(super) struct SourceSlot {
     pub(super) apis: Option<Arc<SourceApis>>,
     pub(super) offers: Arc<[Offer]>,
     pub(super) handlers: Arc<[MountHandler]>,
+    pub(super) streams: Arc<[StreamHandler]>,
 }
 
 #[derive(Clone, Copy)]
@@ -139,12 +141,56 @@ impl SnapshotDirectory {
             .map(|h| &h.endpoint)
     }
 
+    pub(super) fn streams(&self, id: &str) -> &[StreamHandler] {
+        self.active
+            .get(id)
+            .map_or(&[], |s| &self.sources[s.index].streams)
+    }
+
     pub(super) fn is_caller(&self, id: &str, instance: u64) -> bool {
         instance != 0
             && self
                 .active
                 .get(id)
                 .is_some_and(|slot| self.sources[slot.index].instance == instance)
+    }
+
+    /// The one visible provider of exactly `spec` for streams, selected like
+    /// `resolve` does for calls. A mount that only accepts streams has no
+    /// offer, but its contract counts too.
+    pub(super) fn resolve_stream(
+        &self,
+        spec: &Spec,
+        preferred: Option<&str>,
+        visible: impl Fn(&str, &Spec) -> bool,
+    ) -> Result<&str, Error> {
+        spec.validate()?;
+        check_preferred(preferred)?;
+        let same = |s: &Spec| s.namespace == spec.namespace && s.operation == spec.operation;
+        let mut seen = false;
+        let mut found = None;
+        for slot in &self.sources {
+            if preferred.is_some_and(|p| p != &*slot.id) {
+                continue;
+            }
+            let offers = slot.offers.iter().map(|o| &o.spec);
+            let streams = slot.streams.iter().filter_map(|h| h.spec.as_ref());
+            let mut exact = false;
+            for s in offers.chain(streams) {
+                if same(s) && visible(&slot.id, s) {
+                    seen = true;
+                    exact |= s == spec;
+                }
+            }
+            if exact && found.replace(&*slot.id).is_some() {
+                return Err(Error::Ambiguous);
+            }
+        }
+        found.ok_or(if seen {
+            Error::Incompatible
+        } else {
+            Error::Missing
+        })
     }
 
     pub(super) fn resolve(
@@ -157,9 +203,7 @@ impl SnapshotDirectory {
         if accept.len() > MAX_ACCEPT {
             return Err(Error::Limit);
         }
-        if preferred.is_some_and(|p| p.trim().is_empty() || p.len() > 128) {
-            return Err(Error::Invalid);
-        }
+        check_preferred(preferred)?;
         // At most eight revisions, usually one. Keep the request borrowed.
         for (index, s) in accept.iter().enumerate() {
             s.validate()?;
@@ -216,6 +260,13 @@ impl SnapshotDirectory {
         }
         Ok(matches)
     }
+}
+
+fn check_preferred(preferred: Option<&str>) -> Result<(), Error> {
+    if preferred.is_some_and(|p| p.trim().is_empty() || p.len() > 128) {
+        return Err(Error::Invalid);
+    }
+    Ok(())
 }
 
 type Candidate<'a> = (&'a str, &'a Offer);
@@ -276,7 +327,7 @@ impl<'a> Resolution<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hya_bus::{CallContext, Endpoint};
+    use crate::hya_bus::{CallContext, Endpoint, Reply};
     use futures::future::BoxFuture;
 
     struct Probe;
@@ -286,7 +337,7 @@ mod tests {
             _: CallContext,
             _: Option<&'a Spec>,
             _: Vec<u8>,
-        ) -> BoxFuture<'a, Result<Vec<u8>, Error>> {
+        ) -> BoxFuture<'a, Result<Reply, Error>> {
             unreachable!("resolving contracts does not dispatch")
         }
     }
@@ -317,6 +368,7 @@ mod tests {
                 offer("test/text", "normalize"),
             ]),
             handlers: Arc::default(),
+            streams: Arc::default(),
         });
         let bucket = Bucket {
             first: Slot { source: 0, row: 0 },

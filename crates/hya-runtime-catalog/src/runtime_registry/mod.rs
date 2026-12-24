@@ -200,6 +200,7 @@ pub struct RuntimeSource {
     // A source and all its clones share one immutable validation result.
     offers: Result<Arc<[crate::hya_bus::Offer]>, &'static str>,
     mount_handlers: Arc<[crate::hya_bus::MountHandler]>,
+    stream_handlers: Arc<[crate::hya_bus::StreamHandler]>,
     bus_instance: u64,
     rewriters: Vec<Arc<dyn Rewriter>>,
     normalizers: Vec<Arc<dyn PostWriteNormalizer>>,
@@ -703,6 +704,7 @@ impl RuntimeSource {
             native_hooks: Arc::default(),
             offers: Ok(Arc::default()),
             mount_handlers: Arc::default(),
+            stream_handlers: Arc::default(),
             bus_instance: 0,
             rewriters: Vec::new(),
             normalizers: Vec::new(),

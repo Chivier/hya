@@ -189,6 +189,42 @@ impl Conduit {
         }
     }
 
+    /// Move records to `to`, a host-to-bundle conduit, until one of the two
+    /// closes, and return the one that did. Records go from queue to queue,
+    /// so a full session holds back its own sender and no other session.
+    pub async fn forward_to(&self, to: &Self) -> ConduitEnd {
+        loop {
+            let readable = self.queue.changed.notified();
+            let writable = to.queue.changed.notified();
+            match self.queue.transfer(&to.queue) {
+                Err(end) => return end,
+                Ok(FORWARD_BATCH) => {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                Ok(_) => {}
+            }
+            tokio::select! {
+                () = readable => {}
+                () = writable => {}
+            }
+        }
+    }
+
+    /// Wait until the bundle has read every record, or either side closed.
+    pub async fn wait_drained(&self) {
+        let _ = self.queue.wait(HOST_TO_BUNDLE, |s| s.records == 0).await;
+    }
+
+    /// Wait until the bundle reads, and return the session it asked for last.
+    /// Zero means that it reads all sessions.
+    pub async fn wait_reader(&self) -> Result<u64, StatusCode> {
+        self.queue
+            .wait(HOST_TO_BUNDLE, |s| s.reader.is_some())
+            .await?;
+        lock(&self.queue.state).reader.ok_or(STATUS_CLOSED)
+    }
+
     pub async fn wait_closed(&self) {
         wait_notify(&self.queue.changed, || {
             lock(&self.queue.state).closed.then_some(())
@@ -206,6 +242,18 @@ impl Drop for Conduit {
         self.close();
     }
 }
+
+/// Which conduit ended [`Conduit::forward_to`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConduitEnd {
+    /// The conduit that records are read from.
+    Source,
+    /// The conduit that records are written to.
+    Target,
+}
+
+/// Records moved before other tasks get a turn.
+const FORWARD_BATCH: usize = 64;
 
 #[derive(Clone, Copy)]
 struct Peer {
@@ -246,7 +294,7 @@ impl Conduits {
     }
 
     pub fn reserve(&self, cfg: ConduitConfig) -> Result<ConduitHandle, StatusCode> {
-        self.insert(cfg, None)
+        self.insert(cfg, None, false)
     }
 
     pub fn open(
@@ -254,13 +302,14 @@ impl Conduits {
         cfg: ConduitConfig,
         rt: &tokio::runtime::Handle,
     ) -> Result<ConduitHandle, StatusCode> {
-        self.insert(cfg, Some(rt))
+        self.insert(cfg, Some(rt), false)
     }
 
     fn insert(
         &self,
         cfg: ConduitConfig,
         rt: Option<&tokio::runtime::Handle>,
+        drains: bool,
     ) -> Result<ConduitHandle, StatusCode> {
         if !matches!(cfg.direction, HOST_TO_BUNDLE | BUNDLE_TO_HOST)
             || !matches!(
@@ -289,6 +338,7 @@ impl Conduits {
         st.next = id;
         let q = Arc::new(ConduitQueue {
             config: cfg,
+            drains: drains && cfg.direction == BUNDLE_TO_HOST,
             state: Mutex::default(),
             changed: Notify::new(),
             pending: Notify::new(),
@@ -299,6 +349,18 @@ impl Conduits {
         }
         st.queues.insert(id, q);
         Ok(id)
+    }
+
+    /// Open a bus stream's conduit on an activated generation and take its host
+    /// endpoint. When the bundle closes its sending direction, the endpoint
+    /// still drains every accepted record before it sees the end.
+    pub fn open_host(
+        self: &Arc<Self>,
+        cfg: ConduitConfig,
+        rt: &tokio::runtime::Handle,
+    ) -> Result<(ConduitHandle, Conduit), StatusCode> {
+        let id = self.insert(cfg, Some(rt), true)?;
+        Ok((id, self.take(id)?))
     }
 
     pub fn spawn_host<F, Fut>(
@@ -351,6 +413,17 @@ impl Conduits {
             .close())
     }
 
+    /// Close requested by the bundle. The registry keeps a queue that still
+    /// drains, so that retirement can discard it.
+    fn close_by_bundle(&self, id: ConduitHandle) -> Result<u64, StatusCode> {
+        let queue = self.get(id)?;
+        if queue.drains {
+            queue.finish()
+        } else {
+            self.close(id)
+        }
+    }
+
     pub fn close_all(&self) {
         let mut st = lock(&self.state);
         st.peer = None;
@@ -367,6 +440,8 @@ impl Conduits {
 
 struct ConduitQueue {
     config: ConduitConfig,
+    /// A close by the bundle keeps its accepted records.
+    drains: bool,
     state: Mutex<State>,
     changed: Notify,
     pending: Notify,
@@ -383,7 +458,11 @@ struct State {
     blocked: HashMap<u64, Candidate>,
     edge: bool,
     closed: bool,
+    /// The bundle writes no more. Closed for the host once empty.
+    finished: bool,
     claimed: bool,
+    /// Session named by the bundle's last read.
+    reader: Option<u64>,
 }
 
 struct Session {
@@ -404,6 +483,12 @@ impl Records {
         match self {
             Self::Ordered(r) => r.len(),
             Self::Conflatable(r) => r.len(),
+        }
+    }
+    fn front(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Ordered(r) => r.front().map(|(i, b)| (i.header.conflation_key, *b)),
+            Self::Conflatable(r) => r.front().map(|(&k, (_, b))| (k, *b)),
         }
     }
     fn prev_bytes(&self, key: u64) -> Option<u64> {
@@ -468,7 +553,7 @@ impl ConduitQueue {
     }
 
     fn check(&self, st: &State, dir: u32) -> Result<(), StatusCode> {
-        if st.closed {
+        if st.closed || (st.finished && st.records == 0) {
             Err(STATUS_CLOSED)
         } else if self.config.direction != dir {
             Err(STATUS_FAILED_PRECONDITION)
@@ -486,6 +571,9 @@ impl ConduitQueue {
         let mut st = lock(&self.state);
         if let Err(code) = self.check(&st, dir) {
             return code;
+        }
+        if st.finished {
+            return STATUS_CLOSED;
         }
         match push(&mut st) {
             Ok(res) => {
@@ -561,9 +649,73 @@ impl ConduitQueue {
         res
     }
 
+    /// Take the oldest record of a session. `rotate` moves on to the next one.
+    fn pop(st: &mut State, id: u64, rotate: bool) -> Option<ConduitItem> {
+        let s = st.sessions.get_mut(&id)?;
+        let Some((item, bytes)) = s.records.pop() else {
+            unreachable!("ready session has a record")
+        };
+        s.bytes -= bytes;
+        if s.records.len() == 0 {
+            if let Some(obs) = s.observation_session {
+                st.observation_routes.remove(&obs);
+            }
+            st.sessions.remove(&id);
+        } else if rotate {
+            st.sessions.to_back(&id);
+        }
+        st.records -= 1;
+        st.bytes -= bytes;
+        Some(item)
+    }
+
+    /// Move records that fit to `to`, at most [`FORWARD_BATCH`]. The two locks
+    /// are always taken in the direction of travel, bundle-to-host first.
+    fn transfer(&self, to: &Self) -> Result<usize, ConduitEnd> {
+        let mut src = lock(&self.state);
+        self.check(&src, BUNDLE_TO_HOST)
+            .map_err(|_| ConduitEnd::Source)?;
+        let mut dst = lock(&to.state);
+        to.check(&dst, HOST_TO_BUNDLE)
+            .map_err(|_| ConduitEnd::Target)?;
+        let (mut moved, mut blocked) = (0, 0);
+        while moved < FORWARD_BATCH && blocked < src.sessions.len() {
+            let Some((&session, s)) = src.sessions.front() else {
+                break;
+            };
+            let Some((key, bytes)) = s.records.front() else {
+                unreachable!("ready session has a record")
+            };
+            let next = Candidate {
+                session,
+                key,
+                bytes,
+            };
+            if !to.fits(&dst, next) {
+                src.sessions.to_back(&session);
+                blocked += 1;
+                continue;
+            }
+            blocked = 0;
+            let item = Self::pop(&mut src, session, true);
+            to.push(&mut dst, item.map(|i| (next, i)), |i| i);
+            moved += 1;
+        }
+        if moved != 0 {
+            self.capacity_edge(&mut src);
+        }
+        // Nothing would wake the caller after the last record.
+        self.check(&src, BUNDLE_TO_HOST)
+            .map_err(|_| ConduitEnd::Source)?;
+        Ok(moved)
+    }
+
     fn drain(&self, dir: u32, session_id: u64, cap: usize) -> Result<Vec<ConduitItem>, StatusCode> {
         let mut st = lock(&self.state);
         self.check(&st, dir)?;
+        if dir == HOST_TO_BUNDLE && st.reader.replace(session_id).is_none() {
+            self.changed.notify_waiters();
+        }
         let mut items = Vec::with_capacity(cap.min(st.records));
         for _ in 0..cap {
             let id = if session_id == 0 {
@@ -574,23 +726,9 @@ impl ConduitQueue {
             } else {
                 session_id
             };
-            let Some(s) = st.sessions.get_mut(&id) else {
+            let Some(item) = Self::pop(&mut st, id, session_id == 0) else {
                 break;
             };
-            let Some((item, bytes)) = s.records.pop() else {
-                unreachable!("ready session has a record")
-            };
-            s.bytes -= bytes;
-            if s.records.len() == 0 {
-                if let Some(obs) = s.observation_session {
-                    st.observation_routes.remove(&obs);
-                }
-                st.sessions.remove(&id);
-            } else if session_id == 0 {
-                st.sessions.to_back(&id);
-            }
-            st.records -= 1;
-            st.bytes -= bytes;
             items.push(item);
         }
         if !items.is_empty() {
@@ -625,10 +763,24 @@ impl ConduitQueue {
             let st = lock(&self.state);
             match self.check(&st, dir) {
                 Err(e) => Some(Err(e)),
-                Ok(()) => ready(&st).then_some(Ok(())),
+                Ok(()) if ready(&st) => Some(Ok(())),
+                Ok(()) => st.finished.then_some(Err(STATUS_CLOSED)),
             }
         })
         .await
+    }
+
+    /// End the bundle's writing. Nothing is discarded, so nothing is undelivered.
+    fn finish(&self) -> Result<u64, StatusCode> {
+        let mut st = lock(&self.state);
+        if st.closed || st.finished {
+            return Err(STATUS_CLOSED);
+        }
+        st.finished = true;
+        st.blocked.clear();
+        self.pending.notify_one();
+        self.changed.notify_waiters();
+        Ok(0)
     }
 
     fn close(&self) -> u64 {
@@ -652,7 +804,7 @@ impl ConduitQueue {
             self.pending.notified().await;
             let edge = {
                 let mut st = lock(&self.state);
-                if st.closed {
+                if st.closed || st.finished {
                     CONDUIT_CLOSED
                 } else if !std::mem::take(&mut st.edge) {
                     continue;
@@ -836,7 +988,7 @@ pub mod raw {
         STATUS_OK
     }
 
-    /// Close a conduit handle and report undelivered lossless records.
+    /// Close a conduit handle and report discarded lossless records.
     ///
     /// # Safety
     /// `out` must be valid for writes when non-null.
@@ -848,7 +1000,7 @@ pub mod raw {
         if out.is_null() {
             return STATUS_INVALID_ARGUMENT;
         }
-        match conduits.close(id) {
+        match conduits.close_by_bundle(id) {
             Ok(undelivered_lossless) => {
                 unsafe {
                     ptr::write(

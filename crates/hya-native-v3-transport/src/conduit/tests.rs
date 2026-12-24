@@ -438,3 +438,192 @@ async fn readable_edge_follows_each_session_becoming_nonempty() {
     writer.close();
     edges.shutdown(&conduits).await;
 }
+
+fn pair(conduits: &Arc<Conduits>, cap: usize) -> (Conduit, Conduit) {
+    let runtime = tokio::runtime::Handle::current();
+    let open = |direction| {
+        conduits
+            .open_host(config(direction, cap, 2 * cap), &runtime)
+            .unwrap()
+            .1
+    };
+    (open(BUNDLE_TO_HOST), open(HOST_TO_BUNDLE))
+}
+
+fn rows(conduit: &Conduit, session: u64) -> Vec<(u64, u64)> {
+    let items = conduit.queue.drain(HOST_TO_BUNDLE, session, 64).unwrap();
+    items
+        .iter()
+        .map(|i| (i.header.session_id, i.header.seq))
+        .collect()
+}
+
+#[tokio::test]
+async fn forwarding_keeps_order_headers_and_backpressure_per_session() {
+    let conduits = Arc::new(Conduits::default());
+    let edges = Edges::bind(&conduits);
+    let (from, to) = pair(&conduits, 2);
+    let mut first = item(1, 1);
+    first.header.kind = 7;
+    first.header.flags = 5;
+    first.header.conflation_key = 9;
+    first.payload = Some(Slab::new(MEDIA_OPAQUE, Box::new(*b"payload")));
+    let data = first.payload.as_ref().unwrap().bytes().as_ptr();
+    let batch = VecDeque::from([first, item(1, 2)]);
+    assert_eq!(producer_push(&from.queue, batch), 2);
+
+    let forward = from.forward_to(&to);
+    tokio::pin!(forward);
+    assert!(poll_pending(forward.as_mut()));
+    // Session 1 is full on both sides. Session 2 still gets through.
+    let blocked = VecDeque::from([item(1, 3), item(1, 4), item(2, 1)]);
+    assert_eq!(producer_push(&from.queue, blocked), 3);
+    assert_eq!(
+        producer_push(&from.queue, VecDeque::from([item(1, 5)])),
+        0,
+        "the writer feels the reader's full window"
+    );
+    assert!(poll_pending(forward.as_mut()));
+    assert_eq!(rows(&to, 2), [(2, 1)]);
+
+    let read = to.queue.drain(HOST_TO_BUNDLE, 1, 1).unwrap();
+    let header = read[0].header;
+    assert_eq!(
+        (header.kind, header.flags, header.conflation_key, header.seq),
+        (7, 5, 9, 1)
+    );
+    let payload = read[0].payload.as_ref().unwrap().bytes();
+    assert_eq!((payload, payload.as_ptr()), (&b"payload"[..], data));
+    assert!(poll_pending(forward.as_mut()));
+    edges.wait(CONDUIT_WRITABLE, 1).await;
+    assert_eq!(rows(&to, 1), [(1, 2), (1, 3)]);
+    assert!(poll_pending(forward.as_mut()));
+
+    // The reader keeps what reached its queue before the writer closed.
+    assert_eq!(from.close(), 0);
+    assert_eq!(forward.await, ConduitEnd::Source);
+    let drained = to.wait_drained();
+    tokio::pin!(drained);
+    assert!(poll_pending(drained.as_mut()));
+    assert_eq!(rows(&to, 0), [(1, 4)]);
+    drained.await;
+    edges.shutdown(&conduits).await;
+}
+
+#[tokio::test]
+async fn forwarding_stops_when_the_reader_closes() {
+    let conduits = Arc::new(Conduits::default());
+    let edges = Edges::bind(&conduits);
+    let (from, to) = pair(&conduits, 100);
+    // More than one batch moves without another edge.
+    let batch = (0..100).map(|seq| item(1, seq)).collect();
+    assert_eq!(producer_push(&from.queue, batch), 100);
+    {
+        let forward = from.forward_to(&to);
+        tokio::pin!(forward);
+        for _ in 0..4 {
+            assert!(poll_pending(forward.as_mut()));
+        }
+        assert_eq!(rows(&to, 0).len() + rows(&to, 0).len(), 100);
+        assert_eq!(to.wait_reader().await, Ok(0));
+        to.queue.drain(HOST_TO_BUNDLE, 6, 1).unwrap();
+        assert_eq!(to.wait_reader().await, Ok(6));
+        to.close();
+        assert_eq!(forward.await, ConduitEnd::Target);
+    }
+    assert_eq!(to.wait_reader().await, Err(STATUS_CLOSED));
+    to.wait_drained().await;
+    edges.shutdown(&conduits).await;
+}
+
+/// Close `conduit` as its bundle does.
+fn bundle_close(conduits: &Conduits, conduit: &Conduit) -> (StatusCode, u64) {
+    let mut out = ConduitCloseResult {
+        undelivered_lossless: u64::MAX,
+    };
+    let status = unsafe { raw::close(conduits, conduit.id(), &mut out) };
+    (status, out.undelivered_lossless)
+}
+
+/// More records are queued than the reader's window admits at once.
+#[tokio::test]
+async fn records_accepted_before_a_bundle_closes_still_drain() {
+    let conduits = Arc::new(Conduits::default());
+    let edges = Edges::bind(&conduits);
+    let (from, to) = pair(&conduits, 4);
+    let batch = (1..=4).map(|seq| item(1, seq));
+    assert_eq!(producer_push(&from.queue, batch.clone().collect()), 4);
+    let forward = from.forward_to(&to);
+    tokio::pin!(forward);
+    assert!(poll_pending(forward.as_mut()));
+    assert_eq!(producer_push(&from.queue, batch.collect()), 4);
+    assert_eq!(
+        producer_push(&from.queue, VecDeque::from([item(1, 9)])),
+        0,
+        "a second pusher waits for room"
+    );
+    assert_eq!(bundle_close(&conduits, &from), (STATUS_OK, 0));
+    // The waiting pusher learns of the close at once, and the end is final.
+    edges.wait(CONDUIT_CLOSED, 1).await;
+    let mut out = ConduitPushBatchResult::default();
+    let push = |_: &mut State| unreachable!("a finished conduit accepts nothing");
+    assert_eq!(
+        from.queue.write(BUNDLE_TO_HOST, &mut out, push),
+        STATUS_CLOSED
+    );
+    assert_eq!(bundle_close(&conduits, &from).0, STATUS_CLOSED);
+
+    assert!(poll_pending(forward.as_mut()));
+    assert_eq!(rows(&to, 0), [(1, 1), (1, 2), (1, 3), (1, 4)]);
+    assert_eq!(forward.await, ConduitEnd::Source);
+    assert_eq!(rows(&to, 0), [(1, 1), (1, 2), (1, 3), (1, 4)]);
+
+    // A host that drains by itself sees the end after the last record.
+    let (from, _to) = pair(&conduits, 4);
+    assert_eq!(
+        producer_push(&from.queue, VecDeque::from([item(1, 1), item(2, 1)])),
+        2
+    );
+    assert_eq!(bundle_close(&conduits, &from), (STATUS_OK, 0));
+    from.wait_readable(0).await.unwrap();
+    assert_eq!(from.wait_readable(3).await, Err(STATUS_CLOSED));
+    assert_eq!(from.drain_batch(0, 8).unwrap().len(), 2);
+    assert_eq!(from.wait_readable(0).await, Err(STATUS_CLOSED));
+    assert!(matches!(from.drain_batch(0, 8), Err(STATUS_CLOSED)));
+    edges.shutdown(&conduits).await;
+}
+
+#[tokio::test]
+async fn every_other_close_still_discards() {
+    let conduits = Arc::new(Conduits::default());
+    let edges = Edges::bind(&conduits);
+    let records = || VecDeque::from([item(1, 1), item(1, 2)]);
+    // The host closes, before or after the bundle.
+    for finished in [false, true] {
+        let (from, _to) = pair(&conduits, 4);
+        assert_eq!(producer_push(&from.queue, records()), 2);
+        if finished {
+            assert_eq!(bundle_close(&conduits, &from), (STATUS_OK, 0));
+        }
+        assert_eq!(from.close(), 2);
+        assert!(matches!(from.drain_batch(0, 8), Err(STATUS_CLOSED)));
+    }
+    // A conduit opened by the bundle.
+    let runtime = tokio::runtime::Handle::current();
+    let id = conduits
+        .open(config(BUNDLE_TO_HOST, 4, 8), &runtime)
+        .unwrap();
+    let own = conduits.take(id).unwrap();
+    assert_eq!(producer_push(&own.queue, records()), 2);
+    assert_eq!(bundle_close(&conduits, &own), (STATUS_OK, 2));
+    // The reading direction of a stream.
+    let (_from, to) = pair(&conduits, 4);
+    assert_eq!(to.push_batch(&mut records()).0, STATUS_OK);
+    assert_eq!(bundle_close(&conduits, &to), (STATUS_OK, 2));
+    // Retirement.
+    let (from, _to) = pair(&conduits, 4);
+    assert_eq!(producer_push(&from.queue, records()), 2);
+    assert_eq!(bundle_close(&conduits, &from), (STATUS_OK, 0));
+    edges.shutdown(&conduits).await;
+    assert!(matches!(from.drain_batch(0, 8), Err(STATUS_CLOSED)));
+}

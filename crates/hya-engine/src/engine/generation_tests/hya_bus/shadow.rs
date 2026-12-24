@@ -409,8 +409,8 @@ async fn inflight_work_and_late_child_keep_their_generation_while_grants_change(
         assert_eq!(invoke(child, 7, false).await, Err(Error::Missing));
         assert_eq!(old.calls.load(Ordering::SeqCst), 1);
         assert_eq!(new.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(invoke(child, 7, true).await.unwrap().1, [1, 42]);
-        assert_eq!(invoke(fresh, 70, true).await.unwrap().1, [1, 42]);
+        assert_eq!(invoke(child, 7, true).await.unwrap().1.payload, [1, 42]);
+        assert_eq!(invoke(fresh, 70, true).await.unwrap().1.payload, [1, 42]);
         assert!(engine.cancel_service_work(parent).await);
     };
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -481,7 +481,7 @@ async fn bus_work_skips_skill_discovery_without_changing_regular_work() {
             .invoke_bus(context(id), &contract(1), Some(A), vec![42], |_, _| allowed)
             .await;
         if allowed {
-            assert_eq!(result.unwrap().1, [1, 42]);
+            assert_eq!(result.unwrap().1.payload, [1, 42]);
         } else {
             assert_eq!(result, Err(Error::Missing));
         }

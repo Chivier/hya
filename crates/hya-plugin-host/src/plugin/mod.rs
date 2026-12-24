@@ -7,7 +7,8 @@ pub mod host;
 pub mod manifest;
 pub mod mcp;
 pub use bus_stream::{
-    BUS_STREAM_CREDIT_WINDOW, BusReverseHandler, BusStreamEvent, BusStreamHandle,
+    BUS_STREAM_CREDIT_WINDOW, BUS_STREAM_RECORD_BYTES, BusReverseHandler, BusStreamClosed,
+    BusStreamEvent, BusStreamFrame, BusStreamHandle, BusStreamReceiver, BusStreamSender,
     METHOD_BUS_DISCOVER, METHOD_BUS_INVOKE, METHOD_BUS_INVOKE_NEXT, METHOD_BUS_STREAM_CLOSE,
     METHOD_BUS_STREAM_CREDIT, METHOD_BUS_STREAM_FRAME, METHOD_BUS_STREAM_OPEN,
 };

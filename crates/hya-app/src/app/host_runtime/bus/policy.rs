@@ -13,6 +13,7 @@ use crate::app::config::{BusConfigFile, BusRouteAction, BusRouteRuleFile};
 use crate::engine::hya_bus::{Access, Spec};
 use crate::engine::mount_table::MountPolicyOverride;
 use hya_domain::domain::SessionId;
+use hya_domain::domain::hook_matcher::glob_match;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -171,9 +172,7 @@ impl Rules {
         // Last matching rule wins; explicit Deny always pierces if any deny matches.
         let mut matched = None;
         for rule in rules {
-            let caller_ok = rule.caller == "*" || rule.caller == caller;
-            let target_ok = rule.target == "*" || rule.target == target;
-            if caller_ok && target_ok {
+            if glob_match(&rule.caller, caller) && glob_match(&rule.target, target) {
                 if rule.action == BusRouteAction::Deny {
                     return Some(BusRouteAction::Deny);
                 }
@@ -183,61 +182,63 @@ impl Rules {
         matched
     }
 
+    /// Whether a `deny` route in either source covers the target.
+    fn denied(&self, caller: &str, target: &str) -> bool {
+        [&self.admin_routes, &self.config_routes]
+            .into_iter()
+            .any(|rules| Self::route_match(rules, caller, target) == Some(BusRouteAction::Deny))
+    }
+
+    /// Whether an administrator rule names exactly this call.
+    fn granted(&self, caller: &str, provider: &str, spec: &Spec, session: SessionId) -> bool {
+        self.grants
+            .get(caller)
+            .and_then(|providers| providers.get(provider))
+            .and_then(|specs| specs.get(spec))
+            .is_some_and(|sessions| sessions.contains(&None) || sessions.contains(&Some(session)))
+    }
+
     /// Evaluate live route decision for a mount point or contract target.
     ///
     /// Live `deny` rules (from `$HYA_BUS_POLICY` or `[bus.routes]`) pierce
-    /// immediately on every dispatch.
+    /// immediately on every dispatch. While `$HYA_BUS_POLICY` is set, only its
+    /// own routes grant access. `[bus.routes]` can then only narrow them.
     pub(in crate::app) fn route_decision(
         &self,
         caller: &str,
         target_point: &str,
         declared_consume: bool,
     ) -> RouteDecision {
-        if self.admin_failed_closed {
+        if self.admin_failed_closed || self.denied(caller, target_point) {
             return RouteDecision::Deny;
         }
-        if let Some(action) = Self::route_match(&self.admin_routes, caller, target_point) {
-            return match action {
-                BusRouteAction::Allow => {
-                    if self.discover_only {
-                        RouteDecision::DiscoverOnly
-                    } else {
-                        RouteDecision::Allow
-                    }
-                }
-                BusRouteAction::DiscoverOnly => RouteDecision::DiscoverOnly,
-                BusRouteAction::Deny => RouteDecision::Deny,
-            };
-        }
-        if let Some(action) = Self::route_match(&self.config_routes, caller, target_point) {
-            return match action {
-                BusRouteAction::Allow => {
-                    if self.discover_only {
-                        RouteDecision::DiscoverOnly
-                    } else {
-                        RouteDecision::Allow
-                    }
-                }
-                BusRouteAction::DiscoverOnly => RouteDecision::DiscoverOnly,
-                BusRouteAction::Deny => RouteDecision::Deny,
-            };
-        }
-        let predeclared = declared_consume
-            || self
-                .declared_consumes
-                .get(caller)
-                .is_some_and(|targets| targets.contains(target_point));
-        if predeclared && !self.admin_active {
-            if self.discover_only {
-                RouteDecision::DiscoverOnly
-            } else {
-                RouteDecision::Allow
+        let config = Self::route_match(&self.config_routes, caller, target_point);
+        let action = if self.admin_active {
+            match Self::route_match(&self.admin_routes, caller, target_point) {
+                Some(BusRouteAction::Allow) => config.or(Some(BusRouteAction::Allow)),
+                other => other,
             }
         } else {
-            RouteDecision::Deny
+            config.or_else(|| {
+                let predeclared = declared_consume
+                    || self
+                        .declared_consumes
+                        .get(caller)
+                        .is_some_and(|targets| targets.contains(target_point));
+                predeclared.then_some(BusRouteAction::Allow)
+            })
+        };
+        match action {
+            Some(BusRouteAction::Allow) if !self.discover_only => RouteDecision::Allow,
+            Some(BusRouteAction::Allow | BusRouteAction::DiscoverOnly) => {
+                RouteDecision::DiscoverOnly
+            }
+            Some(BusRouteAction::Deny) | None => RouteDecision::Deny,
         }
     }
 
+    /// Whether the caller may discover this contract of `provider`.
+    /// Use [`Self::permits`] to authorize a call.
     pub(in crate::app) fn allows(
         &self,
         caller: &str,
@@ -245,62 +246,34 @@ impl Rules {
         spec: &Spec,
         session: SessionId,
     ) -> bool {
-        if self.admin_failed_closed {
-            return false;
-        }
         let target = format!("{}/{}", spec.namespace, spec.operation);
         // Live deny rules pierce immediately even when an explicit grant exists.
-        if matches!(
-            Self::route_match(&self.admin_routes, caller, &target),
-            Some(BusRouteAction::Deny)
-        ) || matches!(
-            Self::route_match(&self.config_routes, caller, &target),
-            Some(BusRouteAction::Deny)
-        ) {
-            return false;
-        }
-        if self
-            .grants
-            .get(caller)
-            .and_then(|providers| providers.get(provider))
-            .and_then(|specs| specs.get(spec))
-            .is_some_and(|sessions| sessions.contains(&None) || sessions.contains(&Some(session)))
-        {
-            return true;
-        }
-        if self.admin_active {
-            // When an explicit `$HYA_BUS_POLICY` admin file is present, allow
-            // only what admin rules/routes explicitly authorize.
-            return matches!(
-                Self::route_match(&self.admin_routes, caller, &target),
-                Some(BusRouteAction::Allow | BusRouteAction::DiscoverOnly)
-            );
-        }
-        matches!(
-            self.route_decision(caller, &target, false),
-            RouteDecision::Allow | RouteDecision::DiscoverOnly
-        )
+        !self.admin_failed_closed
+            && !self.denied(caller, &target)
+            && (self.granted(caller, provider, spec, session)
+                || self.route_decision(caller, &target, false) != RouteDecision::Deny)
     }
 
     /// Authorize one dispatch, by how the caller addressed the provider.
     /// The owner of a layer may delegate below it without declaring the
-    /// mount in `mounts.consumes`, but no route may deny it.
+    /// mount in `mounts.consumes`, but no route may deny it. An exact grant
+    /// stands in for a route to its contract, and outranks `discover_only`.
     pub(in crate::app) fn permits(&self, call: Dispatch<'_>, spec: Option<&Spec>) -> bool {
-        if self.discover_only {
+        if self.discover_only || self.admin_failed_closed {
             return false;
         }
-        let granted = |spec: &Spec| self.allows(call.caller, call.provider, spec, call.session);
-        match (call.access, call.point) {
-            (Access::Point | Access::Next, Some(point)) => {
-                match self.route_decision(call.caller, point, call.access == Access::Next) {
-                    RouteDecision::Allow => true,
-                    RouteDecision::DiscoverOnly => false,
-                    // An exact grant stands in for a route to its contract.
-                    RouteDecision::Deny => spec.is_some_and(granted),
-                }
-            }
-            _ => spec.is_some_and(granted),
-        }
+        let contract = || spec.map(|s| format!("{}/{}", s.namespace, s.operation));
+        let target = match (call.access, call.point) {
+            (Access::Point | Access::Next, Some(point)) => Some(point.to_owned()),
+            _ => contract(),
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        !self.denied(call.caller, &target)
+            && (spec.is_some_and(|s| self.granted(call.caller, call.provider, s, call.session))
+                || self.route_decision(call.caller, &target, call.access == Access::Next)
+                    == RouteDecision::Allow)
     }
 
     /// Build effective `BusMountTable` policy overrides combining `[bus.mounts]`
@@ -604,6 +577,153 @@ mod tests {
             {"caller": "acme/top", "target": point, "action": "allow"}
         ]))?);
         Ok(())
+    }
+
+    fn routes(rules: &[(&str, &str, BusRouteAction)]) -> BusConfigFile {
+        BusConfigFile {
+            mounts: BTreeMap::new(),
+            routes: rules
+                .iter()
+                .map(|&(caller, target, action)| BusRouteRuleFile {
+                    caller: caller.into(),
+                    target: target.into(),
+                    action,
+                })
+                .collect(),
+        }
+    }
+
+    const POINT: &str = "demo/text/normalize";
+
+    fn spec() -> Spec {
+        Spec {
+            namespace: "demo/text".into(),
+            operation: "normalize".into(),
+            major: 1,
+            revision: 2,
+            schema_sha256: [1; 32],
+        }
+    }
+
+    fn executes(rules: &Rules, access: Access) -> bool {
+        let call = Dispatch {
+            access,
+            caller: "demo/client",
+            provider: "demo/server",
+            point: Some(POINT),
+            session: SessionId::new(),
+        };
+        rules.permits(call, Some(&spec()))
+    }
+
+    fn discovers(rules: &Rules) -> bool {
+        rules.allows("demo/client", "demo/server", &spec(), SessionId::new())
+    }
+
+    const ACCESSES: [Access; 3] = [Access::Contract, Access::Point, Access::Next];
+
+    #[test]
+    fn config_routes_narrow_an_admin_policy_but_never_widen_it() -> anyhow::Result<()> {
+        use BusRouteAction::{Allow, Deny, DiscoverOnly};
+        let file = tempfile::NamedTempFile::new()?;
+        let load = |admin: serde_json::Value, config| -> anyhow::Result<_> {
+            std::fs::write(file.path(), admin.to_string())?;
+            let policy = Policy::from_path(Some(file.path().to_owned()));
+            policy.apply_config(routes(&[("*", "*", config)]));
+            Ok(policy.snapshot())
+        };
+        let points = [POINT, "hya.api/files", "hya.hook/tool.execute.before"];
+        for config in [Allow, DiscoverOnly] {
+            let rules = load(json!({"rules": []}), config)?;
+            for access in ACCESSES {
+                assert!(!executes(&rules, access), "{access:?} {config:?}");
+            }
+            assert!(!discovers(&rules));
+            for point in points {
+                assert_eq!(
+                    rules.route_decision("demo/client", point, false),
+                    RouteDecision::Deny,
+                    "{point} {config:?}"
+                );
+            }
+        }
+        let allow =
+            json!({"routes": [{"caller": "demo/client", "target": "*", "action": "allow"}]});
+        for (config, decision) in [
+            (Allow, RouteDecision::Allow),
+            (DiscoverOnly, RouteDecision::DiscoverOnly),
+            (Deny, RouteDecision::Deny),
+        ] {
+            let rules = load(allow.clone(), config)?;
+            for point in points {
+                assert_eq!(rules.route_decision("demo/client", point, false), decision);
+            }
+            for access in ACCESSES {
+                assert_eq!(executes(&rules, access), config == Allow, "{access:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_discover_only_route_blocks_calls_without_an_exact_grant() -> anyhow::Result<()> {
+        use BusRouteAction::{Deny, DiscoverOnly};
+        let policy = Policy::from_path(None);
+        policy.apply_config(routes(&[("demo/client", POINT, DiscoverOnly)]));
+        let rules = policy.snapshot();
+        assert!(discovers(&rules));
+        for access in ACCESSES {
+            assert!(!executes(&rules, access), "{access:?}");
+        }
+
+        let file = tempfile::NamedTempFile::new()?;
+        let route = json!([{"caller": "demo/client", "target": POINT, "action": "discover_only"}]);
+        let grant = json!([{
+            "caller": "demo/client", "provider": "demo/server", "namespace": "demo/text",
+            "operation": "normalize", "major": 1, "revision": 2,
+            "schema_sha256": hex::encode([1; 32]),
+        }]);
+        for (grants, executed) in [(json!([]), false), (grant, true)] {
+            let admin = json!({"rules": grants, "routes": route});
+            std::fs::write(file.path(), admin.to_string())?;
+            let policy = Policy::from_path(Some(file.path().to_owned()));
+            assert!(discovers(&policy.snapshot()));
+            for access in ACCESSES {
+                assert_eq!(executes(&policy.snapshot(), access), executed, "{access:?}");
+            }
+            policy.apply_config(routes(&[("demo/client", POINT, Deny)]));
+            assert!(!discovers(&policy.snapshot()));
+            for access in ACCESSES {
+                assert!(!executes(&policy.snapshot(), access), "{access:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn routes_match_glob_patterns_of_callers_and_targets() {
+        use BusRouteAction::{Allow, Deny};
+        let policy = Policy::from_path(None);
+        policy.apply_config(routes(&[
+            ("acme/*", "hya.api/*", Allow),
+            ("acme/*", "demo/*/normalize", Allow),
+            ("*/guest", "hya.api/*", Deny),
+        ]));
+        let rules = policy.snapshot();
+        for (caller, target, want) in [
+            ("acme/a", "hya.api/files", RouteDecision::Allow),
+            ("acme/a", "demo/text/normalize", RouteDecision::Allow),
+            ("acme/guest", "hya.api/files", RouteDecision::Deny),
+            ("acme/a", "hya.apis/files", RouteDecision::Deny),
+            ("acme/a", "hya.hook/files", RouteDecision::Deny),
+            ("acmes/a", "hya.api/files", RouteDecision::Deny),
+        ] {
+            assert_eq!(
+                rules.route_decision(caller, target, false),
+                want,
+                "{caller} {target}"
+            );
+        }
     }
 
     #[test]

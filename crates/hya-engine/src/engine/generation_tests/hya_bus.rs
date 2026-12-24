@@ -1,7 +1,7 @@
 //! Real catalog composition, session bindings and dispatch; no transport involved.
 use super::{create_spec, empty_bundle_source, make_engine};
 use crate::bundle::{AgentRole, BundleCatalog};
-use crate::engine::hya_bus::{CallContext, Endpoint, Error, Offer, Spec};
+use crate::engine::hya_bus::{CallContext, Endpoint, Error, Offer, Reply, Spec};
 use crate::engine::{AgentCatalog, RuntimeRegistry, RuntimeSource, TurnBinding};
 use crate::provider::ProviderRouter;
 use crate::tool::ToolRegistry;
@@ -33,7 +33,7 @@ impl Endpoint for Probe {
         ctx: CallContext,
         spec: Option<&'a Spec>,
         mut body: Vec<u8>,
-    ) -> BoxFuture<'a, Result<Vec<u8>, Error>> {
+    ) -> BoxFuture<'a, Result<Reply, Error>> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.started.notify_one();
@@ -44,7 +44,7 @@ impl Endpoint for Probe {
             if !self.echo {
                 body.insert(0, spec.map_or(0, |s| s.revision as u8));
             }
-            Ok(body)
+            Ok(body.into())
         })
     }
 }
@@ -427,7 +427,7 @@ async fn payload_limit_applies_before_dispatch_and_after_response() {
         .invoke_bus(context(id), &contract(1), None, body.clone(), |_, _| true)
         .await
         .unwrap();
-    assert_eq!(reply, body);
+    assert_eq!(reply.payload, body);
     assert_eq!(
         engine
             .invoke_bus(
@@ -476,7 +476,7 @@ async fn exact_dispatch_after_discovery_and_session_cancellation() {
         .await
         .unwrap();
     assert_eq!(selected.provider, A);
-    assert_eq!(result, [1, 42]);
+    assert_eq!(result.payload, [1, 42]);
     assert_eq!(a.calls.load(Ordering::SeqCst), 1);
     assert_eq!(b.calls.load(Ordering::SeqCst), 0);
     let ctx = context(id);
