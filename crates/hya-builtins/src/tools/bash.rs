@@ -180,10 +180,10 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
             let render = |bytes: &[u8]| {
                 preview.as_ref()?;
                 let text = String::from_utf8_lossy(bytes);
-                head_tail_preview(&text, "artifact://probe", bytes.len())?;
+                head_tail_preview(&text, "artifact://probe")?;
                 let path = spill_output(bytes, &wd, len).ok()?;
                 let handle = format!("artifact://{}", path.file_name()?.to_str()?);
-                let truncated = head_tail_preview(&text, &handle, bytes.len())?;
+                let truncated = head_tail_preview(&text, &handle)?;
                 Some((truncated, Some(path), Some(handle)))
             };
             match remaining {
@@ -195,7 +195,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
                 Output::Spill(tmp, file) => {
                     drop(file);
                     let path = tmp.path().join("output");
-                    // Rank the private capture, never a path supplied by a tool or a hook.
+                    // Preview the private capture, never a path supplied by a tool or a hook.
                     if preview.is_some()
                         && let Ok(bytes) = std::fs::read(&path)
                         && let Some(result) = render(&bytes)

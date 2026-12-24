@@ -1,6 +1,8 @@
 //! Global tool-output size guard for default and coding tool envelopes.
 
-use crate::tool::preview::{PREVIEW_HEAD_BYTES, PREVIEW_TAIL_BYTES, Preview};
+use crate::tool::preview::{
+    PREVIEW_HEAD_BYTES, PREVIEW_MIN_OMITTED_BYTES, PREVIEW_TAIL_BYTES, Preview,
+};
 use crate::tool::uri::{ArtifactId, ArtifactStore};
 use crate::tool::{MAX_CODING_ATTACHMENT_BYTES as ATT, ToolResultPolicy};
 use hya_domain::domain::{Message, Part, ToolPartState, context::current_turn_start};
@@ -83,75 +85,73 @@ tokio::task_local! { pub static RECENT_ARTIFACTS: Vec<ArtifactId>; }
 // (including Code Mode) and user-issued commands retain their contract.
 tokio::task_local! { pub static BASH_PREVIEW: Preview; }
 
-pub fn head_tail_preview(text: &str, artifact: &str, total_bytes: usize) -> Option<String> {
-    if text.len() <= PREVIEW_HEAD_BYTES + PREVIEW_TAIL_BYTES {
+/// Replace the middle of a long text with a marker that names its artifact.
+/// Both cuts prefer a line break in the inner half of their part. Returns
+/// `None` when the text is short or the marker would save next to nothing.
+pub fn head_tail_preview(text: &str, artifact: &str) -> Option<String> {
+    let tail_from = text.len().checked_sub(PREVIEW_TAIL_BYTES)?;
+    if tail_from <= PREVIEW_HEAD_BYTES {
         return None;
     }
-    let mut h_end = text.floor_char_boundary(PREVIEW_HEAD_BYTES.min(text.len()));
-    if let Some(nl) = text[h_end / 2..h_end].rfind('\n') {
-        h_end = h_end / 2 + nl + 1;
+    let half = text.floor_char_boundary(PREVIEW_HEAD_BYTES / 2);
+    let mut head_end = text.floor_char_boundary(PREVIEW_HEAD_BYTES);
+    if let Some(nl) = text[half..head_end].rfind('\n') {
+        head_end = half + nl + 1;
     }
-    let raw_t_start = text.len().saturating_sub(PREVIEW_TAIL_BYTES).max(h_end);
-    let mut t_start = text.ceil_char_boundary(raw_t_start);
-    let search_end = text.floor_char_boundary((t_start + PREVIEW_TAIL_BYTES / 2).min(text.len()));
-    if t_start < search_end
-        && let Some(nl) = text[t_start..search_end].find('\n')
-    {
-        t_start = t_start + nl + 1;
+    let mut tail_start = text.ceil_char_boundary(tail_from);
+    let half = text.floor_char_boundary(tail_from + PREVIEW_TAIL_BYTES / 2);
+    if let Some(nl) = text[tail_start..half].find('\n') {
+        tail_start += nl + 1;
     }
-    if t_start <= h_end || h_end + (text.len() - t_start) + 160 >= text.len() {
+    let (head, omitted, tail) = (
+        &text[..head_end],
+        &text[head_end..tail_start],
+        &text[tail_start..],
+    );
+    if omitted.len() < PREVIEW_MIN_OMITTED_BYTES {
         return None;
     }
-    let head = &text[..h_end];
-    let tail = &text[t_start..];
-    let omitted = &text[h_end..t_start];
-    let omitted_bytes = omitted.len();
-    let omitted_lines = omitted.bytes().filter(|&b| b == b'\n').count();
-    let sep_before = if head.is_empty() || head.ends_with('\n') {
-        ""
-    } else {
-        "\n"
-    };
-    let sep_after = if tail.is_empty() { "" } else { "\n" };
-    let lines_note = if omitted_lines > 0 {
-        format!(" ({omitted_lines} lines)")
-    } else {
-        String::new()
+    let sep = if head.ends_with('\n') { "" } else { "\n" };
+    let lines = match omitted.matches('\n').count() {
+        0 => String::new(),
+        n => format!(" ({n} lines)"),
     };
     Some(format!(
-        "{head}{sep_before}[… {omitted_bytes} bytes{lines_note} omitted from {total_bytes} bytes total. Full output: {artifact} — use `read` with `{artifact}` (offset/limit) or `{artifact}?search=words`.]{sep_after}{tail}"
+        "{head}{sep}[… {} bytes{lines} omitted from {} bytes total. Full output: {artifact} — use `read` with `{artifact}` (offset/limit) or `{artifact}?search=words`.]\n{tail}",
+        omitted.len(),
+        text.len(),
     ))
 }
 
-pub fn mcp_preview(
-    o: &Value,
-    store: &ArtifactStore,
-    name: &str,
-    _preview: &Preview,
-) -> Option<Value> {
-    let text = o.get("output")?.as_str()?;
-    if !Preview::eligible(text.len() as u64) {
-        return None;
+/// Bound a text-only MCP result. The envelope holds the text twice, as `output`
+/// and as `content`, so never cut or store its JSON: a short text stays whole
+/// and a long one is previewed or cut from the raw text. `previews` says that
+/// the model can read the artifact.
+pub fn cap_mcp_text(mut o: Value, store: &ArtifactStore, name: &str, previews: bool) -> Value {
+    let Some(text) = o.get("output").and_then(Value::as_str) else {
+        return cap_text(o, Some((store, name)));
+    };
+    if slen(&o) <= MAX_TOOL_OUTPUT_CHARS {
+        return o;
     }
-    let probe = head_tail_preview(text, "artifact://probe", text.len())?;
-    if probe.is_empty() {
-        return None;
+    if head_tail_preview(text, "artifact://probe").is_none() {
+        if let Some(fields) = o.as_object_mut() {
+            fields.remove("content");
+        }
+        return o;
     }
-    let artifact = store
-        .store(name, "text/plain", text.as_bytes())
-        .ok()?
-        .handle();
-    let output = head_tail_preview(text, &artifact, text.len())?;
-    Some(json!({"title": name, "output": output, "metadata": {
-        "truncated": true, "artifact": artifact, "originalBytes": text.len(),
-        "returnedBytes": output.len(), "compressionStrategy": "head_tail"
-    }}))
-}
-
-pub fn preview_text(selected: &str, artifact: &str, len: usize) -> String {
-    format!(
-        "[Selected excerpts from {len} bytes. Read {artifact} or append ?search=words.]\n{selected}"
-    )
+    if previews
+        && Preview::eligible(text.len() as u64)
+        && let Ok(stored) = store.store(name, "text/plain", text.as_bytes())
+        && let artifact = stored.handle()
+        && let Some(output) = head_tail_preview(text, &artifact)
+    {
+        return json!({"title": name, "metadata": {
+            "truncated": true, "artifact": artifact, "originalBytes": text.len(),
+            "returnedBytes": output.len(), "compressionStrategy": "head_tail"
+        }, "output": output});
+    }
+    cap_text(Value::String(text.to_owned()), Some((store, name)))
 }
 
 pub const MAX_TOOL_OUTPUT_CHARS: usize = 5000;
@@ -549,6 +549,43 @@ mod tests {
     }
 
     #[test]
+    fn head_tail_preview_cuts_on_char_boundaries_and_saves_bytes() {
+        let uri = "artifact://tool_1798106587289_94064_0.txt";
+        for (unit, line) in ["中", "🦀", "é", "x"]
+            .into_iter()
+            .flat_map(|c| [(c, ""), (c, "\n")])
+        {
+            let body = format!("{}{line}", unit.repeat(20)).repeat(700);
+            // Every alignment of the cuts against a line of up to 81 bytes.
+            for pad in 0..=81 {
+                let text = "a".repeat(pad) + &body;
+                let got = head_tail_preview(&text, uri).unwrap();
+                let (head, rest) = got.split_once("[… ").unwrap();
+                let (marker, tail) = rest.split_once(".]\n").unwrap();
+                let omitted: usize = marker.split(' ').next().unwrap().parse().unwrap();
+                let head = if line.is_empty() {
+                    head.strip_suffix('\n').unwrap()
+                } else {
+                    head
+                };
+                assert!(text.starts_with(head) && text.ends_with(tail));
+                assert_eq!(head.len() + omitted + tail.len(), text.len());
+                assert!(marker.contains(&format!("from {} bytes total", text.len())));
+                assert!(head.len() <= PREVIEW_HEAD_BYTES && tail.len() <= PREVIEW_TAIL_BYTES);
+                assert!(
+                    head.len() >= PREVIEW_HEAD_BYTES / 2 - 3
+                        && tail.len() >= PREVIEW_TAIL_BYTES / 2
+                );
+            }
+        }
+        for n in (8000..9000).step_by(20) {
+            let text = "x".repeat(n);
+            assert_eq!(head_tail_preview(&text, uri).is_some(), n >= 8192 + 512);
+            assert!(head_tail_preview(&text, uri).is_none_or(|p| p.len() < n));
+        }
+    }
+
+    #[test]
     fn mcp_preserves_original_json_for_follow_up() {
         let dir = tempfile::tempdir().unwrap();
         let store = ArtifactStore::new(dir.path().join("art"));
@@ -558,8 +595,7 @@ mod tests {
         let raw = Value::Array(rows).to_string();
         assert!(raw.len() > 8192);
         let output = json!({"title":"","output":raw,"content":[{"type":"text","text":raw}]});
-        let p = Preview::new(8192, "check service status".into());
-        let summary = mcp_preview(&output, &store, "mcp__api__get", &p).unwrap();
+        let summary = cap_mcp_text(output, &store, "mcp__api__get", true);
         assert_eq!(summary["metadata"]["compressionStrategy"], "head_tail");
         let uri = summary["metadata"]["artifact"].as_str().unwrap();
         let id = crate::tool::handle::ArtifactId::parse(uri.strip_prefix("artifact://").unwrap())

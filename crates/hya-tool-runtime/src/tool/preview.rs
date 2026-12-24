@@ -28,6 +28,9 @@ pub struct Preview {
 pub const PREVIEW_THRESHOLD_BYTES: u64 = 8 * 1024;
 pub const PREVIEW_HEAD_BYTES: usize = 3 * 1024;
 pub const PREVIEW_TAIL_BYTES: usize = 5 * 1024;
+/// Show the whole text rather than hide less than this. Longer than any marker,
+/// so a preview is always shorter than its source.
+pub const PREVIEW_MIN_OMITTED_BYTES: usize = 512;
 
 impl Preview {
     /// Leave room for subsequent calls. Use the existing calibrated estimator
@@ -39,8 +42,8 @@ impl Preview {
         }
     }
 
-    /// Only offer truncation + artifact handle if the body exceeds 8 KiB and
-    /// remains searchable via `read`.
+    /// A body over 8 KiB gets a head and tail preview with an artifact handle,
+    /// as long as `read` can still load and search the artifact.
     pub fn eligible(bytes: u64) -> bool {
         bytes > PREVIEW_THRESHOLD_BYTES && bytes <= MAX_FILE_URI_BODY
     }

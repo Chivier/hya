@@ -107,20 +107,23 @@ processes with `background: true, service: true`.
 The headless [run time budget](../advanced/automation.md#1-one-shot-scripting--ci-hya-exec-and-hya--p)
 can shorten the effective timeout.
 
-### Ranked tool results and artifact search
+### Long tool results and artifact search
 
-When the model has the standard `read` tool, Hya can shorten direct foreground
-`bash` results and text-only MCP results larger than 4,096 bytes, up to 16 MiB.
-The model receives selected excerpts in source order, the original byte count,
-and an `artifact://` handle. Bash keeps the exit status or timeout notice.
-If the capture limit stops a command, only the captured bytes are available.
+When the model has the standard `read` tool, Hya shortens direct foreground
+`bash` results and text-only MCP results larger than 8 KiB (8,192 bytes), up to
+16 MiB. The model receives up to the first 3 KiB and the last 5 KiB, cut at line
+breaks where possible. A marker between them gives the number of bytes and lines
+left out and an `artifact://` handle for the full text. If shortening would leave
+out less than 512 bytes, the model receives the whole text instead. Bash keeps
+the exit status or timeout notice. If the capture limit stops a command, only
+the captured bytes are available.
 
-Hya ranks lines using words from the current user request, common diagnostic
-markers, and unusual lines in repeated logs. For a JSON array of objects up to
-2 MiB and 10,000 records, it can select rows with rare field values. Line and
-row numbers start at 1. A row number refers to an array position, independent
-of how the original JSON was formatted. A preview may omit important lines.
-Use `read` for exact text or `?q=.271.status` for a zero-based JSON path.
+The preview does not look at the content, so an important line in the middle is
+not shown. Search the artifact, use `read` with `offset` and `limit` for exact
+text, or add `?q=.271.status` for a zero-based JSON path. Search ranks matching
+lines. For a JSON array of objects up to 2 MiB and 10,000 records, it ranks rows
+instead. Line and row numbers start at 1. A row number refers to an array
+position, independent of how the original JSON was formatted.
 
 | Example `read` path | Result |
 |---|---|
@@ -136,17 +139,18 @@ source in the current worktree. It never scans the output directory for
 other sessions. Multi-source and recent searches are features of the built-in
 `read` tool. If history was compacted, use the explicit ID when available.
 
-The excerpt budget uses one eighth of the estimated remaining model window,
-clamped to 800–2,000 estimated tokens for Bash and 800–1,500 for MCP. Handles
-and status notices are additional. Search shares 2,000 estimated tokens across
-the requested sources. Search runs on demand and needs no separate index.
-Bash reuses its expiring capture file. MCP saves the normalized text in the
-worktree's artifact store. The result metadata includes `artifact`,
-`originalBytes`, `returnedBytes` and `compressionStrategy` (`ranked`).
+Search shares 2,000 estimated tokens across the requested sources. It runs on
+demand and needs no separate index. Bash reuses its expiring capture file. MCP
+saves the raw text in the worktree's artifact store. The metadata of a shortened
+result includes `artifact`, `originalBytes`, `returnedBytes` and
+`compressionStrategy` (`head_tail`). Sessions recorded by older versions may
+contain `ranked` instead.
 
 Small results, explicit file reads, direct user shell commands, Code Mode's
 internal calls and the Actions view keep their existing behavior. If storage
-is unavailable or the output exceeds 16 MiB, the usual output limits apply.
+is unavailable, the output exceeds 16 MiB or the model has no `read` tool, the
+usual output limits apply. A text-only MCP result below the preview limit always
+reaches the model whole.
 
 ### Background jobs
 

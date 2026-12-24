@@ -34,7 +34,9 @@ use super::messages::hidden_behind;
 use crate::core_kernel::CoreError;
 use crate::core_kernel::kernel::file_snapshot::{BatchBlobBudget, FileCapture, observation};
 use crate::core_kernel::kernel::{ToolCall, ToolFileCheckpoint, WorkspaceWatches};
-use crate::core_kernel::output_cap::{cap_tool_output_spilling, cap_tool_output_with_policy};
+use crate::core_kernel::output_cap::{
+    cap_mcp_text, cap_tool_output_spilling, cap_tool_output_with_policy,
+};
 use crate::engine::hooks::{
     HookChain, HookPoint, ToolVisibilityOutcome, TurnHookGrants, activation_hook_for,
 };
@@ -2272,32 +2274,18 @@ impl OwnedGate {
                 let mcp = r.call.name.as_str().starts_with("mcp__")
                     && r.policy == ToolResultPolicy::Default
                     && !replaced
-                    && o.get("attachments").is_none()
-                    && o.get("output")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| crate::tool::preview::Preview::eligible(s.len() as u64));
+                    && o.get("attachments").is_none();
                 let store = ctx.engine.artifacts.store(ctx.wd());
                 // Capping may spill to disk, so keep it off the async workers.
                 let policy = r.policy;
                 let name = r.call.name.clone();
-                let preview = ctx
-                    .preview
-                    .as_ref()
-                    .filter(|_| mcp)
-                    .map(|model| model.preview.clone());
+                let previews = ctx.preview.is_some();
                 let capped = tokio::task::spawn_blocking(move || {
-                    if let Some(mut preview) = preview {
-                        preview.tokens = preview.tokens.min(1500);
-                        if let Some(result) = crate::core_kernel::output_cap::mcp_preview(
-                            &o,
-                            &store,
-                            name.as_str(),
-                            &preview,
-                        ) {
-                            return result;
-                        }
+                    if mcp {
+                        cap_mcp_text(o, &store, name.as_str(), previews)
+                    } else {
+                        cap_tool_output_spilling(o, policy, &store, name.as_str())
                     }
-                    cap_tool_output_spilling(o, policy, &store, name.as_str())
                 })
                 .await
                 .map_err(|e| {

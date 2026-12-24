@@ -5797,6 +5797,74 @@ async fn ranked_bash_avoids_unnecessary_context_rewrite() {
     assert!(compactions(&fx.log().await).is_empty());
 }
 
+/// Returns one text in the envelope that the MCP bridge builds.
+struct McpDump(String);
+
+impl Tool for McpDump {
+    fn name(&self) -> &str {
+        "mcp__docs__dump"
+    }
+    fn schema(&self) -> ToolSchema {
+        crate::fixtures::tool("mcp__docs__dump", "dump", json!({"type": "object"}))
+    }
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolCtx,
+        _input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            Ok(json!({"title": "", "metadata": {}, "output": self.0,
+                "content": [{"type": "text", "text": self.0}]}))
+        })
+    }
+}
+
+async fn mcp_text_reaches_the_model_whole_or_with_a_raw_artifact() {
+    let rows = |n| {
+        (0..n)
+            .map(|i| format!("row {i:04} \"{}\"\n", "v".repeat(36)))
+            .collect::<String>()
+    };
+    // 4.3, 7.7 and 8.3 KB stay whole. The multibyte text used to end the turn.
+    for (body, whole) in [
+        (rows(90), true),
+        (rows(160), true),
+        (rows(173), true),
+        (rows(200), false),
+        (format!("a{}", "中".repeat(4000)), false),
+    ] {
+        let mut fx = fixture(
+            "mcp-text",
+            FakeProvider::scripted_turns(vec![call("mcp__docs__dump", json!({})), text("done")])
+                .with_max_context(200_000),
+        )
+        .await;
+        fx.tools.push(Arc::new(McpDump(body.clone())));
+        fx.expect_stop("go").await;
+        let requests = fx.provider.requests();
+        let output = assistant_parts(&requests[1])
+            .find_map(|part| match part {
+                Part::Tool {
+                    state: ToolPartState::Completed { output, .. },
+                    ..
+                } => Some(output),
+                _ => None,
+            })
+            .unwrap();
+        if whole {
+            assert_eq!(output["output"], body);
+            continue;
+        }
+        assert_eq!(output["metadata"]["originalBytes"], body.len());
+        let uri = output["metadata"]["artifact"].as_str().unwrap();
+        let stored = fx
+            .dir
+            .join(".hya/tool-output")
+            .join(uri.strip_prefix("artifact://").unwrap());
+        assert_eq!(std::fs::read_to_string(stored).unwrap(), body);
+    }
+}
+
 async fn auto_compaction_folds_oversized_final_tool_result_through_hard_admission() {
     let dir = super::support::TestDir::new("oversized-tail-admission");
     let store = SessionStore::connect(":memory:").await.unwrap();
@@ -6051,6 +6119,7 @@ async fn kernel_suite_8() {
 #[tokio::test]
 async fn kernel_suite_9() {
     ranked_bash_avoids_unnecessary_context_rewrite().await;
+    mcp_text_reaches_the_model_whole_or_with_a_raw_artifact().await;
     auto_compaction_folds_oversized_final_tool_result_through_hard_admission().await;
     goal_checkpoint_uses_prepared_tools_on_round_zero().await;
 }

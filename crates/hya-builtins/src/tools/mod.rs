@@ -626,7 +626,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
         let ctx = ToolCtx::new(dir.path().to_owned(), plane, CancellationToken::new());
-        for (size, blocked) in [(8192, false), (8400, false), (8400, true)] {
+        for (size, blocked) in [(8400, false), (9000, false), (9000, true)] {
             let body = "x".repeat(size);
             fs::write(dir.path().join("log"), &body).unwrap();
             if blocked {
@@ -640,11 +640,11 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            if size == 8192 || blocked {
+            if size == 8400 || blocked {
                 assert_eq!(out["output"], format!("{body}\n[exit code: 0]"));
                 assert!(out["metadata"].get("artifact").is_none());
             } else {
-                assert_eq!(out["metadata"]["originalBytes"], 8400);
+                assert_eq!(out["metadata"]["originalBytes"], 9000);
                 assert_eq!(out["metadata"]["compressionStrategy"], "head_tail");
             }
         }
