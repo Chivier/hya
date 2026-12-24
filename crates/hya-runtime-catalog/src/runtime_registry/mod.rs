@@ -3295,6 +3295,9 @@ impl TurnBinding {
         for (id, c) in [0, 2].into_iter().flat_map(|k| &by_kind[k]) {
             if self.refuses_tool(&names, id) {
                 withheld.extend(self.refusal_keys(id, c, false));
+                // This agent has lost its names, whoever serves them below.
+                let lost = c.names().chain(&c.aliases);
+                withheld.extend(lost.map(|n| format!("harness:tool/{n}")));
             }
         }
         withheld.extend(names);
