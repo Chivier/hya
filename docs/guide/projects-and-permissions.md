@@ -12,13 +12,13 @@ Over hya.v2, send `additionalRoots: ["/absolute/dir"]` on create or `additionalR
 
 ## Checkout trust on new folders
 
-Repositories can ship shared settings and extensions inside `.hya/`—including `.hya/config.toml`, `.hya/bundles/`, `.hya/plugins/`, `.hya/workflows/`, `.hya/commands/`, and `.hya/skills/` (plus optional local overrides in `.hya/config.local.toml`).
+Repositories can ship shared settings and extensions inside `.hya/`—including `.hya/config.toml`, `.hya/bundles/`, `.hya/plugins/`, `.hya/workflows/`, `.hya/commands/`, `.hya/skills/`, and `.hya/tool-priority.toml` (plus optional local overrides in `.hya/config.local.toml`).
 
 So cloning an unfamiliar repo can never run surprise plugins or hooks behind your back, Hya pauses the first time you open a folder and asks how much you trust it:
 
 | Trust level | What Hya loads |
 | --- | --- |
-| `all` (**Trust All**) | Your personal config and skills **plus** the repository's `.hya/` config, bundles, plugins, workflows, commands, and skills. |
+| `all` (**Trust All**) | Your personal config and skills **plus** the repository's `.hya/` config, bundles, plugins, workflows, commands, and skills, and its [order of tool providers](../reference/configuration.md#the-order-of-a-project). |
 | `limited` (**Limited**) | Your personal config and personal skills (`~/.config/hya/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.agents/skills`) **only**—skipping everything inside the repository's `.hya/` folder. |
 | `none` | Blocks opening the folder completely. |
 

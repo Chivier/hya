@@ -51,6 +51,7 @@ Loaded only for registered Project roots whose checkout trust is set to `all` (s
 | --- | --- |
 | `<root>/AGENTS.md` | Project instructions loaded into session context. |
 | `<root>/.hya/config.toml`, `config.local.toml` | Shared and gitignored machine-local Project config overrides. |
+| `<root>/.hya/tool-priority.toml` | The Project's own [order of tool providers](configuration.md#the-order-of-a-project). |
 | `<root>/.hya/skills/<name>/SKILL.md` (or `.agents/skills/`) | Project skills. |
 | `<root>/.hya/commands/**/*.md` | Project slash commands. |
 | `<root>/.hya/workflows/*.hya.md` | Project Workflows. |

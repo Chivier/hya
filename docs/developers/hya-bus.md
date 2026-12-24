@@ -1,6 +1,6 @@
 # hya-bus
 
-**hya-bus** is Hya's unified, D-Bus-style dynamic mount plane across every bundle runtime—Native ABI v3 (`hya-bus` `3.1.0`), JS sidecar processes (`ProcessBus` v2), static declarative resources (`skills`, `agents`, `commands`, `MCP`), and host `Builtin` fallbacks. Every capability mounts into one `BusMountTable` with deterministic multi-mount topologies, explicit conflict reporting, decorator delegation (`bus::invoke_next`), per-call-chain cycle detection, and unified unary + streaming conduits.
+**hya-bus** is Hya's unified, D-Bus-style dynamic mount plane across every bundle runtime—Native ABI v3 (`hya-bus` `4.0.0`), JS sidecar processes (`ProcessBus` v2), static declarative resources (`skills`, `agents`, `commands`, `MCP`), and host `Builtin` fallbacks. Every capability mounts into one `BusMountTable` with deterministic multi-mount topologies, explicit conflict reporting, decorator delegation (`bus::invoke_next`), per-call-chain cycle detection, and unified unary + streaming conduits.
 
 ---
 
@@ -30,7 +30,7 @@ Every mounted capability is addressed by a canonical **mount point**:
 
 ### Tools with several providers
 
-Bundles can provide a tool with the same name without a conflict. Their order is the user's own order, then project bundles over global ones, any bundle over the built-in tool, and the later installed bundle over the earlier one. An update keeps the place of a bundle. Removing it and installing it again makes it the newest. `replaces` has no effect on tools.
+Bundles can provide a tool with the same name without a conflict. Their order is that of a [fully trusted Project](../reference/configuration.md#the-order-of-a-project), then the user's own order, then project bundles over global ones, any bundle over the built-in tool, and the later installed bundle over the earlier one. An update keeps the place of a bundle. Removing it and installing it again makes it the newest. `replaces` has no effect on tools.
 
 The first provider that can be called serves the name. An unavailable one, for example a process that does not start, keeps its place in the order while the next one serves. Once a provider has received a call, its result stands. `hya bus inspect hya.tool/<name>` and `/bus` show the order, the active provider and the unavailable ones, and `hya bus conflicts` lists every tool with several providers.
 
@@ -119,13 +119,13 @@ A provider mounted as `scoped` can return prepared events from any of these call
 
 ---
 
-## Authoring with `hya-bus` `3.1.0` (Native) & `ProcessBus` v2 (JS)
+## Authoring with `hya-bus` `4.0.0` (Native) & `ProcessBus` v2 (JS)
 
-Use the [independent SDK release](native-abi.md#1-get-hya-bundle-sdk) (layout 4, SDK `3.1.0`, exposing `sdk_features`: `"unified_mounts"`, `"invoke_next"`, `"bus_streams"`, `"scoped_bus"`, `"binary_driver"`, `"json_driver"`).
+Use the [independent SDK release](native-abi.md#1-get-hya-bundle-sdk) (layout 4, SDK `4.0.0`, exposing `sdk_features`: `"unified_mounts"`, `"invoke_next"`, `"bus_streams"`, `"scoped_bus"`, `"binary_driver"`, `"json_driver"`).
 
 ```toml
 [dependencies]
-hya-bus = { version = "3", path = "../sdk/crates/hya-bus" }
+hya-bus = { version = "4", path = "../sdk/crates/hya-bus" }
 ```
 
 ### Declare mounts in `bundle.yaml`
@@ -273,6 +273,6 @@ Each side grants the other its credit in frames. The adapter lets the host send 
 
 ## Inspecting the bus
 
-- **CLI (`hya bus`):** `hya bus tree`, `hya bus inspect <mount-point>` and `hya bus conflicts` show the mount table. `hya bus priority <tool>` shows and changes the order of a tool's providers (see the [CLI Reference](../reference/cli.md#hya-bus)).
-- **HTTP/gRPC (`hya.v2.Bus`):** `GET /v2/bus/mounts`, `GET /v2/bus/mounts/{point}` and `GET /v2/bus/conflicts` return it. `PUT /v2/bus/priority` changes the order of a tool's providers. `ANY /v2/bus/apis/{service}/{path}` and `ANY /v2/sessions/{session}/bus/apis/{service}/{path}` call a logical API, optionally with `?provider=<bundle_id>`, which must be a candidate of that mount and never falls back. Legacy `/v2/.../bundles/{bundle}/...` routes reach the named bundle, or the one that replaces it or ranks above it on its `hya.api/<service>` mount (see [Protocol & SDK](protocol-and-sdk.md#bus-inspection--logical-api-routing-bus)).
-- **Interactive TUI (`/bus`):** Shows the mounts by domain with their provider or pipeline order, and a banner for conflicts. In a tool with several providers, `u` and `d` move the selected one, and `a` returns to the default order.
+- **CLI (`hya bus`):** `hya bus tree`, `hya bus inspect <mount-point>` and `hya bus conflicts` show the mount table. `hya bus priority <tool>` shows and changes the order of a tool's providers, with `--project` for one Project (see the [CLI Reference](../reference/cli.md#hya-bus)).
+- **HTTP/gRPC (`hya.v2.Bus`):** `GET /v2/bus/mounts`, `GET /v2/bus/mounts/{point}` and `GET /v2/bus/conflicts` return it. `PUT /v2/bus/priority` changes the order of a tool's providers, for the user or for one Project. `ANY /v2/bus/apis/{service}/{path}` and `ANY /v2/sessions/{session}/bus/apis/{service}/{path}` call a logical API, optionally with `?provider=<bundle_id>`, which must be a candidate of that mount and never falls back. Legacy `/v2/.../bundles/{bundle}/...` routes reach the named bundle, or the one that replaces it or ranks above it on its `hya.api/<service>` mount (see [Protocol & SDK](protocol-and-sdk.md#bus-inspection--logical-api-routing-bus)).
+- **Interactive TUI (`/bus`):** Shows the mounts by domain with their provider or pipeline order, and a banner for conflicts. In a tool with several providers, `u` and `d` move the selected one, and `a` returns to the default order. In a fully trusted Project, `p` chooses whether changes are saved for you or for the Project.
