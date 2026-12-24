@@ -170,6 +170,13 @@ The environment variable `HYA_JOB_ID` holds the job id.
   On normal main-shell exit, lingering descendants are not killed immediately; instead they
   are captured as residual processes (matching the job's process group or per-job capture
   scope marker on Linux and macOS, excluding zombies) and reported separately.
+- **Processes left behind.** After the shell exits, Hya keeps control of what it left
+  running, for services too, until the last of those processes exits. `job` op `stop`, the
+  job's `timeout`, the time budget, a subagent's turn end, session archive or deletion, and
+  shutdown end them as they would end the job itself, and `notify` keeps matching their
+  output. The job is already finished, so stopping them sends no second completion notice.
+  For example, after `npm run dev & echo started` reports `exited 0`, stopping that job id
+  stops the server.
 - **Services.** Use `{"command":"npm run dev","background":true,"service":true}` for a
   server or watcher that must stay running after `hya exec` exits. A service starts in
   its own process session without ownership or capture scope markers, can survive a
@@ -177,14 +184,14 @@ The environment variable `HYA_JOB_ID` holds the job id.
   `service: true` requires `background: true` and rejects `tty: true` and `timeout`. Bash
   reports the flag as `metadata.service`. Check readiness in a separate foreground call,
   for example by curling the server's port.
-- **Managed jobs.** A session can have up to 16 running jobs. Session archive and
+- **Managed jobs.** A session can have up to 16 jobs with live processes. Session archive and
   graceful `hya server` shutdown stop all tracked jobs, including services.
   When you delete a session, the server stops tracked jobs in that session and
   its children and waits for their final event writes before removing the sessions.
   While hya supervises a service, `job` can list, wait for, and stop it.
 - **Output notices (`notify`).** `{"command":"npm run dev","background":true,"notify":"ready|error"}`
-  watches the job's output while it runs. Each output line that matches the regex
-  ([Rust `regex` syntax](https://docs.rs/regex/latest/regex/#syntax)) is delivered to the model
+  watches the job's output while any of its processes runs. Each output line that matches
+  the regex ([Rust `regex` syntax](https://docs.rs/regex/latest/regex/#syntax)) is delivered to the model
   as a notice, the same way as a completion notice: appended to the next tool result during a
   turn, or as the prompt of a new turn when the main session is idle. Matches that arrive
   close together are delivered in one notice. A notice holds at most 50 lines, each cut to
@@ -207,18 +214,21 @@ The environment variable `HYA_JOB_ID` holds the job id.
   signals without misclassifying plain `kill -9` or `exit 137` as OOM. When live
   processes belonging to the job remain after the main shell exits, the notice lists
   them separately after `Last lines:` under `Residual processes still running:` with each
-  PID and command. If the session is in a turn, the notice is appended to the next tool
-  result. If the session is idle, Hya starts a turn with the notice as its prompt, for the
-  main session only. A job that was stopped on request sends no notice.
+  PID and command; `job` op `stop` ends them. If the session is in a turn, the notice is
+  appended to the next tool result. If the session is idle, Hya starts a turn with the
+  notice as its prompt, for the main session only. A job that was stopped on request sends
+  no notice.
 - **`job` tool.** `{"op":"list"}` shows every job of the session with its status
   (including OOM indication), runtime, service tag, output file, and any residual
   processes. `{"op":"wait","ids":["j1a2b3c"],"timeout":600}` blocks until
   one of the jobs finishes or the timeout elapses. Without `ids` it watches running finite
-  jobs, running services with a `notify` pattern, and jobs with pending notices. Explicit
+  jobs, running services with a `notify` pattern, finished jobs with a `notify` pattern that
+  left processes behind, and jobs with pending notices. Explicit
   ids can include any of the session's jobs. The default wait is 300 seconds (at most
   3,600), and the run's time budget can shorten it.
-  `{"op":"stop","ids":["j1a2b3c"]}` kills the jobs' process groups. `wait` also returns
-  when a watched job prints a line that matches its `notify` regex.
+  `{"op":"stop","ids":["j1a2b3c"]}` kills the jobs' process groups, including processes
+  left behind by a finished job. `wait` also returns when a watched job prints a line that
+  matches its `notify` regex.
   `{"op":"input","ids":["j1a2b3c"],"text":"print(1 + 1)\n"}` writes `text` to the terminal
   of one running `tty` job; include `\n` to press Enter and `\u0003` to send Ctrl-C. It
   returns the output that follows, once the output has been quiet for 0.5 seconds or after

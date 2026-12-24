@@ -184,9 +184,12 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
                 .collect();
             let mut lines: Vec<String> = stopped
                 .iter()
-                .map(|i| match i.reason {
-                    Some(_) => format!("stopped {}", row(i)),
-                    None => format!("stop requested, still exiting: {}", row(i)),
+                .map(|i| {
+                    if i.running() || !i.residual_processes.is_empty() {
+                        format!("stop requested, still exiting: {}", row(i))
+                    } else {
+                        format!("stopped {}", row(i))
+                    }
                 })
                 .collect();
             if !already.is_empty() {

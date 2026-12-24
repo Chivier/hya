@@ -339,7 +339,8 @@ async fn start_background(
     };
     let stop = tokio_util::sync::CancellationToken::new();
     let lifetime = timeout.map(Duration::from_secs);
-    let (pgid, done) = BudgetGroup::spawn_background(proc, dl, stop.clone(), lifetime, service)?;
+    let (pgid, done, released) =
+        BudgetGroup::spawn_background(proc, dl, stop.clone(), lifetime, service)?;
     let input = pty.map(|p| p.pump(&log)).transpose()?;
     let pattern = notify.as_ref().map(|r| r.as_str().to_owned());
     let cwd_s = display_path(cwd);
@@ -356,6 +357,7 @@ async fn start_background(
             output_path: log.clone(),
             stop,
             done,
+            released,
             sink: ctx.jobs.clone(),
             input,
             notify,

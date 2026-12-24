@@ -123,6 +123,11 @@ struct Job {
     stop: CancellationToken,
     stop_reason: Option<JobEndReason>,
     end: Option<JobEnd>,
+    /// Supervision is over: no process of the job is left to stop or watch.
+    /// The shell's end sets only `end`; processes it left behind stay held.
+    released: bool,
+    /// Output length when the completion notice was taken.
+    noticed_len: u64,
     // The process can exit before the sink finishes appending JobFinished.
     finish_recorded: bool,
     notified: bool,
@@ -159,6 +164,18 @@ impl Job {
     }
     fn pending(&self) -> bool {
         (self.end.is_some() && !self.notified) || !self.matches.is_empty()
+    }
+    /// Whether waiting can still bring news: the shell's end or, for a
+    /// job held after it, a line matching `notify`.
+    fn awaited(&self) -> bool {
+        self.end.is_none() || (!self.released && self.notify.is_some())
+    }
+    /// Drop undelivered notices: a job stopped on request (by the model, an
+    /// archive, a subagent's turn end, or shutdown) needs none.
+    fn silence(&mut self) {
+        self.notified = true;
+        self.matches.clear();
+        self.dropped_matches = 0;
     }
 }
 
@@ -254,7 +271,11 @@ pub struct NewJob {
     pub pgid: u32,
     pub output_path: PathBuf,
     pub stop: CancellationToken,
+    /// Resolves when the shell exits or the job is killed.
     pub done: oneshot::Receiver<JobEnd>,
+    /// Resolves (or closes) once supervision ends, with any processes that
+    /// survived it. Until then `stop` still kills what the shell left behind.
+    pub released: oneshot::Receiver<Vec<ResidualProcess>>,
     /// Host sink for this session's events and wakes, if any.
     pub sink: Option<Arc<dyn JobSink>>,
     /// Writer to the job's terminal, for a job started with `tty: true`.
@@ -310,7 +331,7 @@ impl JobHub {
         let map = self.lock();
         let running = map
             .get(&session)
-            .map_or(0, |s| s.jobs.values().filter(|j| j.end.is_none()).count());
+            .map_or(0, |s| s.jobs.values().filter(|j| !j.released).count());
         if running >= MAX_RUNNING_PER_SESSION {
             return Err(format!(
                 "this session already has {running} running background jobs (the limit is {MAX_RUNNING_PER_SESSION}); stop one with `job` before starting another"
@@ -344,6 +365,7 @@ impl JobHub {
             output_path,
             stop,
             done,
+            released,
             sink,
             input,
             notify,
@@ -369,6 +391,8 @@ impl JobHub {
                 stop,
                 stop_reason: None,
                 end: None,
+                released: false,
+                noticed_len: 0,
                 finish_recorded: false,
                 notified: false,
                 input: input.map(Arc::new),
@@ -411,7 +435,11 @@ impl JobHub {
             let end = done
                 .await
                 .unwrap_or_else(|_| JobEnd::simple(None, JobEndReason::Lost));
-            hub.finish(session, &id, end).await;
+            // `finish` sets the end before it first yields. A release must not
+            // wait for its event writes.
+            tokio::join!(hub.clone().finish(session, &id, end), async {
+                hub.release(session, &id, released.await.ok());
+            });
         });
         self.changed.send_modify(|g| *g += 1);
         info
@@ -432,12 +460,8 @@ impl JobHub {
             j.end = Some(end.clone());
             j.ended = Some(Instant::now());
             j.input = None;
-            // A job stopped on request (by the model, an archive, a
-            // subagent's turn end, or shutdown) needs no notice.
             if j.stop_reason.is_some() {
-                j.notified = true;
-                j.matches.clear();
-                j.dropped_matches = 0;
+                j.silence();
             }
             (end, Self::claim_wake(s))
         };
@@ -469,6 +493,22 @@ impl JobHub {
         }
     }
 
+    /// Supervision of job `id` ended. Its completion was announced when the
+    /// shell exited, so this records and announces nothing.
+    fn release(&self, session: SessionId, id: &str, survivors: Option<Vec<ResidualProcess>>) {
+        if let Some(j) = self
+            .lock()
+            .get_mut(&session)
+            .and_then(|s| s.jobs.get_mut(id))
+        {
+            j.released = true;
+            if let (Some(end), Some(left)) = (&mut j.end, survivors) {
+                end.residual_processes = left;
+            }
+        }
+        self.changed.send_modify(|g| *g += 1);
+    }
+
     /// Whether a wake loop should start for `s`; marks it started.
     fn claim_wake(s: &mut SessionJobs) -> bool {
         let wake = s.root
@@ -479,7 +519,8 @@ impl JobHub {
         wake
     }
 
-    /// Scan the output of job `id` for lines matching `re` until it ends.
+    /// Scan the output of job `id` for lines matching `re` until no
+    /// process of the job is left to write it.
     async fn watch_output(
         self: Arc<Self>,
         session: SessionId,
@@ -492,7 +533,7 @@ impl JobHub {
             let ended = {
                 let map = self.lock();
                 match map.get(&session).and_then(|s| s.jobs.get(&id)) {
-                    Some(j) => j.end.is_some(),
+                    Some(j) => j.released,
                     None => return,
                 }
             };
@@ -505,6 +546,7 @@ impl JobHub {
             off += chunk.len() as u64;
             let full = chunk.len() as u64 == WATCH_CHUNK;
             partial.extend_from_slice(&chunk);
+            let mut at = off - partial.len() as u64;
             let cut = partial
                 .iter()
                 .rposition(|&b| b == b'\n')
@@ -513,16 +555,16 @@ impl JobHub {
             if rest.len() > MAX_LINE_BYTES || (ended && !full && !rest.is_empty()) {
                 partial.append(&mut rest);
             }
-            let hits: Vec<String> = partial
+            // Each hit with the offset where its line ends.
+            let hits: Vec<(u64, String)> = partial
                 .split_inclusive(|&b| b == b'\n')
-                .map(String::from_utf8_lossy)
                 .map(|l| {
-                    l.trim_end_matches(['\n', '\r'])
-                        .replace('\r', "")
-                        .to_string()
+                    at += l.len() as u64;
+                    let l = String::from_utf8_lossy(l);
+                    (at, l.trim_end_matches(['\n', '\r']).replace('\r', ""))
                 })
-                .filter(|l| re.is_match(l))
-                .map(|l| l.chars().take(MAX_MATCH_LINE_CHARS).collect())
+                .filter(|(_, l)| re.is_match(l))
+                .map(|(at, l)| (at, l.chars().take(MAX_MATCH_LINE_CHARS).collect()))
                 .collect();
             partial = rest;
             if !hits.is_empty() {
@@ -532,9 +574,9 @@ impl JobHub {
                         return;
                     };
                     let Some(j) = s.jobs.get_mut(&id) else { return };
-                    // Once a finished job's notice went out, its tail covered these.
-                    if !(j.end.is_some() && j.notified) {
-                        for h in hits {
+                    if j.stop_reason.is_none() {
+                        // The completion notice's tail covered earlier lines.
+                        for (_, h) in hits.into_iter().filter(|(at, _)| *at > j.noticed_len) {
                             if j.matches.len() < MAX_PENDING_MATCHES {
                                 j.matches.push(h);
                             } else {
@@ -614,7 +656,10 @@ impl JobHub {
             .filter(|(id, j)| j.pending() && only.is_none_or(|w| w.contains(id)))
             .map(|(id, j)| {
                 let finished = j.end.is_some() && !j.notified;
-                j.notified |= finished;
+                if finished {
+                    j.notified = true;
+                    j.noticed_len = std::fs::metadata(&j.output_path).map_or(0, |m| m.len());
+                }
                 Delivery {
                     info: j.info(id),
                     finished,
@@ -629,7 +674,10 @@ impl JobHub {
         if let Some(s) = self.lock().get_mut(&session) {
             for d in taken {
                 if let Some(j) = s.jobs.get_mut(&d.info.id) {
-                    j.notified &= !d.finished;
+                    if d.finished {
+                        j.notified = false;
+                        j.noticed_len = 0;
+                    }
                     let later = std::mem::replace(&mut j.matches, d.lines);
                     j.matches.extend(later);
                     j.dropped_matches += d.dropped;
@@ -752,8 +800,9 @@ impl JobHub {
             .is_some_and(|s| s.waking || s.jobs.values().any(|j| !j.service && j.end.is_none()))
     }
 
-    /// Stop the running finite jobs of `session` without a completion
-    /// notice, and wait briefly for their process groups to end.
+    /// Stop the finite jobs of `session`, with any processes their shells
+    /// left behind, without a completion notice, and wait briefly for their
+    /// process groups to end.
     pub async fn stop_finite(&self, session: SessionId) -> Vec<JobInfo> {
         self.stop_matching(session, JobEndReason::Stopped, |_, j| !j.service)
             .await
@@ -773,8 +822,8 @@ impl JobHub {
             .is_some_and(|s| s.jobs.contains_key(id))
     }
 
-    /// Stop the named running jobs of `session` (all running jobs for
-    /// `None`) and wait briefly for their process groups to end.
+    /// Stop the named jobs of `session` (all jobs for `None`) that still
+    /// have processes, and wait briefly for their process groups to end.
     pub async fn stop(
         &self,
         session: SessionId,
@@ -798,10 +847,13 @@ impl JobHub {
             };
             s.jobs
                 .iter_mut()
-                .filter(|(id, j)| j.end.is_none() && matches(id, j))
+                .filter(|(id, j)| !j.released && matches(id, j))
                 .map(|(id, j)| {
                     j.stop_reason = Some(reason);
                     j.stop.cancel();
+                    if j.end.is_some() {
+                        j.silence();
+                    }
                     id.clone()
                 })
                 .collect()
@@ -815,7 +867,7 @@ impl JobHub {
                 map.get(&session).is_none_or(|s| {
                     targets
                         .iter()
-                        .all(|id| s.jobs.get(id).is_none_or(|j| j.end.is_some()))
+                        .all(|id| s.jobs.get(id).is_none_or(|j| j.released))
                 })
             })
             .await;
@@ -898,8 +950,7 @@ impl JobHub {
                         .filter(|(id, j)| match ids {
                             Some(w) => w.contains(id),
                             None => {
-                                j.pending()
-                                    || (j.end.is_none() && (!j.service || j.notify.is_some()))
+                                j.pending() || (j.awaited() && (!j.service || j.notify.is_some()))
                             }
                         })
                         .map(|(id, _)| id.clone())
@@ -915,7 +966,7 @@ impl JobHub {
                     .any(|id| s.jobs.get(id).is_some_and(Job::pending))
                     || watched
                         .iter()
-                        .all(|id| s.jobs.get(id).is_none_or(|j| j.end.is_some()))
+                        .all(|id| s.jobs.get(id).is_none_or(|j| !j.awaited()))
             })
         };
         if !watched.is_empty() {
@@ -926,12 +977,7 @@ impl JobHub {
         let running = self.lock().get(&session).map_or_else(Vec::new, |s| {
             watched
                 .iter()
-                .filter_map(|id| {
-                    s.jobs
-                        .get(id)
-                        .filter(|j| j.end.is_none())
-                        .map(|j| j.info(id))
-                })
+                .filter_map(|id| s.jobs.get(id).filter(|j| j.awaited()).map(|j| j.info(id)))
                 .collect()
         });
         (
@@ -977,7 +1023,7 @@ impl JobHub {
         let child = self
             .lock()
             .get(&session)
-            .is_some_and(|s| !s.root && s.jobs.values().any(|j| j.end.is_none()));
+            .is_some_and(|s| !s.root && s.jobs.values().any(|j| !j.released));
         if child && let Ok(rt) = tokio::runtime::Handle::try_current() {
             let hub = self.clone();
             rt.spawn(async move { hub.turn_ended(session).await });
@@ -986,9 +1032,11 @@ impl JobHub {
 
     /// Stop the jobs of an archived session in the background.
     pub fn stop_archived(self: &Arc<Self>, session: SessionId) {
-        if self.running(session) > 0
-            && let Ok(rt) = tokio::runtime::Handle::try_current()
-        {
+        let held = self
+            .lock()
+            .get(&session)
+            .is_some_and(|s| s.jobs.values().any(|j| !j.released));
+        if held && let Ok(rt) = tokio::runtime::Handle::try_current() {
             let hub = self.clone();
             rt.spawn(async move { hub.stop(session, None, JobEndReason::Shutdown).await });
         }
@@ -1062,6 +1110,7 @@ pub fn finished_notice(i: &JobInfo) -> String {
         for p in &i.residual_processes {
             let _ = write!(out, "\n  - pid {}: {}", p.pid, one_line(&p.command));
         }
+        out.push_str("\n`job` op `stop` ends them.");
     }
     out
 }
@@ -1137,6 +1186,7 @@ mod tests {
             output_path: PathBuf::new(),
             stop,
             done,
+            released: oneshot::channel().1,
             sink: None,
             input: None,
             notify: None,
@@ -1195,6 +1245,7 @@ mod tests {
             output_path: log.clone(),
             stop: CancellationToken::new(),
             done,
+            released: oneshot::channel().1,
             sink: None,
             input: None,
             notify: Some(regex::Regex::new("READY").unwrap()),
@@ -1226,6 +1277,69 @@ mod tests {
         assert_eq!(matches(), ["READY 1", "READY 2", "partial READY 3"]);
     }
 
+    #[allow(clippy::unwrap_used)]
+    #[tokio::test]
+    async fn held_job_keeps_matching_without_repeating_its_notice() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("out.log");
+        std::fs::write(&log, "READY 1\n").unwrap();
+        let hub = Arc::new(JobHub::default());
+        let session = SessionId::new();
+        let (finish, done) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let left = ResidualProcess {
+            pid: 7,
+            command: "server".into(),
+        };
+        let end = JobEnd {
+            residual_processes: vec![left],
+            ..JobEnd::simple(Some(0), JobEndReason::Exited)
+        };
+        finish.send(end).unwrap();
+        hub.register(NewJob {
+            session,
+            root: true,
+            service: false,
+            id: "job".into(),
+            call: None,
+            command: "test".into(),
+            cwd: String::new(),
+            pgid: 0,
+            output_path: log.clone(),
+            stop: CancellationToken::new(),
+            done,
+            released,
+            sink: None,
+            input: None,
+            notify: Some(regex::Regex::new("READY").unwrap()),
+        })
+        .await;
+        let ids = ["job".to_owned()];
+        let cancel = CancellationToken::new();
+        let wait = || hub.wait(session, Some(&ids), Duration::from_secs(10), &cancel);
+        while hub.running(session) > 0 {
+            tokio::task::yield_now().await;
+        }
+        let first = wait().await.0.join("");
+        assert!(first.contains("FINISHED") && first.contains("pid 7: server"));
+        // Let the watcher read `READY 1`, which the notice's tail showed.
+        tokio::time::sleep(WATCH_POLL * 2).await;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .write_all(b"READY 2\n")
+            .unwrap();
+        let second = wait().await.0.join("");
+        assert!(second.contains("OUTPUT MATCHED"), "{second}");
+        assert!(second.ends_with("`READY`:\nREADY 2"), "{second}");
+
+        release.send(Vec::new()).unwrap();
+        assert!(wait().await.0.is_empty(), "a release announces nothing");
+        assert!(hub.list(session)[0].residual_processes.is_empty());
+    }
+
     #[tokio::test]
     async fn deletion_waits_for_both_job_writes() {
         let hub = Arc::new(JobHub::default());
@@ -1244,6 +1358,7 @@ mod tests {
             output_path: PathBuf::new(),
             stop: CancellationToken::new(),
             done,
+            released: oneshot::channel().1,
             sink: Some(sink.clone()),
             input: None,
             notify: None,
@@ -1375,6 +1490,7 @@ mod tests {
             output_path: PathBuf::new(),
             stop: stop.clone(),
             done,
+            released: oneshot::channel().1,
             sink: Some(sink.clone()),
             input: None,
             notify: None,

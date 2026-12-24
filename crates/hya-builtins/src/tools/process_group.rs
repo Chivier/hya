@@ -28,6 +28,15 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 const POLL: Duration = Duration::from_millis(15);
+/// Members can outlive the shell for hours, and each check scans processes.
+const MAX_HOLD_POLL: Duration = Duration::from_secs(1);
+/// Start of a background job: its process group, its end, and the end of
+/// supervision with any processes that survived it.
+pub type BackgroundJob = (
+    u32,
+    oneshot::Receiver<JobEnd>,
+    oneshot::Receiver<Vec<ResidualProcess>>,
+);
 #[cfg(test)]
 use crate::tool::execution::with_shell_job_context;
 pub enum GroupOutcome {
@@ -311,21 +320,20 @@ impl BudgetGroup {
     /// process group (`process_group(0)` or a new session).
     ///
     /// The job holds no step reservation or capture token: the call returns
-    /// at once. Supervision ends as soon as the main shell exits (reporting
-    /// any live residual processes separately without killing them), or when
-    /// `stop` is cancelled, run shutdown cancels background jobs, the run's
-    /// time budget ends, or `lifetime` passes (which kills remaining group
-    /// and scope processes). Service jobs are exempt from run shutdown, the
-    /// budget, and ownership markers, and can outlive the supervisor. `done`
-    /// resolves with a [`JobEnd`] containing exit code, raw signal, end
-    /// reason, OS OOM-kill classification, and live residual processes.
+    /// at once. The first receiver resolves with a [`JobEnd`] as soon as the
+    /// main shell exits, listing processes the job left behind. Supervision
+    /// continues until those are gone too; then the second receiver resolves.
+    /// At any time before that, `stop`, run shutdown, the end of the run's
+    /// time budget, or `lifetime` kills what remains of the group and scope.
+    /// Service jobs are exempt from run shutdown, the budget, and ownership
+    /// markers, and can outlive the supervisor.
     pub fn spawn_background(
         mut cmd: Command,
         dl: Option<&RunDeadline>,
         stop: CancellationToken,
         lifetime: Option<Duration>,
         service: bool,
-    ) -> Result<(u32, oneshot::Receiver<JobEnd>), ToolError> {
+    ) -> Result<BackgroundJob, ToolError> {
         let now = tokio::time::Instant::now();
         let (shutdown, reg, end, scope_marker, _descriptor) = if service {
             cmd.env_remove(tool_owner::OWNER_ENV)
@@ -361,24 +369,31 @@ impl BudgetGroup {
         let g = Self(Leader::Tokio(child), pgid, !service);
         let life = lifetime.map(|l| now + l);
         let (tx, rx) = oneshot::channel();
+        let (released_tx, released) = oneshot::channel();
         tokio::spawn(async move {
             let _reg = reg;
             let _descriptor = _descriptor;
             #[cfg(target_os = "macos")]
             let exit_q = exit_q.and_then(|q| AsyncFd::with_interest(q, Interest::READABLE).ok());
+            let mut kill = std::pin::pin!(async {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => JobEndReason::Stopped,
+                    () = shutdown.cancelled() => JobEndReason::Shutdown,
+                    () = async { match end { Some(e) => tokio::time::sleep_until(e).await, None => std::future::pending().await } } => JobEndReason::Budget,
+                    () = async { match life { Some(e) => tokio::time::sleep_until(e).await, None => std::future::pending().await } } => JobEndReason::TimedOut,
+                }
+            });
             let out = tokio::select! {
                 biased;
-                () = stop.cancelled() => Err(JobEndReason::Stopped),
-                () = shutdown.cancelled() => Err(JobEndReason::Shutdown),
-                () = async { match end { Some(e) => tokio::time::sleep_until(e).await, None => std::future::pending().await } } => Err(JobEndReason::Budget),
-                () = async { match life { Some(e) => tokio::time::sleep_until(e).await, None => std::future::pending().await } } => Err(JobEndReason::TimedOut),
+                reason = &mut kill => Err(reason),
                 s = wait_leader_with_detail(
                     pgid,
                     #[cfg(target_os = "macos")]
                     exit_q.as_ref(),
                 ) => Ok(s),
             };
-            let res = finish_background(
+            let (res, held) = finish_background(
                 g,
                 pgid,
                 out,
@@ -393,8 +408,39 @@ impl BudgetGroup {
             )
             .await;
             let _ = tx.send(res);
+            let Some(g) = held else { return };
+            // The exited leader stays unreaped while the job is held, so the
+            // kernel cannot reuse `pgid` and a late stop hits only this job.
+            let survivors = tokio::select! {
+                biased;
+                _ = &mut kill => {
+                    stop_background_group_and_scope(
+                        g,
+                        pgid,
+                        #[cfg(target_os = "linux")]
+                        leader_start,
+                        #[cfg(target_os = "macos")]
+                        since,
+                        scope_marker,
+                    )
+                    .await
+                    .1
+                }
+                () = wait_for_residual_exit(
+                    pgid,
+                    #[cfg(target_os = "linux")]
+                    leader_start,
+                    #[cfg(target_os = "macos")]
+                    since,
+                    scope_marker,
+                ) => {
+                    g.reap().await;
+                    Vec::new()
+                }
+            };
+            let _ = released_tx.send(survivors);
         });
-        Ok((pgid, rx))
+        Ok((pgid, rx, released))
     }
 
     async fn reap(self) {
@@ -423,6 +469,36 @@ impl BudgetGroup {
     }
 }
 
+/// Wait until no process of the job is left besides its exited leader.
+async fn wait_for_residual_exit(
+    pgid: u32,
+    #[cfg(target_os = "linux")] leader_start: u64,
+    #[cfg(target_os = "macos")] since: u64,
+    scope_marker: Option<u64>,
+) {
+    let mut poll = POLL;
+    while tokio::task::spawn_blocking(move || {
+        group_live(pgid)
+            || !collect_residual_processes(
+                pgid,
+                #[cfg(target_os = "linux")]
+                leader_start,
+                #[cfg(target_os = "macos")]
+                since,
+                scope_marker,
+            )
+            .is_empty()
+    })
+    .await
+    .unwrap_or(false)
+    {
+        tokio::time::sleep(poll).await;
+        poll = (poll * 2).min(MAX_HOLD_POLL);
+    }
+}
+
+/// The job's end, and its group while the exited, unreaped leader still
+/// needs supervision for the processes it left behind.
 #[allow(clippy::too_many_arguments)]
 async fn finish_background(
     mut g: BudgetGroup,
@@ -433,8 +509,8 @@ async fn finish_background(
     #[cfg(target_os = "macos")] since: u64,
     #[cfg(target_os = "macos")] exit_q: Option<&AsyncFd<std::os::fd::OwnedFd>>,
     scope_marker: Option<u64>,
-) -> JobEnd {
-    match out {
+) -> (JobEnd, Option<BudgetGroup>) {
+    let end = match out {
         Ok(Ok((status, darwin_exit_memory))) => {
             // Keep the exited leader unreaped (`WNOWAIT`) until residual scan
             // finishes so `pgid` stays reserved by the kernel.
@@ -461,15 +537,14 @@ async fn finish_background(
             } else {
                 false
             };
-            // Reap the leader without killing lingering descendants.
-            g.reap().await;
-            JobEnd {
+            let end = JobEnd {
                 exit_code,
                 reason: JobEndReason::Exited,
                 signal,
                 oom_killed,
                 residual_processes,
-            }
+            };
+            return (end, Some(g));
         }
         Ok(Err(_)) => {
             g.detach();
@@ -540,7 +615,8 @@ async fn finish_background(
                 }
             }
         }
-    }
+    };
+    (end, None)
 }
 
 async fn stop_background_group_and_scope(
@@ -1236,7 +1312,7 @@ exit 17"#;
             .args(["-c", "sleep 30 & echo $! > child.pid; exit 7"])
             .process_group(0);
         let started = Instant::now();
-        let (pgid, done) = BudgetGroup::spawn_background(
+        let (pgid, done, _) = BudgetGroup::spawn_background(
             cmd,
             None,
             CancellationToken::new(),
@@ -1291,7 +1367,7 @@ exit 17"#;
                 "test -z \"$HYA_TOOL_OWNER\" && test -z \"$HYA_CAPTURE_SCOPE\" || exit 9; sleep 30 & echo $! > child.pid; exit 0",
             ])
             .process_group(0);
-        let (pgid, done) = BudgetGroup::spawn_background(
+        let (pgid, done, _) = BudgetGroup::spawn_background(
             cmd,
             None,
             CancellationToken::new(),
@@ -1322,7 +1398,7 @@ exit 17"#;
     }
 
     #[tokio::test]
-    async fn background_job_lists_setsid_residual_process_via_capture_scope() {
+    async fn background_job_lists_and_stops_setsid_residual_process() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("escaped.pid");
         let script = r#"python3 -c '
@@ -1343,10 +1419,11 @@ exit 3"#;
         cmd.current_dir(dir.path())
             .args(["-c", script])
             .process_group(0);
-        let (pgid, done) = BudgetGroup::spawn_background(
+        let stop = CancellationToken::new();
+        let (pgid, done, released) = BudgetGroup::spawn_background(
             cmd,
             None,
-            CancellationToken::new(),
+            stop.clone(),
             Some(Duration::from_secs(30)),
             false,
         )
@@ -1369,7 +1446,10 @@ exit 3"#;
             "expected setsid residual pid {escaped_pid} in {:?}",
             end.residual_processes
         );
-        unsafe { libc::kill(escaped_pid as libc::pid_t, libc::SIGKILL) };
+        // It stays under supervision until a stop kills it.
+        stop.cancel();
+        let left = tokio::time::timeout(Duration::from_secs(10), released).await;
+        assert_eq!(left.unwrap().unwrap(), Vec::new());
     }
 
     #[tokio::test]
@@ -1391,7 +1471,7 @@ sleep 30"#;
             .args(["-c", script])
             .process_group(0);
         let stop = CancellationToken::new();
-        let (pgid, done) = BudgetGroup::spawn_background(
+        let (pgid, done, _) = BudgetGroup::spawn_background(
             cmd,
             None,
             stop.clone(),
@@ -1465,7 +1545,7 @@ sleep 30"#;
         let status = wait_leader(pgid).await.unwrap();
         assert_eq!(status.code(), Some(42));
         // Simulate stop/timeout winning the select branch after the shell already exited.
-        let end = finish_background(
+        let (end, held) = finish_background(
             g,
             pgid,
             Err(JobEndReason::TimedOut),
@@ -1479,6 +1559,7 @@ sleep 30"#;
             None,
         )
         .await;
+        assert!(held.is_none());
         assert_eq!(end.exit_code, Some(42));
         assert_eq!(end.reason, JobEndReason::Exited);
         assert_eq!(end.signal, None);
@@ -1494,7 +1575,7 @@ sleep 30"#;
         // Explicit `exit 137` without OOM.
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "exit 137"]).process_group(0);
-        let (_pgid, done) = BudgetGroup::spawn_background(
+        let (_pgid, done, _) = BudgetGroup::spawn_background(
             cmd,
             None,
             CancellationToken::new(),
@@ -1514,7 +1595,7 @@ sleep 30"#;
         // External manual `kill -9` without OOM.
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "exec sleep 30"]).process_group(0);
-        let (pgid, done) = BudgetGroup::spawn_background(
+        let (pgid, done, _) = BudgetGroup::spawn_background(
             cmd,
             None,
             CancellationToken::new(),

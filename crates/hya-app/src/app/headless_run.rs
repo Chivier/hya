@@ -649,6 +649,7 @@ mod tests {
             output_path,
             stop: CancellationToken::new(),
             done,
+            released: tokio::sync::oneshot::channel().1,
             sink: None,
             input: None,
             notify: None,
