@@ -557,6 +557,51 @@ async fn hya_bus_streams_deliver_what_was_accepted_before_a_close() {
     s.f.engine.runtime_registry().shutdown_sources().await;
 }
 
+/// The caller returns right after its close, with records still in transit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hya_bus_streams_drain_after_the_callers_call_has_ended() {
+    let s = Streams::new(vec![prepare("stream", "apis, services"), js_bundle()]).await;
+    let dir = s.f._dir.path();
+    let release = dir.join("release");
+    // Both conduits hold records, and the provider has read none of them.
+    let upload = json!({
+        "stream": POINT, "then": "upload", "window": 16, "count": 30,
+        "metadata": { "mode": "late", "release": release },
+    });
+    assert_eq!(s.run(upload).await["pushed"], Value::Null);
+    std::fs::write(&release, "").unwrap();
+    assert_eq!(s.settled().await["received"], 30);
+
+    let marker = async |name: &str, args: Value| {
+        let marker = dir.join(name);
+        let mut args = args;
+        args["stream"] = json!(JS_POINT);
+        args["metadata"]["marker"] = json!(marker);
+        let reply = s.run(args).await;
+        appears(&marker).await;
+        let closed: Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(closed["code"], 0, "{closed}");
+        (reply, closed["seen"].clone())
+    };
+    let upload = json!({ "then": "upload", "count": 200, "metadata": {} });
+    let (reply, seen) = marker("uploaded", upload).await;
+    assert_eq!((&reply["pushed"], seen), (&Value::Null, json!(200)));
+
+    // The child ends its own direction first, and still gets every record.
+    let answer = json!({
+        "then": "answer", "count": 30, "metadata": { "mode": "half", "push": 10 },
+    });
+    let (reply, seen) = marker("answered", answer).await;
+    assert_eq!(
+        reply,
+        json!({
+            "provider": JS, "revision": 0, "received": 10, "end": STATUS_CLOSED, "pushed": null,
+        })
+    );
+    assert_eq!(seen, 30);
+    s.f.engine.runtime_registry().shutdown_sources().await;
+}
+
 /// One child serves every stream here, and must survive all of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hya_bus_process_streams_fail_alone_on_an_oversized_record() {

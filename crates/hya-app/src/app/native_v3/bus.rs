@@ -1066,9 +1066,8 @@ impl BusHost for Directory {
                 .map_err(|_| status(Error::BadReply))?;
             let (caller_retired, provider_retired) = (caller.bus.retirement(), provider.retired());
             let work = opened.work;
-            let ended = async move {
+            let revoked = async move {
                 tokio::select! {
-                    () = lifetime.cancelled() => "the caller's call ended",
                     () = caller_retired.cancelled() => "the caller retired",
                     () = provider_retired.cancelled() => "the provider retired",
                     () = work.cancellation().cancelled() => "the session's work was cancelled",
@@ -1078,7 +1077,13 @@ impl BusHost for Directory {
                 to_bundle,
                 from_bundle,
             };
-            tokio::spawn(bus_bridge::run(stream_id, caller_side, *provider, ended));
+            tokio::spawn(bus_bridge::run(
+                stream_id,
+                caller_side,
+                *provider,
+                lifetime,
+                revoked,
+            ));
             let conduit = |id| {
                 Some(w::ConduitRef {
                     id,

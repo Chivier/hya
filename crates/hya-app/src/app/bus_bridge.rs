@@ -3,12 +3,15 @@
 //!
 //! The directions run independently, and every buffer between them is bounded,
 //! so a peer that stops reading only stalls its own sender. A bundle closes one
-//! direction at a time, and the records it had already sent still arrive.
+//! direction at a time, and the records it had already sent still arrive while
+//! the stream lasts. A child does the same with an `end` frame.
 //!
-//! `ProcessBus` v2 can only close a whole stream. A child therefore hears of the
-//! end once its caller has closed both directions, and one that waits for the
-//! end of its input holds the stream until then or until the call ends.
+//! The stream ends with the caller's call. If the caller had closed its sending
+//! direction by then, the records in it get up to [`DRAIN`] to reach the
+//! provider. Everything else is discarded, and so are all records when either
+//! generation retires or the session's work is cancelled.
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use crate::plugin::{
     BusStreamEvent, BusStreamFrame, BusStreamHandle, BusStreamReceiver, BusStreamSender,
@@ -48,14 +51,48 @@ impl Provider {
     }
 }
 
-/// Carry records both ways until both directions have closed or `ended`
-/// resolves with a reason. Every conduit is closed on return.
+/// How long records may take to reach the provider after the caller's call has
+/// ended. Until then the stream counts as work of its session.
+const DRAIN: Duration = Duration::from_secs(2);
+
+/// Resolves with the reason to tear the stream down: at once when it is
+/// `revoked`, or when `call` ends and `drains` finds nothing to wait for.
+async fn ended(
+    call: CancellationToken,
+    revoked: impl Future<Output = &'static str>,
+    drains: impl FnOnce() -> bool,
+) -> &'static str {
+    let grace = async {
+        call.cancelled().await;
+        if drains() {
+            tokio::time::sleep(DRAIN).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        reason = revoked => reason,
+        () = grace => "the caller's call ended",
+    }
+}
+
+/// Carry records both ways until both directions have closed, the caller's
+/// `call` has ended or `revoked` resolves with a reason. Every conduit is
+/// closed on return.
 pub(crate) async fn run(
     stream_id: u64,
     caller: NativeSide,
     provider: Provider,
-    ended: impl Future<Output = &'static str>,
+    call: CancellationToken,
+    revoked: impl Future<Output = &'static str>,
 ) {
+    let ended = ended(call, revoked, || {
+        let finished = caller.from_bundle.is_finished();
+        if finished {
+            // Nobody reads the replies any more.
+            caller.to_bundle.close();
+        }
+        finished
+    });
     match provider {
         Provider::Native { side, .. } => {
             tokio::select! {
@@ -253,5 +290,40 @@ async fn deliver(
     match conduit.push_batch(&mut VecDeque::from([item])).0 {
         STATUS_OK => Ok(()),
         code => Err(code),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::{pending, ready};
+    use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_an_ended_call_leaves_time_to_drain() {
+        let call = CancellationToken::new();
+        call.cancel();
+        let start = Instant::now();
+        let reason = ended(call.clone(), pending(), || false).await;
+        assert_eq!(
+            (reason, start.elapsed()),
+            ("the caller's call ended", Duration::ZERO)
+        );
+        // A retired generation is let go at once, before or during the drain.
+        let reason = ended(call.clone(), ready("retired"), || true).await;
+        assert_eq!((reason, start.elapsed()), ("retired", Duration::ZERO));
+        let retired = async {
+            tokio::time::sleep(DRAIN / 4).await;
+            "retired"
+        };
+        let reason = ended(call.clone(), retired, || true).await;
+        assert_eq!((reason, start.elapsed()), ("retired", DRAIN / 4));
+
+        let start = Instant::now();
+        let reason = ended(call, pending(), || true).await;
+        assert_eq!(
+            (reason, start.elapsed()),
+            ("the caller's call ended", DRAIN)
+        );
     }
 }
