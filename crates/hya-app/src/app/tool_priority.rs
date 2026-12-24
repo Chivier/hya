@@ -35,7 +35,7 @@ const PLUGIN: &str = "plugin:";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum SetBy {
+pub(super) enum SetBy {
     Auto,
     User,
 }
@@ -56,7 +56,7 @@ struct Entry {
 }
 type Entries = BTreeMap<String, Entry>;
 /// An entry as the user left it. One without `set_by` was added by hand.
-type Edited = BTreeMap<String, (Vec<String>, Option<SetBy>)>;
+pub(super) type Edited = BTreeMap<String, (Vec<String>, Option<SetBy>)>;
 /// What hya wrote last. A tool has several versions only while a write is in
 /// progress, so that an interrupted one does not look like an edit.
 type Record = BTreeMap<String, Vec<Entry>>;
@@ -70,7 +70,7 @@ pub fn validate_tool_priority_file(path: &Path) -> anyhow::Result<()> {
     parse(path, &read_opt(path)?.unwrap_or_default()).map(drop)
 }
 
-fn parse(path: &Path, raw: &str) -> anyhow::Result<Edited> {
+pub(super) fn parse(path: &Path, raw: &str) -> anyhow::Result<Edited> {
     let table: toml::Table = parse_toml_err(raw, &path.display().to_string())?;
     let entries = table.into_iter().map(|(tool, value)| {
         let entry = parse_entry(&tool, value).with_context(|| path.display().to_string())?;
@@ -107,7 +107,7 @@ fn parse_entry(tool: &str, value: toml::Value) -> anyhow::Result<(Vec<String>, O
     Ok((providers, set_by))
 }
 
-fn check_providers(tool: &str, list: &[String]) -> anyhow::Result<()> {
+pub(super) fn check_providers(tool: &str, list: &[String]) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
     for id in list {
         let plugin = id.strip_prefix(PLUGIN).is_some_and(|p| !p.is_empty());
@@ -170,32 +170,12 @@ fn recorded(entries: &Entries) -> Record {
 fn render(raw: &str, entries: &Entries) -> anyhow::Result<String> {
     let mut doc: DocumentMut = raw.parse()?;
     let tools: Vec<_> = doc.iter().map(|(tool, _)| tool.to_owned()).collect();
-    for (i, tool) in tools.iter().enumerate() {
+    for tool in &tools {
         if let Some(entry) = entries.get(tool) {
             let table = doc.get_mut(tool).and_then(Item::as_table_like_mut);
             edit_entry(table.context("not a table")?, entry)?;
-        } else if let Some((key, item)) = doc.remove_entry(tool) {
-            // The entry goes with its tool, but the header and the user's
-            // comments stay: above the next entry or at the end.
-            let mut lines = String::new();
-            comments(&mut lines, key.leaf_decor().prefix());
-            item_comments(&mut lines, &item);
-            if lines.is_empty() {
-                continue;
-            }
-            let next = tools.get(i + 1).and_then(|next| doc.get_mut(next));
-            match next.and_then(Item::as_table_mut) {
-                Some(next) => {
-                    let decor = next.decor_mut();
-                    let prefix = decor.prefix().and_then(RawString::as_str).unwrap_or("");
-                    decor.set_prefix(format!("{lines}{prefix}"));
-                }
-                None => {
-                    let end = doc.trailing().as_str().unwrap_or("").to_owned();
-                    let gap = if doc.is_empty() { "" } else { "\n" };
-                    doc.set_trailing(format!("{gap}{lines}{end}"));
-                }
-            }
+        } else {
+            remove_entry(&mut doc, tool);
         }
     }
     let mut text = doc.to_string();
@@ -220,6 +200,35 @@ fn render(raw: &str, entries: &Entries) -> anyhow::Result<String> {
     Ok(text)
 }
 
+/// The entry goes, but the header and the user's comments stay: above the next
+/// entry or at the end.
+pub(super) fn remove_entry(doc: &mut DocumentMut, tool: &str) {
+    let next = doc.iter().map(|(name, _)| name.to_owned());
+    let next = next.skip_while(|name| name != tool).nth(1);
+    let Some((key, item)) = doc.remove_entry(tool) else {
+        return;
+    };
+    let mut lines = String::new();
+    comments(&mut lines, key.leaf_decor().prefix());
+    item_comments(&mut lines, &item);
+    if lines.is_empty() {
+        return;
+    }
+    let next = next.and_then(|next| doc.get_mut(&next));
+    match next.and_then(Item::as_table_mut) {
+        Some(next) => {
+            let decor = next.decor_mut();
+            let prefix = decor.prefix().and_then(RawString::as_str).unwrap_or("");
+            decor.set_prefix(format!("{lines}{prefix}"));
+        }
+        None => {
+            let end = doc.trailing().as_str().unwrap_or("").to_owned();
+            let gap = if doc.is_empty() { "" } else { "\n" };
+            doc.set_trailing(format!("{gap}{lines}{end}"));
+        }
+    }
+}
+
 fn edit_entry(table: &mut dyn TableLike, entry: &Entry) -> anyhow::Result<()> {
     let list = table.get_mut("providers").and_then(Item::as_array_mut);
     let list = list.context("providers is not a list")?;
@@ -236,7 +245,7 @@ fn edit_entry(table: &mut dyn TableLike, entry: &Entry) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn edit_providers(list: &mut Array, providers: &[String]) {
+pub(super) fn edit_providers(list: &mut Array, providers: &[String]) {
     let text = list.to_string();
     if !text.contains('\n') {
         // On one line there is no place for a comment.
