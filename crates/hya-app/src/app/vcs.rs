@@ -197,13 +197,14 @@ impl VersionControl for Git {
             let dot = [".".to_owned()];
             let specs = if paths.is_empty() { &dot[..] } else { paths };
             let mut chunks = Vec::new();
-            if git_run(w, &["rev-parse", "--verify", "HEAD"]).is_ok() {
-                let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"];
-                args.extend(specs.iter().map(String::as_str));
-                let t = git_run(w, &args)?;
-                if !t.is_empty() {
-                    chunks.push(t);
-                }
+            // Before the first commit, compare the working tree against the empty tree.
+            let base = git_run(w, &["rev-parse", "--verify", "HEAD"])
+                .or_else(|_| git_run(w, &["hash-object", "-t", "tree", "--stdin"]))?;
+            let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", base.trim(), "--"];
+            args.extend(specs.iter().map(String::as_str));
+            let t = git_run(w, &args)?;
+            if !t.is_empty() {
+                chunks.push(t);
             }
             for (file, code) in git_status_items(w, specs)? {
                 // Lossy decoding mangles a non-UTF-8 name; such a file cannot be named here.
@@ -291,6 +292,22 @@ mod tests {
                 (f.path.as_str(), c)
             })
             .collect()
+    }
+
+    #[test]
+    fn diff_includes_staged_files_before_first_commit() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let w = dir.path();
+        git(w, &["init", "-q"])?;
+        std::fs::write(w.join("first.txt"), "initial content\n")?;
+        git(w, &["add", "first.txt"])?;
+
+        let diff = Git.diff(w, &[]).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert!(
+            diff.lines().any(|line| line == "+initial content"),
+            "{diff:?}"
+        );
+        Ok(())
     }
 
     #[test]
