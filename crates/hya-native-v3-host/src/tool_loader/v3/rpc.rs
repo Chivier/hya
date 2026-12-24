@@ -1123,6 +1123,7 @@ impl Outbound {
                 opts.context_token = EXECUTE_ONLY | id;
                 None
             } else {
+                let scope = scope.or_else(|| super::BusFrame::sessionless(&opts));
                 scope.map(|mut s| {
                     opts.context_token = id;
                     (s.run, s.deadline_mono_ns) = (Some(run), opts.deadline_mono_ns);

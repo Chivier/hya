@@ -8,7 +8,10 @@ use futures::future::BoxFuture;
 use hya_domain::domain::SessionId;
 use hya_native_v3_transport::{conduit::Conduit, payload::Attachment};
 use hya_native_v3_wire::{
-    dispatch::{bundle::bundle_api, host::capability_directory as directory},
+    dispatch::{
+        bundle::{bundle_api, hook},
+        host::capability_directory as directory,
+    },
     ffi::*,
     rpc::{CallError, Packet},
     wire::host::{
@@ -63,6 +66,13 @@ impl BusFrame {
     /// Spawned tasks do not inherit it, so a turn starts its own chain.
     pub fn scope<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
         FRAME.scope(self, future)
+    }
+
+    /// A scope for a call that names no session but may serve the request.
+    /// Without one, its own bus calls would start a new chain.
+    pub(super) fn sessionless(opts: &CallOptions) -> Option<Scope> {
+        let serves = matches!(opts.interface_id, bundle_api::ID | hook::ID);
+        (serves && opts.context_token == 0 && FRAME.try_with(|_| ()).is_ok()).then(Scope::default)
     }
 
     /// Fill what an ordinary call from `bundle`'s host adapter left open.

@@ -125,7 +125,7 @@ unsafe extern "C" fn run(
 }
 
 impl Driver {
-    fn start(&self, ep: &Inbound, encoding: u32) -> (Arc<Outbound>, Call) {
+    fn outbound(&self, ep: &Inbound, encoding: u32) -> Arc<Outbound> {
         let table = ffi::BundleTable {
             abi_major: 3,
             struct_size: size_of::<ffi::BundleTable>() as u32,
@@ -142,7 +142,11 @@ impl Driver {
             binary_driver: None,
             json_driver: None,
         };
-        let out = Arc::new(Outbound::new(table, run, ep));
+        Arc::new(Outbound::new(table, run, ep))
+    }
+
+    fn start(&self, ep: &Inbound, encoding: u32) -> (Arc<Outbound>, Call) {
+        let out = self.outbound(ep, encoding);
         let opts = call_opts(driver::ID, driver::RUN.id.method, encoding);
         let call = out
             .invoke(
@@ -250,6 +254,56 @@ async fn interrupt(encoding: u32, stop: Stop) {
     ep.drained().await;
     assert_eq!(ep.handles.outstanding(), 0);
     assert_eq!(held.entered.available_permits(), 0);
+}
+
+/// Bundle APIs and hooks may serve a bus request without a session. Their own
+/// bus calls stay on its chain. Any other call keeps the global context.
+#[tokio::test]
+async fn sessionless_calls_that_serve_a_bus_request_keep_its_chain() {
+    use crate::tool::call_chain::CallChain;
+    use crate::tool_loader::BusFrame;
+    use hya_native_v3_wire::dispatch::bundle::{bundle_api, hook, service};
+
+    let encoding = ffi::ENCODING_PROTOBUF;
+    let chain = CallChain::new().enter_hop(4, "hya.api/files").unwrap();
+    let frame = BusFrame {
+        call_chain: chain.clone(),
+        api_layer: None,
+    };
+    for (interface, framed, kept) in [
+        (bundle_api::ID, true, true),
+        (hook::ID, true, true),
+        // A service outlives its Start call, so its context must not expire.
+        (service::ID, true, false),
+        (bundle_api::ID, false, false),
+    ] {
+        let mut incoming = Incoming::for_test(call_opts(bus::ID, bus::INVOKE.id.method, encoding));
+        let ep = incoming.endpoint.clone();
+        let driver = Driver::default();
+        let out = driver.outbound(&ep, encoding);
+        let start = || {
+            let opts = call_opts(interface, 1, encoding);
+            out.invoke(opts, Payload::default(), None, None, false)
+                .unwrap()
+        };
+        let call = if framed {
+            frame.clone().scope(async { start() }).await
+        } else {
+            start()
+        };
+        let token = lock(&driver.0).as_ref().unwrap().0;
+        assert_eq!(token != 0, kept);
+        incoming.options.context_token = token;
+        let ctx = incoming.bus_context_opt().unwrap();
+        assert_eq!(ctx.session, None);
+        assert_eq!(ctx.call_chain == chain, kept);
+        // The context ends with the call.
+        let (_, callback) = lock(&driver.0).take().unwrap();
+        callback.complete(call.id(), Reply::status(ffi::STATUS_UNAVAILABLE), &ep.slabs);
+        call.wait().await;
+        assert_eq!(incoming.bus_context_opt().is_err(), kept);
+        assert!(lock(&ep.scopes).is_empty());
+    }
 }
 
 #[tokio::test]
