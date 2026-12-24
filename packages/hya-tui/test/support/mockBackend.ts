@@ -34,7 +34,7 @@ export interface FakeBackendSeed {
   contextFiles?: NonNullable<Bootstrap["contextFiles"]>; permissionModes?: PermissionModeInfo[]
   todos?: Record<string, TodoItem[]>; mcpServers?: McpServerStatus[]; savedRules?: SavedRule[]
   agentModels?: AgentModelState[]; modelEffortPrefs?: ModelEffortPreference[]; bundles?: BundleSummary[]
-  busMounts?: BusMountEntry[]; busConflicts?: BusMountConflict[]; busDiagnostics?: BusDiagnostic[]
+  busMounts?: BusMountEntry[]; busConflicts?: BusMountConflict[]; busDiagnostics?: BusDiagnostic[]; busProject?: string
   tuiExtensions?: unknown[]; bundleApi?: Record<string, BundleApiRoutes>; hydrate?: boolean
   workflowsUnavailable?: boolean; vcs?: VcsStatus; diff?: string; files?: Record<string, string | Uint8Array>
   autoReply?: string | ((text: string, sessionId: string) => string | { text: string; reasoning?: string; finish?: string })
@@ -197,7 +197,7 @@ export class FakeBackend {
   contextFiles: NonNullable<Bootstrap["contextFiles"]>; permissionModes: PermissionModeInfo[]
   todos = new Map<string, TodoItem[]>(); mcpServers: McpServerStatus[]; savedRules: SavedRule[]
   agentModels: AgentModelState[]; modelEffortPrefs: ModelEffortPreference[]; bundles: BundleSummary[]
-  busMounts: BusMountEntry[]; busConflicts: BusMountConflict[]; busDiagnostics: BusDiagnostic[]; busGeneration = "gen-1"
+  busMounts: BusMountEntry[]; busConflicts: BusMountConflict[]; busDiagnostics: BusDiagnostic[]; busGeneration = "gen-1"; busProject = ""
   tuiExtensions: unknown[]; workflowsUnavailable: boolean; vcs: VcsStatus; diff: string
   files = new Map<string, Uint8Array>(); calls: RecordedCall[] = []
   bundleApi = new Map<string, BundleApiRoutes>(); busy = new Map<string, string>()
@@ -253,7 +253,7 @@ export class FakeBackend {
     this.bundles = structuredClone(seed.bundles ?? []); this.tuiExtensions = structuredClone(seed.tuiExtensions ?? [])
     this.busMounts = structuredClone(seed.busMounts ?? [])
     this.busConflicts = structuredClone(seed.busConflicts ?? [])
-    this.busDiagnostics = structuredClone(seed.busDiagnostics ?? [])
+    this.busDiagnostics = structuredClone(seed.busDiagnostics ?? []); this.busProject = seed.busProject ?? ""
     this.workflowsUnavailable = seed.workflowsUnavailable === true
     this.vcs = structuredClone(seed.vcs ?? { branch: "main" }); this.diff = seed.diff ?? ""
     for (const [p, d] of Object.entries(seed.files ?? {})) this.files.set(p, typeof d === "string" ? enc.encode(d) : d)
@@ -616,7 +616,7 @@ export class FakeBackend {
       const kind = url.searchParams.get("kind") ?? ""
       const conflictsOnly = url.searchParams.get("conflictsOnly") === "true"
       const mounts = this.busMounts.filter((mt) => (!kind || mt.kind === kind) && (!conflictsOnly || mt.status === "BUS_MOUNT_STATUS_CONFLICT" || mt.status === "BUS_MOUNT_STATUS_FALLBACK" || (mt.conflictingProviders?.length ?? 0) > 0))
-      return jsonResponse({ mounts, conflictCount: this.busConflicts.length, generation: this.busGeneration, diagnostics: this.busDiagnostics })
+      return jsonResponse({ mounts, conflictCount: this.busConflicts.length, generation: this.busGeneration, diagnostics: this.busDiagnostics, project: this.busProject })
     }
     if (method === "GET" && (m = /^\/v2\/bus\/mounts\/([^/]+)$/.exec(path))) {
       const point = decodeURIComponent(m[1]!), mount = this.busMounts.find((mt) => mt.point === point)
@@ -629,7 +629,7 @@ export class FakeBackend {
       const providers = body?.auto ? [...known].sort((a, b) => Number(a === "builtin") - Number(b === "builtin") || a.localeCompare(b)) : (body?.providers ?? []) as string[]
       if (!mount || !providers.length) return errorResponse(400, "invalid_argument", `unknown tool "${tool}"`)
       mount.providerOrder = [...new Set([...providers, ...known])]
-      mount.setBy = body?.auto ? "BUS_ORDER_SET_BY_AUTO" : "BUS_ORDER_SET_BY_USER"
+      mount.setBy = body?.auto ? "BUS_ORDER_SET_BY_AUTO" : body?.project ? "BUS_ORDER_SET_BY_PROJECT" : "BUS_ORDER_SET_BY_USER"
       mount.candidates = mount.providerOrder.flatMap((id) => mount.candidates?.find((c) => c.providerId === id) ?? [])
       const top = mount.candidates.findIndex((c) => !c.unavailable)
       mount.candidates.forEach((c, i) => { c.active = i === top; c.shadowed = i > top })

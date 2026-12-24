@@ -256,6 +256,48 @@ describe("TUI /bus interactive view", () => {
     }
   })
 
+  test("saves an order for the project only when it is fully trusted", async () => {
+    const app = await renderApp({ seed: { busMounts: sampleMounts, busProject: "/work/app" } })
+    const sent = () => app.backend.calls.filter((c) => c.path === "/v2/bus/priority").map((c) => c.body)
+    try {
+      await app.submit("/bus peek")
+      await app.waitForText("hya.tool")
+      await app.press("RETURN")
+      await app.waitForText("Changes are saved for: you")
+      expect(app.frame()).toContain("p you/project")
+      await app.press("p")
+      await app.waitForText("Changes are saved for: the project (/work/app)")
+      await app.press("d")
+      await app.waitForText("other/fast-peek serves peek · saved in the project")
+      expect(app.frame()).toContain("Provider order (project): other/fast-peek → acme/peek (unavailable) → builtin")
+      expect(sent()).toEqual([{ tool: "peek", providers: ["other/fast-peek", "acme/peek", "builtin"], project: true, directory: "/work/app" }])
+
+      // The order of the project is not taken over as the user's.
+      await app.press("p")
+      await app.waitForText("Changes are saved for you")
+      await app.press("u")
+      await app.waitForText("The project sets the order of peek here")
+      expect(sent()).toHaveLength(1)
+
+      await app.press("p")
+      await app.waitForText("Changes are saved for: the project")
+      await app.press("a")
+      await app.waitForText("no order of the project")
+      expect(sent()[1]).toEqual({ tool: "peek", auto: true, project: true, directory: "/work/app" })
+
+      // The choice goes away with the trust.
+      app.backend.busProject = ""
+      await app.press("r")
+      await app.waitForText("Refreshed")
+      expect(app.frame()).not.toContain("Changes are saved for")
+      expect(app.frame()).not.toContain("p you/project")
+      await app.press("p")
+      await app.waitForText("Only a fully trusted project can have its own order")
+    } finally {
+      await app.dispose()
+    }
+  })
+
   test("reports a refused order and leaves other mounts alone", async () => {
     const app = await renderApp({ seed: { busMounts: sampleMounts } })
     try {
