@@ -155,6 +155,44 @@ impl SnapshotDirectory {
                 .is_some_and(|slot| self.sources[slot.index].instance == instance)
     }
 
+    /// The one visible provider of exactly `spec` for streams, selected like
+    /// `resolve` does for calls. A mount that only accepts streams has no
+    /// offer, but its contract counts too.
+    pub(super) fn resolve_stream(
+        &self,
+        spec: &Spec,
+        preferred: Option<&str>,
+        visible: impl Fn(&str, &Spec) -> bool,
+    ) -> Result<&str, Error> {
+        spec.validate()?;
+        check_preferred(preferred)?;
+        let same = |s: &Spec| s.namespace == spec.namespace && s.operation == spec.operation;
+        let mut seen = false;
+        let mut found = None;
+        for slot in &self.sources {
+            if preferred.is_some_and(|p| p != &*slot.id) {
+                continue;
+            }
+            let offers = slot.offers.iter().map(|o| &o.spec);
+            let streams = slot.streams.iter().filter_map(|h| h.spec.as_ref());
+            let mut exact = false;
+            for s in offers.chain(streams) {
+                if same(s) && visible(&slot.id, s) {
+                    seen = true;
+                    exact |= s == spec;
+                }
+            }
+            if exact && found.replace(&*slot.id).is_some() {
+                return Err(Error::Ambiguous);
+            }
+        }
+        found.ok_or(if seen {
+            Error::Incompatible
+        } else {
+            Error::Missing
+        })
+    }
+
     pub(super) fn resolve(
         &self,
         accept: &[Spec],
@@ -165,9 +203,7 @@ impl SnapshotDirectory {
         if accept.len() > MAX_ACCEPT {
             return Err(Error::Limit);
         }
-        if preferred.is_some_and(|p| p.trim().is_empty() || p.len() > 128) {
-            return Err(Error::Invalid);
-        }
+        check_preferred(preferred)?;
         // At most eight revisions, usually one. Keep the request borrowed.
         for (index, s) in accept.iter().enumerate() {
             s.validate()?;
@@ -224,6 +260,13 @@ impl SnapshotDirectory {
         }
         Ok(matches)
     }
+}
+
+fn check_preferred(preferred: Option<&str>) -> Result<(), Error> {
+    if preferred.is_some_and(|p| p.trim().is_empty() || p.len() > 128) {
+        return Err(Error::Invalid);
+    }
+    Ok(())
 }
 
 type Candidate<'a> = (&'a str, &'a Offer);

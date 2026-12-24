@@ -217,6 +217,13 @@ async fn hya_bus_streams_open_only_with_an_accepting_provider() {
         error(json!({ "own_contract": true })).await,
         STATUS_FAILED_PRECONDITION
     );
+    for (provider, code) in [
+        (PROVIDER, Value::Null),
+        ("test/bus-a", json!(STATUS_UNIMPLEMENTED)),
+    ] {
+        let args = json!({ "own_contract": true, "preferred": provider });
+        assert_eq!(error(args).await, code, "{provider}");
+    }
     for (metadata, code) in [
         (json!({ "mode": "refuse" }), STATUS_FAILED_PRECONDITION),
         (json!({ "mode": "wrong" }), STATUS_DATA_LOSS),
@@ -254,7 +261,7 @@ async fn hya_bus_streams_open_only_with_an_accepting_provider() {
     );
     s.allow(&[POINT]);
     // Refused and abandoned streams have closed their conduits too.
-    assert_eq!(s.settled().await["opened"], 4);
+    assert_eq!(s.settled().await["opened"], 5);
     s.f.engine.runtime_registry().shutdown_sources().await;
 }
 

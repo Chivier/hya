@@ -188,17 +188,18 @@ impl TurnBinding {
         Ok((cursor, node))
     }
 
-    /// Find the highest layer, or the `preferred` one, that offers exactly
-    /// `spec`. A layer that offers it for calls only is not skipped.
-    pub fn resolve_mount_contract(
+    /// Find the provider of exactly `spec` for a stream, like `resolve_bus`
+    /// finds it for a call: neither the order of the mount nor a tie on it
+    /// chooses the provider. One that is disabled on the mount is hidden.
+    /// Returns the stack cursor, or 0 for a provider outside the stack.
+    pub fn resolve_stream_contract(
         &self,
         caller: &str,
         caller_instance: u64,
         spec: &Spec,
         preferred: Option<&str>,
-        allow: impl Fn(&str) -> bool,
-    ) -> Result<(usize, &MountNode), Error> {
-        spec.validate()?;
+        allow: impl Fn(&str, &Spec) -> bool,
+    ) -> Result<(usize, &str), Error> {
         self.admit_caller(caller, caller_instance)?;
         let point = format!("{}/{}", spec.namespace, spec.operation);
         let stack = self
@@ -206,28 +207,18 @@ impl TurnBinding {
             .mount_table
             .exclusive(&point)
             .ok_or(Error::Missing)?;
-        if stack.status == MountStatus::Conflict {
-            return Err(Error::Conflict);
-        }
-        let mut visible = false;
-        for (cursor, node) in stack.stack.iter().enumerate() {
-            let id = node.provider_id.as_str();
-            if id == caller || preferred.is_some_and(|p| p != id) || !self.trusts(id) || !allow(id)
-            {
-                continue;
-            }
-            visible = true;
-            if self.bus_offers(id).iter().any(|o| o.spec == *spec)
-                || self.stream_handler(id, &point, Some(spec)).is_some()
-            {
-                return Ok((cursor, node));
-            }
-        }
-        Err(if visible {
-            Error::Incompatible
-        } else {
-            Error::Missing
-        })
+        let mounted = |id: &str| {
+            let mut nodes = stack.stack.iter().chain(&stack.conflicted);
+            nodes.any(|node| node.provider_id == id)
+        };
+        let provider = self
+            .snapshot
+            .directory
+            .resolve_stream(spec, preferred, |id, s| {
+                id != caller && mounted(id) && self.trusts(id) && allow(id, s)
+            })?;
+        let cursor = stack.by_provider(provider).map_or(0, |(cursor, _)| cursor);
+        Ok((cursor, provider))
     }
 
     /// Advance `stack_cursor` by one along the pinned `ExclusiveStack` for `bus::invoke_next`.

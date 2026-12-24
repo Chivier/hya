@@ -382,6 +382,89 @@ async fn a_lower_tool_layer_above_the_agents_ceiling_is_not_run_or_skipped() {
     );
 }
 
+/// Two unordered bundles tie on the mount, which only matters without a contract.
+#[tokio::test]
+async fn contract_streams_resolve_like_calls_on_a_tied_mount() {
+    let (engine, runtime, _store) = make_engine(Arc::new(ProviderRouter::new())).await;
+    let (a, b) = (Arc::new(Layer::default()), Arc::new(Layer::default()));
+    let streams = |endpoint: &Arc<Layer>, revisions: &[u32]| {
+        let handler = |&revision| StreamHandler {
+            point: POINT.into(),
+            spec: Some(contract(revision)),
+            endpoint: endpoint.clone(),
+        };
+        revisions.iter().map(handler).collect::<Vec<_>>()
+    };
+    let publish = |policies| {
+        runtime
+            .refresh(|c| {
+                c.replace_catalog(catalog(&[USER, A, B]));
+                c.replace_bus_policies(policies);
+                c.upsert_sources(vec![
+                    source(USER, &Arc::new(Probe::default()), &[]),
+                    layer(A, &a, &[1, 3], true).with_stream_handlers(streams(&a, &[1, 3])),
+                    layer(B, &b, &[1, 2], true).with_stream_handlers(streams(&b, &[1, 2])),
+                ])
+            })
+            .unwrap();
+    };
+    publish(BTreeMap::new());
+    let dir = tempfile::tempdir().unwrap();
+    let id = engine.create(create_spec(None, dir.path())).await.unwrap();
+    let open = async |revision, preferred| {
+        let request = StreamRequest {
+            stream_id: 5,
+            limits: StreamLimits {
+                delivery_class: 1,
+                session_bytes: 1024,
+                total_bytes: 2048,
+                session_records: 16,
+                total_records: 32,
+            },
+            metadata: Vec::new(),
+        };
+        let exact = contract(revision);
+        let target = StreamTarget::Contract(&exact);
+        engine
+            .open_bus_stream(context(id), target, preferred, request, |_, _| true)
+            .await
+            .map(|opened| opened.provider)
+    };
+    for (revision, preferred, want) in [
+        (1, Some(A), Ok(A)),
+        (1, Some(B), Ok(B)),
+        (2, None, Ok(B)),
+        (3, None, Ok(A)),
+        (1, None, Err(Error::Ambiguous)),
+        (3, Some(B), Err(Error::Incompatible)),
+        (4, None, Err(Error::Incompatible)),
+        (1, Some("test/no"), Err(Error::Missing)),
+        (1, Some(" "), Err(Error::Invalid)),
+    ] {
+        let want = want.map(str::to_owned);
+        assert_eq!(
+            open(revision, preferred).await,
+            want,
+            "{revision} {preferred:?}"
+        );
+        let exact = contract(revision);
+        let call = engine
+            .invoke_bus(context(id), &exact, preferred, b"x".to_vec(), |_, _| true)
+            .await
+            .map(|(served, _)| served.provider);
+        assert_eq!(call, want, "{revision} {preferred:?}");
+    }
+    // A provider disabled on the mount accepts no stream.
+    let disabled = MountPolicyOverride {
+        disable: [B.to_owned()].into(),
+        ..Default::default()
+    };
+    publish(BTreeMap::from([(POINT.to_owned(), disabled)]));
+    engine.refresh_session_bundles(id).await.unwrap();
+    assert_eq!(open(1, Some(B)).await, Err(Error::Missing));
+    assert_eq!(open(1, None).await, Ok(A.to_owned()));
+}
+
 /// Streams select a layer like calls do, and never skip one that cannot stream.
 #[tokio::test]
 async fn streams_open_on_the_selected_layer_and_pin_no_generation() {
@@ -446,7 +529,9 @@ async fn streams_open_on_the_selected_layer_and_pin_no_generation() {
         let opened = open(context(id), target, preferred, allowed).await;
         opened.err().unwrap()
     };
-    assert_eq!(error(exact(&one), None, true).await, Error::Unsupported);
+    // The order of the mount does not choose between equal contracts.
+    assert_eq!(error(exact(&one), None, true).await, Error::Ambiguous);
+    assert_eq!(error(exact(&one), Some(A), true).await, Error::Unsupported);
     assert!(open(context(id), exact(&one), Some(B), true).await.is_ok());
     assert_eq!(error(exact(&four), None, true).await, Error::Incompatible);
     assert_eq!(error(exact(&one), None, false).await, Error::Missing);

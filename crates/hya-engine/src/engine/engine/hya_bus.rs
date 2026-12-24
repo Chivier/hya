@@ -261,21 +261,23 @@ impl SessionEngine {
             .map_err(|_| Error::Unavailable)?;
         let binding = lease.binding();
         let (caller, instance) = (&ctx.caller, ctx.caller_instance);
-        let (point, exact, (cursor, node)) = match target {
+        let (point, exact, (cursor, provider)) = match target {
             StreamTarget::Contract(exact) => (
                 format!("{}/{}", exact.namespace, exact.operation),
                 Some(exact),
-                binding.resolve_mount_contract(caller, instance, exact, preferred, |id| {
-                    allow(id, Some(exact))
+                binding.resolve_stream_contract(caller, instance, exact, preferred, |id, s| {
+                    allow(id, Some(s))
                 })?,
             ),
             StreamTarget::Point(point) => (
                 point.to_owned(),
                 None,
-                binding.resolve_mount_point(caller, instance, point, preferred, |_| true)?,
+                binding
+                    .resolve_mount_point(caller, instance, point, preferred, |_| true)
+                    .map(|(cursor, node)| (cursor, node.provider_id.as_str()))?,
             ),
         };
-        let provider = node.provider_id.clone();
+        let provider = provider.to_owned();
         let handler = binding.stream_handler(&provider, &point, exact);
         let spec = exact.or_else(|| handler?.spec.as_ref());
         if !allow(&provider, spec) {
