@@ -15,10 +15,11 @@ use hya_domain::domain::bus_mount::{ExecutionMode, MountPoint, MountTopology, Sc
 use hya_domain::domain::effects::EffectClass;
 use serde_json::Value;
 
+use crate::app::project_tool_priority::containing_root;
 use crate::app::tool_priority::ToolOrder;
 use crate::engine::mount_table::{
     BusMountTable, ConflictReason, MountDiagnostic, MountNode, MountStatus, ResolvedExclusiveStack,
-    ResolvedMount,
+    ResolvedMount, ToolPriority,
 };
 use crate::engine::{
     ApiMethod, BundleApiCall, BundleApiError, BundleApiOutcome, CatalogScope,
@@ -27,7 +28,7 @@ use crate::engine::{
 use crate::server::{ServerState, SharedState};
 
 use super::convert::to_pb_value;
-use super::scope::{catalog_scope, request_scope, scope_session};
+use super::scope::{catalog_scope, request_scope, scope_directory, scope_session};
 use super::{QMap, V2Error, ep, parse_session};
 
 fn pb_topology(t: MountTopology) -> i32 {
@@ -287,23 +288,47 @@ pub fn entry_to_pb(
     resolved: &ResolvedMount,
     conflicts: &[pb::BusMountConflict],
     diags: &[pb::BusDiagnostic],
-    orders: &BTreeMap<String, ToolOrder>,
+    orders: &ToolOrders<'_>,
 ) -> pb::BusMountEntry {
     let mut entry = mount_to_pb(resolved, conflicts, diags);
     if let Some(tool) = entry.point.strip_prefix("hya.tool/") {
-        let order = orders.get(tool);
-        entry.set_by = set_by_pb(order);
+        let (set_by, listed) = orders.of(tool);
+        entry.set_by = set_by as i32;
         let running = entry.candidates.iter().map(|c| c.provider_id.clone());
-        entry.provider_order = merged_order(running.collect(), order.map_or(&[], |o| &o.providers));
+        entry.provider_order = merged_order(running.collect(), &listed);
     }
     entry
 }
 
-fn set_by_pb(order: Option<&ToolOrder>) -> i32 {
-    if order.is_some_and(|o| o.by_user) {
-        pb::BusOrderSetBy::User as i32
-    } else {
-        pb::BusOrderSetBy::Auto as i32
+/// Who set the order of each tool: the project of the table, or the user or
+/// hya in `tool-priority.toml`.
+pub struct ToolOrders<'a> {
+    project: &'a ToolPriority,
+    global: BTreeMap<String, ToolOrder>,
+}
+
+impl<'a> ToolOrders<'a> {
+    pub fn new(table: &'a BusMountTable, global: BTreeMap<String, ToolOrder>) -> Self {
+        Self {
+            project: table.scope_priority(),
+            global,
+        }
+    }
+
+    fn of(&self, tool: &str) -> (pb::BusOrderSetBy, Vec<String>) {
+        let global = self.global.get(tool);
+        let rest = global.map_or(&[][..], |o| &o.providers);
+        if let Some(project) = self.project.get(tool) {
+            let rest = rest.iter().filter(|id| !project.contains(id));
+            let listed = project.iter().chain(rest).cloned().collect();
+            return (pb::BusOrderSetBy::Project, listed);
+        }
+        let set_by = if global.is_some_and(|o| o.by_user) {
+            pb::BusOrderSetBy::User
+        } else {
+            pb::BusOrderSetBy::Auto
+        };
+        (set_by, rest.to_vec())
     }
 }
 
@@ -443,7 +468,7 @@ pub fn shared_tools(
     table: &BusMountTable,
     conflicts: &[pb::BusMountConflict],
     diags: &[pb::BusDiagnostic],
-    orders: &BTreeMap<String, ToolOrder>,
+    orders: &ToolOrders<'_>,
 ) -> Vec<pb::BusMountEntry> {
     let mounts = table.entries().iter();
     mounts
@@ -454,35 +479,54 @@ pub fn shared_tools(
         .collect()
 }
 
-async fn scoped_mount_table(
-    st: &ServerState,
-    session: &str,
-    directory: &str,
-) -> Result<Arc<BusMountTable>, V2Error> {
-    if let Some(sid) = scope_session(st, session).await? {
-        return Ok(st.engine.session_bus_mount_table(sid).await?);
-    }
-    request_scope(directory)?;
-    let place = catalog_scope(st, directory).await?;
-    if matches!(place.scope(), CatalogScope::Global) {
-        return Ok(st.engine.bus_mount_table());
-    }
-    let binding = place.bind(st.command_catalog()).await?;
-    Ok(Arc::new(binding.mount_table().clone()))
+/// The mount table of a request and the catalog it comes from, which is None
+/// for the global one.
+struct ScopedTable {
+    binding: Option<TurnBinding>,
+    table: Arc<BusMountTable>,
 }
 
-fn tool_orders(st: &ServerState) -> BTreeMap<String, ToolOrder> {
-    st.reload_control()
-        .map(|c| c.tool_orders())
-        .unwrap_or_default()
+impl ScopedTable {
+    async fn new(st: &ServerState, session: &str, directory: &str) -> Result<Self, V2Error> {
+        let binding = if let Some(sid) = scope_session(st, session).await? {
+            Some(st.engine.acquire_session_catalog(sid).await?)
+        } else {
+            request_scope(directory)?;
+            let place = catalog_scope(st, directory).await?;
+            match place.scope() {
+                CatalogScope::Global => None,
+                _ => Some(place.bind(st.command_catalog()).await?),
+            }
+        };
+        let table = match &binding {
+            Some(binding) => Arc::new(binding.mount_table().clone()),
+            None => st.engine.bus_mount_table(),
+        };
+        Ok(Self { binding, table })
+    }
+
+    fn orders(&self, st: &ServerState) -> ToolOrders<'_> {
+        let global = st.reload_control().map(|c| c.tool_orders());
+        ToolOrders::new(&self.table, global.unwrap_or_default())
+    }
+
+    /// The project root that can have its own order of tool providers.
+    fn project(&self) -> Option<String> {
+        let binding = self.binding.as_ref()?;
+        let roots = binding.scope().project_roots();
+        let root = containing_root(roots, binding.workdir()).ok()?;
+        let trusted = binding.trusted_skill_roots()?.contains(&root);
+        trusted.then(|| root.to_string_lossy().into_owned())
+    }
 }
 
 // --- Inspection RPCs ---
 
 ep!(list_mounts(st, query req: pb::ListMountsRequest) -> pb::ListMountsResponse {
-    let table = scoped_mount_table(&st, &req.session, &req.directory).await?;
-    let (conflicts, diagnostics) = diagnostics_to_pb(table.diagnostics(), &table);
-    let orders = tool_orders(&st);
+    let scoped = ScopedTable::new(&st, &req.session, &req.directory).await?;
+    let table = &scoped.table;
+    let (conflicts, diagnostics) = diagnostics_to_pb(table.diagnostics(), table);
+    let orders = scoped.orders(&st);
     let kind_filter = req.kind.trim().to_ascii_lowercase();
     let mounts: Vec<pb::BusMountEntry> = table
         .entries()
@@ -507,17 +551,19 @@ ep!(list_mounts(st, query req: pb::ListMountsRequest) -> pb::ListMountsResponse 
         conflict_count: u32::try_from(conflicts.len()).unwrap_or(u32::MAX),
         generation: st.server_generation().to_string(),
         diagnostics,
+        project: scoped.project().unwrap_or_default(),
     }
 });
 
 ep!(inspect_mount(st, path point as "point", query req: pb::InspectMountRequest) -> pb::InspectMountResponse {
     let point = req.point.trim_start_matches('/');
-    let table = scoped_mount_table(&st, &req.session, &req.directory).await?;
+    let scoped = ScopedTable::new(&st, &req.session, &req.directory).await?;
+    let table = &scoped.table;
     let resolved = table
         .get(point)
         .ok_or_else(|| V2Error::not_found(format!("mount point not found: {point}")))?;
-    let (all_conflicts, all_diags) = diagnostics_to_pb(table.diagnostics(), &table);
-    let mount = entry_to_pb(resolved, &all_conflicts, &all_diags, &tool_orders(&st));
+    let (all_conflicts, all_diags) = diagnostics_to_pb(table.diagnostics(), table);
+    let mount = entry_to_pb(resolved, &all_conflicts, &all_diags, &scoped.orders(&st));
     let conflicts = all_conflicts
         .into_iter()
         .filter(|c| c.point == point)
@@ -534,10 +580,11 @@ ep!(inspect_mount(st, path point as "point", query req: pb::InspectMountRequest)
 });
 
 ep!(list_conflicts(st, query req: pb::ListConflictsRequest) -> pb::ListConflictsResponse {
-    let table = scoped_mount_table(&st, &req.session, &req.directory).await?;
-    let (conflicts, diagnostics) = diagnostics_to_pb(table.diagnostics(), &table);
+    let scoped = ScopedTable::new(&st, &req.session, &req.directory).await?;
+    let table = &scoped.table;
+    let (conflicts, diagnostics) = diagnostics_to_pb(table.diagnostics(), table);
     pb::ListConflictsResponse {
-        shared_tools: shared_tools(&table, &conflicts, &diagnostics, &tool_orders(&st)),
+        shared_tools: shared_tools(table, &conflicts, &diagnostics, &scoped.orders(&st)),
         conflicts,
         diagnostics,
         generation: st.server_generation().to_string(),
@@ -553,25 +600,24 @@ ep!(set_tool_priority(st, json req: pb::SetToolPriorityRequest) -> pb::SetToolPr
         V2Error::failed_precondition("this server cannot change tool-priority.toml")
     })?;
     let providers = (!req.auto).then_some(req.providers.as_slice());
-    control.set_tool_order(tool, providers).await?;
+    let directory = req.project.then(|| scope_directory(&req.directory)).transpose()?;
+    control.set_tool_order(tool, providers, directory.as_deref()).await?;
+    let shown = directory.map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+    let scoped = ScopedTable::new(&st, "", &shown).await?;
     pb::SetToolPriorityResponse {
-        mount: Some(tool_entry(&st.engine.bus_mount_table(), tool, &control.tool_orders())),
+        mount: Some(tool_entry(&scoped.table, tool, &scoped.orders(&st))),
         generation: st.server_generation().to_string(),
     }
 });
 
 /// The entry of a tool, which has no mount while none of its providers runs.
-pub fn tool_entry(
-    table: &BusMountTable,
-    tool: &str,
-    orders: &BTreeMap<String, ToolOrder>,
-) -> pb::BusMountEntry {
+pub fn tool_entry(table: &BusMountTable, tool: &str, orders: &ToolOrders<'_>) -> pb::BusMountEntry {
     let point = format!("hya.tool/{tool}");
     if let Some(mount) = table.get(&point) {
         let (conflicts, diags) = diagnostics_to_pb(table.diagnostics(), table);
         return entry_to_pb(mount, &conflicts, &diags, orders);
     }
-    let order = orders.get(tool);
+    let (set_by, provider_order) = orders.of(tool);
     let (domain, kind) = point_domain_and_kind(&point);
     pb::BusMountEntry {
         point,
@@ -579,8 +625,8 @@ pub fn tool_entry(
         kind,
         topology: pb::BusMountTopology::ExclusiveStack as i32,
         status: pb::BusMountStatus::Empty as i32,
-        set_by: set_by_pb(order),
-        provider_order: order.map(|o| o.providers.clone()).unwrap_or_default(),
+        set_by: set_by as i32,
+        provider_order,
         ..Default::default()
     }
 }
@@ -1040,11 +1086,12 @@ mod tests {
         assert_eq!(conflicts[0].fallback_owner, "builtin");
         assert_eq!(conflicts[0].status, pb::BusMountStatus::Fallback as i32);
 
+        let orders = ToolOrders::new(&table, BTreeMap::new());
         let read_entry = entry_to_pb(
             table.get("hya.uri/read").unwrap(),
             &conflicts,
             &diags,
-            &BTreeMap::new(),
+            &orders,
         );
         assert_eq!(read_entry.domain, "hya.uri");
         assert_eq!(read_entry.kind, "uri");
@@ -1055,7 +1102,7 @@ mod tests {
             table.get("hya.hook/tool.execute.before").unwrap(),
             &conflicts,
             &diags,
-            &BTreeMap::new(),
+            &orders,
         );
         assert_eq!(hook_entry.pipeline_order, vec!["hya/direct-shell"]);
 
@@ -1063,7 +1110,7 @@ mod tests {
             table.get("hya.events/turn").unwrap(),
             &conflicts,
             &diags,
-            &BTreeMap::new(),
+            &orders,
         );
         assert_eq!(events_entry.domain, "hya.events");
         assert_eq!(events_entry.kind, "events");
@@ -1158,7 +1205,12 @@ mod tests {
             let (conflicts, diags) = diagnostics_to_pb(table.diagnostics(), &table);
             assert_eq!(conflicts.len(), 1);
             assert_eq!(conflicts[0].point, "hya.api/files");
-            let shared = shared_tools(&table, &conflicts, &diags, &BTreeMap::new());
+            let shared = shared_tools(
+                &table,
+                &conflicts,
+                &diags,
+                &ToolOrders::new(&table, BTreeMap::new()),
+            );
             assert_eq!(shared.len(), 1);
             let entry = &shared[0];
             assert_eq!(entry.status(), pb::BusMountStatus::Active);

@@ -16,6 +16,7 @@ use crate::app::config::{
     validate_models_file,
 };
 use crate::app::oauth::{self, OAuthLoginOptions};
+use crate::app::project_tool_priority::{project_tool_priority_path, read_project_priority};
 use crate::app::{auth, files::env_path, open_ro_store, provider_kinds};
 use crate::cli_args::*;
 use crate::cli_io::{ask, print_json, read_stdin_key, write_stdout_ok};
@@ -392,7 +393,7 @@ pub(crate) fn cmd_config_schema(kind: &str, output: Option<PathBuf>) -> Result<(
     Ok(())
 }
 
-async fn registered_roots(db: &str, dir: Option<PathBuf>) -> Result<Vec<PathBuf>> {
+pub(crate) async fn registered_roots(db: &str, dir: Option<PathBuf>) -> Result<Vec<PathBuf>> {
     let dir = match dir {
         Some(d) => d.canonicalize()?,
         None => std::env::current_dir()?,
@@ -409,6 +410,12 @@ async fn registered_roots(db: &str, dir: Option<PathBuf>) -> Result<Vec<PathBuf>
     Ok(proj
         .map(|p| p.roots.into_iter().map(PathBuf::from).collect())
         .unwrap_or_default())
+}
+
+/// The `roots` with full trust in `permissions.toml`.
+pub(crate) fn trusted_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let permissions = PermissionsStore::open(config::active_permissions_path()?)?;
+    Ok(config::effective_roots_trust(&permissions.snapshot(), roots).trusted_all_roots)
 }
 
 pub(crate) async fn cmd_config(
@@ -439,13 +446,7 @@ pub(crate) async fn cmd_config(
     let load = async |dir, show| -> Result<_> {
         let db = db.as_deref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
         let roots = registered_roots(db, dir).await?;
-        let r = (|| {
-            let pol = PermissionsStore::open(config::active_permissions_path()?)?;
-            load_effective_config(
-                &cfg,
-                &config::runtime_roots_trust(&pol.snapshot(), &roots).trusted_all_roots,
-            )
-        })();
+        let r = (|| load_effective_config(&cfg, &trusted_roots(&roots)?))();
         let rep = if show {
             r.map_err(|_| {
                 anyhow::anyhow!(
@@ -464,10 +465,13 @@ pub(crate) async fn cmd_config(
         ConfigCommand::Validate { dir, json } => {
             let res = async {
                 config::validate_base_config(&cfg)?;
-                let (rep, _) = load(dir, false).await?;
+                let (rep, roots) = load(dir, false).await?;
                 rep.validate(&cfg)?;
                 validate_models_file(&models_path_from_report(&cfg, &rep))?;
                 hya_app::app::tool_priority::validate_tool_priority_file(&tool_priority)?;
+                for root in trusted_roots(&roots)? {
+                    read_project_priority(&root)?;
+                }
                 config::validate_tui_file(&tui)
             }
             .await;
@@ -541,6 +545,7 @@ pub(crate) async fn cmd_config(
                 "db_file": db?, "project_root": root,
                 "project_config_file": root.map(|p| p.join(".hya/config.toml")),
                 "project_local_config_file": root.map(|p| p.join(".hya/config.local.toml")),
+                "project_tool_priority_file": root.map(|p| project_tool_priority_path(p)),
             };
             if jf.json {
                 print_json(&vals)?;

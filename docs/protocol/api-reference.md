@@ -230,6 +230,9 @@ The daemon saves it in the user's `tool-priority.toml` and answers once new
 turns use it. It fails with `invalid_argument` for an unknown tool, a
 malformed provider id or an invalid file, and then writes nothing.
 
+With `project`, it changes the `.hya/tool-priority.toml` of a project
+instead. That needs a directory in a known project with full trust.
+
 
 ### `Bus.InvokeGlobalLogicalApi`
 
@@ -1665,6 +1668,7 @@ Non-blocking diagnostic emitted by the mount table (such as `unlocked_pipeline_o
 | `conflict_count` (2) | `uint32` | Total number of unresolved conflicts in the scope. |
 | `generation` (3) | `string` | Catalog generation identifier for this view. |
 | `diagnostics` (4) | `repeated BusDiagnostic` | Non-fatal diagnostics across the scope. |
+| `project` (5) | `string` | The project root that can have its own order of tool providers. Empty unless the scope is in a project with full trust. |
 
 ### `InspectMountRequest`
 
@@ -1708,15 +1712,17 @@ Non-blocking diagnostic emitted by the mount table (such as `unlocked_pipeline_o
 | Field | Type | Description |
 |---|---|---|
 | `tool` (1) | `string` | Tool name (for example `grep`). |
-| `providers` (2) | `repeated string` | The new order, highest first: bundle ids, `plugin:<id>` or `builtin`. The providers that are left out follow in the default order. |
-| `auto` (3) | `bool` | Return the tool to hya, which uses the default order. Set either this or `providers`. |
+| `providers` (2) | `repeated string` | The new order, highest first: bundle ids, `plugin:<id>` or `builtin`. The providers that are left out follow in the default order, and in a project in the order that applies without its entry. |
+| `auto` (3) | `bool` | Return the tool to hya, which uses the default order. In a project, remove its entry. Set either this or `providers`. |
+| `project` (4) | `bool` | Change the order of the project that contains `directory`, not the user's. |
+| `directory` (5) | `string` | Absolute directory. Required with `project`, otherwise ignored. |
 
 ### `SetToolPriorityResponse`
 
 
 | Field | Type | Description |
 |---|---|---|
-| `mount` (1) | `BusMountEntry` | The tool in the global catalog with its new order. |
+| `mount` (1) | `BusMountEntry` | The tool with its new order, in the global or the project's catalog. |
 | `generation` (2) | `string` | Catalog generation identifier for this view. |
 
 ### `InvokeGlobalLogicalApiRequest`
@@ -4839,6 +4845,7 @@ Who decides the order of the providers of a tool.
 | `BUS_ORDER_SET_BY_UNSPECIFIED` | 0 | Not a tool. |
 | `BUS_ORDER_SET_BY_AUTO` | 1 | Hya: the default order. |
 | `BUS_ORDER_SET_BY_USER` | 2 | The user, in `tool-priority.toml`. |
+| `BUS_ORDER_SET_BY_PROJECT` | 3 | The project, in its `.hya/tool-priority.toml`. The user's and the default order decide about the providers that the project does not list. |
 
 ### `BusScopeTier`
 

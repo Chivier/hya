@@ -106,10 +106,10 @@ pub fn install_times(dir: &Path) -> Result<BTreeMap<String, i64>, ProjectBundleE
     let bytes = std::fs::read(&path).map_err(|e| detail(e.to_string()))?;
     serde_json::from_slice(&bytes).map_err(|e| detail(e.to_string()))
 }
-pub(crate) fn root_bundles_dir(root: &Path) -> PathBuf {
+pub fn root_bundles_dir(root: &Path) -> PathBuf {
     root.join(".hya/bundles")
 }
-pub(crate) fn contained_bundle_root(root: &Path) -> std::io::Result<Option<PathBuf>> {
+pub fn contained_bundle_root(root: &Path) -> std::io::Result<Option<PathBuf>> {
     let dir = root_bundles_dir(root);
     let canon = match dir.canonicalize() {
         Ok(p) => p,

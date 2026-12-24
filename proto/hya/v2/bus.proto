@@ -36,6 +36,9 @@ service Bus {
   // turns use it. It fails with `invalid_argument` for an unknown tool, a
   // malformed provider id or an invalid file, and then writes nothing.
   //
+  // With `project`, it changes the `.hya/tool-priority.toml` of a project
+  // instead. That needs a directory in a known project with full trust.
+  //
   // hya.http: PUT /v2/bus/priority
   rpc SetToolPriority(SetToolPriorityRequest) returns (SetToolPriorityResponse);
 
@@ -99,6 +102,9 @@ enum BusOrderSetBy {
   BUS_ORDER_SET_BY_AUTO = 1;
   // The user, in `tool-priority.toml`.
   BUS_ORDER_SET_BY_USER = 2;
+  // The project, in its `.hya/tool-priority.toml`. The user's and the default
+  // order decide about the providers that the project does not list.
+  BUS_ORDER_SET_BY_PROJECT = 3;
 }
 
 // Precedence tier of a mount candidate.
@@ -244,6 +250,9 @@ message ListMountsResponse {
   string generation = 3;
   // Non-fatal diagnostics across the scope.
   repeated BusDiagnostic diagnostics = 4;
+  // The project root that can have its own order of tool providers. Empty
+  // unless the scope is in a project with full trust.
+  string project = 5;
 }
 
 message InspectMountRequest {
@@ -287,15 +296,20 @@ message SetToolPriorityRequest {
   // Tool name (for example `grep`).
   string tool = 1;
   // The new order, highest first: bundle ids, `plugin:<id>` or `builtin`. The
-  // providers that are left out follow in the default order.
+  // providers that are left out follow in the default order, and in a project
+  // in the order that applies without its entry.
   repeated string providers = 2;
-  // Return the tool to hya, which uses the default order. Set either this or
-  // `providers`.
+  // Return the tool to hya, which uses the default order. In a project, remove
+  // its entry. Set either this or `providers`.
   bool auto = 3;
+  // Change the order of the project that contains `directory`, not the user's.
+  bool project = 4;
+  // Absolute directory. Required with `project`, otherwise ignored.
+  string directory = 5;
 }
 
 message SetToolPriorityResponse {
-  // The tool in the global catalog with its new order.
+  // The tool with its new order, in the global or the project's catalog.
   BusMountEntry mount = 1;
   // Catalog generation identifier for this view.
   string generation = 2;

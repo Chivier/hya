@@ -6,6 +6,7 @@
 //! pinned generation snapshot untouched until interrupted+restarted or explicitly reloaded.
 
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -362,6 +363,7 @@ impl ServerReloader {
         &self,
         tool: &str,
         providers: Option<&[String]>,
+        project: Option<&Path>,
     ) -> Result<(), V2Error> {
         let _guard = self.gate.lock().await;
         if self.flags.runtime.pure {
@@ -383,10 +385,20 @@ impl ServerReloader {
             .installed()
             .refresh_if_changed(&registry)
             .await?;
-        let edited = self
-            .catalog_refresh
-            .edit_tool_order(&registry, tool, providers);
-        let changed = registry.active_snapshot().generation() != runtime;
+        let (edited, changed) = if let Some(dir) = project {
+            let refresh = &self.catalog_refresh;
+            let edited = refresh
+                .edit_project_tool_order(&self.state.engine, dir, tool, providers)
+                .await;
+            let changed = edited.is_ok();
+            (edited, changed)
+        } else {
+            let edited = self
+                .catalog_refresh
+                .edit_tool_order(&registry, tool, providers);
+            let changed = registry.active_snapshot().generation() != runtime;
+            (edited, changed)
+        };
         self.state.complete_reload(before, changed, bundles_changed);
         edited.map_err(|e| V2Error::invalid_argument(format!("{e:#}")))
     }
@@ -453,8 +465,9 @@ impl ServerReloadControl for ServerReloader {
         &'a self,
         tool: &'a str,
         providers: Option<&'a [String]>,
+        project: Option<&'a Path>,
     ) -> Pin<Box<dyn Future<Output = Result<(), V2Error>> + Send + 'a>> {
-        Box::pin(self.edit_tool_order(tool, providers))
+        Box::pin(self.edit_tool_order(tool, providers, project))
     }
 
     fn freeze_updates(&self, ttl: Duration) -> u64 {
