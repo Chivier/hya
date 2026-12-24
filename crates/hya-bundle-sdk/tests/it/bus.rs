@@ -2,6 +2,10 @@ mod binary;
 mod drivers;
 mod json;
 use hya_bundle_sdk::bus::{self, Spec};
+use hya_bundle_sdk::conduit::{
+    BUNDLE_TO_HOST, CONDUIT_RECORD_DATA, Conduit, ConduitConfig, DELIVERY_LOSSLESS_ORDERED,
+    HOST_TO_BUNDLE,
+};
 use hya_bundle_sdk::dispatch::host::capability_directory as dir;
 use hya_bundle_sdk::status::*;
 use hya_bundle_sdk::test_host::TestHost;
@@ -270,13 +274,48 @@ fn mount_builder_declares_unified_mounts_and_deduplicates_provider_export() {
     assert_eq!(bus::requirement_v2().min_revision, 2);
 }
 
+fn stream_config(direction: u32) -> ConduitConfig {
+    ConduitConfig {
+        direction,
+        delivery_class: DELIVERY_LOSSLESS_ORDERED,
+        record_kind: CONDUIT_RECORD_DATA,
+        session_byte_cap: 1024,
+        global_byte_cap: 4096,
+        session_record_cap: 8,
+        global_record_cap: 32,
+    }
+}
+
+/// Script one `OpenStream` reply and return the caller's send and receive conduits.
+fn script_stream(host: &TestHost) -> (Conduit<'_>, Conduit<'_>) {
+    let send = host.open_conduit(stream_config(BUNDLE_TO_HOST)).unwrap();
+    let recv = host.open_conduit(stream_config(HOST_TO_BUNDLE)).unwrap();
+    let reference = |conduit: &Conduit<'_>| {
+        Some(hya_bundle_sdk::wire::ConduitRef {
+            id: conduit.id(),
+            conduit_cap: 1024,
+            max_record_bytes: 512,
+        })
+    };
+    host.script(
+        dir::OPEN_STREAM,
+        Ok(Packet::new(OpenBusStreamResponse {
+            served_by: Some(CapabilityMatch {
+                provider: "acme/stream".into(),
+                spec: None,
+            }),
+            send_conduit: reference(&send),
+            recv_conduit: reference(&recv),
+            stream_id: 42,
+        })),
+    )
+    .unwrap();
+    (send, recv)
+}
+
 #[tokio::test]
 async fn mount_point_invoke_next_and_open_stream_round_trip() {
-    use hya_bundle_sdk::conduit::{
-        BUNDLE_TO_HOST, CONDUIT_RECORD_DATA, ConduitConfig, DELIVERY_LOSSLESS_ORDERED,
-        HOST_TO_BUNDLE,
-    };
-    use hya_bundle_sdk::wire::{ConduitRef, PreparedEventCapability};
+    use hya_bundle_sdk::wire::PreparedEventCapability;
     use hya_bundle_sdk::{Event, SessionId, conversion::encode_event};
 
     let host = TestHost::new("example/client");
@@ -330,45 +369,47 @@ async fn mount_point_invoke_next_and_open_stream_round_trip() {
     assert_eq!(next.served_by.provider, "builtin");
     assert_eq!(next.payload, b"fallback");
 
-    let mk_cfg = |direction| ConduitConfig {
-        direction,
-        delivery_class: DELIVERY_LOSSLESS_ORDERED,
-        record_kind: CONDUIT_RECORD_DATA,
-        session_byte_cap: 1024,
-        global_byte_cap: 4096,
-        session_record_cap: 8,
-        global_record_cap: 32,
-    };
-    let send_c = host.open_conduit(mk_cfg(BUNDLE_TO_HOST)).unwrap();
-    let recv_c = host.open_conduit(mk_cfg(HOST_TO_BUNDLE)).unwrap();
-    host.script(
-        dir::OPEN_STREAM,
-        Ok(Packet::new(OpenBusStreamResponse {
-            served_by: Some(CapabilityMatch {
-                provider: "acme/stream".into(),
-                spec: None,
-            }),
-            send_conduit: Some(ConduitRef {
-                id: send_c.id(),
-                conduit_cap: 1024,
-                max_record_bytes: 512,
-            }),
-            recv_conduit: Some(ConduitRef {
-                id: recv_c.id(),
-                conduit_cap: 1024,
-                max_record_bytes: 512,
-            }),
-            stream_id: 42,
-        })),
-    )
-    .unwrap();
+    script_stream(&host);
     let stream = bus::open_stream(
         &ctx,
         bus::StreamTarget::Point("hya.api/stream"),
-        mk_cfg(BUNDLE_TO_HOST),
+        stream_config(BUNDLE_TO_HOST),
     )
     .await
     .unwrap();
     assert_eq!(stream.stream_id(), 42);
     assert_eq!(stream.served_by().provider, "acme/stream");
+}
+
+#[tokio::test]
+async fn closing_a_stream_closes_both_sides_when_the_host_closed_one() {
+    // The host closes a conduit when the peer stops, so either may be gone.
+    for (send_closed, recv_closed, undelivered) in [
+        (false, false, (1, 0)),
+        (true, false, (0, 0)),
+        (false, true, (1, 0)),
+        (true, true, (0, 0)),
+    ] {
+        let host = TestHost::new("example/client");
+        let ctx = host.context();
+        let (send, recv) = script_stream(&host);
+        let stream = bus::open_stream(
+            &ctx,
+            bus::StreamTarget::Point("hya.api/stream"),
+            stream_config(BUNDLE_TO_HOST),
+        )
+        .await
+        .unwrap();
+        stream.send_frame(1, 1, b"late".to_vec()).await.unwrap();
+        if send_closed {
+            send.close().unwrap();
+        }
+        if recv_closed {
+            recv.close().unwrap();
+        }
+        assert_eq!(stream.close().unwrap(), undelivered);
+        assert_eq!(send.close().unwrap_err().code, STATUS_CLOSED);
+        assert_eq!(recv.close().unwrap_err().code, STATUS_CLOSED);
+        assert_eq!(stream.close().unwrap(), (0, 0));
+    }
 }
