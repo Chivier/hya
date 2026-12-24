@@ -294,14 +294,17 @@ pub(crate) fn install_project_batch(
     let times_file = dir.join(INSTALL_TIMES_FILE);
     let mut times = install_times(dir)?;
     let recorded = times.clone();
-    let now = hya_domain::domain::now_millis();
-    for (plan, now) in plans.iter().zip(now..) {
+    // Also after the clock went back, the last install is the newest.
+    let next = times.values().max().map_or(0, |t| t.saturating_add(1));
+    let mut now = hya_domain::domain::now_millis().max(next);
+    for plan in &plans {
         for displaced in &plan.displaced {
             times.remove(displaced.bundle_id());
         }
         // An update keeps its time, and with it its place among other providers.
         if plan.action == BundleInstallAction::Install {
             times.insert(plan.incoming.bundle_id().to_owned(), now);
+            now = now.saturating_add(1);
         }
     }
     if times != recorded {
