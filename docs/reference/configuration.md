@@ -512,7 +512,7 @@ set_by = "user"
 - **`auto` entries** follow the default order, so a newly installed bundle goes first. The entry disappears when only one provider is left.
 - **`user` entries** never change their order. New providers go to the end. Absent ones keep their place, and the entry stays when only one provider is left.
 
-An edit applies to the running daemon without a restart. Active turns keep the order they started with. Your comments stay. If the file is invalid, `hya` reports the path and the key and does not write to it. A running daemon keeps the last valid order, and a new one starts with the default order. `hya config validate` checks the file, and `hya config paths` prints its location.
+An edit applies to the running daemon without a restart. Active turns keep the order they started with. Your comments stay. If the file is a symbolic link, `hya` writes the file it points to. If the file is invalid, `hya` reports the path and the key and does not write to it. A running daemon keeps the last valid order, and a new one starts with the default order. `hya config validate` checks the file, and `hya config paths` prints its location.
 
 The file covers everything that is installed, so it stays the same when you disable a bundle or switch profiles. Runs with `--bare`, `--pure` or `--bundles` never write it, and `--pure` does not read it. If the directory is read-only, `hya` logs a warning and still applies your order. `hya` keeps its own record of the last written order in `.tool-priority.json`; do not edit that one.
 

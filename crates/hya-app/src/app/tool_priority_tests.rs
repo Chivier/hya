@@ -308,6 +308,27 @@ fn a_file_that_an_editor_just_emptied_is_not_written() {
     h.expect(&["grep: acme/a builtin (auto)"]);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_linked_file_is_written_at_its_target() {
+    let mut h = Host::new();
+    let dotfiles = h.dir.path().join("dotfiles");
+    std::fs::create_dir(&dotfiles).unwrap();
+    // The target does not exist yet.
+    std::os::unix::fs::symlink("dotfiles/order.toml", h.path()).unwrap();
+    for id in ["acme/a", "acme/b"] {
+        h.install(id, 1, "grep");
+        h.refresh();
+        assert!(h.path().is_symlink());
+        let target = std::fs::read_to_string(dotfiles.join("order.toml")).unwrap();
+        assert!(target.contains(id), "{target}");
+    }
+    let link = std::fs::read_link(h.path()).unwrap();
+    assert_eq!(link, Path::new("dotfiles/order.toml"));
+    // Only the file itself is there, and none that hya keeps for itself.
+    assert_eq!(std::fs::read_dir(&dotfiles).unwrap().count(), 1);
+}
+
 #[test]
 fn an_entry_added_by_hand_belongs_to_the_user() {
     for set_by in ["", "set_by = \"auto\"\n", "set_by = \"user\"\n"] {

@@ -308,6 +308,20 @@ fn item_comments(lines: &mut String, item: &Item) {
     }
 }
 
+/// The file that `path` leads to, which need not exist. Replacing the link
+/// itself would detach the file from the place where the user keeps it.
+fn link_target(path: &Path) -> PathBuf {
+    let mut target = path.to_owned();
+    // A loop cannot be read, so a longer chain does not get here.
+    for _ in 0..40 {
+        let Ok(next) = std::fs::read_link(&target) else {
+            break;
+        };
+        target = target.parent().unwrap_or(Path::new("")).join(next);
+    }
+    target
+}
+
 /// The tools of an installed bundle under the names that other providers can share.
 pub(crate) fn bundle_offers(catalog: &PreparedCatalog, installed_at: i64) -> Vec<ToolOffer> {
     let bundle = catalog.bundle();
@@ -546,7 +560,7 @@ impl ToolPriorityFile {
                 versions.extend(old.into_iter().chain([entry.clone()]));
             }
             self.write_record(&record)?;
-            save_doc(&self.path, &text)?;
+            save_doc(&link_target(&self.path), &text)?;
         }
         self.write_record(&recorded(&entries))?;
         Ok((text, entries, order))
