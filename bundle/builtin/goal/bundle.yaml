@@ -93,6 +93,3 @@ mounts:
     - point: hya.agent/hya-goal-verifier
       topology: exclusive
       mode: pure
-  consumes:
-    - point: hya.hook/hya/goal:evaluate
-      optional: true

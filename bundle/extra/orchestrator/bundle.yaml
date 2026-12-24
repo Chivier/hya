@@ -73,12 +73,3 @@ mounts:
     - point: hya.agent/orchestrator-editor
       topology: exclusive
       mode: pure
-  consumes:
-    - point: hya.tool/task
-      optional: true
-    - point: hya.tool/wait
-      optional: true
-    - point: hya.tool/archive
-      optional: true
-    - point: hya.uri/channel
-      optional: true

@@ -30,4 +30,3 @@ tui:
     - tui.project.control
 mounts:
   exports: []
-  consumes: []

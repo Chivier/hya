@@ -132,8 +132,3 @@ mounts:
     - point: hya.agent/hya-reviewer
       topology: exclusive
       mode: pure
-  consumes:
-    - point: hya.api/agent-channels
-      optional: true
-    - point: hya.hook/hya/multi-agent:spawn
-      optional: true

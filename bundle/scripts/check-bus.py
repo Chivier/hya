@@ -52,6 +52,7 @@ def check_mounts(name, bundle, runtime):
                     f"deprecated ExtensionRegistry (interface_id: 7) forbidden in {key}")
     mounts = bundle.get("mounts")
     require(isinstance(mounts, dict), name, "active bundle must declare explicit mounts")
+    require(set(mounts) == {"exports"}, name, "mounts declares only exports")
     exports = mounts.get("exports")
     require(isinstance(exports, list), name, "mounts.exports must be a list")
     for entry in exports:
@@ -63,22 +64,6 @@ def check_mounts(name, bundle, runtime):
                 f"invalid mount topology {entry.get('topology')!r} on {point!r}")
         require(entry.get("mode") in MOUNT_MODES, name,
                 f"invalid mount mode {entry.get('mode')!r} on {point!r}")
-    consumes = mounts.get("consumes", [])
-    require(isinstance(consumes, list), name, "mounts.consumes must be a list")
-    for entry in consumes:
-        require(isinstance(entry, dict), name, "each mounts.consumes entry must be a mapping")
-        has_point = "point" in entry
-        has_contract = "contract" in entry
-        require(has_point ^ has_contract, name, "mounts.consumes entry must specify point or contract")
-        if has_point:
-            validate_mount_point(name, entry["point"])
-        else:
-            contract = entry["contract"]
-            require(isinstance(contract, dict)
-                    and isinstance(contract.get("namespace"), str) and contract["namespace"]
-                    and isinstance(contract.get("operation"), str) and contract["operation"]
-                    and isinstance(contract.get("major"), int),
-                    name, f"invalid mounts.consumes contract {contract!r}")
 
 
 def native_authors():

@@ -30,6 +30,3 @@ mounts:
     - point: hya.hook/headless.run
       topology: pipeline
       mode: scoped
-  consumes:
-    - point: hya.agent/hya-title
-      optional: false

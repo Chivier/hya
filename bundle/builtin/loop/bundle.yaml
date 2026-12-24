@@ -102,16 +102,3 @@ mounts:
     - point: hya.agent/hya-loop-verifier
       topology: exclusive
       mode: pure
-  consumes:
-    - contract: { namespace: loop/evaluation, operation: verifier, major: 1, min_revision: 1 }
-      optional: true
-    - contract: { namespace: loop/evaluation, operation: planner, major: 1, min_revision: 1 }
-      optional: true
-    - contract: { namespace: loop/evaluation, operation: should_stop, major: 1, min_revision: 1 }
-      optional: true
-    - point: hya.hook/hya/loop:verifier
-      optional: true
-    - point: hya.hook/hya/loop:planner
-      optional: true
-    - point: hya.hook/hya/loop:should_stop
-      optional: true

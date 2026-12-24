@@ -74,6 +74,3 @@ mounts:
     - point: hya.reducer/agent-channels
       topology: exclusive
       mode: pure
-  consumes:
-    - point: hya.api/multi-agent
-      optional: true
