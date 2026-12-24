@@ -2154,11 +2154,17 @@ fn tool_priority_file_is_maintained_and_edited_live() -> TestResult {
     // Deleting it returns every tool, without any other request.
     std::fs::remove_file(&file)?;
     expect(r#""acme/a", "builtin""#, "auto")?;
-    std::fs::write(&file, &text)?;
+    // Hya knows the entry again once its record names only that version.
     let record = dir.join(".tool-priority.json");
-    wait_until("hya took it over", Duration::from_secs(10), || {
-        std::fs::read_to_string(&record).is_ok_and(|r| r.contains("\"user\""))
-    })?;
+    let recorded = |set_by: &str, not: &str| {
+        wait_until("the record settles", Duration::from_secs(10), || {
+            let has = |r: &String, v: &str| r.contains(&format!("\"{v}\""));
+            std::fs::read_to_string(&record).is_ok_and(|r| has(&r, set_by) && !has(&r, not))
+        })
+    };
+    recorded("auto", "user")?;
+    std::fs::write(&file, &text)?;
+    recorded("user", "auto")?;
 
     // Back to hya, which puts the bundle that was installed last first.
     edit("\"user\"\n", "\"auto\"\n")?;
