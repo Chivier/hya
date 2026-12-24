@@ -1529,6 +1529,12 @@ pub struct BusStreamFrameParams {
     pub payload: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_base64: Option<String>,
+    /// The sender sends no more records, and the other direction stays open.
+    /// Such a frame takes the next `seq`, carries no payload, and neither uses
+    /// nor earns credit. A peer that never sets it ends both directions with
+    /// `bus/stream_close`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub end: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1818,11 +1824,23 @@ mod tests {
             flags: 0,
             payload: serde_json::json!({"ok": true}),
             payload_base64: None,
+            end: false,
         };
+        let encoded = serde_json::to_value(&frame).unwrap();
+        assert!(encoded.get("end").is_none(), "{encoded}");
         assert_eq!(
-            serde_json::from_str::<BusStreamFrameParams>(&serde_json::to_string(&frame).unwrap())
-                .unwrap(),
+            serde_json::from_value::<BusStreamFrameParams>(encoded).unwrap(),
             frame
+        );
+        let end: BusStreamFrameParams =
+            serde_json::from_value(serde_json::json!({"stream_id": "s-1", "seq": 2, "end": true}))
+                .unwrap();
+        assert!(end.end && end.payload.is_null() && end.payload_base64.is_none());
+        let encoded = serde_json::to_value(&end).unwrap();
+        assert_eq!(encoded["end"], true);
+        assert_eq!(
+            serde_json::from_value::<BusStreamFrameParams>(encoded).unwrap(),
+            end
         );
 
         // The spellings and value ranges the JavaScript ProcessBus sends.
