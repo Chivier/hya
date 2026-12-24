@@ -144,20 +144,9 @@ struct Function<'a> {
     arguments: String,
 }
 
-pub(super) fn is_openai_proprietary_chat_model(model: &str) -> bool {
-    let bare =
-        hya_domain::domain::context::bare_model_id(&hya_domain::domain::ModelRef::new(model))
-            .to_ascii_lowercase();
-    if (bare.starts_with("gpt-") && !bare.starts_with("gpt-oss")) || bare.starts_with("chatgpt-") {
-        return true;
-    }
-    ["o1", "o3", "o4"].iter().any(|p| {
-        bare.strip_prefix(p)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-') || rest.starts_with('_'))
-    })
-}
-
-fn is_known_chat_reasoning_model(model: &str) -> bool {
+/// Chat models that take `reasoning_content` on every assistant message. They get it
+/// from the first request, so later reasoning does not rewrite the cached history.
+fn needs_reasoning_content(model: &str) -> bool {
     let bare =
         hya_domain::domain::context::bare_model_id(&hya_domain::domain::ModelRef::new(model))
             .to_ascii_lowercase();
@@ -201,18 +190,17 @@ fn chat_body<'a>(
 ) -> Result<ChatBody<'a>, ProviderError> {
     let images = ToolImages::new(&req.messages, images);
     let replays = |p: &Part| ReasoningReplayPolicy::ReasoningContent.replays(None, 0, p);
-    let replay_disabled = compat.require_reasoning_replay == Some(false)
-        || compat.reasoning_field == Some(ReasoningField::None);
-    let active_non_openai_reasoning = !is_openai_proprietary_chat_model(req.model.as_str())
-        && (req.reasoning.is_some_and(|e| e != ReasoningEffort::Off)
-            || (req.reasoning != Some(ReasoningEffort::Off)
-                && is_known_chat_reasoning_model(req.model.as_str())));
-    let thinking = !replay_disabled
-        && (compat.require_reasoning_replay.unwrap_or(false)
-            || active_non_openai_reasoning
-            || req.messages.iter().any(
-                |m| matches!(m, Message::Assistant { parts, .. } if parts.iter().any(replays)),
-            ));
+    // Strict endpoints reject unknown fields, so an assistant message without
+    // reasoning gets the empty field only when it is configured, the model is known
+    // to need it, or the history already carries reasoning.
+    let thinking = compat.reasoning_field != Some(ReasoningField::None)
+        && compat.require_reasoning_replay.unwrap_or_else(|| {
+            (req.reasoning != Some(ReasoningEffort::Off)
+                && needs_reasoning_content(req.model.as_str()))
+                || req.messages.iter().any(
+                    |m| matches!(m, Message::Assistant { parts, .. } if parts.iter().any(replays)),
+                )
+        });
     let r_field = if thinking {
         compat
             .reasoning_field

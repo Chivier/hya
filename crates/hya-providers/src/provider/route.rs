@@ -288,26 +288,14 @@ impl RouteModel {
         &self,
         kind: &str,
         model: &ModelRef,
-        reasoning: Option<ReasoningEffort>,
         headers: &mut BTreeMap<String, String>,
     ) -> ModelCompat {
         let reg = crate::provider::registry::embedded_registry();
-        let reg_model = reg
+        let mut compat = reg
             .get(kind, model.as_str())
-            .or_else(|| reg.get_by_model_id(model.as_str()));
-        let mut compat = reg_model.map_or_else(ModelCompat::default, |m| m.compat.clone());
+            .or_else(|| reg.get_by_model_id(model.as_str()))
+            .map_or_else(ModelCompat::default, |m| m.compat.clone());
         compat.overlay(&self.metadata.compat);
-        if compat.require_reasoning_replay.is_none()
-            && compat.reasoning_field != Some(super::ReasoningField::None)
-            && reasoning != Some(ReasoningEffort::Off)
-            && !crate::provider::openai::is_openai_proprietary_chat_model(model.as_str())
-            && self
-                .reasoning_declared
-                .or_else(|| reg_model.and_then(|m| m.reasoning))
-                == Some(true)
-        {
-            compat.require_reasoning_replay = Some(true);
-        }
         let orig = std::mem::take(headers);
         *headers = compat.headers.clone();
         headers.extend(orig);

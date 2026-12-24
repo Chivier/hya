@@ -302,7 +302,7 @@ impl HttpProvider {
                     self.sends_tool_images(c)
                 });
         (req.model, req.max_output_tokens) = (model, max_out);
-        let compat = self.apply_compat(&req.model, req.reasoning, &mut req.headers, row);
+        let compat = self.apply_compat(&req.model, &mut req.headers, row);
         let cache = row
             .and_then(|r| r.metadata.prompt_cache)
             .unwrap_or(self.route.prompt_caching);
@@ -366,11 +366,10 @@ impl HttpProvider {
     fn apply_compat(
         &self,
         model: &ModelRef,
-        reasoning: Option<ReasoningEffort>,
         headers: &mut BTreeMap<String, String>,
         row: Option<&RouteModel>,
     ) -> Option<ModelCompat> {
-        Some(row?.apply_compat(self.protocol.kind(), model, reasoning, headers))
+        Some(row?.apply_compat(self.protocol.kind(), model, headers))
     }
 
     pub async fn stream_batches(
@@ -485,7 +484,7 @@ impl HttpProvider {
             .resolve_model(model, req.max_output_tokens, |c| self.sends_tool_images(c));
         let mut headers = req.headers.clone();
         let mut compat = self
-            .apply_compat(&served_model, reasoning, &mut headers, row)
+            .apply_compat(&served_model, &mut headers, row)
             .unwrap_or_default();
         compat.headers.clear();
         let resolved = self.resolve_account(account_selector).await?;

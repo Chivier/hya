@@ -592,7 +592,7 @@ fn openai_chat_reasoning_content_decoding_replay_and_deepseek_empty_padding() {
     assert_eq!(msgs[6]["reasoning_content"], "wrap");
     assert_eq!(msgs[6]["content"], "done");
 
-    // 3. DeepSeek and non-OpenAI reasoning models replay empty reasoning_content from turn 1
+    // 3. DeepSeek and other models known to take the field replay empty reasoning_content from turn 1
     //    even before any turn emits reasoning tokens, preventing mid-session retroactive rewrites.
     let mut deepseek = assistant_tool_request(json!({"command": "pwd"}));
     deepseek.model = ModelRef::new("deepseek-flash");

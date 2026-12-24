@@ -745,14 +745,13 @@ impl ProcessProvider {
     fn apply_compat(
         &self,
         model: &ModelRef,
-        reasoning: Option<ReasoningEffort>,
         headers: &mut BTreeMap<String, String>,
         row: Option<&RouteModel>,
     ) -> ModelCompat {
         let Some(row) = row else {
             return ModelCompat::default();
         };
-        let mut compat = row.apply_compat(self.kind.kind(), model, reasoning, headers);
+        let mut compat = row.apply_compat(self.kind.kind(), model, headers);
         compat.headers.clear();
         compat
     }
@@ -776,7 +775,7 @@ impl ProcessProvider {
                 self.sends_tool_images(c)
             });
         let mut headers = req.headers;
-        let compat = self.apply_compat(&served_model, req.reasoning, &mut headers, row);
+        let compat = self.apply_compat(&served_model, &mut headers, row);
         let compat_json =
             serde_json::to_value(&compat).map_err(|e| ProviderError::Http(e.to_string()))?;
         let prompt_cache = row
