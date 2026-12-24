@@ -1065,12 +1065,20 @@ impl BusHost for Directory {
                 .downcast::<bus_bridge::Provider>()
                 .map_err(|_| status(Error::BadReply))?;
             let (caller_retired, provider_retired) = (caller.bus.retirement(), provider.retired());
-            let work = opened.work;
+            let mut work = opened.work;
+            let (cancelled, ended) = (work.cancellation().clone(), lifetime.clone());
             let revoked = async move {
+                let release = async {
+                    ended.cancelled().await;
+                    // Records may still drain, but the session is free again.
+                    work.release();
+                    std::future::pending::<()>().await
+                };
                 tokio::select! {
                     () = caller_retired.cancelled() => "the caller retired",
                     () = provider_retired.cancelled() => "the provider retired",
-                    () = work.cancellation().cancelled() => "the session's work was cancelled",
+                    () = cancelled.cancelled() => "the session's work was cancelled",
+                    () = release => unreachable!("it never resolves"),
                 }
             };
             let caller_side = NativeSide {

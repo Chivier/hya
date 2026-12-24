@@ -18,7 +18,7 @@ pub struct OpenedStream {
     pub spec: Option<Spec>,
     pub peer: StreamPeer,
     /// Hold it while the stream is open. Its token revokes the stream together
-    /// with the session's other work.
+    /// with the session's other work, also after [`SessionWork::release`].
     pub work: SessionWork,
 }
 
