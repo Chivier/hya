@@ -84,6 +84,7 @@ fn status(error: Error) -> CallError {
         Error::Cancelled => STATUS_CANCELLED,
         Error::Deadline => STATUS_DEADLINE_EXCEEDED,
         Error::BadReply => STATUS_DATA_LOSS,
+        Error::Provider(code) => code,
     };
     CallError {
         code,

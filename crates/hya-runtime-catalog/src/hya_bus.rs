@@ -42,6 +42,9 @@ pub enum Error {
     Unsupported,
     #[error("the provider refused the stream")]
     Refused,
+    /// The provider's own status, which the caller sees unchanged.
+    #[error("the capability provider failed with status {0}")]
+    Provider(u32),
 }
 
 impl From<ChainRefused> for Error {

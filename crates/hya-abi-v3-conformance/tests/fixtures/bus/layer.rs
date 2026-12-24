@@ -84,7 +84,8 @@ impl BundleAuthor for Layer {
 }
 
 /// `{"on": <point>}` names another mount point, `{"again": true}` re-enters
-/// the caller's own stack from the top. Anything else is passed down.
+/// the caller's own stack from the top. Anything else is passed down. With
+/// `{"raise": true}` a provider fails like the layer below it.
 async fn delegate(ctx: &CallContext<'_>, payload: Vec<u8>) -> Value {
     let args: Value = serde_json::from_slice(&payload).unwrap_or_default();
     let reply = if let Some(point) = args["on"].as_str() {
@@ -133,7 +134,14 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Layer {
         {
             return Err(STATUS_INVALID_ARGUMENT.into());
         }
+        let args: Value = serde_json::from_slice(&msg.payload).unwrap_or_default();
+        if let Some(code) = args["fail"].as_u64() {
+            return Err((code as u32).into());
+        }
         let below = delegate(ctx, msg.payload).await;
+        if let (true, Some(code)) = (args["raise"] == true, below["error"].as_u64()) {
+            return Err((code as u32).into());
+        }
         Ok(Packet::new(ExecuteCapabilityResponse {
             exact: msg.exact,
             payload: json!({ "below": below }).to_string().into_bytes(),

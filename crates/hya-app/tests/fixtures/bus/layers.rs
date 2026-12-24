@@ -147,6 +147,22 @@ async fn hya_bus_native_layers_delegate_capabilities_and_apis() {
         STATUS_NOT_FOUND,
         "bottom of the stack"
     );
+    // A provider's own status reaches its caller unchanged.
+    let raised = async |point: &str, payload| {
+        let reply = drive(&f, json!({ "point": point, "payload": payload })).await;
+        reply["error"].clone()
+    };
+    assert_eq!(
+        raised("hya.api/alone", json!({ "raise": true })).await,
+        STATUS_NOT_FOUND
+    );
+    for code in STATUS_CANCELLED..=STATUS_UNAUTHENTICATED {
+        let failed = raised("hya.api/layered", json!({ "fail": code })).await;
+        assert_eq!(failed, code);
+    }
+    // Statuses outside the protocol's error codes are malformed replies.
+    let failed = raised("hya.api/layered", json!({ "fail": 99 })).await;
+    assert_eq!(failed, STATUS_DATA_LOSS);
     // A provider delegates on the point it is serving, and on no other.
     for other in ["hya.api/alone", "test/text/normalize", "hya.tool/read"] {
         assert_eq!(

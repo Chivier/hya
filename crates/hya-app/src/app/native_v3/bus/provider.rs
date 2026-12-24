@@ -210,6 +210,10 @@ fn failure(err: &CallError) -> Error {
         STATUS_INVALID_ARGUMENT => Error::Invalid,
         STATUS_PERMISSION_DENIED => Error::Denied,
         STATUS_UNAVAILABLE => Error::Unavailable,
+        // Such as the outcome of its own `invoke_next`.
+        code @ STATUS_UNKNOWN..=STATUS_UNAUTHENTICATED if code != STATUS_DATA_LOSS => {
+            Error::Provider(code)
+        }
         _ => Error::BadReply,
     }
 }
