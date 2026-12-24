@@ -109,6 +109,8 @@ pub mod startup_trace;
 pub mod tasks;
 #[cfg(test)]
 mod test_env;
+/// The order of the providers of each tool name, in `tool-priority.toml`.
+pub mod tool_priority;
 pub mod turns;
 pub mod vcs;
 

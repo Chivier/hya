@@ -308,6 +308,16 @@ impl ServerReloader {
                 false
             });
 
+        // tool-priority.toml. The bundles and the MCP servers are up to date.
+        let priority_changed =
+            !self.flags.runtime.pure && self.catalog_refresh.refresh_tool_priority(&registry);
+        if let Some(message) = self.catalog_refresh.tool_priority_error() {
+            errors.push(pb::BundleRefreshError {
+                bundle_id: String::new(),
+                message: format!("keeping the last valid order of tool providers: {message}"),
+            });
+        }
+
         // Step 5: Optionally refresh a specific project directory's scope if requested.
         if let Some(dir) = directory
             .as_deref()
@@ -330,6 +340,7 @@ impl ServerReloader {
             || bundles_changed
             || providers_changed
             || permissions_changed
+            || priority_changed
             || config_changed;
         let (next_gen, tui_build_id) =
             self.state

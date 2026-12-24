@@ -30,7 +30,7 @@ Hya is an open-source, local-first AI coding runtime that works inside your term
 ## Reference
 
 - **[CLI Reference](reference/cli.md)** — Every `hya` command, subcommand, global flag, and exit code.
-- **[Configuration Reference](reference/configuration.md)** — `config.toml`, `models.toml`, `permissions.toml`, `tui.toml`, profiles, and file locations.
+- **[Configuration Reference](reference/configuration.md)** — `config.toml`, `models.toml`, `permissions.toml`, `tool-priority.toml`, `tui.toml`, profiles, and file locations.
 - **[Slash Commands & Keybindings](reference/commands-and-keybindings.md)** — Interactive `/commands`, keyboard shortcuts, and custom keybindings.
 - **[Tools & Bundles](reference/tools-and-bundles.md)** — Core tools, built-in agent roles, the 21 bundles in the `default` profile, and optional bundles.
 - **[Troubleshooting](reference/troubleshooting.md)** — Fixes for common daemon, port, permission, auth, and relay issues.

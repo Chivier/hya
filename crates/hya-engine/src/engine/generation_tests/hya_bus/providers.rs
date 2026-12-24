@@ -93,6 +93,7 @@ impl Tool for Peek {
                     let engine = self.engine.lock().unwrap().upgrade().unwrap();
                     let order = vec![B.to_owned(), A.to_owned()];
                     engine
+                        .runtime_registry()
                         .publish_tool_priority([("peek".to_owned(), order)].into())
                         .unwrap();
                 }
