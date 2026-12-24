@@ -1225,11 +1225,14 @@ async fn vcs_tolerates_non_utf8_files() {
 
 struct Answer;
 impl BundleApiProvider for Answer {
-    fn request<'a>(&'a self, _: BundleApiRequest) -> BoxFuture<'a, Result<BundleApiReply, String>> {
+    fn request<'a>(
+        &'a self,
+        req: BundleApiRequest,
+    ) -> BoxFuture<'a, Result<BundleApiReply, String>> {
         Box::pin(async move {
             Ok(BundleApiReply {
                 status: 200,
-                body: json!({}),
+                body: json!({"query": req.query}),
             })
         })
     }
@@ -1265,15 +1268,17 @@ impl RuntimeCatalogRefresh for ProjectBundleRefresh {
                     Vec::new(),
                 )
                 .with_apis(
-                    vec![SourceApi {
-                        id: "usage".into(),
-                        method: ApiMethod::Get,
-                        scope: ApiScope::Session,
-                        path: ApiPathTemplate::parse("/usage").unwrap(),
-                        description: String::new(),
-                        request_schema: None,
-                        response_schema: None,
-                    }],
+                    [("usage", ApiScope::Session), ("find", ApiScope::Global)]
+                        .map(|(id, scope)| SourceApi {
+                            id: id.into(),
+                            method: ApiMethod::Get,
+                            scope,
+                            path: ApiPathTemplate::parse(&format!("/{id}")).unwrap(),
+                            description: String::new(),
+                            request_schema: None,
+                            response_schema: None,
+                        })
+                        .into(),
                     Arc::new(Answer),
                 )
                 .with_permission_modes(vec![RuntimePermissionMode {
@@ -1707,6 +1712,40 @@ async fn scoped_tui_extensions_permission_modes_and_bundle_apis() {
     }
 }
 
+async fn logical_apis_run_in_the_catalog_of_their_directory() {
+    let state = catalog_state().await;
+    let app = router(state.clone());
+    let mut grpc = pb::bus_client::BusClient::new(V2Grpc::new(state));
+    let f = catalog_fixture("logical-apis");
+    let dir = f.a.to_string_lossy().into_owned();
+    create_project(&app, "demo", &[&dir]).await;
+    let service = "server-tests-scoped";
+    let url = format!("/v2/bus/apis/{service}/find");
+
+    // Only the project has this provider.
+    assert_eq!(get_json(&app, &url).await.0, StatusCode::NOT_FOUND);
+    let http = ok_get(&app, &format!("{url}?directory={}", enc(&dir))).await;
+    assert_eq!(http, json!({"query": {"directory": dir}}));
+    let mut call = async |provider: &str| {
+        grpc.invoke_global_logical_api(tonic::Request::new(pb::InvokeGlobalLogicalApiRequest {
+            service: service.into(),
+            method: "GET".into(),
+            path: "/find".into(),
+            directory: dir.clone(),
+            provider: provider.into(),
+            ..Default::default()
+        }))
+        .await
+    };
+    for provider in ["", SCOPED_BUNDLE] {
+        let reply = call(provider).await.unwrap().into_inner();
+        assert_eq!(reply.bundle, SCOPED_BUNDLE);
+        assert_eq!(serde_json::to_value(reply.body.unwrap()).unwrap(), http);
+    }
+    let refused = call("hya/workflow").await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::NotFound);
+}
+
 struct TestPermissions {
     trust: std::sync::Mutex<Option<hya_backend::tool::ProjectTrust>>,
     rules: std::sync::Mutex<Vec<hya_backend::server::StoredRuleView>>,
@@ -1921,6 +1960,7 @@ async fn v2_projects_and_scope_suite_2() {
 async fn v2_projects_and_scope_suite_3() {
     project_mutations_and_provider_updates_emit_catalog_updated().await;
     scoped_tui_extensions_permission_modes_and_bundle_apis().await;
+    logical_apis_run_in_the_catalog_of_their_directory().await;
     trust_and_rules_use_permissions_control_on_http_and_grpc().await;
 }
 

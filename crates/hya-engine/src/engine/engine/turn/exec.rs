@@ -1839,8 +1839,9 @@ impl OwnedGate {
                             .await
                     };
                     let leaf = Arc::new(std::sync::Mutex::new(None));
-                    tctx.nested =
-                        NestedToolPlane::new(Arc::new(super::nested_tools::TurnNestedTools {
+                    tctx.nested = NestedToolPlane::new(Arc::new_cyclic(|me| {
+                        super::nested_tools::TurnNestedTools {
+                            me: me.clone(),
                             tc: Arc::clone(&ctx.tc),
                             calls: Default::default(),
                             overloaded: nested_overload.clone(),
@@ -1856,7 +1857,8 @@ impl OwnedGate {
                             visibility: vis,
                             supervisor: ctx.engine.executions().clone(),
                             execution_owner: exec_id.clone(),
-                        }));
+                        }
+                    }));
                     let perm = env.perm();
                     let mut stale = false;
                     let r = loop {

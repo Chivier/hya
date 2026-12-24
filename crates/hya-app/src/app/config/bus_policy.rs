@@ -8,6 +8,49 @@ use anyhow::{Context as _, bail, ensure};
 use hya_domain::domain::bus_mount::MountPoint;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
 
+use super::{BusConfigFile, BusRouteAction};
+use crate::app::files::lock_for;
+use crate::engine::mount_table::MountPolicyOverride;
+
+/// One bus route as the host enforces it. A list of them is in precedence
+/// order: the first match decides, and a `config_limit` match can narrow it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnforcedRoute {
+    pub caller: String,
+    pub target: String,
+    pub action: BusRouteAction,
+    /// - `admin_env`: a route in `$HYA_BUS_POLICY`, or the final `* -> *` deny
+    ///   that stands for everything the file does not allow.
+    /// - `admin_rule`: an exact `$HYA_BUS_POLICY` rule. It covers one provider,
+    ///   revision and schema, and maybe one session.
+    /// - `config`: a `[bus.routes]` rule.
+    /// - `config_limit`: a `[bus.routes]` rule under an active
+    ///   `$HYA_BUS_POLICY`. It can only narrow what an administrator allows.
+    pub source: &'static str,
+}
+
+/// The `[bus.mounts]` policies of `config`, without administrator locks.
+pub(in crate::app) fn mount_overrides(
+    config: &BusConfigFile,
+) -> BTreeMap<String, MountPolicyOverride> {
+    config
+        .mounts
+        .iter()
+        .map(|(point, file)| {
+            (
+                point.clone(),
+                MountPolicyOverride {
+                    admin_owner: None,
+                    owner: file.owner.clone(),
+                    priority: file.priority.clone(),
+                    order: file.order.clone(),
+                    disable: file.disable.iter().cloned().collect(),
+                },
+            )
+        })
+        .collect()
+}
+
 /// Mutation targeting `[bus]` in a `config.toml` file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BusPolicyEdit {
@@ -105,11 +148,15 @@ fn string_array(values: &[String]) -> Item {
 }
 
 /// Apply one `[bus]` policy edit to `path`, creating the file if missing.
+///
+/// It takes the lock that every other editor of `path` takes, and keeps the
+/// permissions of the file.
 pub fn apply_bus_policy_edit(
     path: &Path,
     is_project: bool,
     edit: &BusPolicyEdit,
 ) -> anyhow::Result<PathBuf> {
+    let _lock = lock_for(path)?;
     let raw = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -267,15 +314,16 @@ pub fn apply_bus_policy_edit(
         }
     }
 
-    let rendered = doc.to_string();
-    let _: toml::Table = toml::from_str(&rendered)
-        .with_context(|| format!("validate updated TOML for {}", path.display()))?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    }
-    let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, &rendered).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
+    let rendered = if is_project {
+        let rendered = doc.to_string();
+        let _: toml::Table = toml::from_str(&rendered)
+            .with_context(|| format!("validate updated TOML for {}", path.display()))?;
+        rendered
+    } else {
+        super::validate_user_config_document(&doc)
+            .with_context(|| format!("validate {}", path.display()))?
+    };
+    super::save_doc(path, &rendered).with_context(|| format!("write {}", path.display()))?;
     Ok(path.to_path_buf())
 }
 
@@ -341,5 +389,53 @@ mod tests {
                 .is_none()
         );
         assert_eq!(bus.get("routes").unwrap().as_array().unwrap().len(), 1);
+    }
+
+    fn route(n: usize) -> BusPolicyEdit {
+        BusPolicyEdit::UpsertRoute {
+            caller: format!("acme/caller-{n}"),
+            target: "hya.api/files".into(),
+            action: "allow".into(),
+        }
+    }
+
+    #[test]
+    fn concurrent_edits_all_reach_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        std::thread::scope(|scope| {
+            for n in 0..16 {
+                let cfg = &cfg;
+                scope.spawn(move || apply_bus_policy_edit(cfg, false, &route(n)).unwrap());
+            }
+        });
+        let doc: toml::Table = toml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(doc["bus"]["routes"].as_array().unwrap().len(), 16);
+    }
+
+    #[test]
+    fn a_user_edit_that_does_not_load_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        let broken = "schema_version = 3\nno_such_key = 1\n";
+        std::fs::write(&cfg, broken).unwrap();
+        assert!(apply_bus_policy_edit(&cfg, false, &route(0)).is_err());
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), broken);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_keeps_the_file_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let cfg = dir.path().join("config.toml");
+        apply_bus_policy_edit(&cfg, false, &route(0)).unwrap();
+        assert_eq!(mode(&cfg), 0o600);
+        for kept in [0o600, 0o640] {
+            std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(kept)).unwrap();
+            apply_bus_policy_edit(&cfg, false, &route(1)).unwrap();
+            assert_eq!(mode(&cfg), kept);
+        }
     }
 }

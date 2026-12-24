@@ -73,6 +73,8 @@ pub struct ServerState {
     pub(crate) controls: Arc<HostControls>,
     pub(crate) config: Arc<RwLock<Value>>,
     pub(crate) user_settings: Arc<OnceLock<SettingsContext>>,
+    /// The application's bundles and live bus policy. Unset without an application.
+    pub(crate) installed: Arc<OnceLock<Arc<crate::app::InstalledBundleRefresh>>>,
     /// `config.toml` was edited through `/v2/settings` since start.
     pub(crate) settings_edited: Arc<AtomicBool>,
     pub(crate) mcp_control: Arc<dyn McpControl>,

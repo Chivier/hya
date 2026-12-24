@@ -1249,3 +1249,29 @@ assets:
     assert!(fs::read_to_string(scratch.0.join("data/hya/auth.json"))?.contains("sk-fixed"));
     Ok(())
 }
+
+#[test]
+fn offline_bus_tree_follows_the_bundle_selection() -> TestResult {
+    let scratch = Scratch::new("hya-offline-bus")?;
+    let root = scratch.0.as_path();
+    let pkg = write_fixture(root)?;
+    let pkg = pkg.to_str().ok_or("pkg")?;
+    ok("install", root, &["install", "-y", pkg])?;
+    let listed = |flags: &[&str]| -> Result<bool, Box<dyn std::error::Error>> {
+        let mut cmd = bundle_cmd(root);
+        cmd.args(flags).args(["bus", "tree", "--json"]);
+        let out = cmd.output()?;
+        assert_success("bus tree", &out);
+        Ok(String::from_utf8(out.stdout)?.contains(BUNDLE_ID))
+    };
+    assert!(listed(&[])?);
+    assert!(!listed(&["--bare"])?);
+    let dir = root.join("config/hya");
+    fs::create_dir_all(&dir)?;
+    fs::write(
+        dir.join("config.toml"),
+        format!("schema_version = 3\n[bundles.builtin]\ndisable = [\"{BUNDLE_ID}\"]\n"),
+    )?;
+    assert!(!listed(&[])?);
+    Ok(())
+}

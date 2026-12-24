@@ -146,9 +146,14 @@ async fn hya_bus_legacy_provider_receives_only_inline_requests() {
     lazy.loaded_for_test().unwrap().description.bus_attachments = false;
     let source = start_peer(&f, &catalog, preload).await;
     let generation = source.native.as_ref().unwrap();
-    let offers = bus::offers(generation, &f.host).unwrap();
+    let offers = bus::offers(generation, &f.host).unwrap().contracts;
     let offer = &offers[0];
-    let invoke = |bytes| offer.endpoint.execute(context(&f), &offer.spec, bytes);
+    let invoke = async |bytes| {
+        let reply = offer
+            .endpoint
+            .execute(context(&f), Some(&offer.spec), bytes);
+        reply.await.map(|reply| reply.payload)
+    };
     let mut bytes = br#"{"locale":"en","text":" ok "}"#.to_vec();
     bytes.resize(BINARY_MAX_PAYLOAD + 1, b' ');
     assert_eq!(invoke(bytes.clone()).await, Err(Error::Incompatible));
@@ -169,9 +174,14 @@ async fn hya_bus_execute_rejects_provider_faults_and_releases_every_generation()
     for encoding in [w::Encoding::Protobuf, w::Encoding::Protojson] {
         let source = load_encoded(&f, &catalog, encoding).await;
         let generation = source.native.as_ref().unwrap();
-        let offers = bus::offers(generation, &f.host).unwrap();
+        let offers = bus::offers(generation, &f.host).unwrap().contracts;
         let offer = &offers[0];
-        let invoke = |bytes| offer.endpoint.execute(context(&f), &offer.spec, bytes);
+        let invoke = async |bytes| {
+            let reply = offer
+                .endpoint
+                .execute(context(&f), Some(&offer.spec), bytes);
+            reply.await.map(|reply| reply.payload)
+        };
 
         for input in [BINARY_MAX_PAYLOAD, BINARY_MAX_PAYLOAD + 1, 256 * 1024] {
             for (mode, expected) in [

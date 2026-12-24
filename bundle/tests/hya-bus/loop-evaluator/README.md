@@ -1,6 +1,6 @@
 # Loop evaluator integration
 
-The built-in `hya/loop` requests the optional directory 16@1. Each worker
+The built-in `hya/loop` requests the optional directory 16@2. Each worker
 iteration consults the three operations separately under `loop/evaluation`,
 major 1, revision 1. Each direction allows 24 KiB of encoded bytes. The
 [shared Rust codec](../../../shared/loop-contract/src/lib.rs)
@@ -12,8 +12,11 @@ checks field lengths, UTF-8, score and evidence ranges, booleans and trailing by
 | [planner](../../../shared/loop-contract/planner.json) | Target, history, last verdict and notes | Directive, continuity brief, notes and strategy change |
 | [should_stop](../../../shared/loop-contract/should_stop.json) | Target, full transcript | Stop flag and reason |
 
-Grant each exact digest separately and only to a trusted provider allowed to
-read that input. Without a directory grant or when discovery returns NotFound
+The Loop manifest declares all three contracts in `mounts.consumes`. Without an
+administrator policy, any single installed provider with the matching digest is
+used and receives that input, so install only providers allowed to read it. A
+`deny` route in `[[bus.routes]]` blocks an operation. An administrator policy
+must grant each exact digest or route. Without a grant or when discovery returns NotFound
 or Unavailable (a retired caller generation), the existing Hook and model
 path remains available. A selected operation never replays through a
 fallback, including when its provider disappears. The verifier and planner

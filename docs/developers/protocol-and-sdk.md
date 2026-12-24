@@ -355,13 +355,13 @@ The **`hya.v2.Bus`** service exposes the unified `hya-bus` mount table, conflict
 | `GET /v2/bus/mounts` | `Bus.ListMounts` | List mounts in the `session`, `directory`, or global scope (filter with `?kind=...` and `?conflictsOnly=true`), including active owners, shadowed stacks, pipeline order, effective routes, and diagnostics. |
 | `GET /v2/bus/mounts/{point}` | `Bus.InspectMount` | Inspect one percent-encoded mount point (for example `GET /v2/bus/mounts/hya.tool%2Fread`). |
 | `GET /v2/bus/conflicts` | `Bus.ListConflicts` | List unresolved same-tier mount conflicts and pipeline diagnostics. |
-| `POST /v2/bus/policy` | `Bus.UpdateMountPolicy` | Apply `pinOwner`, `unpinOwner`, `setOrder`, `setPriority`, `setDisabled`, or `upsertRoute` to user `config.toml` (or `<directory>/.hya/config.toml` when `project: true`) and trigger a live Tier-1 reload. |
-| `ANY /v2/bus/apis/{service}/{path}` | `Bus.InvokeGlobalLogicalApi` | Invoke the active `hya.api/<service>` mount owner globally; pass `?provider=<bundle_id>` to address a shadowed candidate explicitly. |
+| `POST /v2/bus/policy` | `Bus.UpdateMountPolicy` | Apply `pinOwner`, `unpinOwner`, `setOrder`, `setPriority`, `setDisabled`, or `upsertRoute` to user `config.toml` and trigger a live Tier-1 reload. If the reload fails, the call returns `failed_precondition`: the edit is saved but not applied. `project: true` writes `<directory>/.hya/config.toml` instead, which the daemon does [not apply](../reference/configuration.md#bus), although the reply says `applied`. |
+| `ANY /v2/bus/apis/{service}/{path}` | `Bus.InvokeGlobalLogicalApi` | Invoke the active `hya.api/<service>` mount owner globally, or in the catalog of `?directory=<path>`, which the provider also receives. Pass `?provider=<bundle_id>` to address a shadowed or tied candidate explicitly. |
 | `ANY /v2/sessions/{session}/bus/apis/{service}/{path}` | `Bus.InvokeSessionLogicalApi` | Invoke the active `hya.api/<service>` mount owner in a session snapshot; pass `?provider=<bundle_id>` to address a shadowed candidate explicitly. |
 
 ## Bundle Endpoints (`BundleApi`) & `ExtensionEvent`s
 
-Core `hya.v2` services stay free of bundle-specific RPCs. Instead, [native](native-abi.md) and [JS/plugin](bundles.md) bundles expose HTTP/gRPC endpoints through **`hya.v2.BundleApi`** (percent-encoding `/` as `%2F` in `{bundle}`), which remains backward-compatible by mapping through the corresponding `hya.api/<service>` mount stack (honoring optional `?provider=<bundle_id>`):
+Core `hya.v2` services stay free of bundle-specific RPCs. Instead, [native](native-abi.md) and [JS/plugin](bundles.md) bundles expose HTTP/gRPC endpoints through **`hya.v2.BundleApi`** (percent-encoding `/` as `%2F` in `{bundle}`), which reaches the named bundle. If another bundle replaces it on the `hya.api/<service>` mount, by `replaces` or by policy, that owner answers instead. A bundle disabled there is not reachable. An optional `?provider=<bundle_id>` selects another enabled candidate of the same mount:
 
 | Route | gRPC Method | Purpose |
 | --- | --- | --- |

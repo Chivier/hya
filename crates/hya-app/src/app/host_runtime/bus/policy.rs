@@ -9,10 +9,12 @@ use std::path::{Path, PathBuf};
 use arc_swap::ArcSwap;
 use serde::Deserialize;
 
+use crate::app::config::bus_policy::EnforcedRoute;
 use crate::app::config::{BusConfigFile, BusRouteAction, BusRouteRuleFile};
-use crate::engine::hya_bus::Spec;
+use crate::engine::hya_bus::{Access, Spec};
 use crate::engine::mount_table::MountPolicyOverride;
 use hya_domain::domain::SessionId;
+use hya_domain::domain::hook_matcher::glob_match;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,6 +63,16 @@ pub(in crate::app) enum RouteDecision {
     Allow,
     DiscoverOnly,
     Deny,
+}
+
+/// One provider about to be called.
+#[derive(Clone, Copy)]
+pub(in crate::app) struct Dispatch<'a> {
+    pub(in crate::app) access: Access,
+    pub(in crate::app) caller: &'a str,
+    pub(in crate::app) provider: &'a str,
+    pub(in crate::app) point: Option<&'a str>,
+    pub(in crate::app) session: SessionId,
 }
 
 fn read_policy(path: &Path) -> anyhow::Result<Vec<u8>> {
@@ -161,9 +173,7 @@ impl Rules {
         // Last matching rule wins; explicit Deny always pierces if any deny matches.
         let mut matched = None;
         for rule in rules {
-            let caller_ok = rule.caller == "*" || rule.caller == caller;
-            let target_ok = rule.target == "*" || rule.target == target;
-            if caller_ok && target_ok {
+            if glob_match(&rule.caller, caller) && glob_match(&rule.target, target) {
                 if rule.action == BusRouteAction::Deny {
                     return Some(BusRouteAction::Deny);
                 }
@@ -173,61 +183,117 @@ impl Rules {
         matched
     }
 
+    /// Whether a `deny` route in either source covers the target.
+    fn denied(&self, caller: &str, target: &str) -> bool {
+        [&self.admin_routes, &self.config_routes]
+            .into_iter()
+            .any(|rules| Self::route_match(rules, caller, target) == Some(BusRouteAction::Deny))
+    }
+
+    /// The rules as [`Self::permits`] and [`Self::route_decision`] apply them:
+    /// the first match decides, and a `config_limit` match can only narrow it.
+    /// Declared `mounts.consumes` apply after these and are not listed.
+    pub(in crate::app) fn routes(&self) -> Vec<EnforcedRoute> {
+        use BusRouteAction::{Allow, Deny, DiscoverOnly};
+        let route = |caller: &str, target: &str, action, source| EnforcedRoute {
+            caller: caller.to_owned(),
+            target: target.to_owned(),
+            action: match action {
+                Allow if self.discover_only => DiscoverOnly,
+                action => action,
+            },
+            source,
+        };
+        if self.admin_failed_closed {
+            return vec![route("*", "*", Deny, "admin_env")];
+        }
+        let config = if self.admin_active {
+            "config_limit"
+        } else {
+            "config"
+        };
+        // The last match wins within a layer, and any deny wins over all.
+        let pick = |rules: &[BusRouteRuleFile], source, deny| -> Vec<_> {
+            rules
+                .iter()
+                .rev()
+                .filter(|r| (r.action == Deny) == deny)
+                .map(|r| route(&r.caller, &r.target, r.action, source))
+                .collect()
+        };
+        let exact: BTreeSet<_> = self
+            .grants
+            .iter()
+            .flat_map(|(caller, providers)| {
+                let specs = providers.values().flat_map(HashMap::keys);
+                specs.map(move |s| (caller, format!("{}/{}", s.namespace, s.operation)))
+            })
+            .collect();
+        let mut out = pick(&self.admin_routes, "admin_env", true);
+        out.extend(pick(&self.config_routes, config, true));
+        out.extend(
+            exact
+                .iter()
+                .map(|(caller, target)| route(caller, target, Allow, "admin_rule")),
+        );
+        out.extend(pick(&self.admin_routes, "admin_env", false));
+        if self.admin_active {
+            out.push(route("*", "*", Deny, "admin_env"));
+        }
+        out.extend(pick(&self.config_routes, config, false));
+        out
+    }
+
+    /// Whether an administrator rule names exactly this call.
+    fn granted(&self, caller: &str, provider: &str, spec: &Spec, session: SessionId) -> bool {
+        self.grants
+            .get(caller)
+            .and_then(|providers| providers.get(provider))
+            .and_then(|specs| specs.get(spec))
+            .is_some_and(|sessions| sessions.contains(&None) || sessions.contains(&Some(session)))
+    }
+
     /// Evaluate live route decision for a mount point or contract target.
     ///
     /// Live `deny` rules (from `$HYA_BUS_POLICY` or `[bus.routes]`) pierce
-    /// immediately on every dispatch.
+    /// immediately on every dispatch. While `$HYA_BUS_POLICY` is set, only its
+    /// own routes grant access. `[bus.routes]` can then only narrow them.
     pub(in crate::app) fn route_decision(
         &self,
         caller: &str,
         target_point: &str,
         declared_consume: bool,
     ) -> RouteDecision {
-        if self.admin_failed_closed {
+        if self.admin_failed_closed || self.denied(caller, target_point) {
             return RouteDecision::Deny;
         }
-        if let Some(action) = Self::route_match(&self.admin_routes, caller, target_point) {
-            return match action {
-                BusRouteAction::Allow => {
-                    if self.discover_only {
-                        RouteDecision::DiscoverOnly
-                    } else {
-                        RouteDecision::Allow
-                    }
-                }
-                BusRouteAction::DiscoverOnly => RouteDecision::DiscoverOnly,
-                BusRouteAction::Deny => RouteDecision::Deny,
-            };
-        }
-        if let Some(action) = Self::route_match(&self.config_routes, caller, target_point) {
-            return match action {
-                BusRouteAction::Allow => {
-                    if self.discover_only {
-                        RouteDecision::DiscoverOnly
-                    } else {
-                        RouteDecision::Allow
-                    }
-                }
-                BusRouteAction::DiscoverOnly => RouteDecision::DiscoverOnly,
-                BusRouteAction::Deny => RouteDecision::Deny,
-            };
-        }
-        let predeclared = declared_consume
-            || self
-                .declared_consumes
-                .get(caller)
-                .is_some_and(|targets| targets.contains(target_point));
-        if predeclared && !self.admin_active {
-            if self.discover_only {
-                RouteDecision::DiscoverOnly
-            } else {
-                RouteDecision::Allow
+        let config = Self::route_match(&self.config_routes, caller, target_point);
+        let action = if self.admin_active {
+            match Self::route_match(&self.admin_routes, caller, target_point) {
+                Some(BusRouteAction::Allow) => config.or(Some(BusRouteAction::Allow)),
+                other => other,
             }
         } else {
-            RouteDecision::Deny
+            config.or_else(|| {
+                let predeclared = declared_consume
+                    || self
+                        .declared_consumes
+                        .get(caller)
+                        .is_some_and(|targets| targets.contains(target_point));
+                predeclared.then_some(BusRouteAction::Allow)
+            })
+        };
+        match action {
+            Some(BusRouteAction::Allow) if !self.discover_only => RouteDecision::Allow,
+            Some(BusRouteAction::Allow | BusRouteAction::DiscoverOnly) => {
+                RouteDecision::DiscoverOnly
+            }
+            Some(BusRouteAction::Deny) | None => RouteDecision::Deny,
         }
     }
 
+    /// Whether the caller may discover this contract of `provider`.
+    /// Use [`Self::permits`] to authorize a call.
     pub(in crate::app) fn allows(
         &self,
         caller: &str,
@@ -235,45 +301,39 @@ impl Rules {
         spec: &Spec,
         session: SessionId,
     ) -> bool {
-        if self.admin_failed_closed {
-            return false;
-        }
         let target = format!("{}/{}", spec.namespace, spec.operation);
         // Live deny rules pierce immediately even when an explicit grant exists.
-        if matches!(
-            Self::route_match(&self.admin_routes, caller, &target),
-            Some(BusRouteAction::Deny)
-        ) || matches!(
-            Self::route_match(&self.config_routes, caller, &target),
-            Some(BusRouteAction::Deny)
-        ) {
+        !self.admin_failed_closed
+            && !self.denied(caller, &target)
+            && (self.granted(caller, provider, spec, session)
+                || self.route_decision(caller, &target, false) != RouteDecision::Deny)
+    }
+
+    /// Authorize one dispatch, by how the caller addressed the provider.
+    /// The owner of a layer may delegate below it without declaring the
+    /// mount in `mounts.consumes`, but no route may deny it. An exact grant
+    /// stands in for a route to its contract, and outranks `discover_only`.
+    pub(in crate::app) fn permits(&self, call: Dispatch<'_>, spec: Option<&Spec>) -> bool {
+        if self.discover_only || self.admin_failed_closed {
             return false;
         }
-        if self
-            .grants
-            .get(caller)
-            .and_then(|providers| providers.get(provider))
-            .and_then(|specs| specs.get(spec))
-            .is_some_and(|sessions| sessions.contains(&None) || sessions.contains(&Some(session)))
-        {
-            return true;
-        }
-        if self.admin_active {
-            // When an explicit `$HYA_BUS_POLICY` admin file is present, allow
-            // only what admin rules/routes explicitly authorize.
-            return matches!(
-                Self::route_match(&self.admin_routes, caller, &target),
-                Some(BusRouteAction::Allow | BusRouteAction::DiscoverOnly)
-            );
-        }
-        matches!(
-            self.route_decision(caller, &target, false),
-            RouteDecision::Allow | RouteDecision::DiscoverOnly
-        )
+        let contract = || spec.map(|s| format!("{}/{}", s.namespace, s.operation));
+        let target = match (call.access, call.point) {
+            (Access::Point | Access::Next, Some(point)) => Some(point.to_owned()),
+            _ => contract(),
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        !self.denied(call.caller, &target)
+            && (spec.is_some_and(|s| self.granted(call.caller, call.provider, s, call.session))
+                || self.route_decision(call.caller, &target, call.access == Access::Next)
+                    == RouteDecision::Allow)
     }
 
     /// Build effective `BusMountTable` policy overrides combining `[bus.mounts]`
     /// with highest-precedence `$HYA_BUS_POLICY` admin locks.
+    /// An invalid policy file keeps the locks of the last valid one.
     pub(in crate::app) fn mount_policies(&self) -> BTreeMap<String, MountPolicyOverride> {
         let mut merged = self.config_mounts.clone();
         for (point, (admin_owner, admin_disable)) in &self.admin_mounts {
@@ -284,6 +344,11 @@ impl Rules {
             entry.disable.extend(admin_disable.iter().cloned());
         }
         merged
+    }
+
+    /// Whether `$HYA_BUS_POLICY` is set but could not be read or parsed.
+    pub(in crate::app) fn failed_closed(&self) -> bool {
+        self.admin_failed_closed
     }
 }
 
@@ -377,6 +442,8 @@ impl Policy {
                     Rules {
                         admin_failed_closed: true,
                         admin_active: true,
+                        // A disabled provider must not return with a broken file.
+                        admin_mounts: self.rules.load().admin_mounts.clone(),
                         ..Rules::default()
                     }
                 })
@@ -464,6 +531,37 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_policy_file_keeps_the_last_mount_locks() -> anyhow::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let lock = |owner: &str| {
+            let locks = json!({"hya.tool/read": {"owner": owner, "disable": ["acme/read"]}});
+            std::fs::write(file.path(), json!({ "mounts": locks }).to_string())
+        };
+        lock("builtin")?;
+        let policy = Policy::from_path(Some(file.path().to_owned()));
+        let locked = |owner: &str, failed: bool| {
+            // As a configuration reload does it.
+            policy.apply_config(BusConfigFile::default());
+            let rules = policy.snapshot();
+            let read = &rules.mount_policies()["hya.tool/read"];
+            assert_eq!(read.admin_owner.as_deref(), Some(owner));
+            assert!(read.disable.contains("acme/read"));
+            assert_eq!(rules.failed_closed(), failed);
+        };
+        locked("builtin", false);
+        std::fs::write(file.path(), "{")?;
+        locked("builtin", true);
+        locked("builtin", true);
+        lock("acme/other")?;
+        locked("acme/other", false);
+        // A valid file without locks lifts them.
+        std::fs::write(file.path(), "{}")?;
+        policy.reload();
+        assert!(policy.snapshot().mount_policies().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn predeclared_consumes_allowed_by_default_and_live_deny_pierces() {
         let policy = Policy::from_path(None);
         policy.set_declared_consumes(HashMap::from([(
@@ -515,6 +613,323 @@ mod tests {
             snap2.mount_policies()["hya.tool/read"].owner.as_deref(),
             Some("acme/read")
         );
+    }
+
+    /// Every hook that a built-in driver offers must be declared in its
+    /// manifest, or the default policy hides it without an error.
+    #[test]
+    fn built_in_drivers_may_reach_the_hooks_they_offer() -> anyhow::Result<()> {
+        use crate::bundle::{BundleSource, SourceFile, prepare::prepare_package};
+        let policy = Policy::from_path(None);
+        for (id, manifest, hooks) in [
+            (
+                "hya/goal",
+                include_str!("../../../../../../bundle/builtin/goal/bundle.yaml"),
+                &["evaluate"][..],
+            ),
+            (
+                "hya/loop",
+                include_str!("../../../../../../bundle/builtin/loop/bundle.yaml"),
+                &["verifier", "planner", "should_stop"],
+            ),
+        ] {
+            // The rest of the manifest needs the bundle's files.
+            let consumes = manifest
+                .split_once("\n  consumes:\n")
+                .map_or("", |(_, s)| s);
+            let manifest = format!(
+                "kind: Bundle\nschema_version: 2\nidentity: {{ id: {id}, version: 1.0.0, \
+                 publisher: hya }}\nmounts:\n  consumes:\n{consumes}"
+            );
+            let files = vec![SourceFile::new("bundle.yaml", manifest)];
+            let catalog = prepare_package(BundleSource::new("manifest", files))?;
+            let mounts = crate::bundle::effective_mounts(&catalog.bundles()[0]);
+            let mut targets = HashSet::new();
+            for consume in &mounts.consumes {
+                targets.insert(consume.effective_point()?.canonical());
+            }
+            policy.register_declared_consumes(id, targets);
+            for hook in hooks {
+                let point = format!("hya.hook/{id}:{hook}");
+                let decision = policy.snapshot().route_decision(id, &point, false);
+                assert_eq!(decision, RouteDecision::Allow, "{point}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_layer_owner_delegates_without_consumes_until_a_policy_denies() -> anyhow::Result<()> {
+        let session = SessionId::new();
+        let policy = Policy::from_path(None);
+        let point = "hya.api/files";
+        let permits = |access| {
+            policy.snapshot().permits(
+                Dispatch {
+                    access,
+                    caller: "acme/top",
+                    provider: "acme/base",
+                    point: Some(point),
+                    session,
+                },
+                None,
+            )
+        };
+        assert!(permits(Access::Next));
+        assert!(!permits(Access::Point), "probing needs a declared mount");
+        let route = |action| {
+            policy.apply_config(BusConfigFile {
+                mounts: BTreeMap::new(),
+                routes: vec![BusRouteRuleFile {
+                    caller: "acme/top".into(),
+                    target: point.into(),
+                    action,
+                }],
+            });
+        };
+        route(BusRouteAction::Allow);
+        assert!(permits(Access::Point));
+        for action in [BusRouteAction::Deny, BusRouteAction::DiscoverOnly] {
+            route(action);
+            assert!(!permits(Access::Next));
+        }
+        let file = tempfile::NamedTempFile::new()?;
+        let admin = |routes: serde_json::Value| -> anyhow::Result<bool> {
+            std::fs::write(file.path(), json!({ "routes": routes }).to_string())?;
+            Ok(Policy::from_path(Some(file.path().to_owned()))
+                .snapshot()
+                .permits(
+                    Dispatch {
+                        access: Access::Next,
+                        caller: "acme/top",
+                        provider: "acme/base",
+                        point: Some(point),
+                        session,
+                    },
+                    None,
+                ))
+        };
+        assert!(!admin(json!([]))?, "an administrator list is exhaustive");
+        assert!(admin(json!([
+            {"caller": "acme/top", "target": point, "action": "allow"}
+        ]))?);
+        Ok(())
+    }
+
+    fn routes(rules: &[(&str, &str, BusRouteAction)]) -> BusConfigFile {
+        BusConfigFile {
+            mounts: BTreeMap::new(),
+            routes: rules
+                .iter()
+                .map(|&(caller, target, action)| BusRouteRuleFile {
+                    caller: caller.into(),
+                    target: target.into(),
+                    action,
+                })
+                .collect(),
+        }
+    }
+
+    const POINT: &str = "demo/text/normalize";
+
+    fn spec() -> Spec {
+        Spec {
+            namespace: "demo/text".into(),
+            operation: "normalize".into(),
+            major: 1,
+            revision: 2,
+            schema_sha256: [1; 32],
+        }
+    }
+
+    fn executes(rules: &Rules, access: Access) -> bool {
+        let call = Dispatch {
+            access,
+            caller: "demo/client",
+            provider: "demo/server",
+            point: Some(POINT),
+            session: SessionId::new(),
+        };
+        rules.permits(call, Some(&spec()))
+    }
+
+    fn discovers(rules: &Rules) -> bool {
+        rules.allows("demo/client", "demo/server", &spec(), SessionId::new())
+    }
+
+    const ACCESSES: [Access; 3] = [Access::Contract, Access::Point, Access::Next];
+
+    #[test]
+    fn config_routes_narrow_an_admin_policy_but_never_widen_it() -> anyhow::Result<()> {
+        use BusRouteAction::{Allow, Deny, DiscoverOnly};
+        let file = tempfile::NamedTempFile::new()?;
+        let load = |admin: serde_json::Value, config| -> anyhow::Result<_> {
+            std::fs::write(file.path(), admin.to_string())?;
+            let policy = Policy::from_path(Some(file.path().to_owned()));
+            policy.apply_config(routes(&[("*", "*", config)]));
+            Ok(policy.snapshot())
+        };
+        let points = [POINT, "hya.api/files", "hya.hook/tool.execute.before"];
+        for config in [Allow, DiscoverOnly] {
+            let rules = load(json!({"rules": []}), config)?;
+            for access in ACCESSES {
+                assert!(!executes(&rules, access), "{access:?} {config:?}");
+            }
+            assert!(!discovers(&rules));
+            for point in points {
+                assert_eq!(
+                    rules.route_decision("demo/client", point, false),
+                    RouteDecision::Deny,
+                    "{point} {config:?}"
+                );
+            }
+        }
+        let allow =
+            json!({"routes": [{"caller": "demo/client", "target": "*", "action": "allow"}]});
+        for (config, decision) in [
+            (Allow, RouteDecision::Allow),
+            (DiscoverOnly, RouteDecision::DiscoverOnly),
+            (Deny, RouteDecision::Deny),
+        ] {
+            let rules = load(allow.clone(), config)?;
+            for point in points {
+                assert_eq!(rules.route_decision("demo/client", point, false), decision);
+            }
+            for access in ACCESSES {
+                assert_eq!(executes(&rules, access), config == Allow, "{access:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn listed_routes_follow_the_enforced_precedence() -> anyhow::Result<()> {
+        use BusRouteAction::{Allow, Deny, DiscoverOnly};
+        let listed = |policy: &Policy| {
+            let rows = policy.snapshot().routes();
+            rows.into_iter()
+                .map(|r| (r.caller, r.target, r.action, r.source))
+                .collect::<Vec<_>>()
+        };
+        let row = |caller: &str, target: &str, action, source| {
+            (caller.to_owned(), target.to_owned(), action, source)
+        };
+        let config = routes(&[
+            ("demo/*", "demo/*", DiscoverOnly),
+            ("*", "hya.api/*", Deny),
+            ("demo/client", POINT, Allow),
+        ]);
+        let policy = Policy::from_path(None);
+        policy.apply_config(config.clone());
+        assert_eq!(
+            listed(&policy),
+            [
+                row("*", "hya.api/*", Deny, "config"),
+                row("demo/client", POINT, Allow, "config"),
+                row("demo/*", "demo/*", DiscoverOnly, "config"),
+            ]
+        );
+
+        // An administrator policy ends in a deny, so config rows grant nothing.
+        let file = tempfile::NamedTempFile::new()?;
+        let load = |admin: &str| -> anyhow::Result<_> {
+            std::fs::write(file.path(), admin)?;
+            let policy = Policy::from_path(Some(file.path().to_owned()));
+            policy.apply_config(config.clone());
+            Ok(listed(&policy))
+        };
+        assert_eq!(
+            load("{}")?,
+            [
+                row("*", "hya.api/*", Deny, "config_limit"),
+                row("*", "*", Deny, "admin_env"),
+                row("demo/client", POINT, Allow, "config_limit"),
+                row("demo/*", "demo/*", DiscoverOnly, "config_limit"),
+            ]
+        );
+        let admin = json!({
+            "discover_only": true,
+            "rules": [{
+                "caller": "demo/client", "provider": "demo/server", "namespace": "demo/text",
+                "operation": "normalize", "major": 1, "revision": 2,
+                "schema_sha256": hex::encode([1; 32]),
+            }],
+            "routes": [{"caller": "acme/*", "target": "*", "action": "allow"}],
+        });
+        assert_eq!(
+            load(&admin.to_string())?,
+            [
+                row("*", "hya.api/*", Deny, "config_limit"),
+                row("demo/client", POINT, DiscoverOnly, "admin_rule"),
+                row("acme/*", "*", DiscoverOnly, "admin_env"),
+                row("*", "*", Deny, "admin_env"),
+                row("demo/client", POINT, DiscoverOnly, "config_limit"),
+                row("demo/*", "demo/*", DiscoverOnly, "config_limit"),
+            ]
+        );
+        assert_eq!(load("invalid")?, [row("*", "*", Deny, "admin_env")]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_discover_only_route_blocks_calls_without_an_exact_grant() -> anyhow::Result<()> {
+        use BusRouteAction::{Deny, DiscoverOnly};
+        let policy = Policy::from_path(None);
+        policy.apply_config(routes(&[("demo/client", POINT, DiscoverOnly)]));
+        let rules = policy.snapshot();
+        assert!(discovers(&rules));
+        for access in ACCESSES {
+            assert!(!executes(&rules, access), "{access:?}");
+        }
+
+        let file = tempfile::NamedTempFile::new()?;
+        let route = json!([{"caller": "demo/client", "target": POINT, "action": "discover_only"}]);
+        let grant = json!([{
+            "caller": "demo/client", "provider": "demo/server", "namespace": "demo/text",
+            "operation": "normalize", "major": 1, "revision": 2,
+            "schema_sha256": hex::encode([1; 32]),
+        }]);
+        for (grants, executed) in [(json!([]), false), (grant, true)] {
+            let admin = json!({"rules": grants, "routes": route});
+            std::fs::write(file.path(), admin.to_string())?;
+            let policy = Policy::from_path(Some(file.path().to_owned()));
+            assert!(discovers(&policy.snapshot()));
+            for access in ACCESSES {
+                assert_eq!(executes(&policy.snapshot(), access), executed, "{access:?}");
+            }
+            policy.apply_config(routes(&[("demo/client", POINT, Deny)]));
+            assert!(!discovers(&policy.snapshot()));
+            for access in ACCESSES {
+                assert!(!executes(&policy.snapshot(), access), "{access:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn routes_match_glob_patterns_of_callers_and_targets() {
+        use BusRouteAction::{Allow, Deny};
+        let policy = Policy::from_path(None);
+        policy.apply_config(routes(&[
+            ("acme/*", "hya.api/*", Allow),
+            ("acme/*", "demo/*/normalize", Allow),
+            ("*/guest", "hya.api/*", Deny),
+        ]));
+        let rules = policy.snapshot();
+        for (caller, target, want) in [
+            ("acme/a", "hya.api/files", RouteDecision::Allow),
+            ("acme/a", "demo/text/normalize", RouteDecision::Allow),
+            ("acme/guest", "hya.api/files", RouteDecision::Deny),
+            ("acme/a", "hya.apis/files", RouteDecision::Deny),
+            ("acme/a", "hya.hook/files", RouteDecision::Deny),
+            ("acmes/a", "hya.api/files", RouteDecision::Deny),
+        ] {
+            assert_eq!(
+                rules.route_decision(caller, target, false),
+                want,
+                "{caller} {target}"
+            );
+        }
     }
 
     #[test]

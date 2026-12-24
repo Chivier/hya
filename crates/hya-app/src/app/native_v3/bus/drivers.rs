@@ -6,6 +6,7 @@ use std::sync::Arc;
 use super::{BusContext, Directory};
 use crate::app::native_rpc::{Peer, envelope_overflow_error, rpc_error};
 use crate::engine::hya_bus::MAX_PAYLOAD;
+use crate::tool::call_chain::CallChain;
 use crate::tool::host_runtime::{
     BinaryDriverReport, BinaryDriverRequest, DriverReport, DriverRequest, HostError,
 };
@@ -60,8 +61,8 @@ impl Directory {
             session: Some(request.session),
             deadline_mono_ns: 0,
             cancel: cancel.clone(),
-            stack_cursor: 0,
-            mount_point: None,
+            layer: None,
+            call_chain: CallChain::new(),
         };
         // The projection is optional, so a retired caller falls back to Run.
         let Some((client, encoding)) = self.activate_driver(peer, &mut ctx).await? else {
@@ -121,8 +122,8 @@ impl Directory {
             session: Some(request.session),
             deadline_mono_ns: request.deadline_mono_ns,
             cancel,
-            stack_cursor: 0,
-            mount_point: None,
+            layer: None,
+            call_chain: CallChain::new(),
         };
         let (client, _) = self
             .activate_driver(peer, &mut ctx)

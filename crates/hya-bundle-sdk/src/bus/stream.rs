@@ -6,7 +6,7 @@ use crate::conduit::{
     ConduitRecord, DELIVERY_CONFLATABLE, DELIVERY_DROPPABLE, DELIVERY_LOSSLESS_ORDERED,
 };
 use crate::dispatch::host::capability_directory as directory;
-use crate::status::STATUS_DATA_LOSS;
+use crate::status::{STATUS_CLOSED, STATUS_DATA_LOSS};
 use crate::wire::CapabilitySpec as Spec;
 use crate::wire::host::OpenBusStreamRequest;
 use crate::{CallContext, INVALID, Packet, Res, UNIMPL, ok};
@@ -91,10 +91,16 @@ impl<'a> BusStream<'a> {
     }
 
     /// Close both directions and return `(undelivered_send, undelivered_recv)`.
+    ///
+    /// The host closes a direction when the peer stops. Such a direction counts
+    /// as zero undelivered. Any other error is returned after both attempts.
     pub fn close(&self) -> Res<(u64, u64)> {
-        let send_undelivered = self.send.close()?;
-        let recv_undelivered = self.recv.close()?;
-        Ok((send_undelivered, recv_undelivered))
+        let close = |conduit: &Conduit<'_>| match conduit.close() {
+            Err(error) if error.code == STATUS_CLOSED => Ok(0),
+            closed => closed,
+        };
+        let (send, recv) = (close(&self.send), close(&self.recv));
+        Ok((send?, recv?))
     }
 }
 

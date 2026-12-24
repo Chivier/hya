@@ -164,6 +164,61 @@ async fn embedded_settings_use_the_application_files_unless_overridden() -> anyh
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn embedded_bus_policy_updates_keep_administrator_locks() -> anyhow::Result<()> {
+    use hya_app::app::resolve_runtime_at;
+    use serde_json::json;
+
+    let Some(home) = private_home::run(
+        embedded_bus_policy_updates_keep_administrator_locks,
+        |cmd, home| {
+            let locks = json!({"mounts": {"hya.tool/grep": {"disable": ["builtin"]}}});
+            std::fs::write(home.join("policy.json"), locks.to_string())?;
+            cmd.env("HYA_BUS_POLICY", home.join("policy.json"))
+                .env("HYA_CONFIG", home.join("config.toml"))
+                .env_remove("HYA_MODEL")
+                .env_remove("HYA_BUILTIN_BUNDLES");
+            Ok(())
+        },
+    )?
+    else {
+        return Ok(());
+    };
+    let config = home.join("config.toml");
+    std::fs::write(&config, "schema_version = 3\n")?;
+    let flags = RuntimeFlags {
+        bare: true,
+        ..Default::default()
+    };
+    let runtime = resolve_runtime_at(&config, None, flags, Default::default()).await?;
+    let app = PreparedServer::build(Journal::default(), runtime).await?;
+    // No reload control: the server applies the update itself.
+    let mut service = ServerRuntime::assemble(app, |b| b)?;
+    let state = service.app_state();
+    let grep = async || -> anyhow::Result<serde_json::Value> {
+        let (status, found) = get(state, "/v2/bus/mounts/hya.tool%2Fgrep").await?;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        Ok(found)
+    };
+    assert!(grep().await?["mount"]["activeOwner"].is_null());
+    let update = json!({"upsertRoute": {
+        "caller": "acme/a", "target": "hya.tool/grep", "action": "BUS_ROUTE_ACTION_DENY",
+    }});
+    let req = Request::post("/v2/bus/policy")
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .body(Body::from(update.to_string()))?;
+    let res = router(state.clone()).oneshot(req).await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let after = grep().await?;
+    assert!(after["mount"]["activeOwner"].is_null(), "{after}");
+    // The new route is in force too.
+    assert_eq!(after["routes"][0]["caller"], "acme/a", "{after}");
+    service.drain(ShutdownReason::Stop, || {}).await;
+    service.finish_shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn independent_transports_share_only_the_supplied_application() -> anyhow::Result<()> {
     let runtime = offline_runtime(None, Arc::new(ProviderKinds::core()), Default::default())
         .with_flags(RuntimeFlags {

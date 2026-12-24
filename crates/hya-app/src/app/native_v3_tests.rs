@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::app::InstalledBundleRefresh;
 use crate::app::bundle_config::BundleConfigResolver;
 use crate::app::bundle_runtime::{BundleRuntimeConfig, fingerprint};
-use crate::app::native_test_support::{host_catalog, prepare_host_peer};
+use crate::app::native_test_support::{agent_only_catalog, host_catalog, prepare_host_peer};
 use crate::app::test_registry;
 use crate::bundle::{BundleCatalog, BundleSource, PreparedCatalog, SourceFile};
 use crate::engine::{

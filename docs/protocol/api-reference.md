@@ -1607,7 +1607,7 @@ Resolved mount state for one mount point.
 |---|---|---|
 | `point` (1) | `string` | Canonical mount point (for example `hya.tool/read` or `loop.eval/verify`). |
 | `domain` (2) | `string` | Domain prefix (for example `hya.tool`, `hya.api`, or custom namespace). |
-| `kind` (3) | `string` | System kind (`tool`, `hook`, `api`, `provider`, `oauth`, `uri`, `driver`, `reducer`, `rewriter`, `post_write`, `skill`, `agent`, `command`) or `contract`. |
+| `kind` (3) | `string` | System kind (`tool`, `hook`, `api`, `provider`, `oauth`, `uri`, `driver`, `reducer`, `rewriter`, `post_write`, `skill`, `agent`, `command`, `events`) or `contract`. |
 | `topology` (4) | `BusMountTopology` | Topology governing resolution for this mount point. |
 | `status` (5) | `BusMountStatus` | Current resolution status. |
 | `active_owner` (6) | `string` | Active owner provider id for `ExclusiveStack`; empty when frozen or non-exclusive. |
@@ -1645,14 +1645,14 @@ Non-blocking diagnostic emitted by the mount table (such as `unlocked_pipeline_o
 
 ### `BusRouteRule`
 
-Effective cross-bundle route policy rule.
+Cross-bundle route policy rule as the host enforces it.
 
 | Field | Type | Description |
 |---|---|---|
-| `caller` (1) | `string` | Caller bundle id or glob pattern. |
-| `target` (2) | `string` | Target mount point or glob pattern. |
+| `caller` (1) | `string` | Caller bundle id, or a pattern in which `*` matches any characters. |
+| `target` (2) | `string` | Target mount point or `<namespace>/<operation>`, or a pattern like `caller`. |
 | `action` (3) | `BusRouteAction` | Authorization decision. |
-| `source` (4) | `string` | Source layer: `manifest`, `config`, `profile`, `project`, or `admin_env`. |
+| `source` (4) | `string` | `config` (`[bus.routes]`), `admin_env` (a `$HYA_BUS_POLICY` route or its final deny), `admin_rule` (an exact `$HYA_BUS_POLICY` rule, limited to one provider, revision and schema), or `config_limit` (`[bus.routes]` under an active `$HYA_BUS_POLICY`, which can only narrow an administrator route). |
 
 ### `ListMountsRequest`
 
@@ -1672,7 +1672,7 @@ Effective cross-bundle route policy rule.
 | `mounts` (1) | `repeated BusMountEntry` | Resolved mount entries sorted by mount point. |
 | `conflict_count` (2) | `uint32` | Total number of unresolved conflicts in the scope. |
 | `generation` (3) | `string` | Catalog generation identifier for this view. |
-| `routes` (4) | `repeated BusRouteRule` | Effective route rules in precedence order. |
+| `routes` (4) | `repeated BusRouteRule` | Enforced route rules in precedence order: the first match decides, and a `config_limit` match can narrow it. `mounts.consumes` defaults are not listed. |
 | `diagnostics` (5) | `repeated BusDiagnostic` | Non-fatal diagnostics across the scope. |
 
 ### `InspectMountRequest`
@@ -1690,7 +1690,7 @@ Effective cross-bundle route policy rule.
 | Field | Type | Description |
 |---|---|---|
 | `mount` (1) | `BusMountEntry` | Detailed mount entry for the requested point. |
-| `routes` (2) | `repeated BusRouteRule` | Route rules matching this mount point. |
+| `routes` (2) | `repeated BusRouteRule` | Enforced route rules matching this mount point, in precedence order. |
 | `conflicts` (3) | `repeated BusMountConflict` | Conflicts associated with this mount point. |
 | `diagnostics` (4) | `repeated BusDiagnostic` | Diagnostics associated with this mount point. |
 
@@ -1802,7 +1802,7 @@ Add or update a `[[bus.routes]]` rule.
 | `body` (5) | `google.protobuf.Value` | JSON request body; absent for none (at most 512 KiB). |
 | `body_json` (6) | `optional bytes` | Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field. |
 | `provider` (7) | `string` | Optional explicit provider bundle id (`?provider=<bundle_id>`) bypassing the stack top to address a shadowed candidate directly. |
-| `directory` (8) | `string` | Optional directory scope (absolute). |
+| `directory` (8) | `string` | Optional directory scope (absolute). It selects the catalog and is also forwarded as the `directory` query parameter unless `query` already has one. |
 
 ### `InvokeSessionLogicalApiRequest`
 

@@ -429,24 +429,24 @@ impl V3Client {
     }
 
     /// Start a `Scoped` `CapabilityProvider` invocation with a session-scoped
-    /// `context_token` (no `EXECUTE_ONLY` bit), optional event stager, and
-    /// `ExclusiveStack` cursor/mount-point metadata for `InvokeNext`.
+    /// `context_token` (no `EXECUTE_ONLY` bit), optional event stager, and the
+    /// executed layer and call chain for `InvokeNext`.
     pub fn invoke_scoped_capability(
         &self,
         session: SessionId,
         opts: CallOptions,
         payload: Payload,
         stage: Option<Arc<EventStager>>,
-        stack_cursor: u32,
-        mount_point: Option<String>,
+        layer: Option<super::BusLayer>,
+        call_chain: crate::tool::call_chain::CallChain,
     ) -> Result<Call, ffi::StatusCode> {
         self.check_encoding(opts.encoding)?;
         let id = next_call_id().ok_or(ffi::STATUS_RESOURCE_EXHAUSTED)?;
         let scope = scope::Scope {
             session: Some(session),
             stage,
-            stack_cursor,
-            mount_point,
+            layer,
+            call_chain: Some(call_chain),
             ..Default::default()
         };
         self.outbound
@@ -458,9 +458,9 @@ impl V3Client {
         &self,
         cfg: ffi::ConduitConfig,
     ) -> Result<(ffi::ConduitHandle, Conduit), ffi::StatusCode> {
-        let id = self.outbound.conduits.reserve(cfg)?;
-        let conduit = self.outbound.conduits.take(id)?;
-        Ok((id, conduit))
+        self.outbound
+            .conduits
+            .open_host(cfg, &self.outbound.runtime)
     }
     /// Run an explicitly requested unary binary driver. The host supplies both
     /// the session and the directory authenticated for this generation. Neither

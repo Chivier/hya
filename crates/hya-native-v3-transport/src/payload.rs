@@ -130,7 +130,8 @@ pub struct Slab {
 }
 
 impl Slab {
-    fn into_bytes(mut self) -> Vec<u8> {
+    /// Take the bytes, without a copy when the range covers the buffer.
+    pub fn into_bytes(mut self) -> Vec<u8> {
         if self.range != (0..self.data.len()) {
             return self.bytes().to_vec();
         }

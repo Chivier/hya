@@ -14,12 +14,11 @@ use hya_api::v2 as pb;
 use hya_domain::domain::bus_mount::{ExecutionMode, MountTopology, ScopeTier};
 
 use crate::app::config::bus_policy::{BusPolicyEdit, apply_bus_policy_edit};
-use crate::app::config::{
-    self, BusConfigFile, PermissionsStore, active_config_path, load_effective_config,
-};
+use crate::app::config::{self, BusConfigFile, active_config_path, load_effective_config};
+use crate::app::enforced_bus::{enforced_mounts, enforced_routes};
 use crate::cli_args::BusCommand;
 use crate::cli_io::{print_json, write_stdout_ok};
-use crate::engine::mount_table::{BusMountTable, MountNode, MountPolicyOverride};
+use crate::engine::mount_table::{BusMountTable, MountNode};
 use crate::server::{
     bus_diagnostics_to_pb, bus_entry_to_pb, bus_route_matches_point, bus_routes_to_pb,
 };
@@ -41,47 +40,16 @@ async fn connect_running_daemon(db: &str, dir: &Path) -> Result<Option<Sdk>> {
     Ok(Some(sdk))
 }
 
-fn load_effective_bus_config(dir: &Path) -> Result<BusConfigFile> {
-    let cfg_path = active_config_path();
-    let trusted = config::active_permissions_path()
-        .ok()
-        .and_then(|p| PermissionsStore::open(p).ok())
-        .map(|store| {
-            config::runtime_roots_trust(&store.snapshot(), &[dir.to_path_buf()]).trusted_all_roots
-        })
-        .unwrap_or_default();
-    match load_effective_config(&cfg_path, &trusted) {
-        Ok(report) => Ok(report.settings.bus_config().clone()),
-        Err(_) => Ok(load_effective_config(&cfg_path, &[])?
-            .settings
-            .bus_config()
-            .clone()),
-    }
-}
-
-fn mount_overrides(cfg: &BusConfigFile) -> BTreeMap<String, MountPolicyOverride> {
-    cfg.mounts
-        .iter()
-        .map(|(point, file)| {
-            (
-                point.clone(),
-                MountPolicyOverride {
-                    admin_owner: None,
-                    owner: file.owner.clone(),
-                    priority: file.priority.clone(),
-                    order: file.order.clone(),
-                    disable: file.disable.iter().cloned().collect(),
-                },
-            )
-        })
-        .collect()
+/// The layers a daemon applies. It has one bus policy for all projects.
+fn load_effective_bus_config() -> Result<BusConfigFile> {
+    let report = load_effective_config(&active_config_path(), &[])?;
+    Ok(report.settings.bus_config().clone())
 }
 
 async fn build_offline_table(
-    dir: &Path,
     rt: &crate::app::RuntimeFlags,
 ) -> Result<(BusMountTable, BusConfigFile)> {
-    let bus_cfg = load_effective_bus_config(dir)?;
+    let bus_cfg = load_effective_bus_config()?;
     let mut nodes: Vec<MountNode> = Vec::new();
 
     // Built-in core tools.
@@ -113,14 +81,17 @@ async fn build_offline_table(
             && let Some(path_str) = reg_path.to_str()
             && let Ok(reg) = crate::app::bundle_registry::BundleRegistry::connect(path_str).await
         {
+            let selection = crate::app::builtin_selection_for(rt.bare, rt.bundles.as_deref())?;
             let profile = config::state_profile().unwrap_or_else(|_| "default".to_owned());
             if let Ok(snap) = reg.verified_profile(&profile).await {
                 for prepared in &snap.bundles {
                     let bundle = prepared.bundle();
-                    if !snap.profile_overrides.allows_bundle(&profile, bundle) {
+                    let id = bundle.identity().id.as_str();
+                    if !selection.is_enabled(id)
+                        || !snap.profile_overrides.allows_bundle(&profile, bundle)
+                    {
                         continue;
                     }
-                    let id = bundle.identity().id.as_str();
                     let eff = crate::bundle::effective_mounts(bundle);
                     for decl in eff.exports {
                         let mut node = MountNode::new(
@@ -142,7 +113,7 @@ async fn build_offline_table(
         }
     }
 
-    let overrides = mount_overrides(&bus_cfg);
+    let overrides = enforced_mounts(&bus_cfg);
     Ok((BusMountTable::build(nodes, &overrides), bus_cfg))
 }
 
@@ -487,13 +458,13 @@ pub(crate) async fn cmd_bus(
                     session.is_none(),
                     "--session requires a running hya daemon for {db}"
                 );
-                let (table, cfg) = build_offline_table(&dir, rt).await?;
+                let (table, cfg) = build_offline_table(rt).await?;
                 let (all_conflicts, diags) = bus_diagnostics_to_pb(table.diagnostics(), &table);
                 let kind_filter = kind.unwrap_or_default().trim().to_ascii_lowercase();
                 let mounts = table
                     .entries()
                     .values()
-                    .map(|resolved| bus_entry_to_pb(resolved, &cfg, &all_conflicts, &diags))
+                    .map(|resolved| bus_entry_to_pb(resolved, &table, &all_conflicts, &diags))
                     .filter(|e| {
                         if !kind_filter.is_empty() && e.kind != kind_filter {
                             return false;
@@ -512,7 +483,7 @@ pub(crate) async fn cmd_bus(
                     mounts,
                     conflict_count: u32::try_from(all_conflicts.len()).unwrap_or(u32::MAX),
                     generation: String::new(),
-                    routes: bus_routes_to_pb(&cfg),
+                    routes: bus_routes_to_pb(&enforced_routes(&cfg)),
                     diagnostics: diags,
                 }
             };
@@ -537,15 +508,15 @@ pub(crate) async fn cmd_bus(
                     session.is_none(),
                     "--session requires a running hya daemon for {db}"
                 );
-                let (table, cfg) = build_offline_table(&dir, rt).await?;
+                let (table, cfg) = build_offline_table(rt).await?;
                 let Some(resolved) = table.get(&point) else {
                     bail!("mount point not found: {point}");
                 };
                 let (all_conflicts, all_diags) = bus_diagnostics_to_pb(table.diagnostics(), &table);
-                let mount = bus_entry_to_pb(resolved, &cfg, &all_conflicts, &all_diags);
+                let mount = bus_entry_to_pb(resolved, &table, &all_conflicts, &all_diags);
                 pb::InspectMountResponse {
                     mount: Some(mount),
-                    routes: bus_routes_to_pb(&cfg)
+                    routes: bus_routes_to_pb(&enforced_routes(&cfg))
                         .into_iter()
                         .filter(|r| bus_route_matches_point(r, &point))
                         .collect(),
@@ -579,7 +550,7 @@ pub(crate) async fn cmd_bus(
                     session.is_none(),
                     "--session requires a running hya daemon for {db}"
                 );
-                let (table, _cfg) = build_offline_table(&dir, rt).await?;
+                let (table, _cfg) = build_offline_table(rt).await?;
                 let (conflicts, diagnostics) = bus_diagnostics_to_pb(table.diagnostics(), &table);
                 pb::ListConflictsResponse {
                     conflicts,
@@ -608,7 +579,7 @@ pub(crate) async fn cmd_bus(
                     session.is_none(),
                     "--session requires a running hya daemon for {db}"
                 );
-                bus_routes_to_pb(&load_effective_bus_config(&dir)?)
+                bus_routes_to_pb(&enforced_routes(&load_effective_bus_config()?))
             };
             if json {
                 return print_json(&routes);

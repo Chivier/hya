@@ -168,7 +168,8 @@ message BusMountEntry {
   // Domain prefix (for example `hya.tool`, `hya.api`, or custom namespace).
   string domain = 2;
   // System kind (`tool`, `hook`, `api`, `provider`, `oauth`, `uri`, `driver`,
-  // `reducer`, `rewriter`, `post_write`, `skill`, `agent`, `command`) or `contract`.
+  // `reducer`, `rewriter`, `post_write`, `skill`, `agent`, `command`, `events`)
+  // or `contract`.
   string kind = 3;
   // Topology governing resolution for this mount point.
   BusMountTopology topology = 4;
@@ -221,15 +222,18 @@ message BusDiagnostic {
   repeated string providers = 4;
 }
 
-// Effective cross-bundle route policy rule.
+// Cross-bundle route policy rule as the host enforces it.
 message BusRouteRule {
-  // Caller bundle id or glob pattern.
+  // Caller bundle id, or a pattern in which `*` matches any characters.
   string caller = 1;
-  // Target mount point or glob pattern.
+  // Target mount point or `<namespace>/<operation>`, or a pattern like `caller`.
   string target = 2;
   // Authorization decision.
   BusRouteAction action = 3;
-  // Source layer: `manifest`, `config`, `profile`, `project`, or `admin_env`.
+  // `config` (`[bus.routes]`), `admin_env` (a `$HYA_BUS_POLICY` route or its
+  // final deny), `admin_rule` (an exact `$HYA_BUS_POLICY` rule, limited to one
+  // provider, revision and schema), or `config_limit` (`[bus.routes]` under an
+  // active `$HYA_BUS_POLICY`, which can only narrow an administrator route).
   string source = 4;
 }
 
@@ -251,7 +255,8 @@ message ListMountsResponse {
   uint32 conflict_count = 2;
   // Catalog generation identifier for this view.
   string generation = 3;
-  // Effective route rules in precedence order.
+  // Enforced route rules in precedence order: the first match decides, and a
+  // `config_limit` match can narrow it. `mounts.consumes` defaults are not listed.
   repeated BusRouteRule routes = 4;
   // Non-fatal diagnostics across the scope.
   repeated BusDiagnostic diagnostics = 5;
@@ -269,7 +274,7 @@ message InspectMountRequest {
 message InspectMountResponse {
   // Detailed mount entry for the requested point.
   BusMountEntry mount = 1;
-  // Route rules matching this mount point.
+  // Enforced route rules matching this mount point, in precedence order.
   repeated BusRouteRule routes = 2;
   // Conflicts associated with this mount point.
   repeated BusMountConflict conflicts = 3;
@@ -386,7 +391,8 @@ message InvokeGlobalLogicalApiRequest {
   // Optional explicit provider bundle id (`?provider=<bundle_id>`) bypassing
   // the stack top to address a shadowed candidate directly.
   string provider = 7;
-  // Optional directory scope (absolute).
+  // Optional directory scope (absolute). It selects the catalog and is also
+  // forwarded as the `directory` query parameter unless `query` already has one.
   string directory = 8;
 }
 

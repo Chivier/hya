@@ -3,7 +3,7 @@
 
 use hya_domain::domain::effects::EffectClass;
 
-use super::types::{MountDiagnostic, MountNode, ResolvedExclusiveStack};
+use super::types::{EffectCeiling, MountDiagnostic, MountNode, ResolvedExclusiveStack};
 
 /// Result of resolving a tool stack under an agent's maximum allowed [`EffectClass`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,44 +14,13 @@ pub struct EffectSelection<'a> {
     pub diagnostics: Vec<MountDiagnostic>,
 }
 
-/// Rank an [`EffectClass`] from least privileged (`ReadOnly`) to most privileged (`Irreversible`).
-#[must_use]
-pub const fn effect_rank(class: EffectClass) -> u8 {
-    match class {
-        EffectClass::ReadOnly => 0,
-        EffectClass::WorkspaceWrite => 1,
-        EffectClass::NetworkExternal => 2,
-        EffectClass::ProcessExec => 3,
-        EffectClass::SessionControl => 4,
-        EffectClass::Irreversible => 5,
-    }
-}
-
 /// Return true when `actual` does not exceed `ceiling`.
 ///
-/// `ReadOnly` permits only `ReadOnly`. `WorkspaceWrite` permits `ReadOnly` and
-/// `WorkspaceWrite`. `NetworkExternal` permits `ReadOnly` and `NetworkExternal`
-/// (never workspace writes unless the ceiling itself permits execution or higher).
+/// [`EffectCeiling::rank`] is the only severity order. In particular a
+/// `ProcessExec` ceiling excludes `NetworkExternal`, which ranks above it.
 #[must_use]
 pub const fn effect_allowed(actual: EffectClass, ceiling: EffectClass) -> bool {
-    match ceiling {
-        EffectClass::ReadOnly => matches!(actual, EffectClass::ReadOnly),
-        EffectClass::WorkspaceWrite => {
-            matches!(actual, EffectClass::ReadOnly | EffectClass::WorkspaceWrite)
-        }
-        EffectClass::NetworkExternal => {
-            matches!(actual, EffectClass::ReadOnly | EffectClass::NetworkExternal)
-        }
-        EffectClass::ProcessExec => matches!(
-            actual,
-            EffectClass::ReadOnly
-                | EffectClass::WorkspaceWrite
-                | EffectClass::NetworkExternal
-                | EffectClass::ProcessExec
-        ),
-        EffectClass::SessionControl => !matches!(actual, EffectClass::Irreversible),
-        EffectClass::Irreversible => true,
-    }
+    EffectCeiling::up_to(ceiling).allows(actual)
 }
 
 /// Scan `stack` from top to bottom for the first layer whose static effect class

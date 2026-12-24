@@ -2538,7 +2538,7 @@
       },
       "BusRouteRule": {
         "type": "object",
-        "description": "Effective cross-bundle route policy rule.",
+        "description": "Cross-bundle route policy rule as the host enforces it.",
         "properties": {
           "caller": {
             "type": "string"

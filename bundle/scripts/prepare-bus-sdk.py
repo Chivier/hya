@@ -57,7 +57,7 @@ def prepare(sdk: Path, *, require_release=False) -> None:
 
 [package]
 name = "hya-bus"
-version = "2.1.0"
+version = "4.0.0"
 edition = "2021"
 publish = false
 

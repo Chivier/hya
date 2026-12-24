@@ -5,7 +5,6 @@
 //! a `CatalogUpdated` event carrying the new generation counter. Active sessions keep their
 //! pinned generation snapshot untouched until interrupted+restarted or explicitly reloaded.
 
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
@@ -23,7 +22,7 @@ use crate::app::RunFlags;
 use crate::app::{ProjectScopeRefresh, ProviderManager, config};
 use crate::cli_args::RelayFlags;
 use crate::daemon_handoff::{DEFAULT_UPDATE_FREEZE_TTL_SECS, MAX_UPDATE_FREEZE_TTL_SECS};
-use crate::server::{AppState, ServerReloadControl};
+use crate::server::{AppState, BUS_POLICY_RELOAD_FAILED, ServerReloadControl};
 
 // Keep existing user log filters working after moving reload orchestration.
 const LOG_TARGET: &str = "hya_backend::app::reload";
@@ -38,7 +37,7 @@ struct Candidate {
     values: serde_json::Value,
     agent: Option<String>,
     update: crate::engine::RuntimeConfigUpdate,
-    bus_mounts: BTreeMap<String, crate::engine::mount_table::MountPolicyOverride>,
+    bus: config::BusConfigFile,
 }
 
 /// Coordinates Tier 1 live reloads (config, providers, permissions, bundles, project scope)
@@ -147,23 +146,6 @@ impl ServerReloader {
                     .map(|name| (name.into(), mode == config::CodeMode::Only)),
             ),
         };
-        let bus_mounts = settings
-            .bus_config()
-            .mounts
-            .iter()
-            .map(|(point, file)| {
-                (
-                    point.clone(),
-                    crate::engine::mount_table::MountPolicyOverride {
-                        admin_owner: None,
-                        owner: file.owner.clone(),
-                        priority: file.priority.clone(),
-                        order: file.order.clone(),
-                        disable: file.disable.iter().cloned().collect(),
-                    },
-                )
-            })
-            .collect();
         Ok(Candidate {
             applied: Applied {
                 digest: Some(hash.finalize().into()),
@@ -172,7 +154,7 @@ impl ServerReloader {
             values,
             agent,
             update,
-            bus_mounts,
+            bus: settings.bus_config().clone(),
         })
     }
 
@@ -251,7 +233,7 @@ impl ServerReloader {
             values,
             agent,
             update,
-            mut bus_mounts,
+            bus,
         } = Self::validated(&self.flags).map_err(|_| {
             V2Error::invalid_argument(
                 "invalid configuration: check config.toml, models.toml and permissions.toml",
@@ -262,20 +244,20 @@ impl ServerReloader {
         let mut bundles_changed = false;
         if config_changed || !watched {
             self.state.publish_config(update, agent, values).await;
-            let current_table = self.state.engine.bus_mount_table();
-            for (point, resolved) in current_table.entries() {
-                if let crate::engine::mount_table::ResolvedMount::Exclusive(stack) = resolved
-                    && let Some(active) = stack.active()
-                    && active.tier == hya_domain::domain::bus_mount::ScopeTier::AdminEnvLock
-                {
-                    bus_mounts.entry(point.clone()).or_default().admin_owner =
-                        Some(active.provider_id.clone());
-                }
-            }
+            let bus_mounts = self.catalog_refresh.installed().apply_bus_config(&bus);
             if let Err(err) = self.state.engine.publish_bus_policy_reload(bus_mounts) {
                 errors.push(pb::BundleRefreshError {
                     bundle_id: String::new(),
-                    message: format!("bus policy reload failed: {err}"),
+                    message: format!("{BUS_POLICY_RELOAD_FAILED}: {err}"),
+                });
+            }
+            if self.catalog_refresh.installed().bus_policy_failed() {
+                errors.push(pb::BundleRefreshError {
+                    bundle_id: String::new(),
+                    message:
+                        "$HYA_BUS_POLICY is unreadable or invalid: every bus route is denied, \
+                              and the last valid mount locks stay in force"
+                            .into(),
                 });
             }
             if !self.flags.runtime.pure

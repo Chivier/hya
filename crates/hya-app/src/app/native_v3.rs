@@ -44,7 +44,7 @@ pub(super) use super::lock_unpoison as lock;
 use super::native_generation::{GOVERNOR_INTERFACE, Negotiated, declares_providers};
 use super::native_rpc::{
     LazyLoaded, Peer, attach_json, attachment, box_async, decode_json, offer_dispatch,
-    offer_host_rpc, rpc_error, rpc_handler,
+    offer_host_rpc, offered_events, rpc_error, rpc_handler,
 };
 
 /// Offline callers can supply a catalog only. Use the normal unconfigured
@@ -344,6 +344,7 @@ impl PeerSource<'_> {
         )))
     }
 }
+
 impl BundleApiProvider for Provider {
     box_async! { self;
         request(req: BundleApiRequest) -> Result<BundleApiReply, String> { self.request_with_offers(req).await.map(|(r, _)| r) }
@@ -360,15 +361,11 @@ impl BundleApiProvider for Provider {
             let dec = |r: Option<&w::AttachmentRef>| decode_json(&res, r).map(|v| v.unwrap_or(Value::Null)).map_err(|e| e.to_string());
             let status = u16::try_from(res.message.status).map_err(|e| e.to_string())?;
             let body = dec(res.message.body.as_ref())?;
-            let mut events = Vec::new();
-            if (200..300).contains(&status) {
-                for ev in &res.message.prepared_event_offers {
-                    events.push(Event::Extension {
-                        session: ev.session.parse::<SessionId>().map_err(|e| e.to_string())?,
-                        bundle: self.bundle.clone(), kind: ev.kind.clone(), payload: dec(ev.payload.as_ref())?,
-                    });
-                }
-            }
+            let events = if (200..300).contains(&status) {
+                offered_events(&res, &res.message.prepared_event_offers, &self.bundle)?
+            } else {
+                Vec::new()
+            };
             Ok((BundleApiReply { status, body }, events))
         }
     }

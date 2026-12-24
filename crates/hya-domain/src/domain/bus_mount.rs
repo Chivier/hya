@@ -42,11 +42,13 @@ pub enum SystemMountKind {
     Agent,
     /// Slash command (`hya.command/<name>`).
     Command,
+    /// Observe-only event broadcast (`hya.events/<topic>`).
+    Events,
 }
 
 impl SystemMountKind {
     /// All system mount kinds in canonical order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Tool,
         Self::Hook,
         Self::Api,
@@ -60,6 +62,7 @@ impl SystemMountKind {
         Self::Skill,
         Self::Agent,
         Self::Command,
+        Self::Events,
     ];
 
     /// Wire token for this system mount kind.
@@ -79,6 +82,7 @@ impl SystemMountKind {
             Self::Skill => "skill",
             Self::Agent => "agent",
             Self::Command => "command",
+            Self::Events => "events",
         }
     }
 
@@ -103,6 +107,7 @@ impl SystemMountKind {
             | Self::Agent
             | Self::Command => MountTopology::ExclusiveStack,
             Self::Hook | Self::Rewriter | Self::PostWrite => MountTopology::OrderedPipeline,
+            Self::Events => MountTopology::FanOut,
         }
     }
 }
@@ -822,6 +827,10 @@ mod tests {
 
         let hook_observe = MountPoint::parse("hya.hook/session.start").unwrap();
         assert_eq!(hook_observe.default_topology(), MountTopology::FanOut);
+
+        let events = MountPoint::parse("hya.events/session").unwrap();
+        assert_eq!(events.canonical(), "hya.events/session");
+        assert_eq!(events.default_topology(), MountTopology::FanOut);
 
         let driver = MountPoint::parse("hya.driver/hya.workspace.v1").unwrap();
         assert_eq!(driver.canonical(), "hya.driver/hya.workspace.v1");

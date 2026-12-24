@@ -104,7 +104,9 @@ pub enum BusRouteAction {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BusRouteRuleFile {
+    /// Calling bundle, exact or a pattern in which `*` matches any characters.
     pub caller: String,
+    /// Mount point or `<namespace>/<operation>`, exact or a pattern like `caller`.
     pub target: String,
     pub action: BusRouteAction,
 }

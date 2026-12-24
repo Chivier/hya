@@ -74,6 +74,7 @@ impl AppState {
                 interactive: Arc::new(Semaphore::new(128)),
                 config: Arc::new(RwLock::new(json!({}))),
                 user_settings: Arc::default(),
+                installed: Arc::default(),
                 settings_edited: Arc::new(AtomicBool::new(false)),
                 mcp_control: Arc::new(EmptyMcpControl),
                 agent_model_control: None,

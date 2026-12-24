@@ -221,7 +221,7 @@ jobs:
             --example conformance_v3 \
             --example test_v3_host_peer \
             --example test_v3_provider_peer \
-            --example test_bus_client --example test_bus_a --example test_bus_b \
+            --example test_bus_client --example test_bus_a --example test_bus_b --example test_bus_layer --example test_bus_stream \
             --example native_v3 \
             --features xtask/codegen
           cargo test --locked --no-run -p hya-backend --lib
@@ -230,7 +230,7 @@ jobs:
           test -x "${CARGO_TARGET_DIR}/debug/xtask"
           test -x "${CARGO_TARGET_DIR}/debug/hya-abi-v3-conformance"
           test -f "${CARGO_TARGET_DIR}/debug/examples/libnative_v3.so"
-          for peer in test_v3_host_peer test_v3_provider_peer test_bus_client test_bus_a test_bus_b; do
+          for peer in test_v3_host_peer test_v3_provider_peer test_bus_client test_bus_a test_bus_b test_bus_layer test_bus_stream; do
             test -f "${CARGO_TARGET_DIR}/debug/examples/lib${peer}.so"
           done
       # Frontend-only cold cache miss: build only the core binaries and fixtures
@@ -566,8 +566,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          # A full clone: cargo-semver-checks clones the local baseline and cannot fetch missing blobs.
           fetch-depth: 0
-          filter: blob:none
       - if: needs.changes.outputs.sdk_change != 'unchanged'
         uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-bun

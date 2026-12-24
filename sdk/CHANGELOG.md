@@ -1,11 +1,11 @@
-# 3.0.0 (major)
+# 4.0.0 (major)
 
 Adds background job OOM-kill reporting, raw terminating signal preservation,
 separate residual process listings, and `tool.execute.after` `running_jobs`
 synchronization to `hya-domain`, `hya-native-v3-wire`, and the `hya.v2`
 protocol. The release is major only because public Rust structs and an event
 variant gain fields. Native ABI v3, `hya-bus`, `hya-bundle-sdk`, the TUI SDK,
-and existing `hya.v2` wire clients remain wire-compatible with 2.1.0, and
+and existing `hya.v2` wire clients remain wire-compatible with 3.1.0, and
 nothing is deprecated or removed.
 
 Impact: Rust code that constructs or exhaustively destructures
@@ -14,10 +14,10 @@ Impact: Rust code that constructs or exhaustively destructures
 `hya_native_v3_wire::bundle::ToolAfterInput`, or `hya_api::pb::BackgroundJob`
 without `..` or `..Default::default()` no longer compiles. Existing ABI v3
 bundles, TUI extensions, stored event journals, and `hya.v2` wire clients built
-against 2.x keep working unchanged.
+against 3.x keep working unchanged.
 
 Migration: change the Cargo requirement of `hya-bus` or `hya-bundle-sdk` from
-`2` to `3`. In Rust struct literals or matches on the updated structs/variants,
+`3` to `4`. In Rust struct literals or matches on the updated structs/variants,
 supply the new fields (or end struct literals with `..Default::default()` and
 patterns with `..`).
 
@@ -34,12 +34,50 @@ New in this release:
   `running_jobs` listing currently active finite background job handles for the
   session on every `tool.execute.after` dispatch.
 
-# 2.1.0 (minor)
+# 3.1.0 (minor)
+
+Adds bus control and logical API calls to the `hya.v2` protocol and the Rust
+client. Native ABI v3, `hya-bus`, `hya-bundle-sdk` and the TUI SDK are unchanged
+from 3.0.0, and no migration is needed. The new calls need a daemon that serves
+`hya.v2.Bus`; an older one answers them with 404 or `UNIMPLEMENTED`.
+
+New in this release:
+
+- `Bus.ListMounts`, `InspectMount`, `ListConflicts` and `UpdateMountPolicy`
+  (`/v2/bus/mounts`, `/v2/bus/conflicts`, `/v2/bus/policy`) read the resolved
+  mount table and edit its `[bus.mounts]` policy. The Rust client adds
+  `Sdk::list_bus_mounts`, `inspect_bus_mount`, `list_bus_conflicts` and
+  `update_bus_mount_policy`, with matching `Client` methods.
+- `Bus.InvokeGlobalLogicalApi` and `InvokeSessionLogicalApi`
+  (`/v2/bus/apis/{service}/{path}`, `/v2/sessions/{session}/bus/apis/...`) call
+  the active owner of `hya.api/<service>` without naming its bundle.
+
+# 3.0.0 (major)
 
 Adds unified `hya-bus` dynamic mount declarations, `ExclusiveStack` delegation
 (`invoke_next`), bidirectional Slab Conduit bus streams (`open_stream`), and
 scoped prepared event minting across Native ABI v3 revision 2. Existing bundles
 built with `2.0.0` continue loading without recompilation.
+
+The release is major only because public Rust structs gain fields. No existing
+interface, method or field is removed, and nothing is deprecated. The TUI SDK
+compatibility level stays the same, so TUI extensions keep loading.
+
+Impact: Rust code that builds one of these structs with a complete struct
+literal no longer compiles:
+
+- `bus::Reply` (`prepared_events`)
+- `DescribeResponse` (`mount_offers`)
+- `DiscoverCapabilitiesRequest` and `InvokeCapabilityRequest` (`mount_point`)
+- `InvokeCapabilityResponse` (`prepared_events`)
+- `ExecuteCapabilityRequest` (`mount_point`, `stack_cursor`)
+- `ExecuteCapabilityResponse` (`prepared_event_offers`)
+- `hya_domain::domain::bundle::Bundle` (`mounts`)
+
+Migration: change the Cargo requirement of `hya-bus` or `hya-bundle-sdk` from
+`2` to `3`. In a literal of a generated message, set the new fields or end it
+with `..Default::default()`. In a `bus::Reply` literal, such as a test double,
+add `prepared_events: Vec::new()`. In a `Bundle` literal, add `mounts: None`.
 
 New in this release:
 

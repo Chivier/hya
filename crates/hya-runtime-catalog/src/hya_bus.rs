@@ -2,9 +2,10 @@
 //! never a transferable reference to the selected implementation.
 use std::sync::Arc;
 
+use crate::bundle_apis::SourceApis;
 use futures::future::BoxFuture;
-use hya_domain::domain::SessionId;
-pub use hya_domain::domain::bus_mount::{CallChainId, MAX_BUS_HOPS};
+use hya_domain::domain::{Event, SessionId};
+use hya_tool_runtime::tool::call_chain::{CallChain, ChainRefused};
 use tokio_util::sync::CancellationToken;
 
 pub const MAX_OFFERS: usize = 64;
@@ -12,81 +13,6 @@ pub const MAX_ACCEPT: usize = 8;
 pub const MAX_MATCHES: usize = 32;
 /// Per-direction resource budget, independent of native control frame size.
 pub const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
-
-/// One active hop recorded on a [`CallChain`] for per-chain cycle detection.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct CallChainHop {
-    /// Physical runtime instance identity of the node (`0` for builtin/static).
-    pub instance_id: u64,
-    /// Mount point or contract operation entered at this hop.
-    pub mount_point: String,
-}
-
-/// Per-call-chain cycle detector and hop counter (`MAX_BUS_HOPS = 16`).
-///
-/// Unlike a host-global physical-instance wait graph, independent call chains
-/// (including opposite-direction concurrent calls across sessions) never block
-/// one another.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CallChain {
-    /// Root chain identity.
-    pub id: CallChainId,
-    /// Visited `(instance_id, mount_point)` frames on this call chain.
-    pub hops: Vec<CallChainHop>,
-}
-
-impl Default for CallChain {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CallChain {
-    /// Start a new root call chain.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            id: CallChainId::new(),
-            hops: Vec::new(),
-        }
-    }
-
-    /// Number of hops currently active on this chain.
-    #[must_use]
-    pub fn depth(&self) -> usize {
-        self.hops.len()
-    }
-
-    /// Validate and append a new hop onto this chain.
-    ///
-    /// Rejects cycles (`(instance_id, mount_point)` already visited when
-    /// `instance_id != 0`) and chains exceeding [`MAX_BUS_HOPS`] with
-    /// [`Error::Unavailable`].
-    pub fn enter_hop(
-        &self,
-        instance_id: u64,
-        mount_point: impl Into<String>,
-    ) -> Result<Self, Error> {
-        if self.hops.len() >= usize::from(MAX_BUS_HOPS) {
-            return Err(Error::Unavailable);
-        }
-        let mount_point = mount_point.into();
-        if instance_id != 0
-            && self
-                .hops
-                .iter()
-                .any(|h| h.instance_id == instance_id && h.mount_point == mount_point)
-        {
-            return Err(Error::Unavailable);
-        }
-        let mut next = self.clone();
-        next.hops.push(CallChainHop {
-            instance_id,
-            mount_point,
-        });
-        Ok(next)
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -112,6 +38,21 @@ pub enum Error {
     Deadline,
     #[error("invalid capability reply")]
     BadReply,
+    #[error("the provider does not accept streams on this mount")]
+    Unsupported,
+    #[error("the provider refused the stream")]
+    Refused,
+    /// The provider's own status, which the caller sees unchanged.
+    #[error("the capability provider failed with status {0}")]
+    Provider(u32),
+    #[error("a pure capability provider cannot offer prepared events")]
+    PureEvents,
+}
+
+impl From<ChainRefused> for Error {
+    fn from(_: ChainRefused) -> Self {
+        Self::Unavailable
+    }
 }
 
 /// A complete, exact business contract. Transport revisions are independent.
@@ -155,10 +96,24 @@ pub struct CallContext {
     pub caller_instance: u64,
     /// Active call chain carrying visited `(instance_id, mount_point)` hops and hop count.
     pub call_chain: CallChain,
-    /// Current cursor inside an `ExclusiveStack` for `bus::invoke_next`.
+    /// Position of the called layer in the stack at `mount_point`.
     pub stack_cursor: usize,
-    /// Logical mount point being invoked, when dispatched via mount-point addressing.
+    /// Mount point whose layer is called. `None` for a provider that is
+    /// callable by contract but has no layer in the stack.
     pub mount_point: Option<String>,
+    /// Why this caller may reach the layer.
+    pub access: Access,
+}
+
+/// How a call was addressed. Each way needs a different authorization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// By exact contract, chosen among all visible providers.
+    Contract,
+    /// By mount point.
+    Point,
+    /// From the layer directly above, which the caller owns.
+    Next,
 }
 
 impl CallContext {
@@ -180,25 +135,122 @@ impl CallContext {
             call_chain: CallChain::new(),
             stack_cursor: 0,
             mount_point: None,
+            access: Access::Contract,
+        }
+    }
+}
+
+/// What a provider answered.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reply {
+    pub payload: Vec<u8>,
+    /// Extension events that the provider offers its caller to commit. A caller
+    /// that cannot take them must refuse the reply.
+    pub events: Vec<Event>,
+}
+
+impl From<Vec<u8>> for Reply {
+    fn from(payload: Vec<u8>) -> Self {
+        Self {
+            payload,
+            events: Vec::new(),
         }
     }
 }
 
 /// An adapter owns activation, authorization at the dispatch boundary and
 /// validation of the provider response. It must not rebind by logical name.
+/// A system mount is called without a contract.
 pub trait Endpoint: Send + Sync {
     fn execute<'a>(
         &'a self,
         ctx: CallContext,
-        spec: &'a Spec,
+        spec: Option<&'a Spec>,
         payload: Vec<u8>,
-    ) -> BoxFuture<'a, Result<Vec<u8>, Error>>;
+    ) -> BoxFuture<'a, Result<Reply, Error>>;
 }
 
 #[derive(Clone)]
 pub struct Offer {
     pub spec: Spec,
     pub endpoint: Arc<dyn Endpoint>,
+}
+
+/// Handler of one system mount point (`hya.<kind>/<target>`).
+#[derive(Clone)]
+pub struct MountHandler {
+    pub point: String,
+    pub endpoint: Arc<dyn Endpoint>,
+}
+
+/// How a caller names the target of a stream.
+#[derive(Clone, Copy, Debug)]
+pub enum StreamTarget<'a> {
+    Contract(&'a Spec),
+    Point(&'a str),
+}
+
+/// Per-direction limits of a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamLimits {
+    pub delivery_class: u32,
+    pub session_bytes: u64,
+    pub total_bytes: u64,
+    pub session_records: usize,
+    pub total_records: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct StreamRequest {
+    pub stream_id: u64,
+    pub limits: StreamLimits,
+    pub metadata: Vec<u8>,
+}
+
+/// The provider's side of an accepted stream. Its type belongs to the
+/// adapters, which join it to the caller's side. Dropping it ends the stream.
+pub type StreamPeer = Box<dyn std::any::Any + Send>;
+
+/// Opens streams on one mount of one provider instance. Like [`Endpoint`], it
+/// owns activation and authorization at the dispatch boundary. It returns only
+/// after the provider has accepted.
+pub trait StreamEndpoint: Send + Sync {
+    fn open_stream<'a>(
+        &'a self,
+        ctx: CallContext,
+        spec: Option<&'a Spec>,
+        request: StreamRequest,
+    ) -> BoxFuture<'a, Result<StreamPeer, Error>>;
+}
+
+/// Stream support of one mount point, at one contract revision if it has any.
+#[derive(Clone)]
+pub struct StreamHandler {
+    pub point: String,
+    pub spec: Option<Spec>,
+    pub endpoint: Arc<dyn StreamEndpoint>,
+}
+
+/// Outcome of calling one layer of an exclusive stack.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LayerReply {
+    Served {
+        provider: String,
+        /// The contract served, or `None` for a system mount.
+        spec: Option<Spec>,
+        reply: Reply,
+    },
+    /// The layer was selected but exports no capability handler for the
+    /// point. Nothing ran.
+    Unhandled {
+        provider: String,
+        instance: u64,
+        cursor: usize,
+        /// The bundle API of the selected generation, which can still serve a
+        /// `hya.api/*` point.
+        apis: Option<SourceApis>,
+        payload: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

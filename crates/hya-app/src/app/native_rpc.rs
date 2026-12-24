@@ -6,7 +6,7 @@ use crate::tool_loader::{
     Attachment, Call, CallOptions, EventStager, HOST_MESSAGE_BYTES, HostRpc, Incoming, LoadedV3,
     Payload, Reply, Slab, V3Client,
 };
-use hya_domain::domain::SessionId;
+use hya_domain::domain::{Event, SessionId};
 use hya_native_v3_wire::{
     ffi::*,
     rpc::{CallError, Encoded, Method, Packet, WireMessage},
@@ -651,4 +651,27 @@ pub(super) fn decode_json<M>(
     r: Option<&w::AttachmentRef>,
 ) -> Result<Option<Value>, HostError> {
     r.map(|r| decode_json_as(pkt, r, rpc_error)).transpose()
+}
+
+/// Events that `bundle` offers with a reply. They always carry its own ID.
+pub(super) fn offered_events<M>(
+    reply: &Packet<M, Attachment>,
+    offers: &[w::PreparedEventOffer],
+    bundle: &str,
+) -> Result<Vec<Event>, String> {
+    offers
+        .iter()
+        .map(|offer| {
+            let payload = decode_json(reply, offer.payload.as_ref()).map_err(|e| e.to_string())?;
+            Ok(Event::Extension {
+                session: offer
+                    .session
+                    .parse::<SessionId>()
+                    .map_err(|e| e.to_string())?,
+                bundle: bundle.to_owned(),
+                kind: offer.kind.clone(),
+                payload: payload.unwrap_or(Value::Null),
+            })
+        })
+        .collect()
 }

@@ -104,7 +104,7 @@ disable = ["hya/network", "hya/session-title"]
 
 ### `bus`
 
-Control target-level mount ownership, priorities, pipeline order, disabled providers, and cross-bundle route overrides for the unified [hya-bus](../developers/hya-bus.md) mount table. `[bus]` merges recursively across base `config.toml`, `profiles/*.toml`, and trusted project `.hya/config.toml` / `.hya/config.local.toml` and hot-reloads on save. When `$HYA_BUS_POLICY` points to an absolute JSON policy file on the host, its rules act as the highest-priority administrator lock above `[bus]`.
+Control target-level mount ownership, priorities, pipeline order, disabled providers, and cross-bundle route overrides for the unified [hya-bus](../developers/hya-bus.md) mount table. `[bus]` merges across base `config.toml` and the active `profiles/*.toml`, and a running daemon applies changes on save. The daemon has one policy for all projects, so it does not apply `[bus]` from a project's `.hya/config.toml`. An administrator can put a [policy file](#bus-route-rules) above `[bus]`.
 
 ```toml
 #:schema https://hya.ed-aisys.com/schema/v3/config.json
@@ -131,11 +131,64 @@ action = "allow" # "allow" | "deny" | "discover_only"
 | --- | --- | --- | --- |
 | `bus.mounts."<point>".owner` | `string` | — | Explicitly pin a provider ID (`publisher/name` or `builtin`) to the top of an `ExclusiveStack` mount point. |
 | `bus.mounts."<point>".priority` | `map<string, i32>` | `{}` | Per-provider priority overrides within an `ExclusiveStack` mount point (higher wins). |
-| `bus.mounts."<point>".order` | `string[]` | `[]` | Explicit execution order for an `OrderedPipeline` mount point. |
-| `bus.mounts."<point>".disable` | `string[]` | `[]` | Provider IDs disabled on this mount point. |
-| `bus.routes[].caller` | `string` | **Required** | Calling bundle ID or glob pattern. |
-| `bus.routes[].target` | `string` | **Required** | Target mount point or glob pattern. |
-| `bus.routes[].action` | `"allow" \| "deny" \| "discover_only"` | **Required** | Authorization decision (`deny` pierces active session snapshots immediately). |
+| `bus.mounts."<point>".order` | `string[]` | `[]` | Explicit order for an `OrderedPipeline` mount point. See the [limit for hooks](#bus-order-limit). |
+| `bus.mounts."<point>".disable` | `string[]` | `[]` | Provider IDs removed from this mount point, except that [hooks still run](#bus-order-limit). Calls and streams no longer reach them there. On a `<namespace>/<operation>` contract, they are also hidden from discovery, calls and streams by exact contract, even if they do not declare the mount. |
+| `bus.routes[].caller` | `string` | **Required** | Calling bundle ID or [pattern](#bus-route-rules). |
+| `bus.routes[].target` | `string` | **Required** | Target mount point or `<namespace>/<operation>` contract, or a [pattern](#bus-route-rules). |
+| `bus.routes[].action` | `"allow" \| "deny" \| "discover_only"` | **Required** | Authorization decision. It applies from the next call, also in active sessions. `discover_only` allows discovery but no calls or streams. |
+
+<a id="bus-order-limit"></a>
+
+**Hooks:** `order` and `disable` on a `hya.hook/<point>` change only the listed mount table. The host still runs every hook of that point in its own order. The same applies to `hya.rewriter/<id>` and `hya.post_write/<id>`, except for `hya.rewriter/default` and `hya.post_write/default`. To stop a hook, disable its bundle.
+
+`hya bus pin|unpin|order` and `POST /v2/bus/policy` edit this table and reload the daemon. If the reload fails, they report an error. The edit is then saved but not applied, and the previous policy stays in force.
+
+#### Bus route rules
+
+- **Patterns:** In `caller` and `target`, `*` matches any characters, including `/`, at any position. Every other character is literal. `hya.api/*` matches `hya.api/files` but not `hya.apix/files`.
+- **Precedence:** Any matching `deny` wins. Otherwise the last matching rule wins. Without a match, only targets that the caller declares in `mounts.consumes` are allowed.
+
+`$HYA_BUS_POLICY` names the absolute path of a JSON policy file. The daemon reads it at start and on every configuration reload:
+
+```json
+{
+  "discover_only": false,
+  "routes": [{ "caller": "acme/*", "target": "hya.api/*", "action": "allow" }],
+  "rules": [{
+    "caller": "acme/client", "provider": "acme/server",
+    "namespace": "demo.text", "operation": "normalize", "major": 1, "revision": 2,
+    "schema_sha256": "0101010101010101010101010101010101010101010101010101010101010101"
+  }],
+  "mounts": { "hya.tool/read": { "owner": "builtin", "disable": ["acme/read"] } }
+}
+```
+
+While it is set:
+
+- Only `routes` and `rules` in the file grant access. `mounts.consumes` grants nothing, and `[[bus.routes]]` can only narrow what the file allows.
+- An entry in `rules` allows one exact contract of one provider, optionally for one `session`. It outranks a `discover_only` route, but not a `deny` route from either source.
+- `discover_only: true` blocks every call and stream.
+- `mounts` locks an owner above `[bus.mounts]` and disables further providers.
+- An unreadable or invalid file denies every bus route. The daemon keeps the `mounts` locks of the last valid file, and the reload lists the problem in its `errors`. A daemon that starts with such a file has no `mounts` locks.
+
+A file with only `rules`, which was the earlier format, also blocks calls between the built-in bundles. Workflow stages then fail with `PERMISSION_DENIED`, channels act as if they were not installed, and Goal and Loop skip custom evaluator hooks. To keep these calls, add their routes:
+
+```json
+{
+  "routes": [
+    { "caller": "hya/workflow", "target": "hya.api/multi-agent", "action": "allow" },
+    { "caller": "hya/agent-channels", "target": "hya.api/multi-agent", "action": "allow" },
+    { "caller": "hya/multi-agent", "target": "hya.api/agent-channels", "action": "allow" },
+    { "caller": "hya/multi-agent", "target": "hya.hook/hya/multi-agent:spawn", "action": "allow" },
+    { "caller": "hya/goal", "target": "hya.hook/hya/goal:evaluate", "action": "allow" },
+    { "caller": "hya/loop", "target": "hya.hook/hya/loop:*", "action": "allow" }
+  ]
+}
+```
+
+`$HYA_BUS_POLICY` applies only to the server. Commands that run a bundle's driver in their own process, such as `hya goal` and `hya loop`, read `$HYA_BUS_DRIVER_POLICY` instead. It names the absolute path of a file in the same format. If it is unset or not an absolute path, these commands have no administrator policy, and `[bus]` and `mounts.consumes` decide. No other command reads it, and `--pure` ignores it.
+
+`hya bus routes` and `hya bus inspect` list the rules in the order in which they apply. The source is `config`, `admin_env` (a route in the file, or its final deny), `admin_rule` (an exact rule), or `config_limit` (a `[[bus.routes]]` rule that can only narrow the file).
 
 ### Roles & `agents.<id>`
 

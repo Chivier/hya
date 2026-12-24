@@ -49,6 +49,7 @@ impl<S: RuntimeLifecycle> ServerRuntime<S> {
         .build();
         // An explicit host context (including CLI overrides) takes precedence.
         state.user_settings.get_or_init(|| refresh.user_settings());
+        state.installed.get_or_init(|| refresh.installed().clone());
         app.built
             .attach_interactions(&state.controls, &state.handlers);
         Ok(ServerRuntime {

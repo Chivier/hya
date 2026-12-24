@@ -252,23 +252,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         #[cfg(all(unix, feature = "native-v3"))]
         let mount_policies = app_host_runtime.bus.policy.snapshot().mount_policies();
         #[cfg(not(all(unix, feature = "native-v3")))]
-        let mount_policies: std::collections::BTreeMap<_, _> = settings
-            .bus_config()
-            .mounts
-            .iter()
-            .map(|(point, file)| {
-                (
-                    point.clone(),
-                    crate::engine::mount_table::MountPolicyOverride {
-                        admin_owner: None,
-                        owner: file.owner.clone(),
-                        priority: file.priority.clone(),
-                        order: file.order.clone(),
-                        disable: file.disable.iter().cloned().collect(),
-                    },
-                )
-            })
-            .collect();
+        let mount_policies = config::bus_policy::mount_overrides(settings.bus_config());
         if !mount_policies.is_empty() {
             runtime.publish_bus_policies(mount_policies)?;
         }

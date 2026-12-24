@@ -199,6 +199,8 @@ pub struct RuntimeSource {
     native_hooks: Arc<[HookEntry]>,
     // A source and all its clones share one immutable validation result.
     offers: Result<Arc<[crate::hya_bus::Offer]>, &'static str>,
+    mount_handlers: Arc<[crate::hya_bus::MountHandler]>,
+    stream_handlers: Arc<[crate::hya_bus::StreamHandler]>,
     bus_instance: u64,
     rewriters: Vec<Arc<dyn Rewriter>>,
     normalizers: Vec<Arc<dyn PostWriteNormalizer>>,
@@ -483,6 +485,7 @@ pub struct CompiledResourceView {
     skills: Arc<Vec<SkillCatalogEntry>>,
     skill_facade_selected: bool,
     mount_diagnostics: Vec<MountDiagnostic>,
+    effect_ceiling: Option<EffectClass>,
 }
 #[derive(Clone)]
 struct Cand {
@@ -655,6 +658,32 @@ impl RuntimeSource {
     pub fn apis(&self) -> Option<&SourceApis> {
         self.apis.as_deref()
     }
+    fn tool_effect_class(&self, slot: &str) -> Option<EffectClass> {
+        match self
+            .exports
+            .iter()
+            .find(|e| e.canonical_name == slot || e.aliases.iter().any(|a| a == slot))
+        {
+            Some(export) => Some(effect_class_for_export(export)),
+            None => {
+                let tool = self.owner.native_tools()?.resolve(slot)?;
+                // The class of a declared selector does not depend on the input.
+                Some(if tool.has_declared_effects() {
+                    tool.call_effects(&Value::Null, Path::new("")).effect_class
+                } else {
+                    permission_effect_class(tool.permission)
+                })
+            }
+        }
+    }
+    /// The tool this source exports under the slot name of a `hya.tool/*` point.
+    fn mounted_tool(&self, slot: &str) -> Option<ResolvedTool> {
+        self.exports
+            .iter()
+            .find(|e| e.canonical_name == slot || e.aliases.iter().any(|a| a == slot))
+            .map(RuntimeSourceExport::resolved_tool)
+            .or_else(|| self.owner.native_tools()?.resolve(slot))
+    }
     pub fn new(
         id: RuntimeSourceId,
         declaration_digest: [u8; 32],
@@ -674,6 +703,8 @@ impl RuntimeSource {
             hooks: Arc::default(),
             native_hooks: Arc::default(),
             offers: Ok(Arc::default()),
+            mount_handlers: Arc::default(),
+            stream_handlers: Arc::default(),
             bus_instance: 0,
             rewriters: Vec::new(),
             normalizers: Vec::new(),
@@ -1365,6 +1396,10 @@ impl RuntimeRegistry {
     }
     pub fn active_snapshot(&self) -> Arc<RuntimeSnapshot> {
         self.publisher.load()
+    }
+    /// Whether the active global `provider` handles bus calls to a system mount.
+    pub fn handles_mount(&self, provider: &str, point: &str) -> bool {
+        self.active().directory.handler(provider, point).is_some()
     }
     pub fn mount_table(&self) -> Arc<BusMountTable> {
         Arc::clone(&self.active().mount_table)
@@ -2916,10 +2951,10 @@ impl TurnBinding {
                     .map(|base| base.permission == ToolPermission::ReadOnly)
                     .unwrap_or(res.permission == ToolPermission::ReadOnly)
             });
-        if let Some(ceiling) = policy
+        let effect_ceiling = policy
             .effect_ceiling
-            .or_else(|| implicit_readonly.then_some(EffectClass::ReadOnly))
-        {
+            .or_else(|| implicit_readonly.then_some(EffectClass::ReadOnly));
+        if let Some(ceiling) = effect_ceiling {
             let tool_names: Vec<String> = tools.keys().cloned().collect();
             for name in tool_names {
                 let Some(selection) = self.snapshot.mount_table.resolve_tool_with_ceiling(
@@ -2933,11 +2968,12 @@ impl TurnBinding {
                     continue;
                 }
                 mount_diagnostics.extend(selection.diagnostics);
-                match selection.selected {
-                    Some((_, node)) => {
-                        if let Some(fallback) = self.resolve_mount_node_tool(&name, node) {
-                            tools.insert(name, fallback);
-                        }
+                match selection
+                    .selected
+                    .and_then(|(_, node)| self.mount_layer_tool(&name, node))
+                {
+                    Some(fallback) => {
+                        tools.insert(name, fallback);
                     }
                     None => {
                         tools.remove(&name);
@@ -2976,14 +3012,21 @@ impl TurnBinding {
             skills: Arc::new(skills),
             skill_facade_selected: skill_facade,
             mount_diagnostics,
+            effect_ceiling,
         }))
     }
-    fn resolve_mount_node_tool(&self, slot_name: &str, node: &MountNode) -> Option<ResolvedTool> {
+    /// The tool one layer of `hya.tool/<slot_name>` runs. A provider can mount
+    /// a point without exporting a tool for it.
+    pub fn mount_layer_tool(&self, slot_name: &str, node: &MountNode) -> Option<ResolvedTool> {
         if node.provider_id == "builtin" {
             return self.snapshot.base_tools.resolve(slot_name);
         }
-        let canon = node.canonical_name.as_deref().unwrap_or(slot_name);
-        let mut resolved = self.snapshot.tools.resolve(canon)?;
+        let src = self
+            .snapshot
+            .sources
+            .values()
+            .find(|s| s.provider_label() == node.provider_id)?;
+        let mut resolved = src.mounted_tool(slot_name)?;
         if resolved.tool.name() != slot_name {
             resolved.tool = Arc::new(NamedTool::new(slot_name.to_owned(), resolved.tool));
         }
@@ -3470,12 +3513,17 @@ impl CompiledResourceView {
             skills: Arc::default(),
             skill_facade_selected: false,
             mount_diagnostics: Vec::new(),
+            effect_ceiling: None,
         }
     }
     getters!(
         pub skills -> &[SkillCatalogEntry] : skills;
         pub mount_diagnostics -> &[MountDiagnostic] : mount_diagnostics;
     );
+    /// Highest static effect class this view's agent may run, if limited.
+    pub const fn effect_ceiling(&self) -> Option<EffectClass> {
+        self.effect_ceiling
+    }
     pub fn advertises(&self, n: &str) -> bool {
         self.advertise.is_empty() || self.advertise.contains(n) || self.undeniable.contains(n)
     }
@@ -3855,7 +3903,11 @@ fn effect_class_for_export(ex: &RuntimeSourceExport) -> EffectClass {
     if let Some(sel) = &ex.effects {
         return sel.effect_class;
     }
-    match ex.permission {
+    permission_effect_class(ex.permission)
+}
+
+fn permission_effect_class(permission: ToolPermission) -> EffectClass {
+    match permission {
         ToolPermission::ReadOnly => EffectClass::ReadOnly,
         ToolPermission::Task => EffectClass::SessionControl,
         ToolPermission::Mcp => EffectClass::NetworkExternal,
@@ -3900,6 +3952,12 @@ fn build_mount_table(
             }
             if node.instance_id == 0 {
                 node.instance_id = src.bus_instance;
+            }
+            // Without this, a read-only layer counts as a process launcher.
+            if node.effect_class.is_none()
+                && let Some(slot) = decl.point.strip_prefix("hya.tool/")
+            {
+                node.effect_class = src.tool_effect_class(slot);
             }
             nodes.push(node);
         }
