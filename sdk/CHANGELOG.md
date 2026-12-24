@@ -1,3 +1,9 @@
+# 2.1.0 (minor)
+
+Adds `Sdk::list_session_interactions` to list pending permissions and questions
+for a single session during ACP recovery. This is an additive Rust SDK API
+change and does not alter existing protocol calls.
+
 # 2.0.0 (major)
 
 Adds turn steering to the `hya.v2` protocol and the Rust client. The release is
