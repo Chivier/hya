@@ -10,6 +10,7 @@ from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import takewhile
 import json
 import os
 from pathlib import Path
@@ -511,6 +512,7 @@ def test_stateful(hya, dist):
         (workdir / "large.txt").write_text("".join(lines))
         rounds = Counter()
         revived = {}
+        prefixes = []
         compact_item = {"role": "system", "content": "native compacted context"}
 
         def responses(path, body):
@@ -547,6 +549,10 @@ def test_stateful(hya, dist):
                     rounds["title"] += 1
                     return done("Stateful title")
                 return done("Interactive session")
+            if prompts[-1] == "prefix check":
+                system = [message["content"] for message in takewhile(lambda m: m["role"] == "system", messages)]
+                prefixes.append((system, body["tools"]))
+                return done("prefix recorded")
             if "compaction test prompt" in prompts:
                 rounds["compaction"] += 1
                 if rounds["compaction"] == 1:
@@ -651,6 +657,7 @@ def test_stateful(hya, dist):
                 print("Compaction called the active route's native compact endpoint and replayed the result.", flush=True)
 
                 root_session = session()
+                turn(root_session, "prefix check")
                 supervisor = "hya/multi-agent"
                 activity = bundle_api(root_session, supervisor, "/members/root-activity", {})["id"]
                 revived.update(bundle_api(root_session, supervisor, "/members/spawn", {"agent": "hya-task", "label": "revival"}))
@@ -670,6 +677,18 @@ def test_stateful(hya, dist):
                 assert inbox["handle"] == handle and inbox["total"] == 2, inbox
                 bundle_api(root_session, supervisor, f"/members/root-activity/{activity}", method="DELETE")
                 print("V3 mail revived a member and committed the prepared mail in the same transaction.", flush=True)
+
+                # The provider caches the system prompt and tools ahead of the history.
+                turn(root_session, "prefix check")
+                temporary = request(f"{base}/v2/sessions", {
+                    "agent": "hya-main", "model": "fake/model", "kind": "SESSION_KIND_TEMPORARY"})["session"]["id"]
+                turn(temporary, "prefix check")
+                before, after, temp = prefixes
+                assert before == after, "the first subagent changed the cached prompt prefix"
+                for _, tools in (before, temp):
+                    names = {tool["function"]["name"] for tool in tools}
+                    assert {"send", "list_channel", "goal_complete", "workflow"} <= names, names
+                print("The first subagent kept the prompt prefix, with and without a Project.", flush=True)
 
             assert not errors
 

@@ -42,7 +42,7 @@ class SdkGate(unittest.TestCase):
         self.write_manifest(3, ["binary_driver"])
         prepare(self.sdk)
         self.assertTrue((self.facade / "legacy.rs").exists())
-        self.assertIn('version = "3.0.0"', (self.facade / "Cargo.toml").read_text())
+        self.assertIn('version = "5.0.0"', (self.facade / "Cargo.toml").read_text())
         # Compatibility shim is idempotent and never satisfies release.
         before = (self.facade / "Cargo.toml").read_text()
         prepare(self.sdk)

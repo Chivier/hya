@@ -13,6 +13,8 @@ mod darwin;
 mod grep;
 mod job;
 #[cfg(unix)]
+mod oom;
+#[cfg(unix)]
 pub mod process_group;
 #[cfg(unix)]
 mod process_identity;
@@ -624,7 +626,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
         let ctx = ToolCtx::new(dir.path().to_owned(), plane, CancellationToken::new());
-        for (size, blocked) in [(4096, false), (4097, false), (4097, true)] {
+        for (size, blocked) in [(8400, false), (9000, false), (9000, true)] {
             let body = "x".repeat(size);
             fs::write(dir.path().join("log"), &body).unwrap();
             if blocked {
@@ -638,13 +640,43 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            if size == 4096 || blocked {
+            if size == 8400 || blocked {
                 assert_eq!(out["output"], format!("{body}\n[exit code: 0]"));
                 assert!(out["metadata"].get("artifact").is_none());
             } else {
-                assert_eq!(out["metadata"]["originalBytes"], 4097);
-                assert_eq!(out["metadata"]["compressionStrategy"], "ranked");
+                assert_eq!(out["metadata"]["originalBytes"], 9000);
+                assert_eq!(out["metadata"]["compressionStrategy"], "head_tail");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn shortened_output_with_a_stray_byte_can_be_read_back() {
+        use crate::tool::output_cap::BASH_PREVIEW;
+        use crate::tool::preview::Preview;
+        let dir = tempfile::tempdir().unwrap();
+        let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
+        let ctx = ToolCtx::new(dir.path().to_owned(), plane, CancellationToken::new());
+        let mut log = "line\n".repeat(1500).into_bytes();
+        log.extend(b"caf\xe9 NEEDLE\n");
+        log.extend("line\n".repeat(1500).into_bytes());
+        fs::write(dir.path().join("log"), log).unwrap();
+        let out = BASH_PREVIEW
+            .scope(
+                Preview::new(1000, String::new()),
+                Registered(StandardTool::Bash).execute(&ctx, json!({"command":"cat log"})),
+            )
+            .await
+            .unwrap();
+        assert!(!out["output"].as_str().unwrap().contains("NEEDLE"));
+        let uri = out["metadata"]["artifact"].as_str().unwrap();
+        for input in [
+            json!({"path": uri, "offset": 1501, "limit": 1}),
+            json!({"path": format!("{uri}?search=NEEDLE")}),
+        ] {
+            let read = Registered(StandardTool::Read).execute(&ctx, input).await;
+            let read = read.unwrap().to_string();
+            assert!(read.contains("caf\u{fffd} NEEDLE"), "{read}");
         }
     }
 
@@ -697,7 +729,7 @@ mod tests {
         let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
         let ctx = ToolCtx::new(dir.path().to_owned(), plane, CancellationToken::new());
         let mut ids = Vec::new();
-        for n in [200, 3000] {
+        for n in [400, 3000] {
             let body = (0..n)
                 .map(|i| {
                     if i == n / 2 {
@@ -723,11 +755,14 @@ mod tests {
                 .unwrap();
             let text = out["output"].as_str().unwrap();
             assert!(
-                text.contains("payment timeout") && text.ends_with("[exit code: 3]"),
+                text.starts_with("INFO job=0 payment completed\n")
+                    && text.contains(&format!("INFO job={} payment completed\n", n - 1))
+                    && text.ends_with("[exit code: 3]"),
                 "{text}"
             );
-            assert!(text.len() < 500);
+            assert!(text.len() < 9000);
             assert_eq!(out["exit_code"], 3);
+            assert_eq!(out["metadata"]["compressionStrategy"], "head_tail");
             let uri = out["metadata"]["artifact"].as_str().unwrap();
             ids.push(uri.strip_prefix("artifact://").unwrap().to_owned());
             let path = out["metadata"]["outputPath"].as_str().unwrap();
@@ -796,5 +831,104 @@ mod tests {
             .unwrap();
         assert_eq!(b["exit_code"], 0);
         assert!(b["output"].as_str().unwrap().contains("ok"));
+    }
+
+    /// Processes a job's shell leaves behind stay under job control: `job`
+    /// op `stop`, `timeout`, a subagent's turn end and shutdown end them, and
+    /// `notify` keeps matching their output.
+    #[tokio::test]
+    async fn processes_left_by_the_shell_stay_under_job_control() {
+        use hya_domain::domain::SessionId;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = |child: bool| {
+            let policy = PermissionPolicy::with_mode(PermissionModel::Bypass);
+            let mut c = ToolCtx::new(
+                dir.path().to_owned(),
+                PermissionPlane::new(policy).0,
+                CancellationToken::new(),
+            );
+            c.session = Some(SessionId::new());
+            c.parent_session = child.then(SessionId::new);
+            c
+        };
+        let start = async |c: &ToolCtx, input: Value| {
+            let out = Registered(StandardTool::Bash)
+                .execute(c, input)
+                .await
+                .unwrap();
+            let id = out["job_id"].as_str().unwrap().to_owned();
+            (id, out["metadata"]["pgid"].as_i64().unwrap() as i32)
+        };
+        // A group of only zombies counts as gone (`EPERM` on macOS).
+        let alive = |pgid: i32| unsafe { libc::killpg(pgid, 0) } == 0;
+        let finished = async |c: &ToolCtx, id: &str| {
+            let ids = [id.to_owned()];
+            let (notices, ..) = c
+                .job_hub
+                .wait(
+                    c.session.unwrap(),
+                    Some(&ids),
+                    Duration::from_secs(10),
+                    &c.cancel,
+                )
+                .await;
+            assert!(notices[0].contains("FINISHED · exited 0"), "{notices:?}");
+        };
+        let service = json!({"command": "sleep 30 & echo up", "background": true, "service": true});
+
+        let stop = async {
+            let c = ctx(false);
+            let (id, pgid) = start(&c, service.clone()).await;
+            finished(&c, &id).await;
+            assert!(alive(pgid));
+            let out = Registered(StandardTool::Job)
+                .execute(&c, json!({"op": "stop", "ids": [id]}))
+                .await
+                .unwrap();
+            let text = out["output"].as_str().unwrap();
+            assert!(text.starts_with(&format!("stopped {id}")), "{text}");
+            assert!(!text.contains("residual"), "{text}");
+            assert!(!alive(pgid));
+        };
+        let timeout = async {
+            let c = ctx(false);
+            let command = "(sleep 1; echo READY; sleep 30) & echo up";
+            let (id, pgid) = start(
+                &c,
+                json!({"command": command, "background": true, "timeout": 2, "notify": "READY"}),
+            )
+            .await;
+            finished(&c, &id).await;
+            let ids = [id];
+            let session = c.session.unwrap();
+            let wait = || {
+                let limit = Duration::from_secs(10);
+                c.job_hub.wait(session, Some(&ids), limit, &c.cancel)
+            };
+            let (notices, ..) = wait().await;
+            assert!(notices[0].contains("OUTPUT MATCHED"), "{notices:?}");
+            assert!(notices[0].ends_with("READY"), "{notices:?}");
+            let (notices, ..) = wait().await;
+            assert!(notices.is_empty(), "announced twice: {notices:?}");
+            assert!(!alive(pgid));
+        };
+        let turn_end = async {
+            let c = ctx(true);
+            let input = json!({"command": "sleep 30 & echo up", "background": true});
+            let (id, pgid) = start(&c, input).await;
+            finished(&c, &id).await;
+            c.job_hub.turn_ended(c.session.unwrap()).await;
+            assert!(!alive(pgid));
+        };
+        let shutdown = async {
+            let c = ctx(false);
+            let (id, pgid) = start(&c, service.clone()).await;
+            finished(&c, &id).await;
+            c.job_hub.shutdown().await;
+            assert!(!alive(pgid));
+        };
+        tokio::join!(stop, timeout, turn_end, shutdown);
     }
 }

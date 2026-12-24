@@ -592,11 +592,54 @@ fn openai_chat_reasoning_content_decoding_replay_and_deepseek_empty_padding() {
     assert_eq!(msgs[6]["reasoning_content"], "wrap");
     assert_eq!(msgs[6]["content"], "done");
 
-    // 3. DeepSeek replays empty reasoning_content for tool turns without explicit reasoning.
+    // 3. DeepSeek and other models known to take the field replay empty reasoning_content from turn 1
+    //    even before any turn emits reasoning tokens, preventing mid-session retroactive rewrites.
     let mut deepseek = assistant_tool_request(json!({"command": "pwd"}));
     deepseek.model = ModelRef::new("deepseek-flash");
     let ds_body = OpenAiChatProtocol.encode(&deepseek).unwrap();
     assert_eq!(ds_body["messages"][1]["reasoning_content"], "");
+
+    for model_id in [
+        "deepseek/deepseek-v4.1-flash-1017@preset/dpsk-pin",
+        "glm-5.3",
+        "glm-5.3-flash",
+        "moonshotai/kimi-k3",
+    ] {
+        let mut turn2 = assistant_tool_request(json!({"command": "pwd"}));
+        turn2.model = ModelRef::new(model_id);
+        turn2.reasoning = Some(ReasoningEffort::Max);
+        if let Message::Assistant { model, .. } = &mut turn2.messages[1] {
+            *model = ModelRef::new(format!("harbor/{model_id}"));
+        }
+        let turn2_body = OpenAiChatProtocol.encode(&turn2).unwrap();
+        assert_eq!(
+            turn2_body["messages"][1]["reasoning_content"], "",
+            "turn 2 rt=0 should carry empty reasoning_content for {model_id}"
+        );
+        assert_eq!(turn2_body["messages"][1]["content"], "ok");
+
+        let mut turn3 = turn2.clone();
+        let mut step2 = turn2.messages[1].clone();
+        if let Message::Assistant { parts, .. } = &mut step2 {
+            parts.insert(0, chat_reasoning("now thinking"));
+        }
+        turn3.messages.push(step2);
+        let turn3_body = OpenAiChatProtocol.encode(&turn3).unwrap();
+        assert_eq!(
+            turn2_body["messages"][1], turn3_body["messages"][1],
+            "turn 1 assistant wire representation must stay byte-identical on turn 3 for {model_id}"
+        );
+    }
+
+    // Official OpenAI proprietary models on Chat Completions still omit reasoning_content.
+    let mut oai_proprietary = assistant_tool_request(json!({"command": "pwd"}));
+    oai_proprietary.model = ModelRef::new("openai/gpt-5");
+    oai_proprietary.reasoning = Some(ReasoningEffort::High);
+    assert!(
+        OpenAiChatProtocol.encode(&oai_proprietary).unwrap()["messages"][1]
+            .get("reasoning_content")
+            .is_none()
+    );
 
     // 4. Reasoning-only assistant survives.
     let mut only_r = assistant_tool_request(json!({"path": "a"}));

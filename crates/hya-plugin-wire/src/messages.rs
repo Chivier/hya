@@ -706,6 +706,8 @@ pub struct ToolExecuteAfterParams {
     pub registration_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notices: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_jobs: Option<Vec<String>>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PermissionAskParams {

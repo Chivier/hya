@@ -402,7 +402,7 @@ When `<id>` matches a preset below, `kind`, `base_url`, and environment variable
 | `providers.<id>.include` / `exclude` | `string[]` | `[]` | Glob filters (`*`, `?`) applied to discovered model IDs. |
 | `providers.<id>.prompt_cache` | `bool` | Kind default | Override route-level prompt caching. |
 | `providers.<id>.retry` | `ProviderRetryFile` | Inherits `[provider_retry]` | Per-provider `max_attempts`, `backoff_base_ms`, `backoff_max_ms`. |
-| `providers.<id>.compat` | `Compat` | — | Wire compatibility flags (`reasoning_field`, `max_tokens_field`, `require_reasoning_replay`, `supports_stream_options`, `supports_developer_role`, `headers`). |
+| `providers.<id>.compat` | `Compat` | — | Wire compatibility flags (`reasoning_field`, `max_tokens_field`, `require_reasoning_replay`, `supports_stream_options`, `supports_developer_role`, `headers`). `require_reasoning_replay = true` puts the reasoning field on every assistant message, empty when the message had no reasoning; `false` never sends it. By default Hya does so for known DeepSeek, GLM, Kimi, QwQ, MiniMax and Muse models unless the effort is `off`, and for any model once the history holds its reasoning. |
 | `providers.<id>.models` | `array` or `table` | — | Model IDs/objects array or `[providers.<id>.models."<model-id>"]` override tables (`name`, `kind`, `limit`, `reasoning`, `modalities`, `tools`, `prompt_cache`, `cost`, `compat`). |
 
 ### `models.toml` examples

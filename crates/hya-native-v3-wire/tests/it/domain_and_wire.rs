@@ -31,9 +31,31 @@ use serde_json::json;
 #[test]
 fn context_replay_policies_and_marker_criteria() {
     assert_eq!(bare_model_id(&ModelRef::new("openai/gpt-5#high")), "gpt-5");
+    assert_eq!(
+        bare_model_id(&ModelRef::new(
+            "deepseek/deepseek-v4.1-flash-1017@preset/dpsk-pin"
+        )),
+        "deepseek-v4.1-flash-1017"
+    );
+    assert_eq!(
+        bare_model_id(&ModelRef::new(
+            "harbor/deepseek/deepseek-v4.1-flash-1017@preset/dpsk-pin#max"
+        )),
+        "deepseek-v4.1-flash-1017"
+    );
+    let cf = ModelRef::new("workers-ai/@cf/qwen/qwq-32b");
+    assert_eq!(bare_model_id(&cf), "qwq-32b");
+    assert!(!same_model_id(
+        &cf,
+        &ModelRef::new("workers-ai/@cf/meta/llama-4")
+    ));
     assert!(same_model_id(
         &ModelRef::new("anthropic/claude-4#max"),
         &ModelRef::new("claude-4")
+    ));
+    assert!(same_model_id(
+        &ModelRef::new("harbor/deepseek/deepseek-v4.1-flash-1017@preset/dpsk-pin#max"),
+        &ModelRef::new("deepseek/deepseek-v4.1-flash-1017@preset/dpsk-pin")
     ));
 
     let user = |text: &str| Message::User {

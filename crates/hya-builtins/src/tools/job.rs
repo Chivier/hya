@@ -6,6 +6,7 @@ use crate::tool::{ToolCtx, ToolError, deadline, path::display_path};
 use hya_domain::domain::JobEndReason;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use crate::tool::standard::DEFAULT_INPUT_SECS;
@@ -37,7 +38,7 @@ struct Args {
 fn row(i: &JobInfo) -> String {
     let cmd = i.command.lines().next().unwrap_or_default();
     let cmd: String = cmd.chars().take(120).collect();
-    format!(
+    let mut out = format!(
         "{}{}  {}  {}  `{}`  output: {}",
         i.id,
         if i.service { " [service]" } else { "" },
@@ -45,14 +46,34 @@ fn row(i: &JobInfo) -> String {
         fmt_elapsed(i.elapsed),
         cmd,
         display_path(&i.output_path)
-    )
+    );
+    if !i.residual_processes.is_empty() {
+        out.push_str("\n  left running when the shell exited:");
+        for p in &i.residual_processes {
+            let _ = write!(out, "\n    - pid {}: {}", p.pid, p.command);
+        }
+    }
+    out
 }
 
 fn rows(v: &[JobInfo]) -> Value {
     Value::Array(
         v.iter()
             .map(|i| {
-                json!({"id": i.id, "service": i.service, "status": i.status(), "running": i.running(), "exitCode": i.exit_code, "elapsedMs": u64::try_from(i.elapsed.as_millis()).unwrap_or(u64::MAX), "command": i.command, "outputPath": display_path(&i.output_path), "pgid": i.pgid})
+                json!({
+                    "id": i.id,
+                    "service": i.service,
+                    "status": i.status(),
+                    "running": i.running(),
+                    "exitCode": i.exit_code,
+                    "signal": i.signal,
+                    "oomKilled": i.oom_killed,
+                    "residualProcesses": i.residual_processes,
+                    "elapsedMs": u64::try_from(i.elapsed.as_millis()).unwrap_or(u64::MAX),
+                    "command": i.command,
+                    "outputPath": display_path(&i.output_path),
+                    "pgid": i.pgid
+                })
             })
             .collect(),
     )
@@ -163,9 +184,12 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
                 .collect();
             let mut lines: Vec<String> = stopped
                 .iter()
-                .map(|i| match i.reason {
-                    Some(_) => format!("stopped {}", row(i)),
-                    None => format!("stop requested, still exiting: {}", row(i)),
+                .map(|i| {
+                    if i.running() || !i.residual_processes.is_empty() {
+                        format!("stop requested, still exiting: {}", row(i))
+                    } else {
+                        format!("stopped {}", row(i))
+                    }
                 })
                 .collect();
             if !already.is_empty() {
@@ -303,4 +327,53 @@ fn read_new(path: &std::path::Path, start: u64) -> std::io::Result<(String, u64)
     f.take(len - from.min(len)).read_to_end(&mut buf)?;
     let text = String::from_utf8_lossy(&buf).replace("\r\n", "\n");
     Ok((text, from.saturating_sub(start)))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use hya_domain::domain::ResidualProcess;
+    use std::path::PathBuf;
+
+    #[test]
+    fn row_and_rows_render_oom_and_residual_processes() {
+        let info = JobInfo {
+            id: "j000042".into(),
+            command: "python heavy.py".into(),
+            cwd: "/work".into(),
+            pgid: 1000,
+            output_path: PathBuf::from("/work/.hya/jobs/j000042.log"),
+            elapsed: Duration::from_secs(3),
+            exit_code: Some(137),
+            reason: Some(JobEndReason::Exited),
+            signal: Some(9),
+            oom_killed: true,
+            residual_processes: vec![ResidualProcess {
+                pid: 1001,
+                command: "sleep 30".into(),
+            }],
+            tty: false,
+            service: false,
+            notify: None,
+        };
+        let rendered = row(&info);
+        assert!(
+            rendered.contains("exited 137 (likely out of memory)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("left running when the shell exited:"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("- pid 1001: sleep 30"), "{rendered}");
+
+        let meta = rows(std::slice::from_ref(&info));
+        assert_eq!(meta[0]["oomKilled"], true);
+        assert_eq!(meta[0]["signal"], 9);
+        assert_eq!(
+            meta[0]["residualProcesses"],
+            json!([{"pid": 1001, "command": "sleep 30"}])
+        );
+    }
 }

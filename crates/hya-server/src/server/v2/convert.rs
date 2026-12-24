@@ -523,6 +523,9 @@ pub(crate) fn stream_event(env: &Envelope) -> Option<pb::StreamEvent> {
             id,
             exit_code,
             reason,
+            signal,
+            oom_killed,
+            residual_processes,
             ..
         } => P::JobUpdated(pb::JobUpdated {
             job: Some(pb::BackgroundJob {
@@ -530,6 +533,15 @@ pub(crate) fn stream_event(env: &Envelope) -> Option<pb::StreamEvent> {
                 status: reason.as_str().into(),
                 exit_code: *exit_code,
                 finished_at: timestamp(env.ts_millis),
+                oom_killed: *oom_killed,
+                signal: *signal,
+                residual_processes: residual_processes
+                    .iter()
+                    .map(|p| pb::ResidualProcess {
+                        pid: p.pid,
+                        command: p.command.clone(),
+                    })
+                    .collect(),
                 ..Default::default()
             }),
         }),
@@ -1507,5 +1519,43 @@ mod tests {
                 "seq={seq} ts={ts_millis} delta={delta:?}"
             );
         }
+    }
+
+    #[test]
+    fn job_finished_maps_oom_signal_and_residual_processes() -> anyhow::Result<()> {
+        let session = SessionId::new();
+        let frame = stream_event(&Envelope {
+            seq: EventSeq(7),
+            ts_millis: 1_700_000_000_000,
+            event: Event::JobFinished {
+                session,
+                id: "j-oom".into(),
+                exit_code: Some(137),
+                reason: hya_domain::domain::JobEndReason::Exited,
+                signal: Some(9),
+                oom_killed: true,
+                residual_processes: vec![hya_domain::domain::ResidualProcess {
+                    pid: 4242,
+                    command: "sleep 30".into(),
+                }],
+            },
+        });
+        let Some(P::JobUpdated(pb::JobUpdated { job: Some(job) })) = frame.and_then(|f| f.payload)
+        else {
+            anyhow::bail!("missing job_updated event");
+        };
+        assert_eq!(job.id, "j-oom");
+        assert_eq!(job.status, "exited");
+        assert_eq!(job.exit_code, Some(137));
+        assert_eq!(job.signal, Some(9));
+        assert!(job.oom_killed);
+        assert_eq!(
+            job.residual_processes,
+            vec![pb::ResidualProcess {
+                pid: 4242,
+                command: "sleep 30".into(),
+            }]
+        );
+        Ok(())
     }
 }

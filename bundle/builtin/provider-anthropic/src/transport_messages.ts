@@ -5,11 +5,12 @@ import {
   assistantClusters,
   bareModelId,
   currentTurnStart,
+  isSignedReasoning,
   renderToolResult,
-  replaysSignedCurrentTurn,
   sameModelId,
   ToolImageReplay,
   toolInput,
+  wireModelId,
   wireToolCallId,
 } from "./media";
 import {
@@ -194,6 +195,11 @@ export function usesAnthropicAdaptiveThinking(modelId: string): boolean {
   return version[0] > 4 || (version[0] === 4 && version[1] >= 6);
 }
 
+/** Claude 5 and later think adaptively when a request has no `thinking` field. */
+function thinksByDefault(modelId: string): boolean {
+  return (parseClaudeVersion(modelId)?.[0] ?? 0) >= 5;
+}
+
 /**
  * Exact port of `resolve_max_tokens` from Rust `provider-anthropic/native/src/protocol.rs`.
  */
@@ -295,11 +301,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function emitAssistant(
   out: Array<{ role: string; content: unknown }>,
-  turnStart: number | undefined,
-  messageIndex: number,
   parts: readonly Part[],
   isFinalMessage: boolean,
   sameModel: boolean,
+  replayThinking: boolean,
   images: ToolImageReplay,
 ): boolean {
   type ToolPart = Extract<Part, { type: "tool" }>;
@@ -316,8 +321,8 @@ function emitAssistant(
     for (const part of clusterParts) {
       if (part.type === "reasoning") {
         if (
-          sameModel &&
-          replaysSignedCurrentTurn(turnStart, messageIndex, part) &&
+          replayThinking &&
+          isSignedReasoning(part) &&
           isRecord(part.provider_data)
         ) {
           const ty = part.provider_data.type;
@@ -470,11 +475,21 @@ export function encodeAnthropicRequest(params: ProviderStreamStartParams): Encod
     throw new ProviderError("incompatible", "Claude OAuth credentials require the SDK transport");
   }
   const normalizedEffort = assertSupportedAnthropicEffort(params.reasoning_effort);
-  const bareModel = bareModelId(params.model);
   if (normalizedEffort) assertAnthropicModelEffort(params.model, normalizedEffort);
   const thinkingOff =
     normalizedEffort === "off" && acceptsAnthropicDisabledThinking(params.model) === true;
-  const turnStart = currentTurnStart(params.messages);
+  const adaptive = usesAnthropicAdaptiveThinking(params.model);
+  const effort = adaptive && normalizedEffort ? anthropicEffort(normalizedEffort) : undefined;
+  // Newer Claude models return a 400 when content before a signed block changed, and Hya changes
+  // it, for example when a tool image becomes a note. `drop_block` prevents that, but only a
+  // request that thinks can carry it. Any other request to Claude replays just the current turn.
+  // https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
+  const canDropBlocks =
+    adaptive && !thinkingOff && (effort !== undefined || thinksByDefault(params.model));
+  const replayAfter =
+    canDropBlocks || !/claude|opus|sonnet|haiku|fable|mythos/i.test(bareModelId(params.model))
+      ? -1
+      : (currentTurnStart(params.messages) ?? params.messages.length);
   const images = new ToolImageReplay(params.messages, Boolean(params.images));
 
   const encodedMessages: Array<{ role: string; content: unknown }> = [];
@@ -485,13 +500,13 @@ export function encodeAnthropicRequest(params: ProviderStreamStartParams): Encod
     if (msg.role === "user") {
       pushCoalesced(encodedMessages, "user", userContent(msg.parts));
     } else if (msg.role === "assistant") {
+      const sameModel = sameModelId(msg.model, params.model) && !thinkingOff;
       const replayed = emitAssistant(
         encodedMessages,
-        turnStart,
-        i,
         msg.parts,
         isLast,
-        sameModelId(msg.model, params.model) && !thinkingOff,
+        sameModel,
+        sameModel && i > replayAfter,
         images,
       );
       if (replayed) replayedThinking = true;
@@ -503,21 +518,21 @@ export function encodeAnthropicRequest(params: ProviderStreamStartParams): Encod
   }
 
   const body: Record<string, unknown> = {
-    model: bareModel,
+    model: wireModelId(params.model),
     messages: encodedMessages,
     stream: true,
   };
 
   let maxTokens: number;
-  if (usesAnthropicAdaptiveThinking(params.model)) {
-    const effort = normalizedEffort ? anthropicEffort(normalizedEffort) : undefined;
+  const blockBinding = { prefix_mismatch_behavior: "drop_block" };
+  if (adaptive) {
     if (effort !== undefined) {
       const thinking: Record<string, unknown> = {
         type: "adaptive",
         display: "summarized",
       };
       if (replayedThinking) {
-        thinking.block_binding = { prefix_mismatch_behavior: "drop_block" };
+        thinking.block_binding = blockBinding;
       }
       body.thinking = thinking;
       body.output_config = { effort };
@@ -530,6 +545,9 @@ export function encodeAnthropicRequest(params: ProviderStreamStartParams): Encod
     } else {
       if (thinkingOff) {
         body.thinking = { type: "disabled" };
+      } else if (canDropBlocks && replayedThinking) {
+        // The same as leaving `thinking` out on these models, plus the binding control.
+        body.thinking = { type: "adaptive", block_binding: blockBinding };
       }
       maxTokens = resolveMaxTokens(params.max_output_tokens, params.output_limit, undefined)[0];
     }
