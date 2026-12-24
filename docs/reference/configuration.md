@@ -132,7 +132,7 @@ action = "allow" # "allow" | "deny" | "discover_only"
 | `bus.mounts."<point>".owner` | `string` | — | Explicitly pin a provider ID (`publisher/name` or `builtin`) to the top of an `ExclusiveStack` mount point. |
 | `bus.mounts."<point>".priority` | `map<string, i32>` | `{}` | Per-provider priority overrides within an `ExclusiveStack` mount point (higher wins). |
 | `bus.mounts."<point>".order` | `string[]` | `[]` | Explicit execution order for an `OrderedPipeline` mount point. |
-| `bus.mounts."<point>".disable` | `string[]` | `[]` | Provider IDs removed from this mount point. Calls and streams by mount point, and contract streams, no longer reach them. Calls and discovery by exact contract still do; use a `deny` route to block those. |
+| `bus.mounts."<point>".disable` | `string[]` | `[]` | Provider IDs removed from this mount point. Calls and streams no longer reach them there. On a `<namespace>/<operation>` contract, they are also hidden from discovery, calls and streams by exact contract, even if they do not declare the mount. |
 | `bus.routes[].caller` | `string` | **Required** | Calling bundle ID or [pattern](#bus-route-rules). |
 | `bus.routes[].target` | `string` | **Required** | Target mount point or `<namespace>/<operation>` contract, or a [pattern](#bus-route-rules). |
 | `bus.routes[].action` | `"allow" \| "deny" \| "discover_only"` | **Required** | Authorization decision. It applies from the next call, also in active sessions. `discover_only` allows discovery but no calls or streams. |

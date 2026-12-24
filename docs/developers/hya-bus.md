@@ -55,7 +55,7 @@ Every mounted capability is addressed by a canonical **mount point**:
 
 - **Authority:** The caller needs a `mounts.consumes` entry for the point or an `allow` route. While `$HYA_BUS_POLICY` is set, only its routes and exact rules grant access. See [route rules](../reference/configuration.md#bus-route-rules). A bundle cannot call its own layer by mount point, except over the JSON bundle API path.
 - **Session:** Only hooks and the JSON bundle API path work without a session. A sessionless call to an `hya.api` mount with its own handler returns `FAILED_PRECONDITION`.
-- **Exact calls:** `bus::invoke` still selects a provider by exact contract, not by its place in the stack. Without a preferred provider, exactly one must offer that contract. If several do, the call returns `FAILED_PRECONDITION`, and the caller must name one. If a raw request also names a mount point, it must be that contract's `<ns>/<op>`, otherwise the call returns `INVALID_ARGUMENT`.
+- **Exact calls:** `bus::invoke` still selects a provider by exact contract, not by its place in the stack. Without a preferred provider, exactly one must offer that contract. If several do, the call returns `FAILED_PRECONDITION`, and the caller must name one. A provider that `[bus.mounts."<ns>/<op>"].disable` lists is hidden from discovery, calls and streams for that contract, even if it does not declare the mount. If a raw request also names a mount point, it must be that contract's `<ns>/<op>`, otherwise the call returns `INVALID_ARGUMENT`.
 - **Refusals:** A refused call by mount point returns `PERMISSION_DENIED`. A refused exact call or contract stream returns `NOT_FOUND`, or `PERMISSION_DENIED` under a `discover_only` route.
 - **Provider status:** A `CapabilityProvider`'s own status code (1 to 16) reaches the caller unchanged, without its message. Any other code becomes `DATA_LOSS`.
 
@@ -218,7 +218,7 @@ async fn stream_eval(ctx: &CallContext<'_>, upload: Vec<Vec<u8>>) -> Result<Vec<
 
 ### Streams
 
-`open_stream` addresses a provider like a call does: by mount point (the active or preferred layer) or by exact contract. The provider must declare stream support. A provider's contract can have only a stream handler.
+`open_stream` addresses a provider like a call does: by mount point (the active or preferred layer) or by exact contract. The provider must declare stream support. A provider's contract can have only a stream handler. A provider that ties on the contract's mount point holds no layer, so it receives `exact` without `mount_point` and cannot delegate.
 
 - **Acceptance:** The call returns once the provider accepts, within 30 seconds or the caller's remaining deadline if that is shorter. A refusal is `FAILED_PRECONDITION`, a provider without stream support `UNIMPLEMENTED`, and a timeout `DEADLINE_EXCEEDED`.
 - **Limits:** Zero in `ConduitConfig` asks for the default, and other values are clamped.
@@ -231,11 +231,11 @@ async fn stream_eval(ctx: &CallContext<'_>, upload: Vec<Vec<u8>>) -> Result<Vec<
 
   A record must fit in the session byte limit with its header, and in 12,579,840 bytes when either side is a process. A larger record to or from a process ends only its own stream.
 - **Half-close:** Closing the send conduit ends only that direction. Accepted records are still delivered, and the peer then reads `STATUS_CLOSED`, or the end of its iterator in JavaScript. `close()` returning 0 for the send side means that the host accepted the records, not that the peer read them. Closing the receive conduit discards what is queued there. `BusStream::close()` closes both.
-- **Lifetime:** A stream belongs to the call that opened it. It ends at once, and may lose records in transit, when that call returns, either generation retires, or the session's work is cancelled. A caller that needs its last records to arrive must read a reply or the end of the stream before it returns.
+- **Lifetime:** A stream belongs to the call that opened it. When that call returns or is cancelled, the stream ends at once and may lose records in transit. If the caller had already closed its send conduit, the accepted records get up to 2 seconds to reach the provider, and replies are discarded. The stream also ends at once, even during those 2 seconds, when either generation retires or the session's work is cancelled. A caller that must know that its last records arrived should read a reply or the end of the stream before it returns.
 
 ### JS sidecar `ProcessBus` v2
 
-JS `mode: process` bundles speak `ProcessBus` v2 over stdio JSON-RPC (`bus/offer`, `bus/discover`, `bus/invoke`, `bus/invoke_next`, `bus/stream_open`, `bus/stream_frame`, `bus/stream_credit`, `bus/stream_close` with a sliding credit window of at most 64 frames). When a Native bundle streams to or from a JS bundle, `hya-app` bridges host Slab Conduits (`conduit_*_batch`) to JSON-RPC frames transparently.
+JS `mode: process` bundles speak `ProcessBus` v2 over stdio JSON-RPC (`bus/offer`, `bus/discover`, `bus/invoke`, `bus/invoke_next`, `bus/stream_open`, `bus/stream_frame`, `bus/stream_credit`, `bus/stream_close` with a sliding credit window). When a Native bundle streams to or from a JS bundle, `hya-app` bridges host Slab Conduits (`conduit_*_batch`) to JSON-RPC frames transparently.
 
 With the shared [`ProcessBus` adapter](../../bundle/shared/hya-bus-process/README.md), a bundle serves streams in `streamOpen(stream, params)`:
 
@@ -243,7 +243,9 @@ With the shared [`ProcessBus` adapter](../../bundle/shared/hya-bus-process/READM
 - **Accept:** Call `stream.accept()`, use the stream, or return. Accept explicitly before slow work, because the host waits a limited time.
 - **End:** `for await (const frame of stream)` ends when the peer has sent its last frame. `await stream.end()` ends only the bundle's own direction, and `stream.close()` ends both.
 
-On the wire, a `bus/stream_frame` with `"end": true` ends its sender's direction. It carries no payload, takes the next `seq`, and neither uses nor earns credit. A later frame from that sender fails only that stream. `bus/stream_close` ends both directions, and a child that never sends `end` keeps working.
+On the wire, a `bus/stream_frame` with `"end": true` ends its sender's direction. It carries no payload, takes the next `seq`, and neither uses nor earns credit. A later frame from that sender fails only that stream. `bus/stream_close` ends both directions, and a child that never sends `end` keeps working. Once both directions have ended, the host also sends `bus/stream_close` with code 0. The shared adapter ignores it.
+
+Each side grants the other its credit in frames. The adapter lets the host send 64 frames ahead. The host lets a child send `global_byte_cap` divided by the largest record size, between 1 and 64 frames, so that unread records stay within the stream's byte limit. With the default limits that is 2 frames. To let a child send more small records ahead, lower `session_byte_cap` or raise `global_byte_cap`.
 
 ### Payload sizes & fast-path drivers
 
