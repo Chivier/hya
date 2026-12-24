@@ -1973,12 +1973,22 @@ fn system_update_check_and_release_manifest_build_ids() -> TestResult {
 
 /// Pack and install a process bundle whose tool can also be called as `grep`.
 fn install_grep(scratch: &Scratch, name: &str) -> TestResult {
+    let pkg = pack_find(scratch, name, "grep")?;
+    bundle(scratch, &["install", "-y", &pkg.to_string_lossy()])
+}
+
+/// Pack `acme/<name>`, whose tool `find` also has the names `aliases`.
+fn pack_find(
+    scratch: &Scratch,
+    name: &str,
+    aliases: &str,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let src = scratch.0.join("src").join(name);
     std::fs::create_dir_all(&src)?;
     std::fs::write(
         src.join("bundle.yaml"),
         format!(
-            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/{name}, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: js, mode: process, command: [python3, '${{BUNDLE_ROOT}}/run.py'] }}\nassets: [{{ id: run, path: run.py }}]\nresources:\n  tools: [{{ id: find, path: tool.json, aliases: [grep] }}]\n"
+            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/{name}, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: js, mode: process, command: [python3, '${{BUNDLE_ROOT}}/run.py'] }}\nassets: [{{ id: run, path: run.py }}]\nresources:\n  tools: [{{ id: find, path: tool.json, aliases: [{aliases}] }}]\n"
         ),
     )?;
     std::fs::write(src.join("tool.json"), "{}")?;
@@ -2002,7 +2012,7 @@ for line in sys.stdin:
         .args([&src, &pkg])
         .output()?;
     assert_success("bundle pack", &packed);
-    bundle(scratch, &["install", "-y", &pkg.to_string_lossy()])
+    Ok(pkg)
 }
 
 fn bundle(scratch: &Scratch, args: &[&str]) -> TestResult {
@@ -2390,5 +2400,161 @@ fn bus_priority_decides_which_provider_runs() -> TestResult {
     refused(&["grep", "--auto"], "grep.providers must be a list")?;
     assert_success("server stop", &run(&scratch, &db, &["stop"])?);
     refused(&["grep", "acme/a"], "grep.providers must be a list")?;
+    Ok(())
+}
+
+fn bus_priority(
+    scratch: &Scratch,
+    cwd: &Path,
+    args: &[&str],
+) -> Result<(bool, String, String), Box<dyn std::error::Error>> {
+    let mut command = scratch.hya_with_runtime();
+    command.current_dir(cwd).arg("--db").arg(scratch.db());
+    let out = run_bounded(command.args(args), Duration::from_secs(60))?;
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    Ok((out.status.success(), text(&out.stdout), text(&out.stderr)))
+}
+
+fn start_for_bus(
+    scratch: &Scratch,
+    daemons: &mut Daemons,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let started = run(scratch, &scratch.db(), &["start", "--json"])?;
+    assert_success("server start", &started);
+    let info = json_out(&started)?;
+    daemons.0.push(pid_of(&info)?);
+    Ok(info["url"].as_str().ok_or("no url")?.to_owned())
+}
+
+#[test]
+fn bus_priority_without_a_daemon_shows_what_a_daemon_uses() -> TestResult {
+    let scratch = Scratch::new("hya-hr-bus-offline")?;
+    let mut daemons = Daemons(Vec::new());
+    configure_mock(&scratch, "http://127.0.0.1:9/v1")?;
+    for (name, aliases) in [("a", "grep"), ("sh", "shell"), ("rd", "read")] {
+        let pkg = pack_find(&scratch, name, aliases)?;
+        bundle(&scratch, &["install", "-y", &pkg.to_string_lossy()])?;
+    }
+    let show = || -> Result<Vec<_>, Box<dyn std::error::Error>> {
+        let tools = ["grep", "read", "shell", "bash", "find"];
+        let mut shown = Vec::new();
+        for tool in tools {
+            let (ok, out, _) = bus_priority(&scratch, &scratch.0, &["bus", "priority", tool])?;
+            shown.push((tool, ok, out));
+        }
+        let (ok, out, _) = bus_priority(&scratch, &scratch.0, &["bus", "conflicts"])?;
+        shown.push(("conflicts", ok, out));
+        Ok(shown)
+    };
+    let protected = show()?;
+    assert_eq!(
+        protected[1].2,
+        "read  set_by=auto  active=builtin\n  1. builtin (active)\n"
+    );
+    // A daemon does not start with a bundle that claims a protected tool.
+    bundle(&scratch, &["disable", "acme/rd"])?;
+    let before = show()?;
+    assert_eq!(before, protected);
+    let set = ["bus", "priority", "shell", "builtin"];
+    let (ok, out, err) = bus_priority(&scratch, &scratch.0, &set)?;
+    assert!(ok, "{err}");
+    let mine = "shell  set_by=user  active=builtin\n  1. builtin (active)\n  2. acme/sh\n";
+    assert_eq!(out, mine);
+    let after = show()?;
+    let reset = ["bus", "priority", "shell", "--auto"];
+    assert!(bus_priority(&scratch, &scratch.0, &reset)?.0);
+
+    start_for_bus(&scratch, &mut daemons)?;
+    assert_eq!(before, show()?);
+    assert_eq!(bus_priority(&scratch, &scratch.0, &set)?.1, mine);
+    assert_eq!(after, show()?);
+    let unknown = &after[4];
+    assert!(!unknown.1, "{unknown:?}");
+    assert_success("server stop", &run(&scratch, &scratch.db(), &["stop"])?);
+    Ok(())
+}
+
+#[test]
+fn bus_priority_with_pure_changes_nothing() -> TestResult {
+    let scratch = Scratch::new("hya-hr-bus-pure")?;
+    let file = configure_mock(&scratch, "http://127.0.0.1:9/v1")?.join("tool-priority.toml");
+    for change in ["builtin", "--auto"] {
+        let args = ["--pure", "bus", "priority", "grep", change];
+        let (ok, out, err) = bus_priority(&scratch, &scratch.0, &args)?;
+        assert!(!ok && err.contains("--pure"), "{out}{err}");
+        assert!(!file.exists());
+    }
+    assert!(bus_priority(&scratch, &scratch.0, &["--pure", "bus", "priority", "grep"])?.0);
+    Ok(())
+}
+
+#[test]
+fn bus_priority_shows_the_provider_of_the_project() -> TestResult {
+    let scratch = Scratch::new("hya-hr-bus-project")?;
+    let mut daemons = Daemons(Vec::new());
+    configure_mock(&scratch, "http://127.0.0.1:9/v1")?;
+    install_grep(&scratch, "a")?;
+    let own = pack_find(&scratch, "p", "grep")?;
+    let project = scratch.0.join("project");
+    std::fs::create_dir_all(project.join(".git"))?;
+    let url = start_for_bus(&scratch, &mut daemons)?;
+    for (method, path, body) in [
+        (
+            "POST",
+            "/v2/projects",
+            json!({ "name": "p", "roots": [&project] }),
+        ),
+        (
+            "PUT",
+            "/v2/projects/trust",
+            json!({ "path": &project, "trust": "all" }),
+        ),
+    ] {
+        let (status, reply) = http_json(&url, method, path, Some(&body))?;
+        assert_eq!(status, 200, "{reply}");
+    }
+    let own = own.to_string_lossy();
+    let install = ["bundle", "install", "--scope", "project", "-y", &own];
+    let (ok, _, err) = bus_priority(&scratch, &project, &install)?;
+    assert!(ok, "{err}");
+    let shown = |args: &[&str], cwd: &Path| -> Result<String, Box<dyn std::error::Error>> {
+        let (ok, out, err) = bus_priority(
+            &scratch,
+            cwd,
+            &[&["bus", "priority", "grep"], args].concat(),
+        )?;
+        assert!(ok, "{err}");
+        Ok(out)
+    };
+    wait_until(
+        "the project has its own grep",
+        Duration::from_secs(20),
+        || shown(&[], &project).is_ok_and(|out| out.contains("active=acme/p")),
+    )?;
+    let set = shown(&["acme/p", "acme/a"], &project)?;
+    assert!(
+        set.starts_with("grep  set_by=user  active=acme/p\n"),
+        "{set}"
+    );
+    assert_eq!(set, shown(&[], &project)?);
+    let reset = shown(&["--auto"], &project)?;
+    assert!(reset.contains("active=acme/p"), "{reset}");
+    // Elsewhere, the project's provider does not run.
+    assert!(shown(&["acme/p"], &scratch.0)?.contains("1. acme/p (not loaded)"));
+    assert_success("server stop", &run(&scratch, &scratch.db(), &["stop"])?);
+    Ok(())
+}
+
+#[test]
+fn bus_priority_reports_an_invalid_file_with_a_daemon() -> TestResult {
+    let scratch = Scratch::new("hya-hr-bus-invalid")?;
+    let mut daemons = Daemons(Vec::new());
+    let file = configure_mock(&scratch, "http://127.0.0.1:9/v1")?.join("tool-priority.toml");
+    start_for_bus(&scratch, &mut daemons)?;
+    std::fs::write(&file, "[grep]\nproviders = 1\n")?;
+    let (ok, out, err) = bus_priority(&scratch, &scratch.0, &["bus", "priority", "grep"])?;
+    assert!(ok && out.contains("active=builtin"), "{out}{err}");
+    assert!(err.contains("grep.providers must be a list"), "{err}");
+    assert_success("server stop", &run(&scratch, &scratch.db(), &["stop"])?);
     Ok(())
 }

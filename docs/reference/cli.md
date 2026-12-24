@@ -505,7 +505,7 @@ Inspect the unified [hya-bus](../developers/hya-bus.md) mount table. The command
 | `hya bus priority <TOOL> <PROVIDER>... [--json]` | Set the order, highest first. A provider is a bundle ID, `plugin:<id>`, or `builtin`. Those you leave out follow in the default order. |
 | `hya bus priority <TOOL> --auto [--json]` | Return the tool to the default order. |
 
-`hya bus priority` edits [`tool-priority.toml`](configuration.md#tool-provider-order-tool-prioritytoml) next to the active `config.toml` (`--config`, then `$HYA_CONFIG`). If the daemon of `--db` uses the same `config.toml`, the daemon makes the change, and the command succeeds once new turns use the order. Otherwise the command edits the file itself. An unknown tool, a malformed provider ID or an invalid file is an error, and nothing is written.
+`hya bus priority` edits [`tool-priority.toml`](configuration.md#tool-provider-order-tool-prioritytoml) next to the active `config.toml` (`--config`, then `$HYA_CONFIG`). If the daemon of `--db` uses the same `config.toml`, the daemon makes the change, and the command succeeds once new turns use the order. Otherwise the command edits the file itself, unless `--pure` is set. An unknown tool, a malformed provider ID or an invalid file is an error, and nothing is written.
 
 ```bash
 hya bus priority grep                     # show the order

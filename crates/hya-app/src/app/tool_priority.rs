@@ -328,7 +328,7 @@ fn link_target(path: &Path) -> PathBuf {
 }
 
 /// The tools of an installed bundle under the names that other providers can share.
-pub(crate) fn bundle_offers(catalog: &PreparedCatalog, installed_at: i64) -> Vec<ToolOffer> {
+pub fn bundle_offers(catalog: &PreparedCatalog, installed_at: i64) -> Vec<ToolOffer> {
     let bundle = catalog.bundle();
     let offer = |tool: &String, overrides| ToolOffer {
         provider: bundle.identity().id.clone(),
