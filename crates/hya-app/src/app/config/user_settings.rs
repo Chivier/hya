@@ -416,6 +416,13 @@ fn replace_member(t: &mut dyn TableLike, key: &str, v: &J) -> anyhow::Result<()>
                 replace_member(table, k, child)?;
             }
         }
+        // An empty implicit table has no header and disappears on save.
+        if table.is_empty()
+            && let Some(empty) = t.get_mut(key).and_then(Item::as_table_mut)
+        {
+            empty.set_implicit(false);
+            empty.set_dotted(false);
+        }
     } else {
         let new = json_value(v)?;
         if let Some(old) = t.get(key).and_then(Item::as_value)
@@ -570,6 +577,21 @@ mod tests {
             inline,
             "schema_version = 3\nadmission = { session_tools = 4 }\n"
         );
+    }
+
+    #[test]
+    fn replacing_an_implicit_table_with_an_empty_object_keeps_it() {
+        for raw in [
+            "[tools.code]\nmode = 'with_tools'\n",
+            "tools.code.mode = 'with_tools'\n",
+        ] {
+            let out = apply(raw, &[(&["tools"], Some(json!({})))]);
+            let parsed: toml::Table = toml::from_str(&out).unwrap();
+            assert_eq!(
+                parsed.get("tools"),
+                Some(&toml::Value::Table(toml::Table::new()))
+            );
+        }
     }
 
     #[test]
