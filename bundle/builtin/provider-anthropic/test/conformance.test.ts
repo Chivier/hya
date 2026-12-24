@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { AnthropicStreamDecoder, invalidToolArguments } from "../src/decoder";
-import { bareModelId, currentTurnStart, replaysSignedCurrentTurn, sameModelId } from "../src/media";
+import { bareModelId, sameModelId } from "../src/media";
 import {
   anthropicBudget,
   anthropicEffort,
@@ -666,6 +666,79 @@ describe("Anthropic conformance (ported from Rust conformance.rs)", () => {
     ).toThrow(/arguments/);
   });
 
+  test("signed thinking from earlier turns is sent to Claude only with drop_block", () => {
+    const thinking = (signature: string): Part => ({
+      type: "reasoning",
+      id: randomUUID(),
+      text: "t",
+      provider_data: { type: "thinking", signature },
+    });
+    const encode = (model: string, effort?: ProviderStreamStartParams["reasoning_effort"]) => {
+      const user = (text: string): Message => ({
+        role: "user",
+        id: randomUUID(),
+        parts: [{ type: "text", id: randomUUID(), text }],
+      });
+      const assistant = (signature: string): Message => ({
+        role: "assistant",
+        id: randomUUID(),
+        agent: "build",
+        model,
+        parts: [thinking(signature), { type: "text", id: randomUUID(), text: "ok" }],
+      });
+      const { body, headers } = encodeAnthropicRequest(
+        baseReq(model, {
+          messages: [user("q1"), assistant("old"), user("q2"), assistant("current"), user("[hya] Goal checkpoint: go")],
+          reasoning_effort: effort,
+        }),
+      );
+      const sent = JSON.stringify(body.messages);
+      return {
+        thinking: body.thinking,
+        effort: body.output_config,
+        beta: headers["anthropic-beta"] as string | undefined,
+        signatures: ["old", "current"].filter((s) => sent.includes(`"signature":"${s}"`)),
+      };
+    };
+
+    // These models think without being asked, so naming that default changes nothing else.
+    for (const [model, effort] of [
+      ["claude-opus-5-6", undefined],
+      ["claude-opus-5-6", "off"],
+      ["claude-haiku-5-5", undefined],
+    ] as const) {
+      expect(encode(model, effort)).toEqual({
+        thinking: { type: "adaptive", block_binding: { prefix_mismatch_behavior: "drop_block" } },
+        effort: undefined,
+        beta: "thinking-binding-controls-2026-08-01",
+        signatures: ["old", "current"],
+      });
+    }
+    // Disabled thinking rejects the control, and older models would start thinking.
+    expect(encode("claude-haiku-5-5", "off")).toMatchObject({ thinking: { type: "disabled" }, signatures: [] });
+    for (const model of ["claude-opus-4-8", "claude-sonnet-4-5", "claude-latest"]) {
+      expect(encode(model)).toEqual({
+        thinking: undefined,
+        effort: undefined,
+        beta: undefined,
+        signatures: ["current"],
+      });
+    }
+  });
+
+  test("the wire model keeps its pinned version", () => {
+    for (const [model, wire] of [
+      ["claude-sonnet-4-5@20250929", "claude-sonnet-4-5@20250929"],
+      ["anthropic/claude-sonnet-4-6@default#high", "claude-sonnet-4-6@default"],
+      ["openrouter/anthropic/claude-sonnet-4-6@preset/pin#high", "claude-sonnet-4-6@preset/pin"],
+      ["workers-ai/@cf/qwen/qwq-32b", "qwq-32b"],
+    ]) {
+      expect(encodeAnthropicRequest(baseReq(model)).body.model).toBe(wire);
+    }
+    expect(bareModelId("anthropic/claude-sonnet-4-5@20250929")).toBe("claude-sonnet-4-5");
+    expect(bareModelId("workers-ai/@cf/qwen/qwq-32b")).toBe("qwq-32b");
+  });
+
   test("encoder replays signed reasoning across all turns and strips preset suffixes in bareModelId", () => {
     expect(bareModelId("deepseek/deepseek-v4.1-flash-1017@preset/dpsk-pin")).toBe(
       "deepseek-v4.1-flash-1017",
@@ -701,14 +774,6 @@ describe("Anthropic conformance (ported from Rust conformance.rs)", () => {
       user("q2"),
       assistant([reasoning("c".repeat(40), true), reasoning("u".repeat(40), false)]),
     ];
-    const turnStart = currentTurnStart(messages);
-    const counted = messages.flatMap((m, i) =>
-      m.role === "assistant"
-        ? m.parts
-            .filter((p) => replaysSignedCurrentTurn(turnStart, i, p))
-            .map((p) => (p.type === "reasoning" ? p.text : ""))
-        : [],
-    );
     const body = encodeAnthropicRequest(
       baseReq("test/model", { messages, max_output_tokens: 64 }),
     ).body;
@@ -716,7 +781,6 @@ describe("Anthropic conformance (ported from Rust conformance.rs)", () => {
       .flatMap((m) => (Array.isArray(m.content) ? m.content : []))
       .filter((b) => b.type === "thinking")
       .map((b) => b.thinking);
-    expect(emitted).toEqual(counted);
     expect(emitted).toEqual(["o".repeat(40), "c".repeat(40)]);
   });
 });

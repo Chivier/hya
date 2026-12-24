@@ -25,6 +25,7 @@ import {
   renderToolResult,
   ToolImageReplay,
   toolInput,
+  wireModelId,
 } from "./media";
 import {
   acceptsAnthropicDisabledThinking,
@@ -501,7 +502,7 @@ function hashSessionConfig(
       bedrock: process.env.CLAUDE_CODE_USE_BEDROCK ?? null,
       vertex: process.env.CLAUDE_CODE_USE_VERTEX ?? null,
       foundry: process.env.CLAUDE_CODE_USE_FOUNDRY ?? null,
-      model: bareModelId(params.model),
+      model: wireModelId(params.model),
       system: params.system ?? "",
       tools: params.tools,
       reasoning: canonicalReasoningReason(params.reasoning_effort) ?? null,
@@ -1011,7 +1012,7 @@ export class SdkSessionManager {
     );
     const options: SdkOptions = {
       pathToClaudeCodeExecutable: executable,
-      model: bareModelId(params.model),
+      model: wireModelId(params.model),
       tools: [],
       allowedTools: params.tools.length > 0 ? [`mcp__${MCP_SERVER_NAME}__*`] : [],
       settingSources: [],
