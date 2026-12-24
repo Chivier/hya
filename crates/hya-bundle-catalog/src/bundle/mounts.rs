@@ -46,33 +46,25 @@ fn valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn validate_contract_spec(
-    context: &str,
-    spec: &CapabilitySpecDecl,
-) -> Result<MountPoint, MountValidationError> {
+fn validate_contract_spec(spec: &CapabilitySpecDecl) -> Result<MountPoint, MountValidationError> {
     let mp = spec.mount_point().map_err(|e| {
-        MountValidationError::Invalid(format!("mounts.{context}: invalid contract: {e}"))
+        MountValidationError::Invalid(format!("mounts.exports: invalid contract: {e}"))
     })?;
     if spec.major == 0 {
         return Err(MountValidationError::Invalid(format!(
-            "mounts.{context}: contract `{mp}` major version must be positive"
+            "mounts.exports: contract `{mp}` major version must be positive"
         )));
     }
     if spec.revision == Some(0) {
         return Err(MountValidationError::Invalid(format!(
-            "mounts.{context}: contract `{mp}` revision must be positive"
-        )));
-    }
-    if spec.min_revision == Some(0) {
-        return Err(MountValidationError::Invalid(format!(
-            "mounts.{context}: contract `{mp}` min_revision must be positive"
+            "mounts.exports: contract `{mp}` revision must be positive"
         )));
     }
     if let Some(sha) = &spec.schema_sha256
         && !valid_sha256_hex(sha)
     {
         return Err(MountValidationError::Invalid(format!(
-            "mounts.{context}: contract `{mp}` schema_sha256 must be 64 hex characters"
+            "mounts.exports: contract `{mp}` schema_sha256 must be 64 hex characters"
         )));
     }
     Ok(mp)
@@ -144,14 +136,14 @@ pub fn validate_mounts_decl(
                     "mounts.exports `{point_str}`: contract mount requires `contract` metadata"
                 )));
             };
-            let spec_point = validate_contract_spec("exports", spec)?;
+            let spec_point = validate_contract_spec(spec)?;
             if spec_point != raw.point {
                 return Err(MountValidationError::Invalid(format!(
                     "mounts.exports `{point_str}`: contract metadata `{spec_point}` does not match mount point"
                 )));
             }
         } else if let Some(spec) = &raw.contract {
-            validate_contract_spec("exports", spec)?;
+            validate_contract_spec(spec)?;
         }
         if let Some(sha) = &raw.schema_sha256
             && !valid_sha256_hex(sha)
@@ -179,47 +171,7 @@ pub fn validate_mounts_decl(
     }
     exports.sort_by(|a, b| a.point.cmp(&b.point));
 
-    let mut consumes = Vec::with_capacity(mounts.consumes.len());
-    for raw in &mounts.consumes {
-        if raw.point.is_none() && raw.contract.is_none() {
-            return Err(MountValidationError::Invalid(
-                "mounts.consumes: each entry must specify `point` or `contract`".into(),
-            ));
-        }
-        if let Some(spec) = &raw.contract {
-            let spec_point = validate_contract_spec("consumes", spec)?;
-            if let Some(point) = &raw.point
-                && *point != spec_point
-            {
-                return Err(MountValidationError::Invalid(format!(
-                    "mounts.consumes: `point` `{point}` does not match contract `{spec_point}`"
-                )));
-            }
-        }
-        let mut entry = raw.clone();
-        if let Some(spec) = &mut entry.contract
-            && let Some(sha) = &mut spec.schema_sha256
-        {
-            *sha = sha.to_ascii_lowercase();
-        }
-        consumes.push(entry);
-    }
-    consumes.sort_by(|a, b| {
-        let ka = (
-            a.point.as_ref().map(MountPoint::canonical),
-            a.contract.clone(),
-            a.optional,
-        );
-        let kb = (
-            b.point.as_ref().map(MountPoint::canonical),
-            b.contract.clone(),
-            b.optional,
-        );
-        ka.cmp(&kb)
-    });
-    consumes.dedup();
-
-    Ok(PreparedBundleMounts { exports, consumes })
+    Ok(PreparedBundleMounts { exports })
 }
 
 fn collect_legacy_replaces(
@@ -455,7 +407,6 @@ pub fn auto_project_mounts(bundle: &Bundle) -> PreparedBundleMounts {
 
     PreparedBundleMounts {
         exports: exports.into_values().collect(),
-        consumes: Vec::new(),
     }
 }
 
@@ -476,7 +427,6 @@ mod tests {
     use hya_domain::domain::bundle::{
         BundleIdentity, BundleToolPlane, PreparedResource, PreparedSchema,
     };
-    use hya_domain::domain::bus_mount::MountConsumeDecl;
 
     fn dummy_resource(bid: &str, kind: &str, id: &str, ov: Option<&str>) -> PreparedResource {
         PreparedResource {
@@ -506,7 +456,6 @@ mod tests {
                 schema_version: None,
                 schema_sha256: None,
             }],
-            consumes: vec![],
         };
         assert!(matches!(
             validate_mounts_decl("acme/bad", &reserved),
@@ -526,7 +475,6 @@ mod tests {
                 schema_version: None,
                 schema_sha256: None,
             }],
-            consumes: vec![],
         };
         assert!(validate_mounts_decl("acme/bad", &bad_pipeline).is_err());
 
@@ -556,7 +504,6 @@ mod tests {
                         operation: "verify".into(),
                         major: 1,
                         revision: Some(1),
-                        min_revision: None,
                         schema_sha256: None,
                     }),
                     streams: false,
@@ -564,11 +511,6 @@ mod tests {
                     schema_sha256: None,
                 },
             ],
-            consumes: vec![MountConsumeDecl {
-                point: Some(MountPoint::parse("hya.api/other").unwrap()),
-                contract: None,
-                optional: true,
-            }],
         };
         let canon = validate_mounts_decl("acme/demo", &valid).unwrap();
         assert_eq!(canon.exports[0].replaces, vec!["builtin", "other/demo"]);
