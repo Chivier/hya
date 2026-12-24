@@ -25,8 +25,8 @@ use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::{identifier::is_white_space, operator::UnaryOperator, scope::ScopeFlags};
 use rquickjs::{
-    CatchResultExt, CaughtError, Context, Ctx, Error, Exception, FromJs, Function as JsFn, Promise,
-    Runtime, Value as JsValue, context::EvalOptions,
+    CatchResultExt, CaughtError, Context, Error, FromJs, Function as JsFn, Promise, Runtime,
+    Value as JsValue, context::EvalOptions,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -99,8 +99,6 @@ pub struct CodeModeTool {
 struct Options {
     timeout_ms: u64,
     max_output_chars: usize,
-    max_calls: usize,
-    max_call_bytes: usize,
     max_concurrency: usize,
 }
 #[derive(Deserialize, Serialize)]
@@ -129,6 +127,7 @@ struct Entry {
     started: Instant,
     json: Map<String, Value>,
     rendered: String,
+    begun: bool,
     done: bool,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -181,8 +180,6 @@ impl Default for Options {
         Self {
             timeout_ms: 1_800_000,
             max_output_chars: 3000,
-            max_calls: 256,
-            max_call_bytes: 1 << 20,
             max_concurrency: 32,
         }
     }
@@ -199,6 +196,7 @@ enum Kind {
     Classify,
 }
 enum Upd {
+    Started(usize),
     State(usize, &'static str, Option<String>),
     Done(usize, Value, Result<Value, ToolError>),
 }
@@ -426,8 +424,6 @@ impl Options {
                 match k.as_str() {
                     "timeout_ms" => opt.timeout_ms = bint(v, 3_000_000, k)?,
                     "max_output_chars" => opt.max_output_chars = bint(v, 3600, k)? as usize,
-                    "max_calls" => opt.max_calls = bint(v, 4096, k)? as usize,
-                    "max_call_bytes" => opt.max_call_bytes = bint(v, 16 << 20, k)? as usize,
                     "max_concurrency" => opt.max_concurrency = bint(v, 256, k)? as usize,
                     _ => return Err(format!("unknown @options key: {k}")),
                 }
@@ -568,6 +564,10 @@ fn apply_upd(log: &Rc<RefCell<RunLog>>, u: Upd) -> Option<(usize, Result<Value, 
             None
         }
         Upd::State(..) => None,
+        Upd::Started(idx) => {
+            l.entries[idx].begun = true;
+            None
+        }
         Upd::Done(idx, inp, res) => {
             let ov = matches!(&res, Err(ToolError::Overloaded(_)));
             let res = res.map_err(|e| e.failure().value(&l.entries[idx].name));
@@ -601,7 +601,7 @@ fn run_vm(
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    // `max_calls` bounds both queues.
+    // The sandbox memory limit bounds what a script can queue.
     let (fin, (req_tx, req_rx), (upd_tx, mut upd_rx), mut seen) = (
         CancellationToken::new(),
         mpsc::unbounded_channel(),
@@ -635,21 +635,14 @@ fn run_vm(
     let res = ctx_wrap.with(|ctx| {
         LocalSet::new().block_on(&local_rt, async {
             let (l1, l2) = (Rc::clone(log), Rc::clone(log));
-            let (max_call_bytes, max_calls) = (opt.max_call_bytes, opt.max_calls);
             let setup = || -> rquickjs::Result<JsFn<'_>> {
-                let enq = JsFn::new(ctx.clone(), move |enq_ctx: Ctx<'_>, k: String, n: String, line: usize, raw: String| -> rquickjs::Result<usize> {
+                let enq = JsFn::new(ctx.clone(), move |k: String, n: String, line: usize, raw: String| {
                     let kind = match k.as_str() { "tool" => Kind::Tool, "agent" => Kind::Agent, _ => Kind::Classify };
-                    if raw.len() > max_call_bytes {
-                        return Err(Exception::throw_message(&enq_ctx, "Code Mode call rejected: argument payload exceeds max_call_bytes"));
-                    }
                     let mut l = l1.borrow_mut();
                     let idx = l.entries.len();
-                    if idx >= max_calls {
-                        return Err(Exception::throw_message(&enq_ctx, "Code Mode call rejected: max_calls exceeded"));
-                    }
                     l.entries.push(Entry::new(idx + 1, line, kind, n.clone(), &raw));
                     let _ = req_tx.send((idx, kind, n, raw));
-                    Ok(idx + 1)
+                    idx + 1
                 })?;
                 let emit = JsFn::new(ctx.clone(), move |is_log: bool, v: String| {
                     let mut l = l2.borrow_mut();
@@ -753,6 +746,7 @@ async fn drive_host(
             Some(()) = pend.next() => {}
             req = reqs.recv(), if pend.len() < max_concurrency => {
                 let Some((idx, kind, name, raw)) = req else { return };
+                let _ = upds.send(Upd::Started(idx));
                 let (tool, nested, dl, send) = (&tool, &nested, &dl, &send);
                 let mut fut = Box::pin(async move {
                     let (inp, res) = match serde_json::from_slice::<Value>(raw.as_bytes()) {
@@ -797,6 +791,7 @@ impl Entry {
             started: Instant::now(),
             json,
             rendered: String::new(),
+            begun: false,
             done: false,
         }
     }
@@ -1166,12 +1161,21 @@ fn write_report(
     for e in &mut log.entries {
         if !e.done {
             let (el, cn) = (e.started.elapsed(), e.call_name());
+            let (key, error, sum) = if e.begun {
+                ("abandoned", "Abandoned when the script ended", "abandoned")
+            } else {
+                (
+                    "not_started",
+                    "Never started: the script ended first",
+                    "not started",
+                )
+            };
             e.json.extend([
-                ("abandoned".into(), json!(true)),
-                ("error".into(), json!("Abandoned when the script ended")),
+                (key.into(), json!(true)),
+                ("error".into(), json!(error)),
                 ("ms".into(), json!(el.as_millis() as u64)),
             ]);
-            e.render(&cn, "abandoned", el.as_secs_f64());
+            e.render(&cn, sum, el.as_secs_f64());
         }
     }
     let st_name = stored.map_or_else(String::new, |n| format!(" {n}"));

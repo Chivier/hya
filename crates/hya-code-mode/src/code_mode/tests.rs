@@ -263,8 +263,6 @@ async fn options_truncation_and_input_validation() {
         Options {
             timeout_ms: 3_000_000,
             max_output_chars: 3600,
-            max_calls: 256,
-            max_call_bytes: 1 << 20,
             max_concurrency: 32,
         }
     );
@@ -304,18 +302,6 @@ async fn options_truncation_and_input_validation() {
     assert_eq!(f.records().last().unwrap()["status"], "failed");
 }
 
-#[tokio::test]
-async fn code_mode_call_budget_stops_unbounded_submission() {
-    let f = Fixture::new(false);
-    let err = f
-        .script(
-            "// @options: {\"max_calls\":1}\nconst first = tools.echo({value:'a'}); const second = tools.echo({value:'b'}); return await first;",
-        )
-        .await
-        .expect_err("the second submission must exceed max_calls");
-    assert!(err.to_string().contains("max_calls exceeded"));
-}
-
 /// A host whose calls take 100 ms, except `bad`, which fails at once, and `hang`.
 fn counting_host(started: &Arc<AtomicUsize>, done: &Arc<AtomicUsize>) -> Host {
     let (started, done) = (Arc::clone(started), Arc::clone(done));
@@ -343,11 +329,11 @@ async fn queued_calls_wait_for_a_slot_and_end_with_the_script() {
     let (started, done) = (Arc::default(), Arc::default());
     let f = Fixture::with_host(false, counting_host(&started, &done));
     let out = output(
-        f.script("return (await Promise.all(Array.from({length: 100}, (_, i) => tools.echo({value: String(i)})))).length;")
+        f.script("return (await Promise.all(Array.from({length: 300}, (_, i) => tools.echo({value: String(i)})))).length;")
             .await,
     );
-    contains(&out, "\n100\n");
-    assert_eq!(done.load(Ordering::SeqCst), 100);
+    contains(&out, "\n300\n");
+    assert_eq!(done.load(Ordering::SeqCst), 300);
 
     // One hung call fills the only slot: the deadline and cancellation still end the run.
     let hang = "await Promise.all([tools.echo({value: 'hang'}), tools.echo({value: 'queued'})]);";
@@ -373,6 +359,13 @@ async fn queued_calls_wait_for_a_slot_and_end_with_the_script() {
     let failed = tokio::time::timeout(Duration::from_secs(10), f.script(script)).await;
     contains(&failure(failed.unwrap()), "bad call");
     let at_end = started.load(Ordering::SeqCst);
+    // The trace tells interrupted calls from calls that never ran.
+    let recs = f.records();
+    let count = |key: &str| recs.iter().filter(|r| r[key] == true).count();
+    assert_eq!(
+        (count("abandoned"), count("not_started")),
+        (at_end - 1, 90 - at_end)
+    );
     assert!(at_end <= 33, "{at_end} calls started");
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(started.load(Ordering::SeqCst), at_end);
@@ -430,6 +423,9 @@ async fn sandbox_globals_concurrent_calls_errors_and_abandonment() {
                     if input["value"] == "slow" {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
+                    if input["value"] == "hang" {
+                        pending::<()>().await;
+                    }
                     Ok(json!({"name": name, "v": input}))
                 }
                 .boxed()
@@ -445,7 +441,8 @@ const [a, b, c] = await Promise.allSettled([
   tools.mcp__srv__read_file({ path: "p" }),
   tools.echo({ value: "fail" }),
 ]);
-tools.echo({ value: "slow" });
+tools.echo({ value: "hang" });
+await tools.echo({ value: "calls start in order, so the one above has begun" });
 console.log("hi", typeof process, typeof fetch);
 if (c.status === "rejected") text(c.reason.error);
 text({ a: a.status, b: b.status, c: c.status === "rejected" ? c.reason.message : "" });

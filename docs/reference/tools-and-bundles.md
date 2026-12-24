@@ -47,7 +47,8 @@ File and shell tools resolve to `{title, output, metadata}`, where `output` is t
 of a direct call. Before a script runs, Hya checks tool names and literal arguments for
 unknown or missing keys. Each tool validates its other input itself, after
 `tool.execute.before` hooks. When a script ends, fails or times out, its running calls are
-dropped and calls still waiting for a slot never start.
+dropped and calls still waiting for a slot never start. The trace marks the first kind
+`abandoned` and the second `not started`.
 
 A first line such as `// @options: {"timeout_ms": 60000}` changes the limits of one run:
 
@@ -55,8 +56,6 @@ A first line such as `// @options: {"timeout_ms": 60000}` changes the limits of 
 | --- | --- | --- | --- |
 | `timeout_ms` | `1800000` | `3000000` | Run time of the script. |
 | `max_output_chars` | `3000` | `3600` | Output returned to the model. Longer output keeps its start and end. |
-| `max_calls` | `256` | `4096` | Tool, agent and classifier calls in one run. One more call throws an error. |
-| `max_call_bytes` | `1048576` | `16777216` | JSON size of one call's arguments. |
 | `max_concurrency` | `32` | `256` | Calls running at once. Further calls wait for a free slot. |
 
 ### Files, ordering and undo
