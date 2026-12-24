@@ -5077,7 +5077,7 @@ mod tests {
         }));
         for _ in 0..2 {
             let limit = std::time::Duration::from_secs(20);
-            finished.recv_timeout(limit).expect("a thread is stuck");
+            assert!(finished.recv_timeout(limit).is_ok(), "a thread is stuck");
         }
     }
 
