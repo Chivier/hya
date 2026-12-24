@@ -1,6 +1,6 @@
 # hya-bus
 
-**hya-bus** is Hya's unified, D-Bus-style dynamic mount plane across every bundle runtime—Native ABI v3 (`hya-bus` `3.1.0`), JS sidecar processes (`ProcessBus` v2), static declarative resources (`skills`, `agents`, `commands`, `MCP`), and host `Builtin` fallbacks. Every capability mounts into one `BusMountTable` with deterministic multi-mount topologies, explicit conflict reporting, decorator delegation (`bus::invoke_next`), per-call-chain cycle detection, and unified unary + streaming conduits.
+**hya-bus** is Hya's unified, D-Bus-style dynamic mount plane across every bundle runtime—Native ABI v3 (`hya-bus` `4.0.0`), JS sidecar processes (`ProcessBus` v2), static declarative resources (`skills`, `agents`, `commands`, `MCP`), and host `Builtin` fallbacks. Every capability mounts into one `BusMountTable` with deterministic multi-mount topologies, explicit conflict reporting, decorator delegation (`bus::invoke_next`), per-call-chain cycle detection, and unified unary + streaming conduits.
 
 ---
 
@@ -119,13 +119,13 @@ A provider mounted as `scoped` can return prepared events from any of these call
 
 ---
 
-## Authoring with `hya-bus` `3.1.0` (Native) & `ProcessBus` v2 (JS)
+## Authoring with `hya-bus` `4.0.0` (Native) & `ProcessBus` v2 (JS)
 
-Use the [independent SDK release](native-abi.md#1-get-hya-bundle-sdk) (layout 4, SDK `3.1.0`, exposing `sdk_features`: `"unified_mounts"`, `"invoke_next"`, `"bus_streams"`, `"scoped_bus"`, `"binary_driver"`, `"json_driver"`).
+Use the [independent SDK release](native-abi.md#1-get-hya-bundle-sdk) (layout 4, SDK `4.0.0`, exposing `sdk_features`: `"unified_mounts"`, `"invoke_next"`, `"bus_streams"`, `"scoped_bus"`, `"binary_driver"`, `"json_driver"`).
 
 ```toml
 [dependencies]
-hya-bus = { version = "3", path = "../sdk/crates/hya-bus" }
+hya-bus = { version = "4", path = "../sdk/crates/hya-bus" }
 ```
 
 ### Declare mounts in `bundle.yaml`

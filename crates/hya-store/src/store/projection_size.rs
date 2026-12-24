@@ -198,6 +198,7 @@ fn jobs_bytes(session: &SessionProjection) -> usize {
                     + job.cwd.capacity()
                     + job.output_path.capacity()
                     + job.notify.as_ref().map_or(0, String::capacity)
+                    + vec_bytes(&job.residual_processes, |proc| proc.command.capacity())
             })
             .sum::<usize>()
 }
@@ -685,5 +686,85 @@ mod tests {
             );
             assert_eq!(bytes, projection_bytes(&projection), "event {index}");
         }
+    }
+
+    #[test]
+    fn job_finished_with_residual_processes_keeps_bytes_exact_and_charges_heap() {
+        use hya_domain::domain::{JobEndReason, ResidualProcess};
+
+        let session = SessionId::new();
+        let mut projection = Projection::default();
+        let mut bytes = projection_bytes(&projection);
+
+        apply(
+            &mut projection,
+            &mut bytes,
+            &crate::events::envelope(
+                EventSeq(1),
+                100,
+                Event::JobStarted {
+                    session,
+                    id: "j000001".into(),
+                    command: "run-workers".into(),
+                    cwd: "/work".into(),
+                    pgid: 1000,
+                    output_path: "/work/j000001.log".into(),
+                    call: None,
+                    tty: false,
+                    service: false,
+                    notify: None,
+                },
+            ),
+        );
+        assert_eq!(bytes, projection_bytes(&projection));
+        let before_finish = bytes;
+
+        let residual_processes: Vec<ResidualProcess> = (0..64)
+            .map(|i| ResidualProcess {
+                pid: 2000 + i,
+                command: format!("worker-{i:02} {}", "x".repeat(190)),
+            })
+            .collect();
+        let min_payload: usize = residual_processes
+            .iter()
+            .map(|p| std::mem::size_of::<ResidualProcess>() + p.command.len())
+            .sum();
+
+        apply(
+            &mut projection,
+            &mut bytes,
+            &crate::events::envelope(
+                EventSeq(2),
+                200,
+                Event::JobFinished {
+                    session,
+                    id: "j000001".into(),
+                    exit_code: Some(0),
+                    reason: JobEndReason::Exited,
+                    signal: None,
+                    oom_killed: false,
+                    residual_processes,
+                },
+            ),
+        );
+        assert_eq!(bytes, projection_bytes(&projection));
+        assert!(
+            bytes >= before_finish + min_payload,
+            "expected residual_processes heap to be charged: before={before_finish}, after={bytes}, min_payload={min_payload}"
+        );
+
+        apply(
+            &mut projection,
+            &mut bytes,
+            &crate::events::envelope(
+                EventSeq(3),
+                300,
+                Event::JobNotified {
+                    session,
+                    id: "j000001".into(),
+                },
+            ),
+        );
+        assert_eq!(bytes, projection_bytes(&projection));
     }
 }

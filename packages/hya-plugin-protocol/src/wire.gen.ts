@@ -353,6 +353,9 @@ export type Event = ({ readonly type: "session_created" } & SessionFields & {
   readonly id: string
   readonly exit_code?: number | null
   readonly reason: JobEndReason
+  readonly signal?: number | null
+  readonly oom_killed?: boolean
+  readonly residual_processes?: ReadonlyArray<ResidualProcess>
 }) |
 ({ readonly type: "job_notified" } & SessionFields & {
   readonly id: string
@@ -862,6 +865,11 @@ export type ReasoningReplayWire = ("none") |
 ("reasoning_content") |
 ("google_thought")
 
+export type ResidualProcess = {
+  readonly pid: number
+  readonly command: string
+}
+
 export type Role = ("user") |
 ("assistant") |
 ("system")
@@ -953,6 +961,7 @@ export type ToolExecuteAfterParams = {
   readonly matcher?: string | null
   readonly registration_id?: string | null
   readonly notices?: boolean | null
+  readonly running_jobs?: ReadonlyArray<string> | null
 }
 
 export type ToolExecuteBeforeParams = {
@@ -1166,7 +1175,7 @@ export function isEvent(value: unknown): value is Event {
     (isRecord(value) && value["type"] === "files_changed" && hasMessageFields(value) && (value["call"] === undefined || (value["call"] === null || isToolCallId(value["call"]))) && ("files" in value && (Array.isArray(value["files"]) && value["files"].every((item: unknown) => isFileChange(item))))) ||
     (isRecord(value) && value["type"] === "files_observed" && hasSessionFields(value) && ("external" in value && typeof value["external"] === "boolean") && ("files" in value && (Array.isArray(value["files"]) && value["files"].every((item: unknown) => isFileStamp(item))))) ||
     (isRecord(value) && value["type"] === "job_started" && hasSessionFields(value) && ("id" in value && typeof value["id"] === "string") && ("command" in value && typeof value["command"] === "string") && ("cwd" in value && typeof value["cwd"] === "string") && ("pgid" in value && (typeof value["pgid"] === "number" && Number.isInteger(value["pgid"]) && value["pgid"] >= 0)) && ("output_path" in value && typeof value["output_path"] === "string") && (value["call"] === undefined || (value["call"] === null || isToolCallId(value["call"]))) && (value["tty"] === undefined || typeof value["tty"] === "boolean") && (value["service"] === undefined || typeof value["service"] === "boolean") && (value["notify"] === undefined || (value["notify"] === null || typeof value["notify"] === "string"))) ||
-    (isRecord(value) && value["type"] === "job_finished" && hasSessionFields(value) && ("id" in value && typeof value["id"] === "string") && (value["exit_code"] === undefined || (value["exit_code"] === null || (typeof value["exit_code"] === "number" && Number.isInteger(value["exit_code"])))) && ("reason" in value && isJobEndReason(value["reason"]))) ||
+    (isRecord(value) && value["type"] === "job_finished" && hasSessionFields(value) && ("id" in value && typeof value["id"] === "string") && (value["exit_code"] === undefined || (value["exit_code"] === null || (typeof value["exit_code"] === "number" && Number.isInteger(value["exit_code"])))) && ("reason" in value && isJobEndReason(value["reason"])) && (value["signal"] === undefined || (value["signal"] === null || (typeof value["signal"] === "number" && Number.isInteger(value["signal"])))) && (value["oom_killed"] === undefined || typeof value["oom_killed"] === "boolean") && (value["residual_processes"] === undefined || (Array.isArray(value["residual_processes"]) && value["residual_processes"].every((item: unknown) => isResidualProcess(item))))) ||
     (isRecord(value) && value["type"] === "job_notified" && hasSessionFields(value) && ("id" in value && typeof value["id"] === "string")) ||
     (isRecord(value) && value["type"] === "session_reverted" && hasMessageFields(value) && (value["files"] === undefined || (Array.isArray(value["files"]) && value["files"].every((item: unknown) => isFileRestore(item))))) ||
     (isRecord(value) && value["type"] === "session_unreverted" && hasSessionFields(value) && (value["files"] === undefined || (Array.isArray(value["files"]) && value["files"].every((item: unknown) => isFileRestore(item))))) ||
@@ -1505,6 +1514,10 @@ export function isReasoningReplayWire(value: unknown): value is ReasoningReplayW
     (value === "google_thought")
 }
 
+export function isResidualProcess(value: unknown): value is ResidualProcess {
+  return isRecord(value) && ("pid" in value && (typeof value["pid"] === "number" && Number.isInteger(value["pid"]) && value["pid"] >= 0)) && ("command" in value && typeof value["command"] === "string")
+}
+
 export function isRole(value: unknown): value is Role {
   return (value === "user") ||
     (value === "assistant") ||
@@ -1570,7 +1583,7 @@ export function isToolCallParams(value: unknown): value is ToolCallParams {
 }
 
 export function isToolExecuteAfterParams(value: unknown): value is ToolExecuteAfterParams {
-  return isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("call" in value && isToolCallId(value["call"])) && ("tool" in value && typeof value["tool"] === "string") && ("input" in value && true) && ("result" in value && isWireToolResult(value["result"])) && (value["matcher"] === undefined || (value["matcher"] === null || typeof value["matcher"] === "string")) && (value["registration_id"] === undefined || (value["registration_id"] === null || typeof value["registration_id"] === "string")) && (value["notices"] === undefined || (value["notices"] === null || typeof value["notices"] === "boolean"))
+  return isRecord(value) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("call" in value && isToolCallId(value["call"])) && ("tool" in value && typeof value["tool"] === "string") && ("input" in value && true) && ("result" in value && isWireToolResult(value["result"])) && (value["matcher"] === undefined || (value["matcher"] === null || typeof value["matcher"] === "string")) && (value["registration_id"] === undefined || (value["registration_id"] === null || typeof value["registration_id"] === "string")) && (value["notices"] === undefined || (value["notices"] === null || typeof value["notices"] === "boolean")) && (value["running_jobs"] === undefined || (value["running_jobs"] === null || (Array.isArray(value["running_jobs"]) && value["running_jobs"].every((item: unknown) => typeof item === "string"))))
 }
 
 export function isToolExecuteBeforeParams(value: unknown): value is ToolExecuteBeforeParams {

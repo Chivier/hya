@@ -239,7 +239,7 @@ dto! {
     struct ModelToolCall { id: ToolCallId, name: ToolName, arguments: Value }
     struct ModelCallResponse { model: ModelRef, text: String, reasoning: Option<String>, tool_calls: Vec<ModelToolCall>, finish_reason: FinishReason, usage: Option<TokenUsage> }
     struct NativeToolBeforeInput { session: SessionId, message: MessageId, call: ToolCallId, tool: String, input: Value }
-    struct NativeToolAfterInput { session: SessionId, message: MessageId, call: ToolCallId, tool: String, input: Value, result: NativeToolResult, notices: bool }
+    struct NativeToolAfterInput { session: SessionId, message: MessageId, call: ToolCallId, tool: String, input: Value, result: NativeToolResult, notices: bool, #[serde(default, skip_serializing_if = "Option::is_none")] running_jobs: Option<Vec<String>> }
     struct NativeChatParamsInput { session: SessionId, root_session: SessionId, agent: Option<AgentName>, message: MessageId, params: Value }
     struct DriverRequest { session: SessionId, agent: Option<AgentName>, model: Option<ModelRef>, workdir: PathBuf, args: Value }
 }

@@ -8,12 +8,23 @@ export type ImageData =
   | { kind: "url"; url: string }
   | { kind: "base64"; mime: (typeof IMAGE_MIMES)[number]; payload: string };
 
-/** Normalize a model reference (`provider/model#variant`) to its bare upstream model id. */
-export function bareModelId(model: string): string {
+/**
+ * The id a provider receives for a model reference (`provider/model@version#variant`): no provider
+ * path and no variant, but still the pinned `@version` or `@preset/...`.
+ */
+export function wireModelId(model: string): string {
   const hashIdx = model.lastIndexOf("#");
   const head = hashIdx !== -1 && hashIdx < model.length - 1 ? model.slice(0, hashIdx) : model;
-  const slashIdx = head.lastIndexOf("/");
-  return slashIdx !== -1 ? head.slice(slashIdx + 1) : head;
+  // An `@` that starts a path segment belongs to the id, as in `@cf/qwen/qwq-32b`.
+  const at = head.search(/[^/]@/) + 1;
+  return head.slice(head.lastIndexOf("/", at > 0 ? at : head.length) + 1);
+}
+
+/** Normalize a model reference to its bare model id, for comparison and capability lookup. */
+export function bareModelId(model: string): string {
+  const id = wireModelId(model);
+  const at = id.indexOf("@");
+  return at > 0 ? id.slice(0, at) : id;
 }
 
 export function sameModelId(a: string, b: string): boolean {
@@ -66,16 +77,9 @@ function nonEmptyString(obj: Record<string, unknown>, key: string): boolean {
   return typeof v === "string" && v.length > 0;
 }
 
-/** Exact port of `ReasoningReplayPolicy::SignedCurrentTurn::replays`. */
-export function replaysSignedCurrentTurn(
-  turnStart: number | undefined,
-  messageIndex: number,
-  part: Part,
-): boolean {
+/** Whether `part` is signed reasoning that a request can send back. */
+export function isSignedReasoning(part: Part): boolean {
   if (part.type !== "reasoning" || !isRecord(part.provider_data)) {
-    return false;
-  }
-  if (turnStart === undefined || messageIndex <= turnStart) {
     return false;
   }
   const ty = part.provider_data.type;

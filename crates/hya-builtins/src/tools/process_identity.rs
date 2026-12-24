@@ -10,8 +10,50 @@ pub const ORPHANS_ARG: &str = "orphans";
 
 /// Environment variable that names the hya process owning a tool process.
 pub const OWNER_ENV: &str = "HYA_TOOL_OWNER";
-/// Environment variable that identifies a foreground Bash invocation.
+/// Environment variable that identifies a Bash invocation's capture scope.
 pub const CAPTURE_SCOPE_ENV: &str = "HYA_CAPTURE_SCOPE";
+
+/// Maximum residual processes reported when a background job finishes.
+pub(super) const MAX_RESIDUAL_PROCESSES: usize = 64;
+/// Maximum characters kept in a residual process command description.
+const MAX_RESIDUAL_COMMAND_CHARS: usize = 200;
+
+/// Sanitize a process command line into a bounded single-line display string.
+pub(super) fn sanitize_residual_command(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_RESIDUAL_COMMAND_CHARS + 4));
+    let mut prev_space = true;
+    let mut chars = 0usize;
+    let mut truncated = false;
+    for ch in raw.chars() {
+        let ch = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if ch == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if chars >= MAX_RESIDUAL_COMMAND_CHARS {
+            truncated = true;
+            break;
+        }
+        cleaned.push(ch);
+        chars += 1;
+    }
+    let trimmed = cleaned.trim_end();
+    if truncated {
+        format!("{trimmed}…")
+    } else if trimmed.is_empty() {
+        "<unknown>".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
 
 pub(super) fn capture_marker() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};

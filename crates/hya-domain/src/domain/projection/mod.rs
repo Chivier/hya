@@ -657,6 +657,9 @@ impl Projection {
                         finished_ms: None,
                         exit_code: None,
                         reason: None,
+                        signal: None,
+                        oom_killed: false,
+                        residual_processes: Vec::new(),
                         notified: false,
                         tty: *tty,
                         service: *service,
@@ -668,10 +671,27 @@ impl Projection {
                 id,
                 exit_code,
                 reason,
+                signal,
+                oom_killed,
+                residual_processes,
                 ..
             } => {
                 if let Some(j) = self.session.jobs.get_mut(id).filter(|j| j.running()) {
-                    (j.finished_ms, j.exit_code, j.reason) = (Some(ts), *exit_code, Some(*reason));
+                    (
+                        j.finished_ms,
+                        j.exit_code,
+                        j.reason,
+                        j.signal,
+                        j.oom_killed,
+                        j.residual_processes,
+                    ) = (
+                        Some(ts),
+                        *exit_code,
+                        Some(*reason),
+                        *signal,
+                        *oom_killed,
+                        residual_processes.clone(),
+                    );
                 }
             }
             E::JobNotified { id, .. } => {
@@ -1126,5 +1146,101 @@ fn take_tool_input(state: &mut ToolPartState) -> Value {
         | ToolPartState::Running { input }
         | ToolPartState::Completed { input, .. }
         | ToolPartState::Error { input, .. } => std::mem::take(input),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::domain::job::{JobEndReason, ResidualProcess};
+
+    #[test]
+    fn old_job_finished_json_deserializes_with_defaults() {
+        let session = SessionId::new();
+        let raw = serde_json::json!({
+            "type": "job_finished",
+            "session": session,
+            "id": "j000001",
+            "exit_code": 0,
+            "reason": "exited"
+        });
+        let event: Event = serde_json::from_value(raw).expect("deserialize legacy JobFinished");
+        assert_eq!(
+            event,
+            Event::JobFinished {
+                session,
+                id: "j000001".into(),
+                exit_code: Some(0),
+                reason: JobEndReason::Exited,
+                signal: None,
+                oom_killed: false,
+                residual_processes: Vec::new(),
+            }
+        );
+        // Default additive fields are omitted on re-serialization.
+        let serialized = serde_json::to_value(&event).expect("serialize JobFinished");
+        let obj = serialized.as_object().expect("object");
+        assert!(!obj.contains_key("signal"));
+        assert!(!obj.contains_key("oom_killed"));
+        assert!(!obj.contains_key("residual_processes"));
+    }
+
+    #[test]
+    fn job_finished_replay_preserves_oom_signal_and_residual_processes() {
+        let session = SessionId::new();
+        let residual = vec![
+            ResidualProcess {
+                pid: 101,
+                command: "sleep 30".into(),
+            },
+            ResidualProcess {
+                pid: 202,
+                command: "worker --bg".into(),
+            },
+        ];
+        let events = vec![
+            Envelope {
+                seq: EventSeq(1),
+                ts_millis: 1000,
+                event: Event::JobStarted {
+                    session,
+                    id: "j000002".into(),
+                    command: "python heavy.py".into(),
+                    cwd: "/tmp/work".into(),
+                    pgid: 100,
+                    output_path: "/tmp/work/j000002.log".into(),
+                    call: None,
+                    tty: false,
+                    service: false,
+                    notify: None,
+                },
+            },
+            Envelope {
+                seq: EventSeq(2),
+                ts_millis: 2500,
+                event: Event::JobFinished {
+                    session,
+                    id: "j000002".into(),
+                    exit_code: Some(137),
+                    reason: JobEndReason::Exited,
+                    signal: Some(9),
+                    oom_killed: true,
+                    residual_processes: residual.clone(),
+                },
+            },
+        ];
+        let proj = Projection::from_events(&events);
+        let job = &proj.session.jobs["j000002"];
+        assert_eq!(job.exit_code, Some(137));
+        assert_eq!(job.reason, Some(JobEndReason::Exited));
+        assert_eq!(job.signal, Some(9));
+        assert!(job.oom_killed);
+        assert_eq!(job.residual_processes, residual);
+        assert!(!job.running());
+
+        let snap = proj.encode_snapshot().expect("encode snapshot");
+        let decoded = Projection::decode_snapshot(&snap).expect("decode snapshot");
+        assert_eq!(decoded, proj);
     }
 }

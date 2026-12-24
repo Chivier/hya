@@ -4,7 +4,7 @@ use super::arguments::{args, cap, check_cancel, ensure, resolve, workdir_normali
 use super::process_group::{BudgetGroup, CaptureSummary, GroupOutcome};
 use super::pty::Pty;
 use crate::tool::jobs;
-use crate::tool::output_cap::{BASH_PREVIEW, preview_text};
+use crate::tool::output_cap::{BASH_PREVIEW, head_tail_preview};
 use crate::tool::{Action, Resource, ToolCtx, ToolError, deadline, path::display_path};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -178,18 +178,14 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         }
         remaining => tokio::task::spawn_blocking(move || {
             let render = |bytes: &[u8]| {
-                let text = std::str::from_utf8(bytes).ok()?;
-                let selected = preview.as_ref()?.excerpt(text);
-                if selected.is_empty() || selected.len() + 160 >= text.len() {
-                    return None;
-                }
-                let path = spill_output(bytes, &wd, len).ok()?;
+                preview.as_ref()?;
+                let text = String::from_utf8_lossy(bytes);
+                head_tail_preview(&text, "artifact://probe")?;
+                // `read` opens only UTF-8, so store the decoded text.
+                let path = spill_output(text.as_bytes(), &wd, text.len() as u64).ok()?;
                 let handle = format!("artifact://{}", path.file_name()?.to_str()?);
-                Some((
-                    preview_text(&selected, &handle, bytes.len()),
-                    Some(path),
-                    Some(handle),
-                ))
+                let truncated = head_tail_preview(&text, &handle)?;
+                Some((truncated, Some(path), Some(handle)))
             };
             match remaining {
                 Output::Inline(bytes) => {
@@ -200,7 +196,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
                 Output::Spill(tmp, file) => {
                     drop(file);
                     let path = tmp.path().join("output");
-                    // Rank the private capture, never a path supplied by a tool or a hook.
+                    // Preview the private capture, never a path supplied by a tool or a hook.
                     if preview.is_some()
                         && let Ok(bytes) = std::fs::read(&path)
                         && let Some(result) = render(&bytes)
@@ -233,7 +229,7 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
     if let Some(uri) = artifact {
         meta["artifact"] = json!(uri);
         meta["originalBytes"] = json!(len);
-        meta["compressionStrategy"] = json!("ranked");
+        meta["compressionStrategy"] = json!("head_tail");
     }
     let capture_stopped = matches!(outcome, GroupOutcome::CaptureLimit);
     let status = capped.then(|| {
@@ -344,7 +340,8 @@ async fn start_background(
     };
     let stop = tokio_util::sync::CancellationToken::new();
     let lifetime = timeout.map(Duration::from_secs);
-    let (pgid, done) = BudgetGroup::spawn_background(proc, dl, stop.clone(), lifetime, service)?;
+    let (pgid, done, released) =
+        BudgetGroup::spawn_background(proc, dl, stop.clone(), lifetime, service)?;
     let input = pty.map(|p| p.pump(&log)).transpose()?;
     let pattern = notify.as_ref().map(|r| r.as_str().to_owned());
     let cwd_s = display_path(cwd);
@@ -361,6 +358,7 @@ async fn start_background(
             output_path: log.clone(),
             stop,
             done,
+            released,
             sink: ctx.jobs.clone(),
             input,
             notify,

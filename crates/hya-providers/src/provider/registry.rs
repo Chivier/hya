@@ -149,6 +149,16 @@ fn parse_registry(
     Ok(ModelRegistry(reg))
 }
 
+fn strip_model_qualifiers(id: &str) -> &str {
+    let head = id
+        .rsplit_once('#')
+        .filter(|(_, v)| !v.is_empty())
+        .map_or(id, |(h, _)| h);
+    head.split_once('@')
+        .filter(|(h, _)| !h.is_empty())
+        .map_or(head, |(h, _)| h)
+}
+
 impl ModelRegistry {
     pub fn models(&self, family: &str) -> impl Iterator<Item = (&str, &RegistryModel)> {
         self.0
@@ -163,20 +173,64 @@ impl ModelRegistry {
         if let Some(m) = self.0.get(fk).and_then(|f| f.models.get(id)) {
             return Some(m);
         }
-        if let Some((v, b)) = id.split_once('/') {
-            return self
+        let clean = strip_model_qualifiers(id);
+        if clean != id
+            && let Some(m) = self.0.get(fk).and_then(|f| f.models.get(clean))
+        {
+            return Some(m);
+        }
+        if let Some((v, b)) = clean.split_once('/') {
+            let vf = canonical_family_key(v.trim_start_matches('~'));
+            if let Some(m) = self
                 .0
-                .get(canonical_family_key(v))
+                .get(vf)
                 .and_then(|f| f.models.get(b))
-                .or_else(|| self.0.get(fk)?.models.get(b));
+                .or_else(|| self.0.get(fk)?.models.get(b))
+            {
+                return Some(m);
+            }
+            if let Some((v2, b2)) = b.rsplit_once('/') {
+                let vf2 = canonical_family_key(v2.trim_start_matches('~'));
+                return self
+                    .0
+                    .get(vf2)
+                    .and_then(|f| f.models.get(b2))
+                    .or_else(|| self.0.get(fk)?.models.get(b2));
+            }
+            return None;
         }
         let mut bare = self
             .0
             .get(fk)?
             .models
             .iter()
-            .filter(|(k, _)| k.split_once('/').is_some_and(|(_, b)| b == id));
+            .filter(|(k, _)| k.split_once('/').is_some_and(|(_, b)| b == clean));
         let first = bare.next()?.1;
         bare.next().is_none().then_some(first)
+    }
+
+    #[must_use]
+    pub fn get_by_model_id(&self, id: &str) -> Option<&RegistryModel> {
+        let clean = strip_model_qualifiers(id);
+        if let Some((v, b)) = clean.rsplit_once('/')
+            && let Some(m) = self.get(v.trim_start_matches('~'), b)
+        {
+            return Some(m);
+        }
+        let bare = clean.rsplit_once('/').map_or(clean, |(_, tail)| tail);
+        for preferred in [
+            "deepseek",
+            "openai",
+            "anthropic",
+            "google",
+            "xai",
+            "ollama",
+            "lmstudio",
+        ] {
+            if let Some(m) = self.0.get(preferred).and_then(|f| f.models.get(bare)) {
+                return Some(m);
+            }
+        }
+        self.0.get("openrouter")?.models.get(clean)
     }
 }

@@ -87,13 +87,51 @@ impl hook::Handler<CallContext<'_>, AttachmentData> for CodingExtras {
         use b::{intercept_request::Input, intercept_response::Outcome};
         let mut reply = Packet::<b::InterceptResponse, AttachmentData>::default();
         reply.message.outcome = match &request.message.input {
-            Some(Input::Visibility(input))
-                if !input.interactive
-                    && input.candidate_tools.iter().any(|tool| tool == "ask_user") =>
-            {
-                Some(Outcome::Visibility(b::VisibilityOutcome {
+            Some(Input::Visibility(input)) => {
+                let mut hidden = Vec::new();
+                if !input.interactive && input.candidate_tools.iter().any(|tool| tool == "ask_user")
+                {
+                    hidden.push("ask_user".into());
+                }
+                if self.state.is_started()
+                    && !self.state.lsp().is_configured()
+                    && input.candidate_tools.iter().any(|tool| tool == "lsp")
+                {
+                    hidden.push("lsp".into());
+                }
+                if input
+                    .candidate_tools
+                    .iter()
+                    .any(|tool| tool == "project_activity")
+                {
+                    let show_activity = if !input.interactive {
+                        false
+                    } else if let Some(session) =
+                        request.message.session.as_deref().filter(|s| !s.is_empty())
+                    {
+                        context
+                            .host()
+                            .call(
+                                session_store::SESSION_METADATA,
+                                Packet::new(w::SessionRef {
+                                    session: session.to_owned(),
+                                }),
+                            )
+                            .await?
+                            .message
+                            .metadata
+                            .and_then(|meta| meta.project)
+                            .is_some_and(|project| !project.is_empty())
+                    } else {
+                        false
+                    };
+                    if !show_activity {
+                        hidden.push("project_activity".into());
+                    }
+                }
+                (!hidden.is_empty()).then_some(Outcome::Visibility(b::VisibilityOutcome {
                     decision: b::VisibilityDecision::Hide as i32,
-                    tools: vec!["ask_user".into()],
+                    tools: hidden,
                 }))
             }
             Some(Input::ToolAfter(input)) => {

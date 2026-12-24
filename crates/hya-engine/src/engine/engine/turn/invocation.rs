@@ -160,7 +160,7 @@ impl TurnContext {
     }
 
     pub(super) fn hook_ctx<'b>(
-        &self,
+        &'b self,
         call: ToolCallId,
         tool: &'b str,
         effect: Option<EffectClass>,
@@ -171,6 +171,7 @@ impl TurnContext {
             call,
             tool,
             effect,
+            job_hub: self.engine.job_hub(),
         }
     }
 
