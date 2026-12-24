@@ -1270,6 +1270,41 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn reusing_a_bus_stream_id_leaves_the_open_stream_alone() {
+        let (client, mut child) = Child::connect();
+        let first = child.open(&client, "s", 1, 1024).await;
+        first.send(&bus_frame(1, 1)).await.unwrap();
+        assert_eq!(child.next().await["params"]["seq"], 1);
+        let again = client.open_bus_stream(bus_params("s", 1), 1024, Duration::from_secs(5));
+        assert!(matches!(again.await, Err(PluginError::Json(_))));
+
+        // Credit still reaches the first stream, and so does its end.
+        let credit = r#"{"jsonrpc":"2.0","method":"bus/stream_credit","params":{"stream_id":"s","credit":1}}"#;
+        child.write(credit).await;
+        tokio::time::timeout(Duration::from_secs(5), first.send(&bus_frame(2, 1)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(child.next().await["params"]["seq"], 2);
+        let blocked = bus_frame(3, 1);
+        let (blocked, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(5), first.send(&blocked)),
+            async {
+                child
+                    .write(r#"{"jsonrpc":"2.0","method":"bus/stream_close","params":{"stream_id":"s"}}"#)
+                    .await;
+            }
+        );
+        assert!(matches!(blocked.unwrap(), Err(PluginError::Closed)));
+
+        // The ID is free again, and the ended stream's owner cannot close it.
+        let second = child.open(&client, "s", 1, 1024).await;
+        drop(first);
+        second.send(&bus_frame(9, 1)).await.unwrap();
+        assert_eq!(child.next().await["params"]["seq"], 9);
+    }
+
     /// The child grants credit only after the host has taken many more frames.
     #[tokio::test]
     async fn a_bus_stream_receives_while_its_sender_waits_for_credit() {

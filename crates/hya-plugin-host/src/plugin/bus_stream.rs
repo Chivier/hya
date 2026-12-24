@@ -79,10 +79,15 @@ impl ActiveBusStream {
     }
 
     pub(crate) fn close(self, code: i64, reason: Option<String>) {
-        // Release a sender waiting for credit that can no longer arrive.
-        self.send_credits.close();
         let closed = BusStreamClosed { code, reason };
         let _ = self.tx.try_send(BusStreamEvent::Closed(closed));
+    }
+}
+
+impl Drop for ActiveBusStream {
+    fn drop(&mut self) {
+        // Release a sender waiting for credit that can no longer arrive.
+        self.send_credits.close();
     }
 }
 
@@ -274,10 +279,13 @@ impl BusStreamSender {
 
     fn forget(&self) -> bool {
         self.send_credits.close();
-        lock(&self.bus_streams)
-            .as_mut()
-            .and_then(|m| m.remove(&self.stream_id))
-            .is_some()
+        let mut streams = lock(&self.bus_streams);
+        let Some(streams) = streams.as_mut() else {
+            return false;
+        };
+        // Another stream may use the ID, before or after this one.
+        let own = |s: &ActiveBusStream| Arc::ptr_eq(&s.send_credits, &self.send_credits);
+        streams.get(&self.stream_id).is_some_and(own) && streams.remove(&self.stream_id).is_some()
     }
 }
 
