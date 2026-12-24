@@ -1,20 +1,17 @@
 # 4.0.0 (major)
 
-Adds background job OOM-kill reporting, raw terminating signal preservation,
-separate residual process listings, and `tool.execute.after` `running_jobs`
-synchronization to `hya-domain`, `hya-native-v3-wire`, and the `hya.v2`
-protocol. The release is major only because public Rust structs and an event
-variant gain fields. Native ABI v3, `hya-bus`, `hya-bundle-sdk`, the TUI SDK,
-and existing `hya.v2` wire clients remain wire-compatible with 3.1.0, and
-nothing is deprecated or removed.
+Adds background job OOM-kill reporting, raw terminating signal preservation, and
+separate residual process listings to `hya-domain` and the `hya.v2` protocol.
+The release is major only because public Rust structs and an event variant gain
+fields. Native ABI v3, `hya-bus`, `hya-bundle-sdk`, the TUI SDK, and existing
+`hya.v2` wire clients remain wire-compatible with 3.1.0, and nothing is
+deprecated or removed.
 
 Impact: Rust code that constructs or exhaustively destructures
 `hya_domain::domain::JobProjection`, `hya_domain::domain::Event::JobFinished`,
-`hya_domain::plugin::messages::ToolExecuteAfterParams`,
-`hya_native_v3_wire::bundle::ToolAfterInput`, or `hya_api::pb::BackgroundJob`
-without `..` or `..Default::default()` no longer compiles. Existing ABI v3
-bundles, TUI extensions, stored event journals, and `hya.v2` wire clients built
-against 3.x keep working unchanged.
+or `hya_api::pb::BackgroundJob` without `..` or `..Default::default()` no longer
+compiles. Existing ABI v3 bundles, TUI extensions, stored event journals, and
+`hya.v2` wire clients built against 3.x keep working unchanged.
 
 Migration: change the Cargo requirement of `hya-bus` or `hya-bundle-sdk` from
 `3` to `4`. In Rust struct literals or matches on the updated structs/variants,
@@ -30,9 +27,6 @@ New in this release:
   and `hya.v2.BackgroundJob` add `oom_killed`, `signal`, and
   `residual_processes` (all additive and skipped/defaulted when empty on the
   wire and in event journals).
-- `ToolExecuteAfterParams` and `hya.native.v3.bundle.ToolAfterInput` add
-  `running_jobs` listing currently active finite background job handles for the
-  session on every `tool.execute.after` dispatch.
 
 # 3.1.0 (minor)
 
