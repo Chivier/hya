@@ -125,6 +125,8 @@ impl TurnBinding {
         self.snapshot.directory.instance_of(provider)
     }
 
+    /// Find the providers of a contract. One that is disabled on the contract's
+    /// mount point is hidden, whether or not it declares that mount.
     pub fn resolve_bus(
         &self,
         caller: &str,
@@ -137,8 +139,18 @@ impl TurnBinding {
         // An active old caller may outlive a global switch. Only its own
         // pinned view can authorize it, never a replacement with the same ID.
         self.admit_caller(caller, caller_instance)?;
+        // Every accepted contract names the same operation, or none resolves.
+        let policies = &self.snapshot.bus_policies;
+        let disabled = accept
+            .first()
+            .filter(|_| !policies.is_empty())
+            .and_then(|s| policies.get(&format!("{}/{}", s.namespace, s.operation)))
+            .map(|policy| &policy.disable);
         dir.resolve(accept, preferred, |id, s| {
-            id != caller && self.trusts(id) && allow(id, s)
+            id != caller
+                && disabled.is_none_or(|ids| !ids.contains(id))
+                && self.trusts(id)
+                && allow(id, s)
         })
     }
 
