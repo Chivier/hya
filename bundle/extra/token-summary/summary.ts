@@ -22,7 +22,7 @@
 // the process loop is guarded by `import.meta.main` so importing this file
 // for tests never starts it.
 
-import { ProcessBus, sendFrame } from "./hya-bus";
+import { ProcessBus, declareMounts, mountOffer, sendFrame } from "./hya-bus";
 
 const PLUGIN_ID = "token-summary";
 const PLUGIN_VERSION = "1.0.0";
@@ -441,6 +441,10 @@ const INITIALIZE_RESULT = {
   ],
   skills: [],
   apis: [{ name: API_ID, description: "Per-model token usage of the session tree" }],
+  mounts: declareMounts([
+    mountOffer(`hya.tool/${TOOL_ID}`, { topology: "exclusive", mode: "scoped" }),
+    mountOffer("hya.api/token-summary", { topology: "exclusive", mode: "scoped" }),
+  ]),
 };
 
 // --- stdio JSON-RPC loop (skipped when this file is imported for tests) ---

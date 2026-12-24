@@ -9,7 +9,7 @@
 // Everything is fail-open: a missing or invalid config, a Jev error or timeout,
 // or any exception leaves requests routable (unchanged, or on `default_tier`).
 
-import { ProcessBus, sendFrame } from "./hya-bus";
+import { ProcessBus, declareMounts, mountOffer, sendFrame } from "./hya-bus";
 import { readFileSync } from "node:fs";
 
 /** Plugin id reported on initialize: the bundle namespace (identity name segment). */
@@ -437,6 +437,9 @@ export async function handleMessage(message: RpcMessage, router: Router): Promis
         tools: [],
         hooks: [{ name: "chat.params" }],
         skills: [],
+        mounts: declareMounts([
+          mountOffer("hya.hook/chat.params", { topology: "pipeline", mode: "scoped" }),
+        ]),
       });
     case "hook/chat.params": {
       const params = message.params as ChatParams;

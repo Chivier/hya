@@ -75,6 +75,8 @@ pub(crate) struct BaseCatalogs {
     pub(crate) revision: u64,
     pub(crate) installed: Vec<Arc<PreparedCatalog>>,
     pub(crate) profile_overrides: BundleProfileOverrides,
+    /// Everything installed, whether this runtime uses it or not.
+    pub(crate) registry: Option<Arc<VerifiedRegistrySnapshot>>,
     unreadable_errors: Vec<(String, String)>,
 }
 pub(crate) struct Composition {
@@ -637,8 +639,19 @@ impl SourceCacheState {
 }
 
 impl Composition {
-    pub(crate) fn runtime_sources(&self) -> Vec<RuntimeSource> {
-        self.sources.values().map(|c| c.source.clone()).collect()
+    pub(crate) fn runtime_sources(
+        &self,
+        installed_at: &BTreeMap<String, i64>,
+    ) -> Vec<RuntimeSource> {
+        let sources = self.sources.iter();
+        sources
+            .map(|((id, ..), cached)| {
+                // Not part of the cached source: a bundle can be installed anew
+                // with the same content.
+                let time = installed_at.get(id).copied().unwrap_or_default();
+                cached.source.clone().with_installed_at(time)
+            })
+            .collect()
     }
 }
 
@@ -748,6 +761,7 @@ impl InstalledBundleRefresh {
                 revision: 0,
                 installed: Vec::new(),
                 profile_overrides: BundleProfileOverrides::default(),
+                registry: None,
                 unreadable_errors: Vec::new(),
             })),
             host_reads: None,
@@ -889,10 +903,15 @@ impl InstalledBundleRefresh {
             .await
             .map_err(|e| CoreError::Bundle(e.into_boxed_dyn_error().into()))?;
         let generation = loaded.as_ref().map_or(0, |l| l.generation);
+        // An explicit reload also gives unavailable tool providers another try.
+        if explicit && runtime.retry_unavailable_providers() {
+            state.applied = None;
+        }
         let cfg_dirty = inspect_configs && state.watched.dirty(&self.config_file);
         if state.applied == Some(generation) && !cfg_dirty {
             return Ok(false);
         }
+        runtime.retry_unavailable_providers();
         let profile_overrides = loaded
             .as_ref()
             .map(|l| l.profile_overrides.clone())
@@ -904,7 +923,21 @@ impl InstalledBundleRefresh {
                 .map(|r| (r.bundle_id.clone(), r.error.clone()))
                 .collect()
         });
-        let installed = loaded.map_or_else(Vec::new, |l| l.bundles.clone());
+        // Before the first install there is no registry file.
+        let whole = !self.builtin_selection.is_bare() && !self.source.is_disabled();
+        let nothing_installed = whole.then(|| {
+            Arc::new(VerifiedRegistrySnapshot {
+                generation: 0,
+                bundles: Vec::new(),
+                installed_at: BTreeMap::new(),
+                unreadable: Vec::new(),
+                profile_overrides: BundleProfileOverrides::default(),
+            })
+        });
+        let (installed, installed_at) = loaded
+            .as_ref()
+            .map(|l| (l.bundles.clone(), l.installed_at.clone()))
+            .unwrap_or_default();
         let known_tools = known_bundle_tools(installed.iter().map(Arc::as_ref));
         let previous = self.base_catalogs();
         #[cfg(all(unix, feature = "native-v3"))]
@@ -1179,7 +1212,7 @@ impl InstalledBundleRefresh {
             })
             .cloned()
             .collect();
-        let static_sources = composition.runtime_sources();
+        let static_sources = composition.runtime_sources(&installed_at);
         let agent_catalog = Arc::new(
             crate::engine::AgentCatalog::new(Arc::clone(&composition.bundles))
                 .map_err(CoreError::bundle)?,
@@ -1275,6 +1308,7 @@ impl InstalledBundleRefresh {
                 revision: base.revision + 1,
                 installed: published,
                 profile_overrides,
+                registry: loaded.or(nothing_installed),
                 unreadable_errors: errors.clone(),
             });
         }
@@ -1326,10 +1360,6 @@ impl RuntimeCatalogRefresh for InstalledBundleRefresh {
         runtime: &'a RuntimeRegistry,
     ) -> BoxFuture<'a, Result<bool, CoreError>> {
         Box::pin(async move {
-            #[cfg(all(unix, feature = "native-v3"))]
-            if let Some(host) = self.host_runtime() {
-                host.bus.policy.reload();
-            }
             let changed = self.refresh(runtime, true, true).await?;
             let base = self.base_catalogs();
             if base.unreadable_errors.is_empty() {

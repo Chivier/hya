@@ -54,6 +54,7 @@ impl<Begin, Finish> Route<Begin, Finish> {
             exact: Some(exact),
             preferred_provider: preferred_provider.clone(),
             payload: Vec::new(),
+            mount_point: None,
         };
         let Ok(packet) = Packet::<_, ()>::new(request).encode(ffi::ENCODING_PROTOBUF) else {
             panic!("driver route encoding failed");

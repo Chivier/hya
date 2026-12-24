@@ -10,10 +10,15 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub mod installed;
+pub mod mounts;
 mod native_payload;
 #[cfg(feature = "tool-descriptors")]
 mod tool_descriptor;
 pub use hya_domain::domain::bundle::*;
+pub use mounts::{
+    BUILTIN_MOUNT_PEER, MountValidationError, RESERVED_OVERRIDE_TOOLS, auto_project_mounts,
+    effective_mounts,
+};
 #[cfg(feature = "tool-descriptors")]
 pub use tool_descriptor::{tool_descriptor_value, tool_effect_selector};
 
@@ -58,9 +63,9 @@ pub mod validation {
         PREPARED_FORMAT_VERSION, RESERVED_OVERRIDE_TOOLS, digest_bytes, is_bundle_identity,
         is_strictly_sorted, native_v3_hooks, normalize_js_entry, normalize_source_path,
         resource_order, set_bundle_digest, validate_apis, validate_cli, validate_hook_local_id,
-        validate_identity, validate_override_target, validate_overrides, validate_permission_modes,
-        validate_process, validate_relations, validate_resource_views, validate_schemas,
-        validate_tui,
+        validate_identity, validate_mounts, validate_override_target, validate_overrides,
+        validate_permission_modes, validate_process, validate_relations, validate_resource_views,
+        validate_schemas, validate_tui,
     };
 }
 
@@ -80,7 +85,6 @@ pub const PREPARED_ARCHIVE_ENTRY: &str = ".hya-prepared.json";
 const V3_META_ID: &str = ".hya-native-v3";
 const V3_META_PATH: &str = ".hya-native-v3.json";
 pub const PREPARED_FORMAT_VERSION: u32 = 5;
-pub const RESERVED_OVERRIDE_TOOLS: [&str; 2] = ["todo", "rewrite"];
 pub const RESERVED_LONG_FLAGS: &[&str] = &[
     "help", "version", "config", "profile", "trust", "model", "effort", "yolo", "bare", "bundles",
     "pure", "db",
@@ -1240,6 +1244,19 @@ pub fn validate_override_target(bid: &str, target: &str) -> Res<()> {
     }
     Ok(())
 }
+pub fn validate_mounts(
+    bid: &str,
+    mounts: &hya_domain::domain::bus_mount::PreparedBundleMounts,
+) -> Res<hya_domain::domain::bus_mount::PreparedBundleMounts> {
+    mounts::validate_mounts_decl(bid, mounts).map_err(|err| match err {
+        MountValidationError::ReservedTool { tool } => BundleError::ReservedToolOverride {
+            bundle_id: bid.into(),
+            tool,
+        },
+        MountValidationError::Invalid(detail) => invalid_manifest(bid, detail),
+    })
+}
+
 pub fn validate_overrides(bid: &str, ov: Option<&str>, tools: &[PreparedResource]) -> Res<()> {
     if let Some(t) = ov {
         validate_override_target(bid, t)?;
@@ -1895,6 +1912,7 @@ impl Serialize for BundleWithoutDigest<'_> {
             tool_plane,
             profile,
             services,
+            mounts,
             digest: _,
             agents,
             tools,
@@ -1937,6 +1955,9 @@ impl Serialize for BundleWithoutDigest<'_> {
         }
         if let Some(v) = services {
             map.serialize_entry("services", v)?;
+        }
+        if let Some(v) = mounts {
+            map.serialize_entry("mounts", v)?;
         }
         // `serde_json` uses `preserve_order` (`IndexMap`), where `Map::remove("digest")`
         // performs `swap_remove`, moving the last serialized top-level field (`cli` if
@@ -2105,6 +2126,11 @@ fn validate_decoded_catalog(
         if s.run_in == PreparedServiceRunIn::All {
             return Err(BundleError::NonCanonicalPreparedCatalog);
         }
+    }
+    if let Some(m) = b.mounts()
+        && validate_mounts(id, m)? != *m
+    {
+        return Err(BundleError::NonCanonicalPreparedCatalog);
     }
     let actual = match streamed {
         Some(digests) => digests.bundle,
@@ -2587,6 +2613,7 @@ mod tests {
         let minimal = Bundle {
             profile: None,
             services: None,
+            mounts: None,
             format_version: PREPARED_FORMAT_VERSION,
             identity: BundleIdentity {
                 id: "acme/minimal".into(),
@@ -2633,6 +2660,7 @@ mod tests {
         let mut full = Bundle {
             profile: None,
             services: None,
+            mounts: None,
             format_version: PREPARED_FORMAT_VERSION,
             identity: BundleIdentity {
                 id: "acme/full".into(),

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use hya_backend::app::bundle_registry::{
     BundleInstallAction, BundleRegistryError, NamespaceInstallPolicy,
 };
-use hya_backend::app::project_bundles::load_project_bundles;
+use hya_backend::app::project_bundles::{install_times, load_project_bundles};
 use hya_backend::bundle::SourceFile;
 use hya_backend::bundle_tooling::project_install::{
     ProjectInstallError, install_project_bundle, plan_project_install, project_bundles,
@@ -247,4 +247,54 @@ async fn installed_project_bundle_reaches_only_its_project_scope() {
     );
     std::fs::remove_dir_all(&root).unwrap();
     std::fs::remove_dir_all(&other).unwrap();
+}
+
+#[test]
+fn a_project_bundle_keeps_its_install_time_until_it_is_removed() {
+    let root = temp_project();
+    let dir = root.join(".hya/bundles");
+    let install = |id: &str, version: &str, policy| {
+        let namespace = id.split_once('/').unwrap().1;
+        let files = bundle_files(id, namespace, version, "Prompt.");
+        install_project_bundle(&dir, files, &[], policy).unwrap();
+    };
+    let time = |id: &str| install_times(&dir).unwrap().get(id).copied();
+    let later = || std::thread::sleep(std::time::Duration::from_millis(5));
+    install("acme/one", "1.0.0", DENY);
+    later();
+    install("acme/two", "1.0.0", DENY);
+    let (one, two) = (time("acme/one").unwrap(), time("acme/two").unwrap());
+    assert!(one < two);
+    later();
+    install("acme/one", "2.0.0", DENY);
+    install("acme/one", "2.0.0", DENY);
+    assert_eq!(time("acme/one"), Some(one));
+
+    remove_project_bundle(&dir, "acme/one").unwrap();
+    assert_eq!((time("acme/one"), time("acme/two")), (None, Some(two)));
+    install("acme/one", "2.0.0", DENY);
+    assert!(time("acme/one").unwrap() > two);
+
+    // A bundle copied by hand has no time, and an update gives it none.
+    let copied = dir.join("copied");
+    std::fs::create_dir_all(copied.join("prompts")).unwrap();
+    for file in bundle_files("acme/copied", "copied", "1.0.0", "Prompt.") {
+        std::fs::write(copied.join(file.path()), file.bytes()).unwrap();
+    }
+    install("acme/copied", "2.0.0", DENY);
+    assert_eq!(time("acme/copied"), None);
+
+    // The clock went back since the last install.
+    let ahead = time("acme/one").unwrap() + 3_600_000;
+    let recorded = std::collections::BTreeMap::from([("acme/two", two), ("acme/one", ahead)]);
+    let file = dir.join(".install-times.json");
+    std::fs::write(file, serde_json::to_string(&recorded).unwrap()).unwrap();
+    install("acme/late", "1.0.0", DENY);
+    assert_eq!(time("acme/late"), Some(ahead + 1));
+
+    // A displaced bundle takes its time with it.
+    let rival = bundle_files("acme/rival", "two", "1.0.0", "Rival.");
+    install_project_bundle(&dir, rival, &[], OVERWRITE).unwrap();
+    assert_eq!(time("acme/two"), None);
+    assert!(time("acme/rival").is_some());
 }

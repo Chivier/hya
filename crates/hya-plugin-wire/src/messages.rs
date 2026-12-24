@@ -1,6 +1,9 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use hya_domain::domain::bus_mount::{
+    CallChainId, CapabilitySpecDecl, ExecutionMode, MountPoint, MountTopology, SystemMountKind,
+};
 use hya_domain::domain::tool_error::{Action, Resource};
 use hya_domain::domain::{
     AgentName, Envelope, Event, Message, MessageId, ModelRef, PartId, SessionId, ToolCallId,
@@ -29,6 +32,14 @@ pub const METHOD_PROVIDER_OAUTH_START: &str = "provider/oauth_start";
 pub const METHOD_PROVIDER_OAUTH_EXCHANGE: &str = "provider/oauth_exchange";
 pub const METHOD_PROVIDER_OAUTH_REFRESH: &str = "provider/oauth_refresh";
 pub const METHOD_PROVIDER_OAUTH_REVOKE: &str = "provider/oauth_revoke";
+pub const METHOD_BUS_DISCOVER: &str = "bus/discover";
+pub const METHOD_BUS_INVOKE: &str = "bus/invoke";
+pub const METHOD_BUS_INVOKE_NEXT: &str = "bus/invoke_next";
+pub const METHOD_BUS_STREAM_OPEN: &str = "bus/stream_open";
+pub const METHOD_BUS_STREAM_FRAME: &str = "bus/stream_frame";
+pub const METHOD_BUS_STREAM_CREDIT: &str = "bus/stream_credit";
+pub const METHOD_BUS_STREAM_CLOSE: &str = "bus/stream_close";
+pub const DEFAULT_BUS_STREAM_CREDIT_WINDOW: u32 = 64;
 pub const HOOK_METHOD_PREFIX: &str = "hook/";
 pub const MAX_SKILL_ID_BYTES: usize = 256;
 pub const MAX_SKILL_CONTENT_BYTES: usize = 256 * 1024;
@@ -82,6 +93,9 @@ fn default_min_output_tokens() -> u32 {
 fn default_true() -> bool {
     true
 }
+fn default_bus_stream_credit_window() -> u32 {
+    DEFAULT_BUS_STREAM_CREDIT_WINDOW
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -109,6 +123,7 @@ wire_items! {
         #[serde(default)] hooks: Vec<HookRegistration>, #[serde(default)] tools: Vec<ToolInfo>,
         #[serde(default)] skills: Vec<SkillContribution>, #[serde(default, skip_serializing_if = "Vec::is_empty")] apis: Vec<ApiInfo>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")] providers: Vec<ProviderKindInfo>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] mounts: Vec<MountOfferWire>,
     }
     #[serde(deny_unknown_fields)] struct PluginInfo { id: String, version: String, kind: PluginKindWire }
     #[serde(deny_unknown_fields, rename_all = "camelCase")] struct ToolInfo {
@@ -344,6 +359,76 @@ impl PluginContributionSet {
                 {
                     return Err(invalid(
                         "oauth.loopback_path must be a URL path starting with `/`".into(),
+                    ));
+                }
+            }
+        }
+        let mut mounts = BTreeSet::new();
+        for m in &self.mounts {
+            let point = m.point.canonical();
+            if !mounts.insert(point.clone()) {
+                return Err(dup("mount", &point));
+            }
+            if matches!(
+                &m.point,
+                MountPoint::System {
+                    kind: SystemMountKind::Tool,
+                    target,
+                } if matches!(target.as_str(), "todo" | "rewrite")
+            ) {
+                return Err(inv(
+                    "mount",
+                    &point,
+                    "reserved tools `todo` and `rewrite` cannot be mounted".into(),
+                ));
+            }
+            let topo = m.effective_topology();
+            if !m.replaces.is_empty() && topo != MountTopology::ExclusiveStack {
+                return Err(inv(
+                    "mount",
+                    &point,
+                    "`replaces` is only valid on `exclusive` mounts".into(),
+                ));
+            }
+            if (!m.before.is_empty() || !m.after.is_empty())
+                && topo != MountTopology::OrderedPipeline
+            {
+                return Err(inv(
+                    "mount",
+                    &point,
+                    "`before` and `after` are only valid on `pipeline` mounts".into(),
+                ));
+            }
+            let before_set: BTreeSet<&str> = m.before.iter().map(String::as_str).collect();
+            for peer in &m.after {
+                if before_set.contains(peer.as_str()) {
+                    return Err(inv(
+                        "mount",
+                        &point,
+                        format!("peer `{peer}` cannot appear in both `before` and `after`"),
+                    ));
+                }
+            }
+            if let MountPoint::Contract {
+                namespace,
+                operation,
+            } = &m.point
+            {
+                let Some(contract) = &m.contract else {
+                    return Err(inv(
+                        "mount",
+                        &point,
+                        "contract mount requires `contract` metadata".into(),
+                    ));
+                };
+                if contract.namespace != *namespace
+                    || contract.operation != *operation
+                    || contract.major == 0
+                {
+                    return Err(inv(
+                        "mount",
+                        &point,
+                        "contract metadata must match mount point and have major > 0".into(),
                     ));
                 }
             }
@@ -1276,6 +1361,200 @@ pub struct ProviderOAuthRevokeResult {
     pub error: Option<ProviderOAuthErrorWire>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MountOfferWire {
+    pub point: MountPoint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology: Option<MountTopology>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ExecutionMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<CapabilitySpecDecl>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_stream: bool,
+}
+
+impl MountOfferWire {
+    #[must_use]
+    pub fn effective_topology(&self) -> MountTopology {
+        self.topology
+            .unwrap_or_else(|| self.point.default_topology())
+    }
+
+    #[must_use]
+    pub fn effective_mode(&self) -> ExecutionMode {
+        self.mode.unwrap_or_else(|| self.point.default_mode())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusSpecWire {
+    pub namespace: String,
+    pub operation: String,
+    pub major: u32,
+    pub revision: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusMatchWire {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_point: Option<MountPoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<BusSpecWire>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusDiscoverParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_point: Option<MountPoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accept: Vec<BusSpecWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_capability: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusDiscoverResult {
+    #[serde(default)]
+    pub matches: Vec<BusMatchWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_index: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusInvokeParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_point: Option<MountPoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<BusSpecWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_provider: Option<String>,
+    #[serde(default)]
+    pub payload: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_cursor: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_chain_id: Option<CallChainId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_capability: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusInvokeNextParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_point: Option<MountPoint>,
+    #[serde(default)]
+    pub payload: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_capability: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusInvokeResult {
+    pub served_by: BusMatchWire,
+    #[serde(default)]
+    pub payload: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusStreamOpenParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_point: Option<MountPoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<BusSpecWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_provider: Option<String>,
+    #[serde(default = "default_bus_stream_credit_window")]
+    pub initial_credit: u32,
+    #[serde(default)]
+    pub metadata: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_capability: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusStreamOpenResult {
+    pub stream_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_by: Option<BusMatchWire>,
+    #[serde(default = "default_bus_stream_credit_window")]
+    pub initial_credit: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusStreamFrameParams {
+    pub stream_id: String,
+    pub seq: u64,
+    #[serde(default)]
+    pub flags: u32,
+    #[serde(default)]
+    pub payload: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_base64: Option<String>,
+    /// The sender sends no more records, and the other direction stays open.
+    /// Such a frame takes the next `seq`, carries no payload, and neither uses
+    /// nor earns credit. A peer that never sets it ends both directions with
+    /// `bus/stream_close`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub end: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusStreamCreditParams {
+    pub stream_id: String,
+    pub credit: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusStreamCloseParams {
+    pub stream_id: String,
+    /// Zero for a normal close, otherwise a JSON-RPC error code, often negative.
+    #[serde(default)]
+    pub code: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 impl From<&Resource> for WireResource {
     fn from(r: &Resource) -> Self {
         match r {
@@ -1488,5 +1767,90 @@ mod tests {
                 assert!(!output.contains(secret));
             }
         }
+    }
+
+    #[test]
+    fn mount_offers_and_process_bus_v2_messages_validate_and_round_trip() {
+        let contributions: PluginContributionSet = serde_json::from_value(serde_json::json!({
+            "mounts": [
+                {
+                    "point": "hya.api/demo-service",
+                    "topology": "exclusive",
+                    "mode": "scoped",
+                    "replaces": ["other/demo"],
+                    "supports_stream": true
+                },
+                {
+                    "point": "demo.eval/verify",
+                    "topology": "exclusive",
+                    "mode": "pure",
+                    "contract": {
+                        "namespace": "demo.eval",
+                        "operation": "verify",
+                        "major": 1,
+                        "revision": 1
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        contributions.validate("acme/demo").unwrap();
+
+        let reserved: PluginContributionSet = serde_json::from_value(serde_json::json!({
+            "mounts": [{ "point": "hya.tool/todo" }]
+        }))
+        .unwrap();
+        assert!(reserved.validate("acme/demo").is_err());
+
+        let open = BusStreamOpenParams {
+            stream_id: Some("s-1".into()),
+            mount_point: Some(MountPoint::parse("hya.api/demo-service").unwrap()),
+            exact: None,
+            preferred_provider: None,
+            initial_credit: DEFAULT_BUS_STREAM_CREDIT_WINDOW,
+            metadata: serde_json::json!({"codec": "json"}),
+            session: None,
+            host_capability: None,
+        };
+        let encoded = serde_json::to_string(&open).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BusStreamOpenParams>(&encoded).unwrap(),
+            open
+        );
+
+        let frame = BusStreamFrameParams {
+            stream_id: "s-1".into(),
+            seq: 1,
+            flags: 0,
+            payload: serde_json::json!({"ok": true}),
+            payload_base64: None,
+            end: false,
+        };
+        let encoded = serde_json::to_value(&frame).unwrap();
+        assert!(encoded.get("end").is_none(), "{encoded}");
+        assert_eq!(
+            serde_json::from_value::<BusStreamFrameParams>(encoded).unwrap(),
+            frame
+        );
+        let end: BusStreamFrameParams =
+            serde_json::from_value(serde_json::json!({"stream_id": "s-1", "seq": 2, "end": true}))
+                .unwrap();
+        assert!(end.end && end.payload.is_null() && end.payload_base64.is_none());
+        let encoded = serde_json::to_value(&end).unwrap();
+        assert_eq!(encoded["end"], true);
+        assert_eq!(
+            serde_json::from_value::<BusStreamFrameParams>(encoded).unwrap(),
+            end
+        );
+
+        // The spellings and value ranges the JavaScript ProcessBus sends.
+        let credit: BusStreamCreditParams =
+            serde_json::from_value(serde_json::json!({"stream_id": "s-1", "credit": 32})).unwrap();
+        assert_eq!(credit.credit, 32);
+        let close: BusStreamCloseParams = serde_json::from_value(
+            serde_json::json!({"stream_id": "s-1", "code": -32603, "reason": "handler failed"}),
+        )
+        .unwrap();
+        assert_eq!(close.code, -32603);
     }
 }

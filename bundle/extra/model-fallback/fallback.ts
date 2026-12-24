@@ -5,7 +5,7 @@
 // and does not touch stdio; the process loop below is guarded by
 // `import.meta.main` so importing this file for tests never starts it.
 
-import { ProcessBus, sendFrame } from "./hya-bus"
+import { ProcessBus, declareMounts, mountOffer, sendFrame } from "./hya-bus"
 
 const PLUGIN_ID = "model-fallback"
 const PLUGIN_VERSION = "1.0.0"
@@ -270,6 +270,9 @@ async function main(): Promise<void> {
           hooks: [{ name: "model.fallback" }],
           tools: [],
           skills: [],
+          mounts: declareMounts([
+            mountOffer("hya.hook/model.fallback", { topology: "pipeline", mode: "scoped" }),
+          ]),
         })
         return
       }

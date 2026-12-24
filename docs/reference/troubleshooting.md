@@ -24,6 +24,7 @@ Hya uses four per-user directories. Setting a non-empty `HYA_HOME` relocates all
 | **Config** | `config.toml` | Core backend configuration (`schema_version = 3`). `--config` overrides `$HYA_CONFIG`. |
 | **Config** | `models.toml` | Provider endpoints and model overrides (`schema_version = 1`). |
 | **Config** | `permissions.toml` | Saved `allow`/`ask`/`deny` rules, named presets, remembered grants, and checkout trust (`schema_version = 1`). |
+| **Config** | `tool-priority.toml` | [Order of the providers](configuration.md#tool-provider-order-tool-prioritytoml) of tools with the same name. `hya` maintains it, with its own record in `.tool-priority.json`. |
 | **Config** | `profiles/*.toml` | Standalone configuration profiles (`--profile <name>` or `$HYA_PROFILE`). |
 | **Config** | `bundles/<publisher>/<name>.toml` | Per-bundle TOML settings (merged underneath inline `[bundles."..."]` tables). |
 | **Config** | `tui.toml` | Declarative TUI layout, theme, statusline, and shortcut defaults (`version = 2`). |
@@ -50,6 +51,7 @@ Loaded only for registered Project roots whose checkout trust is set to `all` (s
 | --- | --- |
 | `<root>/AGENTS.md` | Project instructions loaded into session context. |
 | `<root>/.hya/config.toml`, `config.local.toml` | Shared and gitignored machine-local Project config overrides. |
+| `<root>/.hya/tool-priority.toml` | The Project's own [order of tool providers](configuration.md#the-order-of-a-project). |
 | `<root>/.hya/skills/<name>/SKILL.md` (or `.agents/skills/`) | Project skills. |
 | `<root>/.hya/commands/**/*.md` | Project slash commands. |
 | `<root>/.hya/workflows/*.hya.md` | Project Workflows. |

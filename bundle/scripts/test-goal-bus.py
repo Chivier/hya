@@ -15,7 +15,6 @@ import subprocess
 import tempfile
 
 support = runpy.run_path(str(Path(__file__).with_name("test-native-v3.py")))
-fixture = Path(__file__).resolve().parents[1] / "tests" / "hya-bus"
 
 
 def exercise(args, root):
@@ -63,8 +62,7 @@ def exercise(args, root):
             answer = answers["worker"]
         return [support["chunk"]({"role": "assistant", "content": answer}, "stop")]
 
-    def check(name, route, prompt="Return the release marker", *, expected_error=None,
-              worker=None, judge=None):
+    def check(name, route, prompt="Return the release marker", *, worker=None, judge=None):
         counts.clear()
         answers["worker"] = "verified-42" if worker is None else worker
         answers["judge"] = ('{"met":true,"reason":"fallback model"}'
@@ -77,13 +75,9 @@ def exercise(args, root):
         assert counts == expected, (name, counts, output)
         if route == "reject":
             assert "Achieved" not in output, output
-            if expected_error is not None:
-                assert expected_error in output, output
         elif route == "oversize":
             assert "Achieved" not in output, (name, output)
             assert v1 not in output and v2 not in output and legacy not in output, (name, output)
-            if expected_error is not None:
-                assert expected_error in output, output
         elif route == "malformed":
             assert "Achieved" not in output and "BudgetLimited" in output, (name, output)
         else:
@@ -96,14 +90,6 @@ def exercise(args, root):
     for package in ("agents", "openai", "goal"):
         install(packages / f"{package}.hyabundle")
     (cfg / "config.toml").write_text('schema_version = 3\ndefault_model = "fake/model"\n')
-    policy = root / "driver-policy.json"
-    rules = json.loads((fixture / "policy.json").read_bytes())["rules"]
-    assert sorted(r["revision"] for r in rules) == [1, 2], rules
-
-    def allow(*revisions, discover_only=False):
-        grants = [r for r in rules if r["revision"] in revisions]
-        policy.write_text(json.dumps({"rules": grants, "discover_only": discover_only}))
-
     v1 = "independent bus verdict"
     v2 = "independent binary verdict"
     legacy = "fallback model"
@@ -116,64 +102,33 @@ def exercise(args, root):
         (root / "data" / "hya" / "auth.json").write_text(
             json.dumps({"fake": {"type": "api", "token": "local-test-key"}})
         )
-        env["HYA_BUS_DRIVER_POLICY"] = str(policy)
-        allow(1, 2)
         check("provider absent", legacy)
         check("empty judge response is not achieved", "malformed", judge="")
         check("truncated judge response is not achieved", "malformed",
               judge='{"met":true,"reason":"trunc')
         if args.legacy_evaluator:
             install(args.legacy_evaluator.resolve())
-            check("revision 1 evaluator, both authorized", v1)
-            allow(2)
-            check("revision 1 evaluator, only binary authorized", legacy)
+            check("revision 1 evaluator", v1)
             cli("bundle", "remove", "-y", "test/goal-evaluator")
-            allow(1, 2)
 
         install(packages / "evaluator.hyabundle")
-        check("both authorized, prefer binary", v2)
+        check("both revisions, prefer binary", v2)
         large = "x" * 25000 + "\n[Assistant] verified-42"
-        allow()
-        check("oversize without grant falls back to model", legacy, worker=large)
-        allow(1, 2)
-        check("oversize authorized evaluator fails hard", "oversize", worker=large)
-        check("authorized evaluator still judges after oversize", v2)
-        # A retry in revision 1 would succeed for this exact prompt. Prove
-        # the control below before checking refusal with both grants.
-        sentinel = "Reject binary only"
-        allow(1)
-        check("only JSON authorized", v1)
-        check("JSON accepts binary refusal control", v1, sentinel)
-        check("JSON provider refused input", "reject", "Unsupported condition")
-        allow(1, discover_only=True)
-        check("JSON discovery only", "reject")
-        allow(2)
-        check("only binary authorized", v2)
+        check("oversize fails hard", "oversize", worker=large)
+        check("evaluator still judges after oversize", v2)
         check("binary provider refused input", "reject", "Unsupported condition")
-        allow(2, discover_only=True)
-        check("binary discovery only", "reject")
-        allow(1, 2)
-        check("binary refusal does not replay via JSON", "reject", sentinel)
-        allow()
-        check("policy revoked", legacy)
-        allow(1, 2)
+        # A retry in revision 1 would succeed for this exact prompt.
+        check("binary refusal does not replay via JSON", "reject", "Reject binary only")
         if args.legacy_goal:
             cli("bundle", "remove", "-y", "hya/goal")
             install(args.legacy_goal.resolve())
-            check("revision 1 consumer, both authorized", v1)
-            allow(2)
-            # An authorized revision exists but this consumer cannot encode it.
-            # Incompatibility must not be mistaken for an absent provider.
-            check("revision 1 consumer, only binary authorized", "reject",
-                  expected_error="incompatible capability contract")
+            check("revision 1 consumer", v1)
+            check("JSON accepts binary refusal control", v1, "Reject binary only")
+            check("JSON provider refused input", "reject", "Unsupported condition")
             cli("bundle", "remove", "-y", "hya/goal")
             install(packages / "goal.hyabundle")
-            allow(1, 2)
             check("binary consumer restored", v2)
 
-        env["HYA_BUS_POLICY"] = env.pop("HYA_BUS_DRIVER_POLICY")
-        check("server policy alone", legacy)
-        env["HYA_BUS_DRIVER_POLICY"] = env.pop("HYA_BUS_POLICY")
         cli("bundle", "disable", "test/goal-evaluator")
         check("provider disabled", legacy)
         cli("bundle", "enable", "test/goal-evaluator")
@@ -181,7 +136,6 @@ def exercise(args, root):
         cli("bundle", "remove", "-y", "test/goal-evaluator")
         check("provider removed", legacy)
         if args.parent:
-            del env["HYA_BUS_DRIVER_POLICY"]
             hya = args.parent.resolve()
             check("parent host and migrated consumer", legacy)
             if args.pinned_goal:
@@ -190,7 +144,6 @@ def exercise(args, root):
                 check("parent host and pinned SDK", legacy)
                 hya = args.host.resolve()
                 install(packages / "evaluator.hyabundle")
-                env["HYA_BUS_DRIVER_POLICY"] = str(policy)
                 check("candidate host and pinned SDK", legacy)
                 cli("bundle", "remove", "-y", "hya/goal")
                 install(packages / "goal.hyabundle")

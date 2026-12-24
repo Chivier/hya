@@ -156,6 +156,8 @@ impl Binding {
             "/hya.v2.Pty/StreamPty" => streaming stream_pty;
             "/hya.v2.BundleApi/InvokeSessionBundleApi" => unary invoke_session_bundle_api;
             "/hya.v2.BundleApi/InvokeGlobalBundleApi" => unary invoke_global_bundle_api;
+            "/hya.v2.Bus/InvokeGlobalLogicalApi" => unary invoke_global_logical_api;
+            "/hya.v2.Bus/InvokeSessionLogicalApi" => unary invoke_session_logical_api;
             "/hya.v2.Turn/WaitTurn" => unary wait_turn;
         }
     }
@@ -280,7 +282,15 @@ impl Binding {
         &self,
         call: Result<BundleApiCall, V2Error>,
     ) -> Result<GrpcResponse<pb::BundleApiResponse>, Status> {
-        let call = call.map_err(|e| e.grpc_status())?;
+        let mut call = call.map_err(|e| e.grpc_status())?;
+        call.bundle = super::bus::resolve_bundle_api_target(
+            &self.state,
+            &call.bundle,
+            call.session,
+            &mut call.query,
+        )
+        .await
+        .map_err(|e| e.grpc_status())?;
         let bundle = call.bundle.clone();
         let out = self
             .state
@@ -307,6 +317,50 @@ impl Binding {
             body,
             body_json,
         }))
+    }
+    async fn invoke_global_logical_api(
+        self: Arc<Self>,
+        req: GrpcRequest<pb::InvokeGlobalLogicalApiRequest>,
+    ) -> Result<GrpcResponse<pb::BundleApiResponse>, Status> {
+        self.admit_call(&Call::of(&req))?;
+        let r = req.into_inner();
+        super::bus::invoke_logical_api_grpc(
+            &self.state,
+            r.service,
+            None,
+            (!r.directory.is_empty()).then_some(r.directory.as_str()),
+            (!r.provider.is_empty()).then_some(r.provider.as_str()),
+            &r.method,
+            r.path,
+            r.query,
+            r.body,
+            r.body_json,
+        )
+        .await
+        .map(GrpcResponse::new)
+        .map_err(|e| e.grpc_status())
+    }
+    async fn invoke_session_logical_api(
+        self: Arc<Self>,
+        req: GrpcRequest<pb::InvokeSessionLogicalApiRequest>,
+    ) -> Result<GrpcResponse<pb::BundleApiResponse>, Status> {
+        self.admit_call(&Call::of(&req))?;
+        let r = req.into_inner();
+        super::bus::invoke_logical_api_grpc(
+            &self.state,
+            r.service,
+            Some(&r.session),
+            None,
+            (!r.provider.is_empty()).then_some(r.provider.as_str()),
+            &r.method,
+            r.path,
+            r.query,
+            r.body,
+            r.body_json,
+        )
+        .await
+        .map(GrpcResponse::new)
+        .map_err(|e| e.grpc_status())
     }
     async fn open_mcp_session(
         self: Arc<Self>,

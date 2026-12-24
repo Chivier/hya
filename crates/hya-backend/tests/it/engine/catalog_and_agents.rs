@@ -40,6 +40,7 @@ use hya_backend::engine::hooks::{
     NativeChatParamsInput, NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput,
     NativeToolBeforeOutcome,
 };
+use hya_backend::engine::mount_table::{ExecutionMode, MountNode, MountTopology, ScopeTier};
 use hya_backend::engine::runtime_registry::RuntimeSourceSkill;
 use hya_backend::engine::{
     AgentCatalog, AgentDefinition, AgentEffortSource, AgentModelConfiguration, AgentOrigin,
@@ -1528,7 +1529,11 @@ async fn spawner_deny_outside_its_plane_reaches_a_full_plane_child() {
 /// A bundle owner whose native `kshell` is installed as `harness:tool/kshell`.
 struct Native(ToolRegistrySnapshot);
 impl RuntimeSourceOwner for Native {
-    fn register_native_tools(&self, reg: &ToolRegistry) -> Result<(), String> {
+    fn register_native_tools(
+        &self,
+        reg: &ToolRegistry,
+        _: &dyn Fn(&str) -> bool,
+    ) -> Result<(), String> {
         let tool = self.0.resolve("kshell").unwrap().tool;
         reg.register(tool).map_err(|e| e.to_string())
     }
@@ -3541,7 +3546,8 @@ fn runtime_registry_plugin_hook_order_and_schema_claims() {
     );
     assert!(hb.bundle_hooks_for_agent("missing-agent").is_empty());
 
-    // Part B & C: Scheme competition (greater source id wins) + grouped SchemaConflicts error.
+    // Part B & C: Scheme competition (undeclared same-tier tie freezes to Conflict;
+    // a declared `replaces` resolves ownership) + grouped SchemaConflicts error.
     let ssrc = |id, tool: Option<&str>, schemas| {
         let exports = tool
             .map(|t| {
@@ -3582,10 +3588,13 @@ fn runtime_registry_plugin_hook_order_and_schema_claims() {
     })
     .unwrap();
     let sb = sreg.bind_turn(dir.path()).unwrap();
-    let w = sb.schemes().get("db").unwrap();
+    // Undeclared same-tier scheme tie must NOT silently pick the alphabetically last source.
+    assert!(sb.schemes().get("db").is_none());
     assert_eq!(
-        (w.owner(), w.canonical_tool(), w.writable()),
-        ("plugin:zzz-src", "zzz__query", true)
+        sb.mount_table()
+            .exclusive("hya.uri/db")
+            .map(|stack| stack.status),
+        Some(hya_backend::engine::mount_table::MountStatus::Conflict)
     );
     assert_eq!(
         sb.scheme_chain("db"),
@@ -3593,6 +3602,32 @@ fn runtime_registry_plugin_hook_order_and_schema_claims() {
             ("plugin:aaa-src".into(), "aaa__query".into()),
             ("plugin:zzz-src".into(), "zzz__query".into())
         ]
+    );
+    // A declared replacement decides it.
+    let mut over = MountNode::new(
+        "hya.uri/db",
+        "plugin:zzz-src",
+        MountTopology::ExclusiveStack,
+        ExecutionMode::Scoped,
+        ScopeTier::Global,
+    );
+    over.replaces = vec!["plugin:aaa-src".into()];
+    let zzz = ssrc(
+        "zzz-src",
+        Some("zzz__query"),
+        vec![SourceSchema {
+            scheme: "db".into(),
+            canonical_tool: "zzz__query".into(),
+            writable: true,
+        }],
+    );
+    sreg.refresh(|c| c.upsert_sources(vec![zzz.with_mount_nodes(vec![over])]))
+        .unwrap();
+    let sb = sreg.bind_turn(dir.path()).unwrap();
+    let w = sb.schemes().get("db").unwrap();
+    assert_eq!(
+        (w.owner(), w.canonical_tool(), w.writable()),
+        ("plugin:zzz-src", "zzz__query", true)
     );
 
     let Err(RuntimeRefreshError::SchemaConflicts(report)) = sreg.refresh(|c| {

@@ -145,7 +145,6 @@ class ClassifyPathsTests(unittest.TestCase):
             "crates/hya-app/src/app/native_v3/bus/provider.rs",
             "crates/hya-app/src/app/native_rpc/instance.rs",
             "crates/hya-app/src/app/native_generation/bus.rs",
-            "crates/hya-app/src/app/host_runtime/bus/policy.rs",
             "crates/hya-runtime-catalog/src/hya_bus.rs",
             "crates/hya-runtime-catalog/src/runtime_registry/directory.rs",
             "crates/hya-engine/src/engine/engine/hya_bus.rs",
@@ -755,7 +754,7 @@ class WorkflowTests(unittest.TestCase):
                 tests = next(cmd for cmd in cmds if "cargo test -p hya-app " in cmd)
                 self.assertIn("-p hya-abi-v3-conformance", build)
                 self.assertLess(cmds.index(build), cmds.index(tests))
-                for peer in ("test_v3_host_peer", "test_v3_provider_peer", "test_bus_client", "test_bus_a", "test_bus_b"):
+                for peer in ("test_v3_host_peer", "test_v3_provider_peer", "test_bus_client", "test_bus_a", "test_bus_b", "test_bus_layer", "test_bus_stream"):
                     self.assertIn(f"--example {peer}", build)
                     self.assertIn(f"--example {peer}", ci)
 

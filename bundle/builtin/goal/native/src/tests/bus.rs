@@ -37,6 +37,7 @@ fn respond(host: &TestHost, provider: &str, payload: &[u8]) -> Result<(), CallEr
         Ok(Packet::new(h::InvokeCapabilityResponse {
             served_by: Some(target(provider)),
             payload: payload.to_vec(),
+            prepared_events: Vec::new(),
         })),
     )
 }
@@ -44,7 +45,7 @@ fn respond(host: &TestHost, provider: &str, payload: &[u8]) -> Result<(), CallEr
 #[test]
 fn announces_only_an_optional_directory() {
     let desc = Goal::new().describe();
-    let requirement = hya_bus::bus::requirement();
+    let requirement = hya_bus::bus::requirement_v2();
     assert!(!desc.requires.contains(&requirement));
     assert_eq!(desc.optional, [requirement]);
 }
@@ -54,6 +55,7 @@ async fn prepared_session_discovers_evaluator_without_a_hook_or_model() -> Resul
     let host = TestHost::new(BUNDLE_ID);
     let session = SessionId::new();
     worker_round(&host, session, "evidence")?;
+    host.script(dir::DISCOVER, Err(STATUS_NOT_FOUND.into()))?;
     discover(&host, &["test/a"])?;
     respond(&host, "test/a", br#"{"met":true,"reason":"verified by A"}"#)?;
     let request = GoalRunRequest {
@@ -80,7 +82,6 @@ async fn prepared_session_discovers_evaluator_without_a_hook_or_model() -> Resul
 #[tokio::test]
 async fn each_round_rediscovers_and_only_absence_permits_legacy_routing() -> Result<(), CallError> {
     let host = TestHost::new(BUNDLE_ID);
-    host.hook(EVALUATE_HOOK, json!({"met": true, "reason": "legacy"}));
     let mut old_host = host.clone();
     old_host.remove_interface(dir::ID);
     let session = Some(SessionId::new());
@@ -89,15 +90,29 @@ async fn each_round_rediscovers_and_only_absence_permits_legacy_routing() -> Res
     let old = old_host.context();
     let evaluator = PluginGoalEvaluator::new(&ctx, session);
 
-    // The two ineligible calls must leave the first directory result untouched.
+    // Without CapabilityDirectory v2, no bus evaluator or hook runs; fallback model handles it.
+    model_reply(&old_host, r#"{"met":true,"reason":"legacy"}"#)?;
+    assert_eq!(
+        PluginGoalEvaluator::new(&old, session)
+            .with_fallback(Arc::new(ModelGoalEvaluator::new(&old, None)))
+            .evaluate("goal", "", &cancel)
+            .await?
+            .reason,
+        "legacy"
+    );
+
+    // Sessionless calls skip contract discovery and invoke the hook point directly.
+    script_hook_reply(&host, json!({"met": true, "reason": "legacy"}))?;
+    assert_eq!(
+        PluginGoalEvaluator::new(&ctx, None)
+            .evaluate("goal", "", &cancel)
+            .await?
+            .reason,
+        "legacy"
+    );
+
     discover(&host, &["test/a"])?;
     respond(&host, "test/a", br#"{"met":false,"reason":"A"}"#)?;
-    for legacy in [
-        PluginGoalEvaluator::new(&old, session),
-        PluginGoalEvaluator::new(&ctx, None),
-    ] {
-        assert_eq!(legacy.evaluate("goal", "", &cancel).await?.reason, "legacy");
-    }
     assert_eq!(
         evaluator.evaluate("goal", "", &cancel).await?,
         Verdict {
@@ -107,10 +122,27 @@ async fn each_round_rediscovers_and_only_absence_permits_legacy_routing() -> Res
     );
 
     host.script(dir::DISCOVER, Err(STATUS_NOT_FOUND.into()))?;
+    script_hook_reply(&host, json!({"met": true, "reason": "legacy"}))?;
+    assert_eq!(
+        evaluator
+            .evaluate("goal", "evidence", &cancel)
+            .await?
+            .reason,
+        "legacy"
+    );
+
+    // Without a bus evaluator, oversized transcripts never fail with
+    // STATUS_RESOURCE_EXHAUSTED from via_bus and still reach the fallback model.
+    host.script(dir::DISCOVER, Err(STATUS_NOT_FOUND.into()))?;
+    model_reply(&host, r#"{"met":true,"reason":"legacy-large"}"#)?;
     let large = "x".repeat(MAX_PAYLOAD + 1);
     assert_eq!(
-        evaluator.evaluate("goal", &large, &cancel).await?.reason,
-        "legacy"
+        PluginGoalEvaluator::new(&ctx, session)
+            .with_fallback(Arc::new(ModelGoalEvaluator::new(&ctx, None)))
+            .evaluate("goal", &large, &cancel)
+            .await?
+            .reason,
+        "legacy-large"
     );
 
     discover(&host, &["test/b"])?;
@@ -124,10 +156,10 @@ async fn each_round_rediscovers_and_only_absence_permits_legacy_routing() -> Res
 #[tokio::test]
 async fn unavailable_discovery_keeps_the_legacy_path() -> Result<(), CallError> {
     let host = TestHost::new(BUNDLE_ID);
-    host.hook(EVALUATE_HOOK, json!({"met": true, "reason": "legacy"}));
     let ctx = host.context();
     let evaluator = PluginGoalEvaluator::new(&ctx, Some(SessionId::new()));
     host.script(dir::DISCOVER, Err(STATUS_UNAVAILABLE.into()))?;
+    script_hook_reply(&host, json!({"met": true, "reason": "legacy"}))?;
     let verdict = evaluator
         .evaluate("goal", "", &CancellationToken::new())
         .await?;
@@ -138,10 +170,11 @@ async fn unavailable_discovery_keeps_the_legacy_path() -> Result<(), CallError> 
 #[tokio::test]
 async fn unavailable_discovery_lets_the_run_use_the_hook() -> Result<(), CallError> {
     let host = TestHost::new(BUNDLE_ID);
-    host.hook(EVALUATE_HOOK, json!({"met": true, "reason": "legacy"}));
     let session = SessionId::new();
     worker_round(&host, session, "evidence")?;
+    discover(&host, &["test/hook"])?;
     host.script(dir::DISCOVER, Err(STATUS_UNAVAILABLE.into()))?;
+    script_hook_reply(&host, json!({"met": true, "reason": "legacy"}))?;
     let request = GoalRunRequest {
         session,
         goal: "test".into(),
@@ -166,7 +199,6 @@ async fn unavailable_discovery_lets_the_run_use_the_hook() -> Result<(), CallErr
 #[tokio::test]
 async fn discovery_and_invocation_errors_never_retry_via_hook_or_model() -> Result<(), CallError> {
     let host = TestHost::new(BUNDLE_ID);
-    host.hook(EVALUATE_HOOK, json!({"met":true}));
     model_reply(&host, r#"{"met":true}"#)?;
     let ctx = host.context();
     let evaluator = PluginGoalEvaluator::new(&ctx, Some(SessionId::new()))
@@ -262,6 +294,7 @@ fn binary_response(host: &TestHost, payload: &[u8]) -> Result<(), CallError> {
         Ok(Packet::new(h::InvokeCapabilityResponse {
             served_by: Some(binary_target("test/binary")),
             payload: payload.to_vec(),
+            prepared_events: Vec::new(),
         })),
     )
 }
@@ -303,7 +336,6 @@ async fn highest_revision_encodes_the_whole_transcript_and_can_change_next_round
 async fn binary_requires_unique_authorized_revision_and_never_reinterprets_errors()
 -> Result<(), CallError> {
     let host = TestHost::new(BUNDLE_ID);
-    host.hook(EVALUATE_HOOK, json!({"met":true}));
     model_reply(&host, r#"{"met":true}"#)?;
     let ctx = host.context();
     let judge = PluginGoalEvaluator::new(&ctx, Some(SessionId::new()))
@@ -377,7 +409,6 @@ fn utf8_payload_lengths_are_bytes_and_the_24_kib_limit_is_exact()
 #[tokio::test]
 async fn authorized_utf8_oversize_fails_without_truncation_or_fallback() -> Result<(), CallError> {
     let host = TestHost::new(BUNDLE_ID);
-    host.hook(EVALUATE_HOOK, json!({"met": true, "reason": "legacy"}));
     model_reply(&host, r#"{"met":true,"reason":"model"}"#)?;
     let ctx = host.context();
     let judge = PluginGoalEvaluator::new(&ctx, Some(SessionId::new()))

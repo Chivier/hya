@@ -348,6 +348,7 @@ describe("handleMessage", () => {
         tools: [],
         hooks: [{ name: "chat.params" }],
         skills: [],
+        mounts: [{ point: "hya.hook/chat.params", topology: "pipeline", mode: "scoped" }],
       },
     });
   });

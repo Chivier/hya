@@ -11,7 +11,7 @@ async fn load_encoded(
     catalog: &PreparedCatalog,
     encoding: w::Encoding,
 ) -> CachedBundleSource {
-    let mut preload = Negotiated::load_for_host(catalog.runtime_bundle(), false, true).unwrap();
+    let mut preload = Negotiated::load(catalog.runtime_bundle(), false).unwrap();
     // Select one of the two real negotiated encodings before attachment.
     // The client still checks the grant on every invocation.
     let lazy = Arc::get_mut(&mut preload.loaded).unwrap();
@@ -63,9 +63,7 @@ async fn hya_bus_large_invoke_roundtrips_through_both_ordinary_rpc_encodings() {
         "🚀".repeat(40 * 1024)
     );
     for encoding in [w::Encoding::Protobuf, w::Encoding::Protojson] {
-        let f =
-            Fixture::build_with_policy(Vec::new(), false, false, Vec::new(), None, Some(&policy()))
-                .await;
+        let f = Fixture::build_without_direct_load().await;
         let client = load_encoded(&f, &consumer, encoding).await;
         let service = load_encoded(&f, &provider, encoding).await;
         let bundles =
@@ -108,38 +106,26 @@ async fn hya_bus_large_invoke_roundtrips_through_both_ordinary_rpc_encodings() {
             "bytes": text.trim().len(),
         });
         assert_eq!(run().await, expected);
-        // A live admission change must still apply to a payload in an attachment.
-        let path = f._dir.path().join("bus-policy.json");
-        let mut restricted: Value = serde_json::from_str(&policy()).unwrap();
-        restricted["discover_only"] = json!(true);
-        std::fs::write(&path, restricted.to_string()).unwrap();
-        f.host.bus.policy.reload();
-        assert_eq!(run().await, json!({"error":STATUS_PERMISSION_DENIED}));
-        std::fs::write(path, policy()).unwrap();
-        f.host.bus.policy.reload();
-        assert_eq!(run().await, expected);
-        assert!(f.host.bus.waits.is_empty());
         drop(driver);
         runtime.shutdown_sources().await;
     }
 }
 
 fn context(f: &Fixture) -> CallContext {
-    CallContext {
-        session: f.root,
-        caller: "test/bus-client".into(),
-        caller_instance: u64::MAX,
-        deadline_mono_ns: 0,
-        cancel: CancellationToken::new(),
-    }
+    CallContext::new(
+        f.root,
+        "test/bus-client",
+        u64::MAX,
+        0,
+        CancellationToken::new(),
+    )
 }
 
 #[tokio::test]
 async fn hya_bus_legacy_provider_receives_only_inline_requests() {
-    let f = Fixture::build_with_policy(Vec::new(), false, false, Vec::new(), None, Some(&policy()))
-        .await;
+    let f = Fixture::build_without_direct_load().await;
     let catalog = prepare("b", "apis, services");
-    let mut preload = Negotiated::load_for_host(catalog.runtime_bundle(), false, true).unwrap();
+    let mut preload = Negotiated::load(catalog.runtime_bundle(), false).unwrap();
     // Simulate an old peer. A stale cached descriptor must not grant support
     // for attached requests when the live peer never advertised it.
     let lazy = Arc::get_mut(&mut preload.loaded).unwrap();
@@ -147,9 +133,14 @@ async fn hya_bus_legacy_provider_receives_only_inline_requests() {
     lazy.loaded_for_test().unwrap().description.bus_attachments = false;
     let source = start_peer(&f, &catalog, preload).await;
     let generation = source.native.as_ref().unwrap();
-    let offers = bus::offers(generation, &f.host).unwrap();
+    let offers = bus::offers(generation).unwrap().contracts;
     let offer = &offers[0];
-    let invoke = |bytes| offer.endpoint.execute(context(&f), &offer.spec, bytes);
+    let invoke = async |bytes| {
+        let reply = offer
+            .endpoint
+            .execute(context(&f), Some(&offer.spec), bytes);
+        reply.await.map(|reply| reply.payload)
+    };
     let mut bytes = br#"{"locale":"en","text":" ok "}"#.to_vec();
     bytes.resize(BINARY_MAX_PAYLOAD + 1, b' ');
     assert_eq!(invoke(bytes.clone()).await, Err(Error::Incompatible));
@@ -157,7 +148,6 @@ async fn hya_bus_legacy_provider_receives_only_inline_requests() {
     assert_eq!(invoke(bytes).await.unwrap(), br#"{"normalized":"ok"}"#);
     generation.stop_services().await;
     assert!(generation.loaded.bus.drained());
-    assert!(f.host.bus.waits.is_empty());
     let report = generation.loaded.get_if_loaded().unwrap().shutdown().await;
     assert_eq!(report.finish_status, Some(STATUS_OK));
     assert_eq!((report.leaked_handles, report.leaked_slabs), (0, 0));
@@ -165,15 +155,19 @@ async fn hya_bus_legacy_provider_receives_only_inline_requests() {
 
 #[tokio::test]
 async fn hya_bus_execute_rejects_provider_faults_and_releases_every_generation() {
-    let f = Fixture::build_with_policy(Vec::new(), false, false, Vec::new(), None, Some(&policy()))
-        .await;
+    let f = Fixture::build_without_direct_load().await;
     let catalog = prepare("b", "apis, services");
     for encoding in [w::Encoding::Protobuf, w::Encoding::Protojson] {
         let source = load_encoded(&f, &catalog, encoding).await;
         let generation = source.native.as_ref().unwrap();
-        let offers = bus::offers(generation, &f.host).unwrap();
+        let offers = bus::offers(generation).unwrap().contracts;
         let offer = &offers[0];
-        let invoke = |bytes| offer.endpoint.execute(context(&f), &offer.spec, bytes);
+        let invoke = async |bytes| {
+            let reply = offer
+                .endpoint
+                .execute(context(&f), Some(&offer.spec), bytes);
+            reply.await.map(|reply| reply.payload)
+        };
 
         for input in [BINARY_MAX_PAYLOAD, BINARY_MAX_PAYLOAD + 1, 256 * 1024] {
             for (mode, expected) in [
@@ -214,7 +208,6 @@ async fn hya_bus_execute_rejects_provider_faults_and_releases_every_generation()
         assert_eq!(invoke(Vec::new()).await, Err(Error::Unavailable));
         assert!(generation.loaded.bus.drained());
         assert!(generation.services.iter().all(|s| s.leases_drained()));
-        assert!(f.host.bus.waits.is_empty());
         let report = generation.loaded.get_if_loaded().unwrap().shutdown().await;
         assert_eq!(report.finish_status, Some(STATUS_OK));
         assert!(report.service_errors.is_empty());
@@ -241,6 +234,7 @@ fn hya_bus_execute_envelope_limit_precedes_contract_validation() {
             Packet::<_, Attachment>::new(ExecuteCapabilityResponse {
                 exact: Some(exact),
                 payload: vec![0xff; BINARY_MAX_PAYLOAD],
+                prepared_event_offers: Vec::new(),
             })
             .encode(enc)
             .unwrap()

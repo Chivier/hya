@@ -67,7 +67,6 @@ fn native_cli_candidate(
         source_digest,
         prepared_digest: prep.digest().into(),
         prepared_bytes: prep.bytes().to_vec(),
-        installed_at: 1,
     };
     (prep, cand)
 }
@@ -98,7 +97,6 @@ fn agent_candidate(
         source_digest,
         prepared_digest: prep.digest().into(),
         prepared_bytes: prep.bytes().to_vec(),
-        installed_at: 10,
     }
 }
 
@@ -200,7 +198,7 @@ async fn forged_fast_cache_and_sql_tampering_demote_and_invalidate()
             let prepared =
                 PreparedCatalog::decode(&collision.prepared_bytes, &collision.prepared_digest)?;
             let verified =
-                VerifiedInstallCandidate::from_prepared(collision.source_digest, &prepared, 2)?;
+                VerifiedInstallCandidate::from_prepared(collision.source_digest, &prepared)?;
             assert!(matches!(
                 reg.plan_install_batch_verified(
                     &[],
@@ -569,7 +567,6 @@ async fn stage_native_for_abi_restores_listing_js_successor_and_waits_out_lock()
         source_digest: [9; 32],
         prepared_digest: prep.digest().into(),
         prepared_bytes: prep.bytes().to_vec(),
-        installed_at: 2,
     };
     let rollback = reg
         .stage_native_for_abi(generation, &[], vec![(js, None)])
@@ -789,7 +786,6 @@ async fn legacy_v0592_profile_migration_notices_and_disable_cleanup()
             source_digest: [rev; 32],
             prepared_digest: prep.digest().to_owned(),
             prepared_bytes: prep.bytes().to_vec(),
-            installed_at: i64::from(rev),
         }
     };
 
@@ -934,7 +930,7 @@ async fn batch_install_is_atomic_idempotent_and_rejects_duplicate_conflicts()
         let verify = |cand: BundleInstallCandidate| {
             let prepared =
                 PreparedCatalog::decode(&cand.prepared_bytes, &cand.prepared_digest).unwrap();
-            VerifiedInstallCandidate::from_prepared(cand.source_digest, &prepared, 1).unwrap()
+            VerifiedInstallCandidate::from_prepared(cand.source_digest, &prepared).unwrap()
         };
         for (id, version, ns) in [
             ("test/second", "1.0.0", "shared"),
@@ -1094,7 +1090,6 @@ fn build_archive_fixture(version: &str) -> CachedArchiveFixture {
         source_digest: sha,
         prepared_digest: prep.digest().into(),
         prepared_bytes: prep.bytes().to_vec(),
-        installed_at: 42,
     };
     let prov = BundleInstallProvenance {
         archive: ProvenanceArchive::Inline(archive.clone()),
@@ -1179,7 +1174,6 @@ async fn streaming_native_archive_requires_the_signed_bytes_and_full_contents()
         source_digest: sha,
         prepared_digest: prep.digest().into(),
         prepared_bytes: prep.bytes().to_vec(),
-        installed_at: 1,
     };
     let prov = BundleInstallProvenance {
         archive: ProvenanceArchive::Inline(archive.clone()),
@@ -1347,7 +1341,7 @@ async fn checked_install_requires_official_provenance_and_protects_skipped_membe
         let (_, _, cand, prov) = archive_fixture("1.0.0");
         let arch_path = archive_path_in(reg.archive_cache_dir().unwrap(), &cand.source_digest);
         let (_, prep, next, next_prov) = archive_fixture("1.1.0");
-        let verified = VerifiedInstallCandidate::from_prepared(next.source_digest, &prep, 2)?;
+        let verified = VerifiedInstallCandidate::from_prepared(next.source_digest, &prep)?;
         let policy = NamespaceInstallPolicy::DenyConflicts;
         assert_eq!(
             reg.plan_install_batch_refs(&[], policy, &[&verified])
@@ -1408,7 +1402,7 @@ async fn checked_install_requires_official_provenance_and_protects_skipped_membe
             let cand = agent_candidate("test/other", "1.0.0", namespace, "other", None, [2; 32]);
             let prep =
                 PreparedCatalog::decode(&cand.prepared_bytes, &cand.prepared_digest).unwrap();
-            VerifiedInstallCandidate::from_prepared(cand.source_digest, &prep, 2).unwrap()
+            VerifiedInstallCandidate::from_prepared(cand.source_digest, &prep).unwrap()
         };
         let collision = other(prep.bundles()[0].namespace());
         assert!(matches!(
@@ -1490,7 +1484,7 @@ async fn checked_batch_reverifies_skipped_official_bundle_at_commit()
     }];
     let incoming = agent_candidate("test/other", "1.0.0", "other", "other", None, [2; 32]);
     let prepared = PreparedCatalog::decode(&incoming.prepared_bytes, &incoming.prepared_digest)?;
-    let incoming = VerifiedInstallCandidate::from_prepared(incoming.source_digest, &prepared, 2)?;
+    let incoming = VerifiedInstallCandidate::from_prepared(incoming.source_digest, &prepared)?;
     let items = [(&incoming, false)];
     let plan = || installer.plan_install_batch_checked(&[], policy, &items, &required, true);
     let install = || {
@@ -1653,7 +1647,7 @@ async fn archive_reclamation_is_namespaced_preserves_concurrent_reinstall_and_cl
         let arch_dir = installer.archive_cache_dir().unwrap();
         let arch_path = archive_path_in(arch_dir, &cand.source_digest);
         assert!(prov.externalize_into(arch_dir));
-        let verified = VerifiedInstallCandidate::from_prepared(cand.source_digest, &prep, 2)?;
+        let verified = VerifiedInstallCandidate::from_prepared(cand.source_digest, &prep)?;
 
         let lock = installer.lock_archives(false).await?.unwrap();
         let exclusive = File::options()
@@ -1825,7 +1819,7 @@ async fn external_archive_storage_memory_fallback_and_inline_repair()
     let arch_dir = dir.path().join("archives");
     assert!(pre_ext_prov.externalize_into(&arch_dir));
     assert!(pre_ext_prov.archive_bytes().is_none());
-    let verified_cand = VerifiedInstallCandidate::from_prepared(sha, &prep, 43)?;
+    let verified_cand = VerifiedInstallCandidate::from_prepared(sha, &prep)?;
     let outcomes = reg
         .install_batch_verified(
             &[],
@@ -2049,5 +2043,97 @@ async fn identity_snapshot_never_tears_generation_and_commit_id_under_concurrent
         );
         assert_eq!(hist_gen1, gen1_commit);
     }
+    Ok(())
+}
+
+/// A bundle with the tool `peek`, which also answers to `look`.
+fn peek_candidate(id: &str, version: &str) -> BundleInstallCandidate {
+    let manifest = format!(
+        "kind: Bundle\nschema_version: 2\nidentity: {{ id: {id}, version: {version}, publisher: test }}\nruntime: {{ kind: js, mode: process, command: [python3, '${{BUNDLE_ROOT}}/run.py'] }}\nassets: [{{ id: run, path: run.py }}]\nresources:\n  tools: [{{ id: peek, path: peek.json, aliases: [look] }}]\n"
+    );
+    let files = [
+        ("bundle.yaml", manifest),
+        ("run.py", "pass".into()),
+        ("peek.json", "{}".into()),
+    ];
+    let files = files.map(|(path, text)| crate::bundle::SourceFile::new(path, text));
+    let prep = crate::bundle::prepare::prepare_package(crate::bundle::BundleSource::new(
+        id,
+        files.to_vec(),
+    ))
+    .unwrap();
+    BundleInstallCandidate {
+        source_digest: crate::bundle::validation::digest_bytes(prep.bytes())
+            .as_bytes()
+            .first_chunk()
+            .copied()
+            .unwrap(),
+        prepared_digest: prep.digest().to_owned(),
+        prepared_bytes: prep.bytes().to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn an_update_keeps_the_install_time_and_a_shared_tool_name_blocks_nothing()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("registry.sqlite3");
+    let reg = open_registry(&path.to_string_lossy()).await?;
+    let install = async |id: &str, version: &str| {
+        let deny = NamespaceInstallPolicy::DenyConflicts;
+        reg.install(&[], deny, peek_candidate(id, version)).await
+    };
+    let times = async || -> Result<(i64, i64), BundleRegistryError> {
+        let snapshot = reg.verified_profile("default").await?;
+        let time = |id: &str| snapshot.installed_at[id];
+        Ok((time("test/a"), time("test/b")))
+    };
+    install("test/a", "1.0.0").await?;
+    // Both export `peek` and `look`.
+    install("test/b", "1.0.0").await?;
+    let first = times().await?;
+    assert!(first.0 < first.1);
+    install("test/a", "2.0.0").await?;
+    assert_eq!(times().await?, first);
+    reg.uninstall("test/a").await?;
+    install("test/a", "2.0.0").await?;
+    let again = times().await?;
+    assert_eq!(again.1, first.1);
+    assert!(again.0 > again.1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_batch_is_ordered_as_requested_and_after_every_installed_bundle()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let reg = open_registry(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+    let deny = NamespaceInstallPolicy::DenyConflicts;
+    let order = async || -> Result<Vec<String>, BundleRegistryError> {
+        let snapshot = reg.verified_profile("default").await?;
+        let mut rows: Vec<_> = snapshot.installed_at.into_iter().collect();
+        rows.sort_by_key(|(_, time)| *time);
+        assert!(
+            rows.windows(2).all(|pair| pair[0].1 < pair[1].1),
+            "{rows:?}"
+        );
+        Ok(rows.into_iter().map(|(id, _)| id).collect())
+    };
+    let batch = |ids: &[&str]| {
+        ids.iter()
+            .map(|id| (peek_candidate(id, "1.0.0"), None))
+            .collect()
+    };
+    reg.install_batch_with_provenance(&[], deny, batch(&["test/c", "test/a", "test/b"]))
+        .await?;
+    assert_eq!(order().await?, ["test/c", "test/a", "test/b"]);
+    // The clock was ahead when these were installed.
+    sqlx::query("UPDATE installed_bundle SET installed_at = installed_at + 1000000000")
+        .execute(&reg.pool)
+        .await?;
+    reg.install_batch_with_provenance(&[], deny, batch(&["test/z", "test/d"]))
+        .await?;
+    let all = ["test/c", "test/a", "test/b", "test/z", "test/d"];
+    assert_eq!(order().await?, all);
     Ok(())
 }

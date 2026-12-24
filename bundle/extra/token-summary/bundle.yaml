@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya-extra/token-summary
-  version: "0.1.1"
+  version: "0.1.2"
   publisher: hya-extra
 check:
   command: [bun, test, --pass-with-no-tests]
@@ -29,3 +29,11 @@ apis:
     path: /usage
     description: Per-model token usage of the session tree
     response_schema: schemas/usage.json
+mounts:
+  exports:
+    - point: hya.tool/token_summary
+      topology: exclusive
+      mode: scoped
+    - point: hya.api/token-summary
+      topology: exclusive
+      mode: scoped

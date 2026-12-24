@@ -58,6 +58,10 @@
   "hya.native.v3.ViewRef": {
     "cut": "18446744073709551615"
   },
+  "hya.native.v3.bundle.AcceptBusStreamRequest": {
+    "handle": "18446744073709551615",
+    "streamId": "18446744073709551615"
+  },
   "hya.native.v3.bundle.AdmitRequest": {
     "handle": "18446744073709551615"
   },
@@ -193,6 +197,9 @@
   "hya.native.v3.handshake.Export": {
     "handle": "18446744073709551615"
   },
+  "hya.native.v3.handshake.MountOffer": {
+    "handle": "18446744073709551615"
+  },
   "hya.native.v3.handshake.Registration": {
     "handle": "18446744073709551615"
   },
@@ -255,6 +262,13 @@
   },
   "hya.native.v3.host.MeasureResponse": {
     "projectionRevision": "18446744073709551615"
+  },
+  "hya.native.v3.host.OpenBusStreamRequest": {
+    "globalByteCap": "18446744073709551615",
+    "sessionByteCap": "18446744073709551615"
+  },
+  "hya.native.v3.host.OpenBusStreamResponse": {
+    "streamId": "18446744073709551615"
   },
   "hya.native.v3.host.PostWriteEffect": {
     "reservationToken": "18446744073709551615"

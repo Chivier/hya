@@ -49,6 +49,8 @@ pub struct EngineSettings {
     pub(crate) startup_providers: Option<Arc<StartupProviders>>,
     pub(crate) file: FileConfig,
     config_file: Option<PathBuf>,
+    /// The launch chose its own bundles instead of the configured ones.
+    bundles_overridden: bool,
     pub(crate) permissions_store: Option<Arc<PermissionsStore>>,
     pub(crate) launch_trust: ProjectTrustStatus,
     pub(crate) permission_mode: RuntimePermissionMode,
@@ -101,6 +103,15 @@ impl EngineSettings {
         self
     }
 
+    /// Whether the runtime uses its configuration file, every builtin tool and
+    /// the configured bundles, rather than a set reduced for one launch.
+    pub(crate) fn has_whole_installation(&self) -> bool {
+        cfg!(feature = "builtins")
+            && self.config_file.is_some()
+            && self.base_tools.is_none()
+            && !self.bundles_overridden
+    }
+
     pub(crate) fn take_base_tools(&mut self) -> Option<crate::tool::ToolRegistry> {
         self.base_tools.take().map(|t| t.0)
     }
@@ -137,6 +148,7 @@ impl EngineSettings {
     }
     pub fn set_builtin_bundles(&mut self, s: BuiltinBundleSelection) {
         self.file.bundles.builtin = s;
+        self.bundles_overridden = true;
     }
     pub fn mcp_servers(&self) -> BTreeMap<String, McpServerConfig> {
         self.file.mcp.clone()

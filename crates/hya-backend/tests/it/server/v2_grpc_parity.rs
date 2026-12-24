@@ -497,6 +497,7 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
     use pb::agent_models_client::AgentModelsClient;
     use pb::auth_client::AuthClient;
     use pb::bundle_api_client::BundleApiClient;
+    use pb::bus_client::BusClient;
     use pb::catalog_client::CatalogClient;
     use pb::events_client::EventsClient;
     use pb::interactions_client::InteractionsClient;
@@ -585,6 +586,8 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
     }
     pages! {
         BundleApiClient::list_bundle_apis => "BundleApi.ListBundleApis", "/v2/bundle-apis", sd.clone();
+        BusClient::list_conflicts => "Bus.ListConflicts", "/v2/bus/conflicts", sd.clone();
+        BusClient::list_mounts => "Bus.ListMounts", "/v2/bus/mounts", sd.clone();
     }
     unavailable! {
         CatalogClient::list_bundle_registries => "Catalog.ListBundleRegistries",

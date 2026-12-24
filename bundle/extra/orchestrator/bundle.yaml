@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya-extra/orchestrator
-  version: "0.1.1"
+  version: "0.1.2"
   publisher: hya-extra
 runtime:
   kind: js
@@ -56,3 +56,20 @@ agents:
         - harness:tool/glob
         - harness:tool/write
         - harness:tool/edit
+mounts:
+  exports:
+    - point: hya.tool/workflow
+      topology: exclusive
+      mode: scoped
+    - point: hya.agent/orchestrator
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/orchestrator-scout
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/orchestrator-runner
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/orchestrator-editor
+      topology: exclusive
+      mode: pure

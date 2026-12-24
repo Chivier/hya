@@ -9,12 +9,13 @@ export const viewKeyHelp = [
   { group: "Mcp" as const, keys: "↑↓ / Enter / c / x / a / r / / / Esc", description: "Navigate servers/tools, connect, disconnect, OAuth login, refresh, filter, back/close" },
   { group: "Skills" as const, keys: "↑↓ / PgUp/Dn / Enter / u / y / r / / / Esc", description: "Browse skills, view body, use /skill:<name>, copy path, refresh, filter, back/close" },
   { group: "Bundles" as const, keys: "↑↓ / Enter / i / x / e / t / r / / / Esc", description: "Browse bundles, details, install, uninstall, enable/disable, trust/untrust TUI, refresh, filter" },
+  { group: "Bus" as const, keys: "↑↓ / Enter / u / d / a / p / c / r / / / Esc", description: "Browse bus mount tree, inspect provider order/pipeline, move a tool provider up/down, return to the default order, save for you or the project, toggle conflicts and shared tools, refresh, filter" },
   { group: "Agents" as const, keys: "↑↓ / Enter / m / t / c / r / / / Esc", description: "Select primary agent, pick model/effort, clear remembered model, refresh, filter" },
   { group: "Rules" as const, keys: "↑↓ / d / Enter / r / / / Esc", description: "Browse saved rules & grants, revoke/delete (Enter confirms), refresh, filter" },
   { group: "Diff" as const, keys: "↑↓ / PgUp/Dn / Home/End / n/p / r / Esc", description: "Scroll diff, next/previous file, reload, close" },
 ]
 
-export const helpGroups = ["Composer", "Vim", "Transcript", "Turns", "Prompts", "Modes", "Pickers", "Layout", "Providers", "Diff", "Mcp", "Bundles", "Rules", "Agents", "Skills", "Views", "App", "Commands"] as const
+export const helpGroups = ["Composer", "Vim", "Transcript", "Turns", "Prompts", "Modes", "Pickers", "Layout", "Providers", "Diff", "Mcp", "Bundles", "Bus", "Rules", "Agents", "Skills", "Views", "App", "Commands"] as const
 export type HelpGroup = (typeof helpGroups)[number]
 export interface HelpRow { group: HelpGroup; keys: string; description: string; source?: "local" | "server" | "skill" }
 export const helpPickerHint = "↑↓ scroll · type to filter (a key, a command, or a group) · Esc closes"

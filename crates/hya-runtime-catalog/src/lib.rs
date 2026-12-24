@@ -11,6 +11,7 @@ pub mod catalog_scope;
 pub mod chat_params;
 pub mod hooks;
 pub mod hya_bus;
+pub mod mount_table;
 pub mod permission_mode;
 pub mod runtime_registry;
 mod source;
@@ -22,7 +23,7 @@ pub use runtime_registry::{
     AgentModelConfiguration, AgentResourcePolicy, BundleCommandTemplate, CatalogPublisher,
     RuntimeCandidate, RuntimeEffectiveManifest, RuntimeInput, RuntimeRefreshError, RuntimeRegistry,
     RuntimeSnapshot, RuntimeSource, RuntimeSourceExport, RuntimeSourceId, RuntimeSourceKind,
-    RuntimeSourceManifest, ScopeOverlay, SourceSchema, TurnBinding,
+    RuntimeSourceManifest, ScopeOverlay, SourceSchema, ToolOffer, TurnBinding,
 };
 pub use source::{PushService, RuntimeSourceOwner};
 

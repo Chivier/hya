@@ -344,6 +344,10 @@ impl V3Client {
         self.tools().metrics.snapshot()
     }
 
+    /// Whether this generation still admits new calls.
+    pub fn accepts_calls(&self) -> bool {
+        self.outbound.accepts_calls()
+    }
     pub(super) fn tools(&self) -> &Arc<CompletionHub> {
         &self.bindings.tools
     }
@@ -426,6 +430,41 @@ impl V3Client {
         self.check_encoding(opts.encoding)?;
         self.outbound
             .invoke(opts, payload, frame, Some(session), false)
+    }
+
+    /// Start a `Scoped` `CapabilityProvider` invocation with a session-scoped
+    /// `context_token` (no `EXECUTE_ONLY` bit), optional event stager, and the
+    /// executed layer and call chain for `InvokeNext`.
+    pub fn invoke_scoped_capability(
+        &self,
+        session: SessionId,
+        opts: CallOptions,
+        payload: Payload,
+        stage: Option<Arc<EventStager>>,
+        layer: Option<super::BusLayer>,
+        call_chain: crate::tool::call_chain::CallChain,
+    ) -> Result<Call, ffi::StatusCode> {
+        self.check_encoding(opts.encoding)?;
+        let id = next_call_id().ok_or(ffi::STATUS_RESOURCE_EXHAUSTED)?;
+        let scope = scope::Scope {
+            session: Some(session),
+            stage,
+            layer,
+            call_chain: Some(call_chain),
+            ..Default::default()
+        };
+        self.outbound
+            .invoke_scoped_capability(id, opts, payload, scope)
+    }
+
+    /// Allocate a host-managed Slab conduit (`conduit_*_batch`) for a native bus stream.
+    pub fn open_bus_conduit(
+        &self,
+        cfg: ffi::ConduitConfig,
+    ) -> Result<(ffi::ConduitHandle, Conduit), ffi::StatusCode> {
+        self.outbound
+            .conduits
+            .open_host(cfg, &self.outbound.runtime)
     }
     /// Run an explicitly requested unary binary driver. The host supplies both
     /// the session and the directory authenticated for this generation. Neither

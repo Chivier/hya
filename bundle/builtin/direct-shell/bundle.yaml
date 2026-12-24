@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/direct-shell
-  version: "0.2.7"
+  version: "0.2.8"
   publisher: hya
 namespace: direct-shell
 runtime:
@@ -11,3 +11,8 @@ runtime:
   crate_dir: native
   capabilities:
     - hooks
+mounts:
+  exports:
+    - point: hya.hook/command.execute.before
+      topology: pipeline
+      mode: scoped

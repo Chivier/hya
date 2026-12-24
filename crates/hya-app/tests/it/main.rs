@@ -108,6 +108,7 @@ impl RegistryRead for Profiles {
         Ok(VerifiedRegistrySnapshot {
             generation: self.generation.load(SeqCst),
             bundles: vec![],
+            installed_at: Default::default(),
             unreadable: vec![],
             profile_overrides: Default::default(),
         })

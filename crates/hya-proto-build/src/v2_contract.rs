@@ -9,13 +9,15 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail, ensure};
 
 const HTTP_METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
-const DIRECT_RPCS: [&str; 7] = [
+const DIRECT_RPCS: [&str; 9] = [
     "StreamSessionEvents",
     "StreamGlobalEvents",
     "OpenMcpSession",
     "StreamPty",
     "InvokeSessionBundleApi",
     "InvokeGlobalBundleApi",
+    "InvokeGlobalLogicalApi",
+    "InvokeSessionLogicalApi",
     "WaitTurn",
 ];
 

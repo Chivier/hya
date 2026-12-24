@@ -8,7 +8,6 @@ use serde::Deserialize;
 struct Scenario {
     driver: String,
     args: Value,
-    policy: Value,
     runs: Vec<Run>,
     binary: Option<BinaryCase>,
 }
@@ -27,7 +26,8 @@ struct BinaryCase {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Run {
-    grant: bool,
+    /// Whether the provider is enabled.
+    provider: bool,
     replies: Vec<String>,
     expected_stdout: String,
 }
@@ -42,57 +42,36 @@ fn package(key: &str) -> PreparedCatalog {
 async fn hya_bus_external_driver() {
     let file = std::env::var_os("HYA_BUS_SCENARIO").unwrap();
     let scenario: Scenario = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
-    assert!(scenario.runs.iter().any(|r| r.grant));
-    assert!(scenario.runs.iter().any(|r| !r.grant));
+    assert!(scenario.runs.iter().any(|r| r.provider));
+    assert!(scenario.runs.iter().any(|r| !r.provider));
     let replies = scenario
         .runs
         .iter()
         .flat_map(|run| &run.replies)
         .map(|s| FakeStep::text_round(s.as_str()))
         .collect();
-    let policy = scenario.policy.to_string();
-    let f =
-        Fixture::build_with_policy(replies, false, false, Vec::new(), None, Some(&policy)).await;
+    let f = Fixture::build_inner(replies, false, false, Vec::new(), None).await;
     let db = f._dir.path().join("registry.sqlite3");
     let registry = test_registry::connect(db.to_str().unwrap()).await.unwrap();
     let refresh = InstalledBundleRefresh::new(test_registry::source(db))
         .with_config_file(f._dir.path().join("config.toml"))
         .with_host_runtime(f.host.clone());
     let runtime = f.engine.runtime_registry();
-    // Only install an agent here. Keep the host-peer synchronization hooks out of these turns.
-    let agents = crate::bundle::prepare::prepare_package(BundleSource::new(
-        "driver-agent",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                r#"kind: Bundle
-schema_version: 2
-identity: { id: test/host-peer, version: 1.0.0, publisher: test }
-default_agent: build
-agents: [{ id: build, role: main, prompt: build.md }]
-"#,
-            ),
-            SourceFile::new("build.md", "Follow the user's request."),
-        ],
-    ))
-    .unwrap();
-    install_host_peer(&registry, &agents, 1).await;
+    install_host_peer(&registry, &agent_only_catalog(), 1).await;
     install_host_peer(&registry, &package("HYA_BUS_CONSUMER"), 2).await;
-    install_host_peer(&registry, &package("HYA_BUS_PROVIDER"), 3).await;
+    let provider = package("HYA_BUS_PROVIDER");
+    install_host_peer(&registry, &provider, 3).await;
+    let provider = provider.bundle().identity().id.clone();
     assert!(refresh.refresh_explicit(&runtime).await.unwrap());
     f.engine.refresh_session_bundles(f.root).await.unwrap();
     let driver = runtime.native_driver(&scenario.driver).unwrap();
     for run in scenario.runs {
-        std::fs::write(
-            f._dir.path().join("bus-policy.json"),
-            if run.grant {
-                &policy
-            } else {
-                r#"{"rules":[]}"#
-            },
-        )
-        .unwrap();
+        registry
+            .set_bundle_enabled("default", &provider, run.provider)
+            .await
+            .unwrap();
         refresh.refresh_explicit(&runtime).await.unwrap();
+        f.engine.refresh_session_bundles(f.root).await.unwrap();
         if let Some(case) = &scenario.binary {
             let call = driver.run_binary(
                 BinaryDriverRequest {
@@ -109,7 +88,7 @@ agents: [{ id: build, role: main, prompt: build.md }]
             let result = tokio::time::timeout(Duration::from_secs(30), call)
                 .await
                 .unwrap();
-            if run.grant {
+            if run.provider {
                 let reply = result.unwrap();
                 assert_eq!(reply.provider, case.provider);
                 assert_eq!(reply.revision, case.revision);
@@ -118,8 +97,8 @@ agents: [{ id: build, role: main, prompt: build.md }]
                 assert!(matches!(result, Err(HostError::NotFound(_))), "{result:?}");
             }
             eprintln!(
-                "binary grant={} revision={} verified",
-                run.grant, case.revision
+                "binary provider={} revision={} verified",
+                run.provider, case.revision
             );
         }
         let call = driver.run(
@@ -139,7 +118,7 @@ agents: [{ id: build, role: main, prompt: build.md }]
         assert_eq!(report.exit_code, 0);
         assert!(!run.expected_stdout.is_empty());
         assert!(report.stdout.contains(&run.expected_stdout), "{report:?}");
-        eprintln!("grant={} {}", run.grant, report.stdout.trim());
+        eprintln!("provider={} {}", run.provider, report.stdout.trim());
     }
     drop(driver);
     runtime.shutdown_sources().await;

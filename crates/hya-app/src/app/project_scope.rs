@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use anyhow::Context as _;
+
 use crate::app::bundle_config::BundleConfigResolver;
 use crate::app::bundle_runtime::CachedBundleSource;
 use crate::app::config::permissions_file::{path_for_config, runtime_roots_trust};
@@ -16,15 +18,23 @@ use crate::app::installed_bundle_refresh::{
 };
 use crate::app::lock_unpoison;
 use crate::app::project_bundles::{
-    bundle_manifests_are_local, contained_bundle_root, directory_digest,
+    bundle_manifests_are_local, contained_bundle_root, directory_digest, install_times,
     prepare_project_bundle_dir, project_roots_digest, root_bundles_dir,
 };
 use crate::app::project_plugins::{ProjectPluginSettings, ProjectPlugins};
+use crate::app::project_tool_priority::{
+    ProjectPriorityEdit, containing_root, merge_project_priorities, project_tool_priority_path,
+    read_project_priority, untrusted,
+};
+use crate::app::tool_priority::{CONFIRM_EMPTY_AFTER, ToolOrder, ToolPriorityFile, bundle_offers};
 use crate::app::{runtime_reconcile::RuntimeReconciler, runtime_source::ReconcileError};
 use crate::bundle::installed::BundleProfileOverrides;
 use crate::bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
 use crate::core_kernel::CoreError;
-use crate::engine::{CatalogScope, RuntimeCatalogRefresh, RuntimeRegistry, ScopeKey, ScopeOverlay};
+use crate::engine::mount_table::{ScopeTier, ToolPriority};
+use crate::engine::{
+    CatalogScope, RuntimeCatalogRefresh, RuntimeRegistry, ScopeKey, ScopeOverlay, SessionEngine,
+};
 use crate::tool::{Action, PermissionPlane, permission_batch::saved_selector_scope};
 use futures::future::BoxFuture;
 use sha2::Digest as _;
@@ -39,6 +49,7 @@ pub struct ProjectScopeRefresh {
     watched_scopes: Mutex<HashMap<ScopeKey, Vec<(PathBuf, WatchPath)>>>,
     scopes: Mutex<HashMap<ScopeKey, Arc<tokio::sync::Mutex<ProjectSources>>>>,
     config_plugins: Option<ConfigPlugins>,
+    tool_priority: ToolPriorityFile,
 }
 struct ConfigPlugins {
     reconciler: Arc<RuntimeReconciler>,
@@ -60,6 +71,10 @@ struct ProjectSources {
     plugins: ProjectPlugins,
     inline: BTreeMap<String, toml::Table>,
     bundles: BTreeMap<PathBuf, BundleRecord>,
+    /// Install times of the bundles in each `.hya/bundles` directory.
+    installed_at: BTreeMap<PathBuf, BTreeMap<String, i64>>,
+    /// The last valid `.hya/tool-priority.toml` of each root.
+    tool_priority: BTreeMap<PathBuf, ToolPriority>,
 }
 struct ScopedPermission {
     snapshot: Arc<PermissionsFile>,
@@ -99,6 +114,8 @@ struct ScopeInputs {
     permission_preset: Option<String>,
     plugins: BTreeMap<String, crate::plugin::config::PluginEntry>,
     inline: BTreeMap<String, toml::Table>,
+    /// The order of tool providers in each root, or why its file is invalid.
+    tool_priority: BTreeMap<PathBuf, Result<ToolPriority, String>>,
 }
 
 impl RuntimePermissions {
@@ -243,6 +260,7 @@ impl ProjectScopeRefresh {
     #[must_use]
     pub fn new(installed: Arc<InstalledBundleRefresh>) -> Self {
         Self {
+            tool_priority: ToolPriorityFile::new(installed.config_file()),
             installed,
             plugins: ProjectPluginSettings::default(),
             permissions: None,
@@ -273,6 +291,151 @@ impl ProjectScopeRefresh {
         self.plugins = settings;
         self
     }
+    /// Whether this runtime has everything that is installed and may update
+    /// `tool-priority.toml`.
+    pub(crate) fn with_tool_priority_updates(mut self, maintain: bool) -> Self {
+        self.tool_priority = self.tool_priority.maintained(maintain);
+        self
+    }
+    /// Apply an edited `tool-priority.toml`, and bring the file up to date.
+    /// Returns whether the order in use changed.
+    pub fn refresh_tool_priority(&self, runtime: &RuntimeRegistry) -> bool {
+        self.sync_tool_priority(runtime, true)
+    }
+    /// Why the order in use is not the one in `tool-priority.toml`, if it is not.
+    pub fn tool_priority_error(&self) -> Option<String> {
+        self.tool_priority.error()
+    }
+    /// The entries of `tool-priority.toml` in use.
+    pub fn tool_orders(&self) -> BTreeMap<String, ToolOrder> {
+        self.tool_priority.orders_in_use()
+    }
+    /// Set the order of a tool, or return the tool to hya if there are no
+    /// `providers`. Succeeds once the order is in use.
+    pub fn edit_tool_order(
+        &self,
+        runtime: &RuntimeRegistry,
+        tool: &str,
+        providers: Option<&[String]>,
+    ) -> anyhow::Result<()> {
+        let base = self.installed.base_catalogs();
+        let installed = base.registry.as_deref().context(
+            "this hya runs without the installed bundles, so it cannot change the order of tool providers",
+        )?;
+        let file = &self.tool_priority;
+        match providers {
+            Some(providers) => file.set_order(runtime, installed, tool, providers)?,
+            None => file.reset_order(runtime, installed, tool)?,
+        }
+        self.sync_tool_priority(runtime, true);
+        if let Some(error) = file.error() {
+            anyhow::bail!("the order is saved but not in use: {error}");
+        }
+        let orders = file.orders_in_use();
+        let order = orders.get(tool).filter(|o| o.by_user);
+        let snapshot = runtime.active_snapshot();
+        anyhow::ensure!(
+            snapshot.tool_priority().get(tool) == order.map(|o| &o.providers),
+            "the order of {tool} is saved but could not be put to use"
+        );
+        Ok(())
+    }
+    /// Set the order of a tool in the project that contains `dir`, or remove the
+    /// project's entry if there are no `providers`. Succeeds once new turns of
+    /// the project use it.
+    pub async fn edit_project_tool_order(
+        &self,
+        engine: &SessionEngine,
+        dir: &Path,
+        tool: &str,
+        providers: Option<&[String]>,
+    ) -> anyhow::Result<()> {
+        let scope = engine.catalog_scope_for_directory(Some(dir)).await?;
+        let roots = scope.project_roots();
+        let root = containing_root(roots, dir)?;
+        let trusted = || {
+            let permissions = self.permissions_snapshot()?;
+            Ok(runtime_roots_trust(&permissions, roots).trusted_all_roots)
+        };
+        if !trusted()?.contains(&root) {
+            return Err(untrusted(&root));
+        }
+        let binding = engine.bind_scope_runtime(&scope, dir).await?;
+        let known = binding
+            .mount_table()
+            .get(&format!("hya.tool/{tool}"))
+            .is_some()
+            || self.offers_tool(&scope.key(), tool).await;
+        let edit = ProjectPriorityEdit {
+            roots,
+            root: &root,
+            tool,
+            known,
+            providers,
+        };
+        edit.apply(self.installed.config_file(), trusted)?;
+
+        let binding = engine.bind_scope_runtime(&scope, dir).await?;
+        let files = trusted()?;
+        let files = files.iter().map(|root| read_project_priority(root));
+        let files: Vec<_> = files.collect::<anyhow::Result<_>>()?;
+        let saved = merge_project_priorities(&files);
+        anyhow::ensure!(
+            binding.mount_table().scope_priority().get(tool) == saved.get(tool),
+            "the order of {tool} is saved but could not be put to use"
+        );
+        Ok(())
+    }
+    /// Whether an installed bundle or one of the project has the tool, even if
+    /// it is disabled.
+    async fn offers_tool(&self, key: &ScopeKey, tool: &str) -> bool {
+        let has = |catalog: &PreparedCatalog| {
+            bundle_offers(catalog.bundle(), 0)
+                .iter()
+                .any(|offer| offer.tool == tool)
+        };
+        let base = self.installed.base_catalogs();
+        if let Some(registry) = &base.registry
+            && registry.bundles.iter().any(|catalog| has(catalog))
+        {
+            return true;
+        }
+        let scope = self.scope_state(key);
+        let scope = scope.lock().await;
+        let mut bundles = scope.bundles.values().filter_map(|b| b.published.as_ref());
+        bundles.any(|b| has(&b.catalog))
+    }
+    /// Whether this process ignores every order of tool providers.
+    fn is_pure(&self) -> bool {
+        self.config_plugins.as_ref().is_some_and(|c| c.pure)
+    }
+    fn sync_tool_priority(&self, runtime: &RuntimeRegistry, force: bool) -> bool {
+        let base = self.installed.base_catalogs();
+        let unconfirmed = self.tool_priority.unconfirmed();
+        let known = unconfirmed();
+        let changed =
+            self.tool_priority
+                .refresh(runtime, base.registry.as_deref(), base.revision, force);
+        if !known
+            && unconfirmed()
+            && let Ok(tokio) = tokio::runtime::Handle::try_current()
+        {
+            let look_again = self.changes.invalidator();
+            tokio.spawn(async move {
+                // A pass that runs now may miss the call, so repeat it.
+                let mut delay = CONFIRM_EMPTY_AFTER;
+                loop {
+                    tokio::time::sleep(delay).await;
+                    if !unconfirmed() {
+                        break;
+                    }
+                    look_again();
+                    delay *= 2;
+                }
+            });
+        }
+        changed
+    }
     pub(crate) fn with_permissions(mut self, permissions: Option<RuntimePermissions>) -> Self {
         self.permissions = permissions;
         self
@@ -293,6 +456,7 @@ impl ProjectScopeRefresh {
         let mut global = vec![
             (cfg.to_owned(), WatchPath::File),
             (cfg.with_file_name("profiles"), WatchPath::Tree),
+            (self.tool_priority.path().to_owned(), WatchPath::File),
             (super::config::user_bundle_config_root(cfg), WatchPath::Tree),
         ];
         global.extend(
@@ -415,7 +579,8 @@ impl ProjectScopeRefresh {
             }
         };
         let Some(cfg) = &self.config_plugins else {
-            return inst.await;
+            let changed = inst.await;
+            return Ok(self.sync_tool_priority(runtime, explicit) | changed?);
         };
         if cfg.pure {
             return Ok(false);
@@ -423,6 +588,7 @@ impl ProjectScopeRefresh {
         let before = runtime.effective_manifest().generation;
         let a = inst.await;
         let b = Self::refresh_config_plugins(cfg, explicit).await;
+        self.sync_tool_priority(runtime, explicit);
         a?;
         b?;
         Ok(runtime.effective_manifest().generation != before)
@@ -535,6 +701,7 @@ impl ProjectScopeRefresh {
                 permission_preset: self.permissions.as_ref().and_then(|p| p.preset.clone()),
                 plugins: BTreeMap::new(),
                 inline: BTreeMap::new(),
+                tool_priority: BTreeMap::new(),
             }
         } else {
             ScopeInputs::scan(
@@ -544,6 +711,7 @@ impl ProjectScopeRefresh {
                 self.installed.config_file().to_path_buf(),
                 cached_bundles,
                 snap.clone(),
+                self.is_pure(),
             )
             .await?
         };
@@ -577,6 +745,22 @@ impl ProjectScopeRefresh {
             || state.base_revision != base.revision
             || state.roots != roots
             || (roots.is_empty() && fp_changed);
+        // An invalid file leaves the last valid order of its root in place.
+        let mut invalid_orders = Vec::new();
+        let mut tool_priority = BTreeMap::new();
+        for (root, order) in inputs.tool_priority {
+            let order = order.or_else(|e| {
+                invalid_orders.push(format!(
+                    "keeping the last valid order of tool providers: {e}"
+                ));
+                state.tool_priority.get(&root).cloned().ok_or(())
+            });
+            if let Ok(order) = order {
+                tool_priority.insert(root, order);
+            }
+        }
+        changed |= state.tool_priority != tool_priority;
+        state.tool_priority = tool_priority;
         let retained_plugins = prev_overlay.map_or_else(Vec::new, |o| o.plugin_sources.clone());
         let (plugin_sources, plugin_errors, plugins_changed) =
             crate::plugin::child_io::io_tasks::scope(
@@ -592,6 +776,7 @@ impl ProjectScopeRefresh {
             .await;
         let mut errors: Vec<_> = plugin_errors
             .into_iter()
+            .chain(invalid_orders)
             .map(|e| (key.to_string(), e))
             .collect();
         let base_start = errors.len();
@@ -623,6 +808,19 @@ impl ProjectScopeRefresh {
                 })
                 .collect()
         };
+        if scan {
+            let times = roots.iter().map(|root| {
+                let dir = root_bundles_dir(root);
+                let times = install_times(&dir).unwrap_or_else(|error| {
+                    tracing::warn!(%error, "ignoring the install times of project bundles");
+                    BTreeMap::new()
+                });
+                (dir, times)
+            });
+            let times: BTreeMap<_, _> = times.collect();
+            changed |= state.installed_at != times;
+            state.installed_at = times;
+        }
         let present: BTreeSet<_> = dirs.iter().cloned().collect();
         state.bundles.retain(|d, r| {
             let keep = present.contains(d);
@@ -677,7 +875,13 @@ impl ProjectScopeRefresh {
             let need_prep = cfg_changed
                 || enabled_changed
                 || (scan && (rec.attempted != attempted || rec.attempted.is_none()))
-                || (explicit && rec.error.is_some());
+                || (explicit
+                    && (rec.error.is_some()
+                        || rec
+                            .published
+                            .iter()
+                            .flat_map(|p| p.sources.values())
+                            .any(CachedBundleSource::failed)));
             if need_prep {
                 rec.attempted = attempted;
                 let res = match digest {
@@ -766,6 +970,7 @@ impl ProjectScopeRefresh {
                 .collect();
             let mut pb_dirs = BTreeMap::new();
             let mut srcs = BTreeMap::new();
+            let mut b_srcs = Vec::new();
             for dir in &dirs {
                 let Some(p) = state.bundles[dir].published.as_ref() else {
                     continue;
@@ -773,10 +978,16 @@ impl ProjectScopeRefresh {
                 if !proj_cats.iter().any(|c| std::ptr::eq(*c, &p.catalog)) {
                     continue;
                 }
-                pb_dirs.insert(p.catalog.bundle().identity().id.clone(), dir.clone());
+                let id = &p.catalog.bundle().identity().id;
+                pb_dirs.insert(id.clone(), dir.clone());
                 srcs.extend(p.sources.clone());
+                let times = dir.parent().and_then(|root| state.installed_at.get(root));
+                let time = times.and_then(|t| t.get(id)).copied().unwrap_or_default();
+                b_srcs.extend(p.sources.values().map(|c| {
+                    let source = c.source.clone().with_scope_tier(ScopeTier::Project);
+                    source.with_installed_at(time)
+                }));
             }
-            let mut b_srcs: Vec<_> = srcs.values().map(|c| c.source.clone()).collect();
             b_srcs.extend(runtime.published_bundle_sources().into_iter().filter(|s| {
                 !s.is_stateful()
                     && ids.contains(s.id().configured_id())
@@ -797,6 +1008,11 @@ impl ProjectScopeRefresh {
             fingerprint: inputs.fingerprint,
             trusted_skill_roots: Some(skill_roots.clone()),
             permission: state.policy.as_ref().map(|p| p.plane.clone()),
+            tool_priority: merge_project_priorities(
+                roots
+                    .iter()
+                    .filter_map(|root| state.tool_priority.get(root)),
+            ),
         };
         if !has_proj {
             runtime.publish_scope_inheriting_base(key.clone(), overlay)
@@ -823,6 +1039,9 @@ impl ProjectScopeRefresh {
         explicit: bool,
     ) -> Result<bool, CoreError> {
         self.collect(runtime);
+        if explicit {
+            runtime.retry_unavailable_providers();
+        }
         if scope.roots().iter().all(|r| r.as_os_str().is_empty()) {
             if let Some(p) = &self.permissions {
                 p.refresh_global().await.map_err(inv_err)?;
@@ -892,6 +1111,7 @@ impl ScopeInputs {
         config_file: PathBuf,
         cached_bundles: Option<[u8; 32]>,
         permissions: Arc<PermissionsFile>,
+        pure: bool,
     ) -> Result<Self, CoreError> {
         let rev = base.revision;
         tokio::task::spawn_blocking(move || {
@@ -940,12 +1160,21 @@ impl ScopeInputs {
             h.update(bundle_inputs);
             h.update(p_dig);
             h.update(serde_json::to_vec(&inline).map_err(|e| CoreError::Invalid(e.to_string()))?);
+            let orders = roots.iter().filter(|_| !pure).map(|root| {
+                let order = read_project_priority(root).map_err(|e| format!("{e:#}"));
+                (root.clone(), order)
+            });
+            let tool_priority: BTreeMap<_, _> = orders.collect();
+            for order in tool_priority.values() {
+                h.update(serde_json::to_vec(order).map_err(|e| CoreError::Invalid(e.to_string()))?);
+            }
             Ok(Self {
                 fingerprint: h.finalize().into(),
                 bundle_inputs,
                 permission_preset,
                 plugins,
                 inline,
+                tool_priority,
             })
         })
         .await
@@ -1118,6 +1347,7 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
                 ),
                 (root.join(".hya/config.toml"), WatchPath::File),
                 (root.join(".hya/config.local.toml"), WatchPath::File),
+                (project_tool_priority_path(root), WatchPath::File),
             ]);
         }
         let mut desired = Vec::with_capacity(paths.len());
@@ -1191,6 +1421,11 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
             if let Some(e) = self.permissions.as_ref().and_then(|p| p.load_error()) {
                 lines.push(format!(
                     "permissions.toml invalid; enforcing last valid policy: {e}"
+                ));
+            }
+            if let Some(e) = self.tool_priority_error() {
+                lines.push(format!(
+                    "keeping the last valid order of tool providers: {e}"
                 ));
             }
             if matches!(scope, CatalogScope::Project { .. }) {

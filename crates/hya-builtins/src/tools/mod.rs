@@ -118,6 +118,53 @@ pub fn job_tool() -> Arc<dyn Tool> {
 pub fn skill_tool() -> Arc<dyn Tool> {
     Arc::new(Registered(StandardTool::Skill))
 }
+/// Metadata describing a host built-in tool mounted at `ScopeTier::Builtin`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuiltinToolMount {
+    /// Logical mount point (`hya.tool/<name>`).
+    pub point: &'static str,
+    /// Canonical tool name.
+    pub tool_name: &'static str,
+    /// Static maximum effect class for `EffectCeilingGuard`.
+    pub effect_class: EffectClass,
+}
+
+/// Core built-in tools registered as `ScopeTier::Builtin` base nodes.
+///
+/// Reserved kernel tools (`todo` and `rewrite`) are intentionally excluded
+/// because they remain unoverridable kernel-owned operations.
+#[must_use]
+pub fn builtin_tool_mounts() -> Vec<BuiltinToolMount> {
+    use StandardTool::*;
+    [Read, Write, Edit, Bash, Grep, Job, Skill]
+        .into_iter()
+        .filter(|t| !is_reserved(t.name()))
+        .map(|t| {
+            let (point, tool_name, effect_class) = match t {
+                Read => ("hya.tool/read", "read", EffectClass::ReadOnly),
+                Grep => ("hya.tool/grep", "grep", EffectClass::ReadOnly),
+                Skill => ("hya.tool/skill", "skill", EffectClass::ReadOnly),
+                Write => ("hya.tool/write", "write", EffectClass::WorkspaceWrite),
+                Edit => ("hya.tool/edit", "edit", EffectClass::WorkspaceWrite),
+                Bash => ("hya.tool/bash", "bash", EffectClass::ProcessExec),
+                Job => ("hya.tool/job", "job", EffectClass::SessionControl),
+                Todo | Rewrite => unreachable!("reserved kernel tools filtered above"),
+            };
+            BuiltinToolMount {
+                point,
+                tool_name,
+                effect_class,
+            }
+        })
+        .collect()
+}
+
+/// Core internal URI schemes registered as `ScopeTier::Builtin` base nodes.
+#[must_use]
+pub fn builtin_uri_mounts() -> Vec<(&'static str, &'static str)> {
+    vec![("hya.uri/artifact", "artifact"), ("hya.uri/local", "local")]
+}
+
 #[must_use]
 pub fn standard_registry() -> ToolRegistry {
     let reg = ToolRegistry::default();

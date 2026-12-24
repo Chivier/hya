@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/compaction
-  version: "0.2.7"
+  version: "0.2.8"
   publisher: hya
 namespace: compaction
 runtime:
@@ -15,3 +15,11 @@ runtime:
   crate_dir: native
   capabilities:
     - rewriters
+mounts:
+  exports:
+    - point: hya.rewriter/compaction
+      topology: pipeline
+      mode: scoped
+    - point: hya.reducer/compaction
+      topology: exclusive
+      mode: pure

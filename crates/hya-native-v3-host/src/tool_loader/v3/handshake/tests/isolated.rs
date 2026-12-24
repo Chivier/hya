@@ -318,13 +318,13 @@ async fn generated_dispatch_and_deadline_notices_across_isolation() {
 
 async fn generated_dispatch_works_in_both_directions_and_adapts_credited_frames() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let loaded = load_isolated(HostRpc {
-            interfaces: vec![(
+        let loaded = load_isolated(HostRpc::new(
+            vec![(
                 "hya.native.v3.host.SessionStore",
                 session_store::ID,
                 session_store::REVISION,
             )],
-            dispatch: Some(Arc::new(|call, packet| {
+            Some(Arc::new(|call, packet| {
                 Box::pin(async move {
                     session_store::dispatch(
                         &TypedHost,
@@ -338,7 +338,7 @@ async fn generated_dispatch_works_in_both_directions_and_adapts_credited_frames(
                     .into()
                 })
             })),
-        });
+        ));
         let client = loaded.client();
         let mut request = Packet::new(wire::bundle::WriteRequest::default());
         request.message.content = Some(
@@ -441,13 +441,13 @@ async fn bundle_host_and_cpp_panics_are_call_local() {
 }
 
 async fn bundle_and_host_panics_are_call_local() {
-    let loaded = load_isolated(HostRpc {
-        interfaces: vec![(
+    let loaded = load_isolated(HostRpc::new(
+        vec![(
             "hya.native.v3.host.SessionStore",
             dispatch::INTERFACE_SESSION_STORE,
             1,
         )],
-        dispatch: Some(Arc::new(|call, _| {
+        Some(Arc::new(|call, _| {
             Box::pin(async move {
                 assert_eq!(std::thread::current().name(), Some("hya-native-v3"));
                 call.export_handle(Arc::new(42)).unwrap();
@@ -455,7 +455,7 @@ async fn bundle_and_host_panics_are_call_local() {
                 panic!("host dispatch");
             })
         })),
-    });
+    ));
     let client = loaded.client();
     let good = options(dispatch::INTERFACE_SERVICE, dispatch::SERVICE_HEALTH);
     let tool = options(dispatch::INTERFACE_TOOL, dispatch::TOOL_SUBMIT_BATCH);

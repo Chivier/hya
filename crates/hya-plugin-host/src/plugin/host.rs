@@ -4,16 +4,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
+use crate::plugin::bus_stream::BusStreamHandle;
 use crate::plugin::child_io::{io_tasks, lock};
 use crate::plugin::client::{
     ChildGuard, DEFAULT_CALL_TIMEOUT, HostCapabilityHandler, PluginClient, ProviderStreamHandle,
 };
 use crate::plugin::config::{PluginSpec, ProcessLaunch};
 use crate::plugin::messages::{
-    ApiInfo, ApiRequestParams, ApiRequestResult, ChatParamsScope, EventNotificationParams,
-    FULL_HISTORY_FRAME_BYTES, HookId, HookName, HostInfo, InitializeResult, METHOD_EVENT,
-    PROTOCOL_VERSION, PluginContributionSet, PluginKindWire, ProviderKindInfo,
-    ProviderModelsParams, ProviderModelsResult, ProviderOAuthExchangeParams,
+    ApiInfo, ApiRequestParams, ApiRequestResult, BusStreamOpenParams, ChatParamsScope,
+    EventNotificationParams, FULL_HISTORY_FRAME_BYTES, HookId, HookName, HostInfo,
+    InitializeResult, METHOD_EVENT, PROTOCOL_VERSION, PluginContributionSet, PluginKindWire,
+    ProviderKindInfo, ProviderModelsParams, ProviderModelsResult, ProviderOAuthExchangeParams,
     ProviderOAuthRefreshParams, ProviderOAuthResult, ProviderOAuthRevokeParams,
     ProviderOAuthRevokeResult, ProviderOAuthStartParams, ProviderOAuthStartResult,
     ProviderStreamStartParams, ToolCallReply, ToolInfo,
@@ -339,6 +340,18 @@ impl PluginConn {
         client.cancel_provider_stream(stream_id).await
     }
 
+    /// Ask this process to accept a bus stream. The stream ends with the
+    /// connection that accepted it.
+    pub async fn open_bus_stream(
+        &self,
+        params: BusStreamOpenParams,
+        record_bytes: usize,
+        timeout: Duration,
+    ) -> Result<BusStreamHandle, PluginError> {
+        self.with_client(|c| async move { c.open_bus_stream(params, record_bytes, timeout).await })
+            .await
+    }
+
     async fn request_api(&self, req: ApiRequestParams) -> Result<ApiRequestResult, PluginError> {
         if !self.spec.has_capabilities() {
             return Err(PluginError::Json(
@@ -456,12 +469,31 @@ fn bind_tool(conn: Arc<PluginConn>, info: ToolInfo, name: &str) -> Arc<dyn Tool>
     ))
 }
 
+fn tool_error(e: PluginError) -> ToolError {
+    match e {
+        PluginError::Timeout { .. } => {
+            ToolFailure::new(FailureKind::Timeout, "TOOL_TIMEOUT", e.to_string()).into()
+        }
+        PluginError::Overloaded => {
+            ToolFailure::new(FailureKind::Overloaded, "PLUGIN_OVERLOADED", e.to_string()).into()
+        }
+        PluginError::Io(m) => ToolFailure::new(FailureKind::Io, "PLUGIN_IO_ERROR", m).into(),
+        PluginError::Json(m) => {
+            ToolFailure::new(FailureKind::Execution, "PLUGIN_INVALID_RESPONSE", m).into()
+        }
+        _ => ToolFailure::new(FailureKind::Execution, "PLUGIN_CALL_FAILED", e.to_string()).into(),
+    }
+}
+
 impl Tool for PluginTool {
     fn name(&self) -> &str {
         self.2.name.as_str()
     }
     fn schema(&self) -> ToolSchema {
         self.2.clone()
+    }
+    fn ready(&self) -> BoxFuture<'_, Result<(), ToolError>> {
+        Box::pin(async move { self.0.ensure_client().await.map(drop).map_err(tool_error) })
     }
     fn execute<'a>(
         &'a self,
@@ -504,31 +536,7 @@ impl Tool for PluginTool {
                     ctx.cancel.cancel();
                     ToolError::Cancelled
                 } else {
-                    match e {
-                        PluginError::Timeout { .. } => {
-                            ToolFailure::new(FailureKind::Timeout, "TOOL_TIMEOUT", e.to_string())
-                                .into()
-                        }
-                        PluginError::Overloaded => ToolFailure::new(
-                            FailureKind::Overloaded,
-                            "PLUGIN_OVERLOADED",
-                            e.to_string(),
-                        )
-                        .into(),
-                        PluginError::Io(m) => {
-                            ToolFailure::new(FailureKind::Io, "PLUGIN_IO_ERROR", m).into()
-                        }
-                        PluginError::Json(m) => {
-                            ToolFailure::new(FailureKind::Execution, "PLUGIN_INVALID_RESPONSE", m)
-                                .into()
-                        }
-                        _ => ToolFailure::new(
-                            FailureKind::Execution,
-                            "PLUGIN_CALL_FAILED",
-                            e.to_string(),
-                        )
-                        .into(),
-                    }
+                    tool_error(e)
                 }
             })?;
             if !reply.ok {
@@ -710,6 +718,14 @@ impl PluginHost {
         pub fn plugins(&self) -> &[Arc<PluginConn>] { &self.plugins }
     }
 
+    /// Whether a process will not be started again: its restart budget is spent
+    /// or its declaration changed.
+    #[must_use]
+    pub fn is_disabled(&self) -> bool {
+        self.plugins.iter().any(|c| {
+            c.disabled.load(Ordering::Relaxed) || c.declaration_drift.load(Ordering::Relaxed)
+        })
+    }
     pub fn stop_now(&self) {
         for c in &self.plugins {
             c.stopped.store(true, Ordering::Relaxed);
@@ -1152,6 +1168,72 @@ for line in sys.stdin:
         );
     }
 
+    /// A tool is not ready while its process cannot start, and says so before
+    /// anything of a call is sent.
+    #[tokio::test]
+    async fn a_tool_is_ready_only_while_its_process_can_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("peer.py");
+        let calls = dir.path().join("calls");
+        let source = r#"
+import json,sys
+for line in sys.stdin:
+ r=json.loads(line)
+ if r.get('method')=='initialize':
+  result={'protocol_version':1,'plugin':{'id':'peer','version':'1','kind':'rust'},'hooks':[],'tools':[{'name':'peek','description':'','inputSchema':{'type':'object'}}]}
+ elif r.get('method')=='shutdown': result={}
+ else:
+  open(sys.argv[1],'a').write('call\n'); sys.exit(1)
+ if 'id' in r: print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}),flush=True)
+"#;
+        std::fs::write(&script, source).unwrap();
+        let spec = crate::plugin::config::PluginSpec {
+            id: "peer".into(),
+            kind: PluginKindWire::Rust,
+            command: ["python3", script.to_str().unwrap(), calls.to_str().unwrap()]
+                .map(str::to_owned)
+                .to_vec(),
+            timeout_ms: Some(5000),
+            env: Default::default(),
+            config: Default::default(),
+            plugin_dir: None,
+            launch: Default::default(),
+        };
+        let info = crate::plugin::messages::HostInfo {
+            name: "test".into(),
+            version: "1".into(),
+        };
+        let conn = super::connect_one(spec, info, None).await.unwrap();
+        let tool = conn.tool("peek", "peek").unwrap();
+        tool.ready().await.unwrap();
+        // The process ends with the call, after it got it.
+        let client = conn.ensure_client().await.unwrap();
+        let limit = std::time::Duration::from_secs(5);
+        client
+            .call("tool.call", json!({}), limit)
+            .await
+            .unwrap_err();
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "call\n");
+        // It starts again, until it cannot.
+        tool.ready().await.unwrap();
+        client.closed_token().cancelled().await;
+        std::fs::write(&script, "raise SystemExit(1)").unwrap();
+        let client = conn.ensure_client().await.unwrap();
+        client
+            .call("tool.call", json!({}), limit)
+            .await
+            .unwrap_err();
+        for _ in 0..=super::MAX_RESTARTS {
+            tool.ready().await.unwrap_err();
+        }
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "call\ncall\n");
+        let host = super::PluginHost {
+            plugins: vec![conn],
+        };
+        assert!(host.is_disabled(), "the restart budget is spent");
+        host.terminate().await.unwrap();
+    }
+
     fn declaration() -> InitializeResult {
         InitializeResult {
             protocol_version: PROTOCOL_VERSION,
@@ -1201,6 +1283,7 @@ for line in sys.stdin:
                 skills: Vec::new(),
                 apis: Vec::new(),
                 providers: Vec::new(),
+                mounts: Vec::new(),
             },
         }
     }

@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya-extra/model-fallback
-  version: "0.1.1"
+  version: "0.1.2"
   publisher: hya-extra
 check:
   command: [bun, test, --pass-with-no-tests]
@@ -18,3 +18,8 @@ resources:
   hooks:
     - id: model.fallback
       path: fallback.ts
+mounts:
+  exports:
+    - point: hya.hook/model.fallback
+      topology: pipeline
+      mode: scoped

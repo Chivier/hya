@@ -116,7 +116,7 @@ use hya_bus::dispatch::{
     bundle::bundle_api::Handler,
     host::{busy_leases, catalog_reader, session_store},
 };
-use hya_bus::test_host::{PeerReply, TestHost};
+use hya_bus::test_host::TestHost;
 use hya_bus::wire::{self as w, bundle as b, host as h};
 use hya_bus::{CallError, MemberId, OwnerRunId, Packet, SessionId};
 use serde_json::json;
@@ -192,53 +192,47 @@ impl WorkflowHarness {
         )
     }
 
-    fn peer(&self, method: w::HttpMethod, path: &str, status: u32, body: Value) {
-        self.host.peer(
-            "hya/multi-agent",
-            method,
-            path,
-            PeerReply {
-                status,
-                body,
-                offers: vec![],
-            },
-        );
+    fn peer(&self, _method: w::HttpMethod, _path: &str, status: u32, body: Value) {
+        script_peer_status(&self.host, status as u16, body).unwrap();
     }
 
-    fn controller(&self, route_failure: bool, response_status: &str) {
+    fn controller_stages(
+        &self,
+        stages: usize,
+        route_failure: bool,
+        response_status: &str,
+        release_activity: (u16, Value),
+    ) {
         let member = SessionId::new();
-        self.peer(w::HttpMethod::Post, "/members/preflight", 200, json!({}));
-        self.peer(
-            w::HttpMethod::Post,
-            "/members/root-activity",
-            200,
-            json!({"id":"activity"}),
-        );
-        self.peer(
-            w::HttpMethod::Delete,
-            "/members/root-activity/activity",
-            200,
-            json!({}),
-        );
-        self.peer(
-            w::HttpMethod::Post,
-            "/members/spawn",
-            200,
-            json!({"session":member,"handle":"main/child","member":MemberId::new()}),
-        );
-        self.peer(w::HttpMethod::Post, &format!("/members/{member}/activate"), 200, json!({
-            "status":response_status, "output_text":"worker evidence", "route_outcomes": if route_failure {
+        let stage_reply = json!({
+            "session": member,
+            "handle": "main/child",
+            "member": MemberId::new(),
+            "status": response_status,
+            "output_text": "worker evidence",
+            "route_outcomes": if route_failure {
                 json!([{"step":0,"candidate_index":1,"model":"fake/fallback","reasoning":"medium","failure_class":"server"}])
             } else {
                 json!([])
             }
-        }));
-        self.peer(
-            w::HttpMethod::Delete,
-            &format!("/members/{member}"),
-            200,
-            json!({}),
-        );
+        });
+        script_peer_status(&self.host, 200, json!({})).unwrap();
+        script_peer_status(&self.host, 200, json!({"id":"activity"})).unwrap();
+        for _ in 0..stages {
+            for _ in 0..3 {
+                script_peer_status(&self.host, 200, stage_reply.clone()).unwrap();
+            }
+        }
+        if response_status != "done" {
+            for _ in 0..stages {
+                script_peer_status(&self.host, 200, json!({})).unwrap();
+            }
+        }
+        script_peer_status(&self.host, release_activity.0, release_activity.1).unwrap();
+    }
+
+    fn controller(&self, route_failure: bool, response_status: &str) {
+        self.controller_stages(2, route_failure, response_status, (200, json!({})));
     }
 
     fn authorize(&self, count: usize) -> Result<(), CallError> {
@@ -513,7 +507,7 @@ async fn cli_endpoints_print_what_hya_workflow_printed() -> Result<(), CallError
 async fn a_failed_predecessor_skips_its_successor_and_workflow_ends_failed() -> Result<(), CallError>
 {
     let f = WorkflowHarness::new("dag-failed", DEMO_WORKFLOW);
-    f.controller(false, "failed");
+    f.controller_stages(1, false, "failed", (200, json!({})));
     f.recovery_sessions(vec![])?;
     f.service.start(&f.host.context()).await?;
     let id = WorkflowRunId::new();
@@ -567,15 +561,27 @@ async fn preflight_refuses_capacity_or_unauthorized_stages_before_durable_admiss
     Ok(())
 }
 
+fn script_peer_status(host: &TestHost, status: u16, response: Value) -> Result<(), CallError> {
+    use hya_bus::dispatch::host::capability_directory;
+    let payload =
+        serde_json::to_vec(&json!({ "status": status, "body": response })).map_err(|err| {
+            hya_bundle_native_v3::error(hya_bus::status::STATUS_INTERNAL, err.to_string())
+        })?;
+    host.script(
+        capability_directory::INVOKE,
+        Ok(Packet::new(h::InvokeCapabilityResponse {
+            served_by: Some(h::CapabilityMatch {
+                provider: "hya/multi-agent".into(),
+                spec: None,
+            }),
+            payload,
+            prepared_events: Vec::new(),
+        })),
+    )
+}
+
 fn script_peer(host: &TestHost, response: Value) -> Result<(), CallError> {
-    use hya_bus::dispatch::host::extension_registry;
-    let mut packet = Packet::new(h::InvokeBundleApiResponse::default());
-    packet.message.result = Some(w::BundleApiResult {
-        status: 200,
-        body: Some(attachment(&mut packet, &response)?),
-        ..Default::default()
-    });
-    host.script(extension_registry::INVOKE_BUNDLE_API, Ok(packet))
+    script_peer_status(host, 200, response)
 }
 
 #[tokio::test]
@@ -756,12 +762,14 @@ flowchart TD
 #[tokio::test]
 async fn root_activity_is_released_before_the_finished_run_is_returned() -> Result<(), CallError> {
     let f = WorkflowHarness::new("activity", DEMO_WORKFLOW);
-    f.controller(false, "done");
-    f.peer(
-        w::HttpMethod::Delete,
-        "/members/root-activity/activity",
-        503,
-        json!({"error":{"message":"root activity release failed"}}),
+    f.controller_stages(
+        2,
+        false,
+        "done",
+        (
+            503,
+            json!({"error":{"message":"root activity release failed"}}),
+        ),
     );
     f.recovery_sessions(vec![])?;
     f.service.start(&f.host.context()).await?;
@@ -801,7 +809,7 @@ async fn fan_out_starts_both_ancestors_before_admitting_the_join() -> Result<(),
             "  plan --> execute\n  review --> execute",
         );
     let f = WorkflowHarness::new("dag-join", &source);
-    f.controller(false, "done");
+    f.controller_stages(3, false, "done", (200, json!({})));
     f.recovery_sessions(vec![])?;
     f.service.start(&f.host.context()).await?;
     let run = WorkflowRunId::new();

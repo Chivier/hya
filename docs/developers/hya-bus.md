@@ -1,212 +1,278 @@
 # hya-bus
 
-Use **hya-bus** when one native extension needs a capability another extension can provide. A driver can call a text normalizer implemented by a bundle that also owns a hook or runs a service. Both authors share the contract. Neither needs to know which other interfaces the peer implements.
+**hya-bus** is Hya's unified, D-Bus-style dynamic mount plane across every bundle runtime—Native ABI v3 (`hya-bus` `4.0.0`), JS sidecar processes (`ProcessBus` v2), static declarative resources (`skills`, `agents`, `commands`, `MCP`), and host `Builtin` fallbacks. Every capability mounts into one `BusMountTable` with deterministic multi-mount topologies, explicit conflict reporting, decorator delegation (`bus::invoke_next`), per-call-chain cycle detection, and unified unary + streaming conduits.
 
-## What changes for authors
+---
 
-Install and sign the bundle as described in [Building bundles](bundles.md). Keep the [Native v3](native-abi.md) entry point. For new inter-plugin calls, publish a contract and use the directory in place of probing bundle names and manually invoking matching hooks. Existing hooks keep their ordering, return and authorization semantics. Session mutations, event reducers, provider streams and permission decisions continue to use the corresponding host interfaces.
+## Unified Mount Model & Namespaces
 
-Use the [independent SDK release](native-abi.md#1-get-hya-bundle-sdk) (layout 4). Depend on `hya-bus` for the public interface. It shares native types and registration macros with `hya-bundle-sdk`, which remains available for existing plugins. Import one entry point per crate. Older archives (layouts 1–3) do not supply the directory facade.
+Every mounted capability is addressed by a canonical **mount point**:
+
+1. **System standard domains (`hya.<kind>/<target>`)** — Consumed directly by the host kernel (`kind` is a fixed set):
+   - `hya.tool/<name>` (e.g. `hya.tool/read`, `hya.tool/lsp`; `todo` and `rewrite` are reserved and unoverridable)
+   - `hya.hook/<point>` (e.g. `hya.hook/tool.execute.before`, `hya.hook/chat.params`, `hya.hook/provider.select_account`)
+   - `hya.api/<service>` (e.g. `hya.api/workspace-files`, `hya.api/agent-channels`, `hya.api/multi-agent`, `hya.api/workflow`)
+   - `hya.provider/<kind>` and `hya.oauth/<kind>`
+   - `hya.uri/<scheme>` and `hya.driver/<name>` (including `hya.driver/hya.workspace.v1`)
+   - `hya.reducer/<namespace>`, `hya.rewriter/<id>`, `hya.post_write/<id>`
+   - `hya.skill/<name>`, `hya.agent/<id>`, `hya.command/<name>`
+   - `hya.events/<topic>`
+2. **Extension custom contracts (`<namespace>/<operation>`)** — First segment cannot be `hya` or `host` (e.g. `loop.eval/verify`). Carries `(major, revision, schema_sha256)` contract digests.
+3. **Host reverse services (`host.<service>/<method>`)** — `SessionStore`, `BundleStorage`, `TurnRunner`, `ModelCaller`, `EventBus`, `CatalogReader`, `ToolHost`, `ProviderAccounts`, and `Interactions` participate in the same permission and audit model.
+
+### Three Multi-Mount Topologies
+
+| Topology | Mount kinds | Resolution rule |
+| --- | --- | --- |
+| **`ExclusiveStack`** | `hya.tool/*`, `hya.api/*`, `hya.provider/*`, `hya.oauth/*`, `hya.uri/*`, `hya.driver/*`, `hya.reducer/*`, `<ns>/<op>` | One ordered stack with one active owner. [Tools always have an order](#tools-with-several-providers). Every other mount ranks by `ScopeTier` (`Session > Project > Profile > Global > Builtin`), then by `replaces` within a tier. Undeclared ties in the top tier **never** pick a winner by name or install time: the host reports a `MountConflict` and falls back to the highest conflict-free layer below. Without one, the mount freezes as `Conflict` and calls that name no provider return `FAILED_PRECONDITION`. To resolve a conflict, declare `replaces`, or disable or remove all but one of the bundles. |
+| **`OrderedPipeline`** | `hya.hook/<intercept>`, `hya.rewriter/*`, `hya.post_write/*` | Grouped by `ScopeTier`, then ordered by a topological sort over `before` / `after`. Cycles are isolated with diagnostics, and unconstrained mutable peers emit `UnlockedPipelineOrder`. This order is only shown so far. The host still runs hooks in its own order, as it does rewriters and post-write normalizers other than `hya.rewriter/default` and `hya.post_write/default`. |
+| **`FanOut`** | `hya.hook/<observe>`, `hya.events/*` | All active subscribers receive events in parallel over independent conduits without shadowing. |
+
+### Tools with several providers
+
+Bundles can provide a tool with the same name without a conflict. Their order is that of a [fully trusted Project](../reference/configuration.md#the-order-of-a-project), then the user's own order, then project bundles over global ones, any bundle over the built-in tool, and the later installed bundle over the earlier one. An update keeps the place of a bundle. Removing it and installing it again makes it the newest. `replaces` has no effect on tools.
+
+The first provider that can be called serves the name. An unavailable one, for example a process that does not start, keeps its place in the order while the next one serves. Once a provider has received a call, its result stands. `hya bus inspect hya.tool/<name>` and `/bus` show the order, the active provider and the unavailable ones, and `hya bus conflicts` lists every tool with several providers.
+
+---
+
+## Who can call whom
+
+Every bundle in a session's catalog can discover, call, stream to and delegate to every other one, in the server as well as in the drivers that a command such as `hya goal` launches. Nothing has to be declared or configured.
+
+**Installing a bundle is the trust decision.** An installed bundle can send any payload to its peers and receives what they send to its mounts, which can include transcripts. Install only bundles that may do both. To take one off the bus, disable or remove it.
+
+The bus changes no other check. Tool permissions, project trust, agent effect ceilings, cancellation, deadlines and payload limits apply as before. A project bundle is reachable only from sessions that work in its project.
+
+`HYA_BUS_POLICY` and `HYA_BUS_DRIVER_POLICY` have no effect any more.
+
+---
+
+## Decorator Delegation (`invoke_next`) & Effect Ceiling Guard
+
+- **Stack delegation (`bus::invoke_next`):** The owner of an `ExclusiveStack` layer passes a call to the layer directly below its own, in the **same session-pinned snapshot**. See [Calling and delegating](#calling-and-delegating).
+- **Effect Ceiling Guard:** When a restricted or read-only agent (such as `hya-plan` or a child session constrained by `withheld_tools`) resolves `hya.tool/<name>`, the host walks down the `ExclusiveStack` to the first candidate whose static maximum `EffectClass` stays within the agent's ceiling. Over-privileged wrappers are skipped automatically in favor of a compliant lower layer (such as builtin read-only `read`), or hidden with a diagnostic if no layer complies.
+
+---
+
+## Calling and Delegating
+
+### Call a mount point (`invoke_point`, `invoke_point_on`)
+
+`invoke_point` calls the active owner. `invoke_point_on` can name another provider in the stack.
+
+| Mount point | What runs |
+| --- | --- |
+| `<ns>/<op>` | The provider's contract with the highest `(major, revision)`. `served_by.spec` names it. |
+| Exclusive system mount with a `CapabilityProvider` export | `Execute` on the mount's handle, with `mount_point` and `stack_cursor` set and `exact` absent. The reply must leave `exact` absent too. |
+| Other `hya.api/<service>` | The bundle API. The payload is JSON `{method, path, session?, query?, body?}` and the reply is `{status, body}`. |
+| `hya.hook/<point>` | The hook chain. The payload is JSON `{session?, input?}` and the reply is `{output}`. |
+| `hya.tool/<name>` | Not callable by mount point (`UNIMPLEMENTED`). |
+| Any other exclusive system mount | `UNIMPLEMENTED`. |
+| `hya.rewriter/*`, `hya.post_write/*`, `hya.events/*` | `NOT_FOUND`, because they have no exclusive stack. |
+
+- **Own layer:** A bundle cannot call its own layer by mount point, except over the JSON bundle API path.
+- **Session:** Only hooks and the JSON bundle API path work without a session. A sessionless call to an `hya.api` mount with its own handler returns `FAILED_PRECONDITION`.
+- **Exact calls:** `bus::invoke` still selects a provider by exact contract, not by its place in the stack. Without a preferred provider, exactly one must offer that contract. If several do, the call returns `FAILED_PRECONDITION`, and the caller must name one. If a raw request also names a mount point, it must be that contract's `<ns>/<op>`, otherwise the call returns `INVALID_ARGUMENT`.
+- **Refusals:** A call by mount point returns `PERMISSION_DENIED` if the caller itself serves it, or a project bundle that the session cannot reach. An exact call or contract stream leaves those providers out, so it returns `NOT_FOUND`.
+- **Provider status:** A `CapabilityProvider`'s own status code (1 to 16) reaches the caller unchanged, without its message. Any other code becomes `DATA_LOSS`.
+
+### Delegate to the next layer (`invoke_next`)
+
+- **Position:** The host records which layer is running, so the caller does not choose one. `invoke_next` runs the layer directly below it on the same point. A layer reached by exact contract or `invoke_point_on` delegates from its real position, even when it is not the active owner. Tool layers that cannot be called are passed over. Once a layer has received the call, its result stands.
+- **Authority:** Owning the running layer is enough.
+- **Inherited:** The session, remaining deadline, cancellation and call chain. A `pure` mount gets no session context, so only `scoped` mounts can delegate. The JSON payload for a bundle API layer may omit `session` or repeat the caller's. Any other session is `PERMISSION_DENIED`.
+- **Contracts:** The next layer must offer the exact contract of the current call, including revision and schema digest. The host does not look for a compatible revision.
+- **System mounts:** The next layer's `CapabilityProvider` handler runs. An `hya.api` layer without one answers through its bundle API.
+- **Tools:** Inside a tool call, the payload is the JSON input of the next layer and the reply payload is its JSON output. `served_by.provider` is `builtin` or a bundle ID. The lower tool runs as a nested call with its own permission check on its own input, its own effect reservation, and before/after hooks. It can delegate further but cannot call other tools. A layer above the agent's effect ceiling is refused, not skipped.
+
+| `invoke_next` status | Cause |
+| --- | --- |
+| `NOT_FOUND` | The caller is the bottom layer. |
+| `UNIMPLEMENTED` | The next layer has no handler or tool for this point. |
+| `FAILED_PRECONDITION` | The caller is not serving a mount point, for example a bundle API reached directly over HTTP, or the next layer lacks the exact contract. |
+| `PERMISSION_DENIED` | There is no session, the request names another mount point, the next layer is a project bundle that the session cannot reach, or the next tool exceeds the effect ceiling. |
+| `INVALID_ARGUMENT` | The payload for a tool or a bundle API is not valid JSON. |
+| `UNAVAILABLE` | The chain has a cycle or too many hops, or a generation has retired. |
+
+A failed lower tool keeps its kind, so a refused permission arrives as `PERMISSION_DENIED`. A `CapabilityProvider` layer passes its status through, as in a direct call.
+
+### Prepared events
+
+A provider mounted as `scoped` can return prepared events from any of these calls. The host turns each one into a single-use grant for the immediate caller. A layer that delegates must offer its own events, because grants are not forwarded. An event always carries the provider's bundle ID.
+
+- A `pure` provider that offers events fails with `DATA_LOSS`. That includes a contract published only with `bus::offer`.
+- A bundle API layer keeps its events only with a 2xx status.
+- A caller that cannot receive events, such as a driver, gets `FAILED_PRECONDITION` after the provider has run.
+
+---
+
+## Execution Modes & Cycle Protection
+
+- **Always-on Bus:** `CapabilityDirectory` (`16@2`) is offered to every runtime bundle by default.
+- **Dual execution modes (`pure` vs `scoped`):**
+  - `pure`: Executes with `EXECUTE_ONLY` and supports synchronous C fast paths (`Router::binary_driver` and `Router::json_driver`) for single-operation drivers.
+  - `scoped`: Grants a session-scoped `context_token` bounded by the callee's negotiated `grants` and parent write-set fence.
+- **Per-call-chain cycle guard:** One chain follows bus calls through contracts, system mounts, bundle APIs and hooks, with or without a session. A provider instance can appear once per mount point, and a chain has at most 16 hops (`MAX_BUS_HOPS`). A repeated layer or a 17th hop fails with `UNAVAILABLE`. The original caller is not a hop, delegation between tool layers adds none, and a new turn starts a new chain. Unrelated sessions that call two bundles in opposite directions do not block each other.
+- **Turn-idle snapshot swap:** Bundle updates hot-reload live into the daemon catalog. Active sessions switch snapshots atomically at turn-idle boundaries (or `/reload`).
+- **Reducer state takeover:** `Event::Extension` replay stays isolated by `owner_bundle` unless a replacement explicitly mounts `hya.reducer/<namespace>` with matching `(schema_version, schema_sha256)`.
+
+---
+
+## Authoring with `hya-bus` `4.0.0` (Native) & `ProcessBus` v2 (JS)
+
+Use the [independent SDK release](native-abi.md#1-get-hya-bundle-sdk) (layout 4, SDK `4.0.0`, exposing `sdk_features`: `"unified_mounts"`, `"invoke_next"`, `"bus_streams"`, `"scoped_bus"`, `"binary_driver"`, `"json_driver"`).
 
 ```toml
 [dependencies]
-hya-bus = { version = "2", path = "../sdk/crates/hya-bus" }
+hya-bus = { version = "4", path = "../sdk/crates/hya-bus" }
 ```
 
-The SDK major is a source compatibility boundary, **not** a bus contract or a grant. A consumer built with a newer SDK of the same major can still run without the directory if it declares `16@1` optional and checks `bus::available(ctx)` before use. A required interface must be granted. Discovery still matches an exact operation major, revision and schema digest. Do not infer any of these from the SDK version.
+### Declare mounts in `bundle.yaml`
 
-Only trusted native libraries should be loaded. They share the host process. Protocol checks restrict host-mediated operations and cannot sandbox native code.
-
-## Enable authorized routes
-
-Set `HYA_BUS_POLICY` to the absolute path of a JSON file **before starting the server**. Both server and driver policies must be regular files of at most 1 MiB. Invalid or oversized files grant no routes, including after a reload. The bus has no routes by default. Each rule names an exact caller and provider, operation, major, revision and SHA-256 digest. An optional `session` restricts that rule to one session ID. The caller and provider must both be present in the bound session view. The following policy permits only the first revision of the sample operation.
-
-```json
-{
-  "rules": [
-    {
-      "caller": "test/bus-client",
-      "provider": "test/bus-a",
-      "namespace": "test/text",
-      "operation": "normalize",
-      "major": 1,
-      "revision": 1,
-      "schema_sha256": "902bef3ca7ef6f2aad163a43ffa460e2879f7666602af2c6474305fd01b95212"
-    }
-  ]
-}
-```
-
-This sample hashes the UTF-8 bytes of `UTF-8 String -> UTF-8 String, trim` without a newline. Use a versioned contract file covering both request and reply in a real integration. Its bytes must match at both ends. Transport encoding is independent of the contract. The host checks the digest and envelope, and each peer validates the application bytes it decodes.
-
-Set `"discover_only": true` next to `"rules"` to allow discovery without execution. It defaults to false. Edit the configured file and explicitly refresh the installed bundle catalog with `hya bundle refresh` to replace the rule set. An unreadable or invalid file clears all routes. The path must name a regular file of at most 1 MiB. Anything else, such as a FIFO, a device or a larger file, counts as unreadable and is never read. To withdraw access use `{"rules":[]}` and refresh. Calls already admitted may complete. A change to the environment variable itself requires a server restart. A newly enabled interface requires a fresh negotiation. Unconfigured and offline hosts keep their original interface set.
-
-Installing, disabling or replacing a plugin updates the global catalog. An existing session keeps its pinned view until a session reload (for example, `/reload`) can take effect. New sessions see the published view. Revoking access in the policy applies to pinned sessions too. A retired provider rejects fresh execution even when its metadata remains pinned.
-
-### Opt in a headless driver
-
-A bundle command that launches a session driver can opt in with its own absolute `HYA_BUS_DRIVER_POLICY` path. Use the same JSON format as the server policy. Prefix the driver command with `HYA_BUS_DRIVER_POLICY="$PWD/normalize-policy.json"` to apply the sample rule to a single launch.
-
-The scope is the driver launch. Set this variable for the intended command only. The server reads `HYA_BUS_POLICY` independently. A server policy alone never grants access to a CLI driver. A relative path, an unset variable or pure mode leaves the driver without a directory grant. An invalid file at an absolute path grants no routes. Offline database commands and ordinary CLI operations retain their previous interfaces. CLI service startup rules still apply, so a server-only service cannot supply a driver process.
-
-To roll back a driver, omit the variable at the next launch. A consumer that requires the directory must be downgraded or removed before running on a host without that interface. Optional consumers should exercise the legacy path on an older host before deployment.
-
-## Publish
-
-Include `apis` in `runtime.capabilities` alongside your existing roles. In `BundleAuthor::describe` call `hya_bus::offer(&mut description, 42, "normalize", false, [spec])`. The arguments select the export handle, name, service startup requirement and supported exact revisions. Register `hya_bus::register_interface!(router, provider)` after importing `hya_bus::provider`. Implement `provider::Handler` for your bundle. Check the handle and contract in `ExecuteCapabilityRequest`, decode the payload, and return the same exact contract and the encoded response in `ExecuteCapabilityResponse`.
-
-Use nonzero handles and one row per supported revision. Namespace and operation are each at most 64 bytes, use lower-case ASCII letters, digits, underscores, dots, hyphens or slashes, and cannot contain empty, dot or parent path segments. The first namespace segment cannot be `hya` or `host`. Major and revision numbers are positive. Each bundle can advertise up to 64 rows. Offering a capability does not publish an HTTP route or require a directory grant. A native service must successfully finish START before its capability can run.
-
-## Consume
-
-For optional support, add the interface to `runtime` in `bundle.yaml`, keeping any other declarations.
+Explicit `mounts` declarations replace legacy `ExtensionRegistry (7)` dependencies (now deprecated with `removed_after = "0.70.0"`). Legacy `schema_version: 2` manifests without `mounts` are auto-projected deterministically by the host so existing `v0.6.0` archives continue to load without recompilation.
 
 ```yaml
-optional_interfaces:
-  - { interface_id: 16, min_revision: 1 }
+kind: Bundle
+schema_version: 2
+identity:
+  id: acme/semantic-read
+  version: "0.2.0"
+  publisher: acme
+runtime:
+  kind: native
+  abi_version: 3
+  crate_dir: native
+  capabilities: [tools, apis]
+  optional_interfaces:
+    - { interface_id: 16, min_revision: 2 }
+resources:
+  tools:
+    - { id: read, path: tools/read.json, overrides: hya/bare }
+mounts:
+  exports:
+    - point: hya.tool/read
+      topology: exclusive
+      mode: scoped
+    - point: hya.api/semantic-read
+      topology: exclusive
+      mode: scoped
 ```
 
-Add `bus::requirement()` to `DescribeResponse.optional`. For a mandatory dependency use `required_interfaces` and `DescribeResponse.requires` instead. The two lists cannot contain the same interface. Use `bus::available(ctx)` for a pre-call fallback to older hosts. Do not replay a failed invocation via another path.
+`mounts` declares only what the bundle provides. Calling a peer needs no declaration. The core tool `read` is protected: a native bundle that provides it must also set `overrides: hya/bare` on the tool, or the host ignores its version. The tool runs through its `ToolRegistration`, so list its mount in `bundle.yaml` and do not `mount` it in `describe`.
 
-```rust
-use hya_bus::{CallContext, CallError, Spec, discover, invoke, status::STATUS_FAILED_PRECONDITION};
+### Publish, invoke, delegate & stream in Rust
 
-async fn normalize(ctx: &CallContext<'_>, spec: Spec, text: &str)
-    -> Result<Vec<u8>, CallError>
-{
-    let result = discover(ctx, &[spec], None).await?;
-    let row = result.selected().ok_or(STATUS_FAILED_PRECONDITION)?;
-    let reply = invoke(ctx, &row.spec, Some(&row.provider), text.as_bytes().to_vec()).await?;
+```rust,ignore
+use hya_bus::conduit::{
+    BUNDLE_TO_HOST, CONDUIT_RECORD_DATA, ConduitConfig, DELIVERY_LOSSLESS_ORDERED,
+};
+use hya_bus::status::STATUS_CLOSED;
+use hya_bus::wire::handshake::DescribeResponse;
+use hya_bus::{
+    CallContext, CallError, MountBuilder, StreamTarget, invoke_next, invoke_point, mount,
+    open_stream, requirement_v2,
+};
+
+// Call this from BundleAuthor::describe, next to the ToolRegistration for `read`.
+// CapabilityProvider::execute serves the mount under handle 10.
+fn declare(desc: &mut DescribeResponse) {
+    desc.optional.push(requirement_v2());
+    mount(
+        desc,
+        MountBuilder::exclusive("hya.api/semantic-read", 10)
+            .scoped_mode()
+            .with_streams(),
+    );
+}
+
+// Invoke a logical mount point (no hardcoded peer bundle ID):
+async fn call_workspace(ctx: &CallContext<'_>, payload: Vec<u8>) -> Result<Vec<u8>, CallError> {
+    // `payload` is JSON such as {"method": "GET", "path": "/files"}.
+    let reply = invoke_point(ctx, "hya.api/workspace-files", payload).await?;
     Ok(reply.payload)
+}
+
+// In Tool::execute, pass JSON tool input to the next layer (e.g. builtin read):
+async fn delegate_read(ctx: &CallContext<'_>, payload: Vec<u8>) -> Result<Vec<u8>, CallError> {
+    let reply = invoke_next(ctx, payload).await?;
+    Ok(reply.payload)
+}
+
+// Upload records, end the upload, then read every reply. Read while sending instead
+// if the provider answers before the upload ends, or both windows can fill up.
+async fn stream_eval(ctx: &CallContext<'_>, upload: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>, CallError> {
+    let config = ConduitConfig {
+        direction: BUNDLE_TO_HOST,
+        delivery_class: DELIVERY_LOSSLESS_ORDERED,
+        record_kind: CONDUIT_RECORD_DATA,
+        // Zero asks for the host's defaults.
+        session_byte_cap: 0,
+        global_byte_cap: 0,
+        session_record_cap: 0,
+        global_record_cap: 0,
+    };
+    let stream = open_stream(ctx, StreamTarget::Point("loop.eval/verify"), config).await?;
+    for (seq, payload) in (1..).zip(upload) {
+        // Any session ID but 0.
+        stream.send_frame(1, seq, payload).await?;
+    }
+    stream.send_conduit().close()?;
+    let mut replies = Vec::new();
+    loop {
+        // Session 0 reads the records of every session.
+        match stream.recv_batch(0, 16).await {
+            Ok(batch) => replies.extend(batch.into_iter().map(|record| record.payload)),
+            Err(error) if error.code == STATUS_CLOSED => return Ok(replies),
+            Err(error) => return Err(error),
+        }
+    }
 }
 ```
 
-Discover accepts one to eight distinct revisions of one operation and major. It reports up to 32 compatible visible rows. If there are more, narrow the request to a provider. The highest compatible revision wins. When multiple providers tie, `selected()` returns `None`. Use `matches()` to present the choices, then select explicitly. A missing or hidden provider returns NOT_FOUND. Visible but incompatible contracts and ambiguous invocations return FAILED_PRECONDITION.
+### Streams
 
-If the caller already knows the exact revision it can invoke directly. Each invocation binds once and resolves afresh. Supplying a provider fixes its logical identity. Omitting it allows substitution only for the same exact revision and digest. No response contains a native handle. A provider cannot forward the Execute context to another host call. Cancellation propagates from the parent call.
+`open_stream` addresses a provider like a call does: by mount point (the active or preferred layer) or by exact contract. The provider must declare stream support. A provider's contract can have only a stream handler. A provider that ties on the contract's mount point holds no layer, so it receives `exact` without `mount_point` and cannot delegate.
 
-### Payload sizes
+- **Acceptance:** The call returns once the provider accepts, within 30 seconds or the caller's remaining deadline if that is shorter. A refusal is `FAILED_PRECONDITION`, a provider without stream support `UNIMPLEMENTED`, and a timeout `DEADLINE_EXCEEDED`.
+- **Limits:** Zero in `ConduitConfig` asks for the default, and other values are clamped.
 
-`bus::MAX_PAYLOAD` is **16 MiB per request or reply**. Pass the complete byte vector to `bus::invoke`. The SDK restores it before calling the provider and returns the complete reply to the consumer. Each direction chooses its representation independently, for both Protobuf and ProtoJSON.
+  | Limit | Default | Range |
+  | --- | --- | --- |
+  | `session_byte_cap` | 1 MiB | 1 KiB to 16 MiB |
+  | `session_record_cap` | 256 | 16 to 4096 |
+  | `global_byte_cap`, `global_record_cap` | Twice the session limit | Up to 64 MiB and 16384 |
 
-| Business payload | Ordinary Invoke and Execute RPCs |
-| --- | --- |
-| 0 through 24 KiB | Bytes in the message's `payload` field |
-| Over 24 KiB through 16 MiB | Empty `payload` field and one `MEDIA_OPAQUE` attachment containing all bytes |
-| Over 16 MiB | `RESOURCE_EXHAUSTED` |
+  A record must fit in the session byte limit with its header, and in 12,579,840 bytes when either side is a process. A larger record to or from a process ends only its own stream.
+- **Half-close:** Closing the send conduit ends only that direction. Accepted records are still delivered, and the peer then reads `STATUS_CLOSED`, or the end of its iterator in JavaScript. `close()` returning 0 for the send side means that the host accepted the records, not that the peer read them. Closing the receive conduit discards what is queued there. The provider's next reply then fails with `STATUS_CLOSED`, unless the caller has also closed its send conduit. In that case a native provider can keep replying until it has taken the last record from its conduit; replies after that can fail with `STATUS_CLOSED`, so finish handling the records it has already read. `BusStream::close()` closes both.
+- **Lifetime:** A stream belongs to the call that opened it. When that call returns or is cancelled, the stream ends at once and may lose records in transit. If the caller had already closed its send conduit, the accepted records get up to 2 seconds to reach the provider. Replies during that time are discarded, and can fail with `STATUS_CLOSED` once a native provider has taken the last record. The session no longer counts as busy, so it can start new turns. The stream also ends at once, even during those 2 seconds, when either generation retires, the session is deleted or its work is cancelled. A caller that must know that its last records arrived should read a reply or the end of the stream before it returns.
 
-The encoded control message still has a 64 KiB limit. Keep routing metadata small. Leave attachment handling to the SDK. The provider's `bus::offer` sets `DescribeResponse.bus_attachments` (field 13). The host checks the live provider's declaration before sending an attached request. A provider without that flag can still serve inline requests. A larger request fails with `FAILED_PRECONDITION` before Execute. Older consumers can reject a large reply after execution, so upgrade both peers before relying on this feature and never replay a failed invocation.
+### JS sidecar `ProcessBus` v2
 
-### Repeated calls
+JS `mode: process` bundles speak `ProcessBus` v2 over stdio JSON-RPC. They declare mounts in their `initialize` reply and serve streams that the host opens (`bus/stream_open`, `bus/stream_frame`, `bus/stream_credit` and `bus/stream_close`, with a sliding credit window). When a Native bundle streams to or from a JS bundle, `hya-app` bridges host Slab Conduits (`conduit_*_batch`) to JSON-RPC frames transparently.
 
-When the business protocol fixes the revision and digest and permits any unique compatible provider, use one call per operation.
+The host does not yet accept bus calls from a JS bundle. `bus/discover`, `bus/invoke`, `bus/invoke_next` and a `bus/stream_open` sent by the bundle all fail with `-32601`, and so do the adapter's `discover`, `invoke`, `invokeNext` and `openStream`. Mounts cannot change after `initialize`.
 
-```rust
-let reply = hya_bus::bus::invoke(ctx, &spec, None, payload).await?;
-```
+With the shared [`ProcessBus` adapter](../../bundle/shared/hya-bus-process/README.md), a bundle serves streams in `streamOpen(stream, params)`:
 
-Use discovery when you need to choose a revision, present a choice, or distinguish an empty directory before deciding whether to use another route. A missing response after dispatch does not establish that the operation had no effect. Never automatically retry a write through a second provider.
+- **Refuse:** Throw or reject before accepting. A `BusRpcError` sets the error reply, except that code `-32601` means that the bundle does not support streams.
+- **Accept:** Call `stream.accept()`, use the stream, or return. Accept explicitly before slow work, because the host waits a limited time.
+- **End:** `for await (const frame of stream)` ends when the peer has sent its last frame. `await stream.end()` ends only the bundle's own direction, and `stream.close()` ends both.
 
-A session driver can make multiple calls during its existing run. Keep each call within its own live parent context. Reusing a value such as the contract digest is safe. Caching permissions, native handles or a previous session binding can route work to a retired instance.
+On the wire, a `bus/stream_frame` with `"end": true` ends its sender's direction. It carries no payload, has a `seq` one above the highest that its sender has used, and neither uses nor earns credit. A later frame from that sender fails only that stream. `bus/stream_close` ends both directions, and a child that never sends `end` keeps working. Once both directions have ended, the host also sends `bus/stream_close` with code 0. The shared adapter ignores it.
 
-The host checks the current project roots and pins the work view for each invocation. It skips skill enumeration for capability calls, since Execute cannot access skills. Lookup walks only the operation bucket, with at most eight accepted revisions per row. It retains the first match inline and continues checking for ties and overflow. A loaded provider without services still passes the retirement, policy, deadline and cancellation checks before Execute. Service providers keep their START barrier.
+Each side grants the other its credit in frames. The adapter lets the host send 64 frames ahead. The host lets a child send `global_byte_cap` divided by the largest record size, between 1 and 64 frames, so that unread records stay within the stream's byte limit. With the default limits that is 2 frames. To let a child send more small records ahead, lower `session_byte_cap` or raise `global_byte_cap`.
 
-The wait graph tracks physical instances across sessions. While A waits for B, a reverse B → A call between those same instances returns `Unavailable`, even in an unrelated session. Advisory cancellation cancels borrowed bus calls without expiring the tool's own cleanup scope before its terminal callback.
+### Payload sizes & fast-path drivers
 
-### Call one exact capability with binary input and output
+- `bus::MAX_PAYLOAD` is **16 MiB per request or reply** (0–24 KiB inline in `payload`; > 24 KiB–16 MiB as one `MEDIA_OPAQUE` attachment; > 16 MiB fails with `RESOURCE_EXHAUSTED`).
+- `Router::binary_driver` and `Router::json_driver` remain supported on `mode: pure` single-operation drivers for zero-async-dispatch host-task execution.
+- `bus::watch(ctx, &accepted, preferred, interval)` polls directory changes on demand (clamped to 100 ms–60 s) within the parent call lifetime.
 
-A native session driver can opt in when it knows the exact business contract and needs only one provider operation. Keep the regular Driver export, its Run handler and the optional directory requirement. In the consumer's `BundleAuthor::route`, register the same nonzero handle and the agreed spec. For example, this driver handles a UTF-8 contract.
+---
 
-```rust
-hya_bus::register_interface!(router, driver);
-router.binary_driver(
-    1,
-    spec(1),
-    None,
-    |input| {
-        std::str::from_utf8(input).map_err(|_| hya_bus::status::STATUS_INVALID_ARGUMENT)?;
-        Ok(input.into())
-    },
-    |_provider, output| {
-        std::str::from_utf8(output).map_err(|_| hya_bus::status::STATUS_DATA_LOSS)?;
-        Ok(output.into())
-    },
-);
-```
+## Inspecting the bus
 
-The third argument optionally pins a provider by name. The two functions run synchronously on the host task. They must be bounded, stateless and free of side effects. They can overlap across requests. Do not block, do I/O, use a runtime, or retain a borrowed slice. Return the entire original slice to keep its allocation, or supply an owned value for a transformation. Each step borrows up to 16 MiB directly. The host handles any attachment needed for Execute. The contract chooses the codec. Raw binary data need not be UTF-8.
-
-A Rust host that holds the session and driver binding opts in explicitly.
-
-```rust
-let request = BinaryDriverRequest {
-    session,
-    schema_sha256, // 32-byte digest of the shared contract
-    payload: input,
-    deadline_mono_ns: 0,
-};
-let report = driver.run_binary(request, cancel).await?;
-let output = report.payload;
-```
-
-The session, deadline and cancellation come from the host. A zero deadline inherits the current run budget. The consumer's first step supplies an exact invocation and its payload. The host checks the schema digest and uses the same authenticated directory, session binding, provider selection and Execute operation as ordinary Invoke. Only a successful response reaches the consumer's second step. The host returns the actual provider and revision alongside the output bytes. The consumer cannot substitute its own identity for either participant.
-
-Existing CLI commands continue to use Run. A peer without the optional binary slot or registered handle rejects an explicit binary request. Never retry through Run on an arbitrary error. Use Run for workflows that need discovery, chained calls, I/O or access to a CallContext. A provider can keep its existing Execute implementation. See the [consumer fixture](../../crates/hya-abi-v3-conformance/tests/fixtures/bus/client.rs) and [host integration test](../../crates/hya-app/tests/fixtures/bus/roundtrip.rs).
-
-### Ordinary JSON drivers
-
-The public entry point is still `Driver.Run`. A caller supplies JSON arguments and gets a normal report. If some requests amount to one exact Invoke, the consumer can register `Router::json_driver` alongside its regular handler. Check for `json_driver` in the packaged SDK features. The [normalize example](../../crates/hya-abi-v3-conformance/tests/fixtures/bus/client.rs) uses one formatter for both paths.
-
-```rust
-router.json_driver(
-    1,
-    spec(1),
-    None,
-    |args| {
-        if args.boolean("exact_v1") != Some(true) || args.contains_key("provider") {
-            return None;
-        }
-        let text = args.text("text")?;
-        (text.len() <= bus::MAX_PAYLOAD).then(|| text.as_bytes().into())
-    },
-    finish_v1,
-);
-```
-
-The first function borrows top-level fields from the host's decoded object. It can distinguish a missing key from an explicit null. Returning `None` leaves the original arguments intact for Run. Returning bytes selects the registered contract. The host still checks the live generation, session binding and policy, invokes the provider once and passes its identity and bytes or a directory status to the formatter. A failed transform or invocation never triggers a second Run. Cancellation can skip the formatter. See the [ABI contract](native-abi.md) for callback lifetimes.
-
-Both functions must be synchronous, bounded and free of side effects. Different calls can overlap. Only accept inputs whose results are independent of the agent, model, workdir and other handler state. The formatter must reproduce the full stdout, including error reports, with empty stderr and exit code zero. Use `bus::push_json_string` for quoted UTF-8 fields. The selected request and provider reply each allow up to 16 MiB. The encoded Run response still has a 64 KiB limit after escaping. For a large reply, validate or process it inside the driver and return a short result.
-
-### Measuring a JSON driver call
-
-Measure the caller's ordinary JSON API, including construction and parsing of stdout. A registered single call avoids serializing the entire argument object and scheduling a reverse request on the consumer runtime. The caller still pays for the directory, the real provider, the reply and JSON formatting. Compare calls that require discovery, multiple operations, context or side effects separately. Those use the asynchronous handler, as do older peers and drivers without a matching registration or directory grant.
-
-For asynchronous Run, the host keeps the argument buffer alive until the terminal callback. Read attachments according to their descriptor and copy any data needed beyond that lifetime. The wire codec decodes owned protobuf messages from their original frame. A generated byte vector still owns its contents, and a receiver can still copy data at the native boundary.
-
-While a session driver waits for its reply on the host runtime, its task can poll one reverse directory request. The native callback only queues work. Concurrent callers and calls without a waiting driver use independent tasks. If the driver ends or its waiter is dropped, the runtime continues any queued or pending request through its terminal callback. A request must still pass the live scope and policy checks.
-
-## Observe changes
-
-Use `bus::watch(ctx, &accepted, preferred, interval).await?` and `watch.next_change().await?` for a long-running consumer. `watch.current()` reports the initial state. The SDK checks on demand at intervals clamped to 100 ms through 60 s. The watcher shares the original call lifetime. It creates no background subscription and records only the latest visible result. Intermediate changes can coalesce. Replacing an instance with an identical public contract does not produce a change. A pinned session continues to see its bound view. Always revalidate through Invoke.
-
-## How the host routes a call
-
-1. **Catalog**. The runtime catalog indexes active source slots in each effective snapshot, including composite session views. It preserves source order and only inspects the requested operation bucket for discovery.
-2. **Selection**. The application host in `hya-app` applies the current policy. The engine filters by provider and exact accepted contract, using the same session binding throughout each operation.
-3. **Execution**. The native adapter shares an activation attempt, checks service readiness, retirement, policy and cancellation, and targets one physical instance. A per-host wait graph rejects cyclic dependencies. It records physical instances, not sessions or call chains: while any call from instance A to instance B is in flight, every call that would lead from B back to A returns `unavailable`, even from an unrelated session. Two bundles that provide capabilities to each other must expect this status under concurrency and may retry a read after the opposite call completes. The loader checks the negotiated revision and live parent scope. A retiring generation accepts no new executions and drains its current calls before stopping its services. If a plugin fails to acknowledge cancellation within the teardown budget, cleanup waits in the background while the generation stays alive.
-4. **Compatibility**. Handshake 100 revision 2 adds field 12 to DescribeResponse. Host CapabilityDirectory 16 revision 1 provides Discover and Invoke. Bundle CapabilityProvider 112 revision 1 provides Execute. ExtensionRegistry 7 remains at revision 1. The optional binary driver slot extends the bundle table after the existing v3 fields. The host table and existing method IDs are unchanged.
-
-A cached service linked by a Hook registration's `health_service_handle` to an Observe interest loads during preparation. Its normal START runs before publication so that its conduit can receive the first event. Unbound observers and unrelated services keep their existing lazy loading behavior.
-
-## Verify a large cross-plugin call
-
-Use the independent text normalizer to test transport. It exercises the bus without depending on any application workflow.
-
-The [integration test](../../crates/hya-app/tests/fixtures/bus/execute_bounds.rs) loads a [consumer](../../crates/hya-abi-v3-conformance/tests/fixtures/bus/client.rs) and a [provider](../../crates/hya-abi-v3-conformance/tests/fixtures/bus/b.rs) as separate libraries. Ordinary `Driver.Run` discovers revision 2 and calls `bus::invoke` with over 256 KiB of UTF-8 including a NUL. The provider trims the text and the consumer compares the full result before returning a short receipt. The test runs with both Protobuf and ProtoJSON and checks that switching to discovery-only access stops execution. Run these checks with a matching host toolchain.
-
-```sh
-cargo build --locked -p hya-app -p hya-abi-v3-conformance --example test_v3_host_peer --example test_bus_client --example test_bus_a --example test_bus_b
-cargo test --locked -p hya-app --lib hya_bus_driver_discovers_then_invokes_across_refresh
-cargo test --locked -p hya-app --lib hya_bus_large_invoke_roundtrips_through_both_ordinary_rpc_encodings
-cargo test --locked -p hya-app --lib hya_bus_legacy_provider_receives_only_inline_requests
-```
+- **CLI (`hya bus`):** `hya bus tree`, `hya bus inspect <mount-point>` and `hya bus conflicts` show the mount table. `hya bus priority <tool>` shows and changes the order of a tool's providers, with `--project` for one Project (see the [CLI Reference](../reference/cli.md#hya-bus)).
+- **HTTP/gRPC (`hya.v2.Bus`):** `GET /v2/bus/mounts`, `GET /v2/bus/mounts/{point}` and `GET /v2/bus/conflicts` return it. `PUT /v2/bus/priority` changes the order of a tool's providers, for the user or for one Project. `ANY /v2/bus/apis/{service}/{path}` and `ANY /v2/sessions/{session}/bus/apis/{service}/{path}` call a logical API, optionally with `?provider=<bundle_id>`, which must be a candidate of that mount and never falls back. Legacy `/v2/.../bundles/{bundle}/...` routes reach the named bundle, or the one that replaces it or ranks above it on its `hya.api/<service>` mount (see [Protocol & SDK](protocol-and-sdk.md#bus-inspection--logical-api-routing-bus)).
+- **Interactive TUI (`/bus`):** Shows the mounts by domain with their provider or pipeline order, and a banner for conflicts. In a tool with several providers, `u` and `d` move the selected one, and `a` returns to the default order. In a fully trusted Project, `p` chooses whether changes are saved for you or for the Project.

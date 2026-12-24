@@ -86,10 +86,30 @@ pub(crate) fn load_project_bundle_dirs(
         },
     ))
 }
-pub(crate) fn root_bundles_dir(root: &Path) -> PathBuf {
+/// When `hya` installed each bundle of a `.hya/bundles` directory, by bundle ID
+/// in milliseconds. File times change with every update and every checkout.
+pub const INSTALL_TIMES_FILE: &str = ".install-times.json";
+
+/// Install times recorded in `dir`. A bundle that was copied there by hand has none.
+pub fn install_times(dir: &Path) -> Result<BTreeMap<String, i64>, ProjectBundleError> {
+    let path = dir.join(INSTALL_TIMES_FILE);
+    let detail = |detail: String| ProjectBundleError::Io {
+        path: path.clone(),
+        detail,
+    };
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Err(detail("not a regular file".into())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(detail(e.to_string())),
+    }
+    let bytes = std::fs::read(&path).map_err(|e| detail(e.to_string()))?;
+    serde_json::from_slice(&bytes).map_err(|e| detail(e.to_string()))
+}
+pub fn root_bundles_dir(root: &Path) -> PathBuf {
     root.join(".hya/bundles")
 }
-pub(crate) fn contained_bundle_root(root: &Path) -> std::io::Result<Option<PathBuf>> {
+pub fn contained_bundle_root(root: &Path) -> std::io::Result<Option<PathBuf>> {
     let dir = root_bundles_dir(root);
     let canon = match dir.canonicalize() {
         Ok(p) => p,
@@ -125,6 +145,10 @@ pub(crate) fn project_roots_digest(roots: &[PathBuf], h: &mut sha2::Sha256) {
                 continue;
             }
         };
+        if let Ok(times) = std::fs::read(broot.join(INSTALL_TIMES_FILE)) {
+            h.update(b"installed\0");
+            h.update(sha2::Sha256::digest(times));
+        }
         for dir in dirs {
             h.update(b"bundle\0");
             h.update(dir.as_os_str().as_encoded_bytes());

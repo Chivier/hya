@@ -68,6 +68,65 @@ impl TurnContext {
         self.engine.validate_actor_claim(self.claim()).await
     }
 
+    /// The provider of the tool `name` that can take a call now, with its place
+    /// among [`CompiledResourceView::tool_layers`].
+    pub(super) async fn serving_tool(
+        &self,
+        name: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<(usize, ResolvedTool)>, ToolError> {
+        for (place, layer) in self.resources.tool_layers(name).iter().enumerate() {
+            if self.can_serve(name, place, cancel).await? {
+                return Ok(Some((place, layer.tool.clone())));
+            }
+        }
+        Ok(self.resources.resolve_tool(name).map(|tool| (0, tool)))
+    }
+
+    /// Whether the call goes to the provider at `place`. This is false only
+    /// while a lower one is left and nothing has been handed to this one.
+    pub(super) async fn can_serve(
+        &self,
+        name: &str,
+        place: usize,
+        cancel: &CancellationToken,
+    ) -> Result<bool, ToolError> {
+        let layers = self.resources.tool_layers(name);
+        match layers.get(place) {
+            Some(layer) if place + 1 < layers.len() => {
+                self.provider_ready(&layer.provider, &layer.tool, cancel)
+                    .await
+            }
+            _ => Ok(true),
+        }
+    }
+
+    /// Ask a provider whether it can take a call. One that cannot is left out
+    /// from the next binding on, so later turns show the tool that serves.
+    pub(super) async fn provider_ready(
+        &self,
+        provider: &str,
+        tool: &ResolvedTool,
+        cancel: &CancellationToken,
+    ) -> Result<bool, ToolError> {
+        let runtime = &self.engine.runtime;
+        if !runtime.is_provider_available(&self.binding, provider) {
+            return Ok(false);
+        }
+        let ready = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ToolError::Cancelled),
+            r = tool.tool.ready() => r,
+        };
+        if let Err(error) = &ready {
+            let name = tool.tool.name();
+            tracing::warn!(provider, tool = name, %error, "tool provider is unavailable");
+            runtime.mark_provider_unavailable(&self.binding, provider);
+            self.engine.scope_invalidations.advance();
+        }
+        Ok(ready.is_ok())
+    }
+
     pub(super) async fn emit_batch(&self, evs: Vec<Event>) -> Result<(), CoreError> {
         self.engine
             .emit_batch_for_actor(self.claim(), self.session, evs)

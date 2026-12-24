@@ -115,6 +115,7 @@ my-bundle/
 | `apis` / `schemas` | Custom `hya.v2` HTTP/gRPC routes (`scope: global \| session`, `method`, `path`, optional JSON schemas) and custom URI schemes (`scheme`, `tool`, `writable?`). |
 | `permission_modes` | Custom `/permissions` modes (`[{ id, title, description? }]`) backed by `hook/permission.approve`. |
 | `cli` | Custom `hya` CLI subcommands (`name`, optional `parent: [...]`, `driver:` or `api:`, `database: false \| true \| read`, `args`). Displayed in `--help` with `[from: <publisher/name>]`. |
+| `mounts` | Optional `{ exports: [...] }` declaring unified [hya-bus](hya-bus.md) mount points (`point`, `topology`: `exclusive \| pipeline \| fan_out`, `mode`: `pure \| scoped`, `replaces`, `before`, `after`, `contract`, `streams`). Calling another bundle needs no declaration. Legacy `schema_version: 2` manifests without `mounts` are auto-projected deterministically on load (`todo` and `rewrite` remain reserved and cannot be replaced). |
 | `tui` | `{ api_version: 2, entry: "tui/main.ts", sdk: "2.1.0", permissions: [...] }` ([guide](tui-extensions.md)). |
 
 ### Agent tool views
@@ -124,15 +125,17 @@ An agent's `resource_view` decides which tools, skills and MCP servers it is off
 - With no `allow` list the agent gets everything in its tool plane, including the tools of every bundle installed later. `deny` then removes entries.
 - With an `allow` list the agent gets only what the list names. Skills and MCP servers are left out unless listed. `harness:skill/*` selects every skill when the agent keeps `harness:tool/skill`; without that tool, or when its `deny` removes it, the wildcard selects only the skills of the agent's own bundle.
 - `harness:tool/<name>` names the tool that answers to `<name>` in the agent's plane, also a plugin tool that takes over a builtin's name or has it as an alias.
+- `deny` works by name. For a tool that serves several names, `deny: [harness:tool/edit]` removes `edit` and leaves the others. The whole tool goes when `deny` names the tool itself (`harness:tool/acme__edit`) or every shared name it has. A built-in tool and its aliases count as one name: a view that denies `shell` has neither `shell` nor `bash`, whichever bundles are installed.
 - An `allow` entry `harness:tool/<name>` for a tool that is not installed selects nothing, so an agent can list tools from optional bundles. A `deny` entry is skipped only when a known bundle declares the tool; a name that no known bundle declares is an error, because a mistyped `deny` would remove nothing.
 - Each name in a view means one tool. A view whose aliases, tools or MCP servers give one name to two of them does not compile, also when the name is one a bundle's MCP server expands to (`<server>__<tool>`).
 - A view left without the file `read`, by its own lists or by the refusals below, gets a `read` that serves only the registered URI schemes (such as `channel://`), when any are registered.
+- **Effect Ceiling Guard:** When a restricted or read-only agent (such as `hya-plan`) resolves `hya.tool/<name>` from an `ExclusiveStack`, any stack-top replacement whose static maximum `EffectClass` exceeds the agent's ceiling is skipped in favor of the highest compliant lower layer (such as builtin read-only `read`), or hidden with a diagnostic if no layer complies.
 - The harness adds its coordination tools on its own: `report` for subagents, `wait`, `send` and `list_channel`, plus `task` and `archive` for an agent with `can_spawn`. Do not list them.
 
 A spawned session is also limited by the sessions above it, through every generation. Each session above counts as its own agent, because every turn of a session, fenced or not, runs as that agent. A child is refused:
 
 - every tool the session that spawned it was refused;
-- every tool the spawning agent's `deny` names, and every tool the child knows by a name of a denied tool, such as a plugin tool that replaces a denied builtin. An MCP server is refused as a whole and only by its id, whatever names the child gives its tools;
+- every name and tool the spawning agent's `deny` removes, by the same rule, also from a plugin tool that replaces a denied builtin. A bundle's MCP server is refused as a whole and only by its id, whatever names the child gives its tools;
 - every other tool the spawning agent's view leaves out, unless the spawning agent names the child's agent in `can_spawn`. Naming an agent there hands it the view its own `resource_view` grants. `can_spawn: ["*"]` names no agent.
 
 `hya-plan` names only `hya-scout`, so a `hya-task` started from it cannot write, and neither can anything that `hya-task` starts. An orchestrator that names its workers gives each one the tools its own `allow` list grants. Two things are outside the last rule: the coordination tools above, and tools the spawning agent could never have been offered, such as a tool private to the child's own bundle. Name in `can_spawn` only agents you trust with their full view.
@@ -249,7 +252,9 @@ Hya resolves bundles in order from highest to lowest priority:
 
 Installing, upgrading, or removing a `.hyabundle` publishes a new immutable runtime generation into the running daemon automatically (and editing project bundles or TOML configs on disk can be picked up immediately via `hya bundle refresh`, `hya server reload`, or `/reload` in the TUI). Active sessions and subagents they spawn stay pinned to their old generation — including native ABI v3 `cdylib` instances, `ProjectionReducer`s, tools, commands, skills, and TUI extensions — while newly created sessions, interrupted-and-restarted sessions, and explicitly `/reload`ed sessions pick up the new generation cleanly. Use `hya --bundles <spec>` for per-run selection or `hya --bare` to disable all bundles (see [Bundle Profiles & Code Mode](../advanced/profiles-and-bundles.md)).
 
-For native plugin-to-plugin calls, use [hya-bus](hya-bus.md). The directory follows the same session reload boundary. A policy refresh can withdraw an authorized route without waiting for a new session.
+Two bundles can provide a tool with the same name. This never blocks an install. The order of a [fully trusted Project](../reference/configuration.md#the-order-of-a-project) comes first, then the user's order in [`tool-priority.toml`](../reference/configuration.md#tool-provider-order-tool-prioritytoml), then project bundles over global ones, any bundle over the built-in tool, and the later installed bundle over the earlier one. `replaces` has no effect on tools. The next provider serves only while a higher one cannot be called. A call, alias or `allow` entry that names a provider, such as `harness:tool/acme__search`, never falls back to another one. A tool that comes first for several names is offered under each of them.
+
+For native plugin-to-plugin calls, use [hya-bus](hya-bus.md). Every bundle in a session's catalog can discover and call every other one, without any declaration or configuration, so installing a bundle is the trust decision. `HYA_BUS_POLICY` and `HYA_BUS_DRIVER_POLICY` have no effect any more. The directory follows the same session reload boundary.
 
 ## Publishing to a Static Registry v2 Catalog
 

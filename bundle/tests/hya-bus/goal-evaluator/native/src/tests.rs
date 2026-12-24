@@ -9,6 +9,7 @@ fn packet(exact: &Spec, payload: Vec<u8>) -> Request {
         handle: HANDLE,
         exact: Some(exact.clone()),
         payload,
+        ..Default::default()
     })
 }
 

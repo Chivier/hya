@@ -10,15 +10,19 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use hya_domain::domain::AgentName;
+use hya_domain::domain::bus_mount::{
+    CapabilitySpecDecl, ExecutionMode, MountExportDecl, MountPoint, MountTopology,
+    PreparedBundleMounts,
+};
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::Value;
 
 use crate::bundle::validation::{
     PREPARED_FORMAT_VERSION, RESERVED_OVERRIDE_TOOLS, digest_bytes, native_v3_hooks,
     normalize_js_entry, normalize_source_path, resource_order, set_bundle_digest, validate_apis,
-    validate_cli, validate_hook_local_id, validate_identity, validate_override_target,
-    validate_overrides, validate_permission_modes, validate_process, validate_relations,
-    validate_resource_views, validate_schemas, validate_tui,
+    validate_cli, validate_hook_local_id, validate_identity, validate_mounts,
+    validate_override_target, validate_overrides, validate_permission_modes, validate_process,
+    validate_relations, validate_resource_views, validate_schemas, validate_tui,
 };
 use crate::bundle::{
     AgentRole, ApiMethod, ApiScope, Bundle, BundleError, BundleIdentity, BundleSource,
@@ -70,6 +74,7 @@ manifest_dto! {
         #[serde(default)] version_ref: Option<String>,
         identity: BundleIdentity,
         #[serde(default)] runtime: Option<SourceRuntime>,
+        #[serde(default)] mounts: Option<SourceMounts>,
         #[serde(default)] profile: Option<PreparedBundleProfile>,
         #[serde(default)] services: Option<PreparedServices>,
         #[serde(default)] check: Option<SourceCheck>,
@@ -87,6 +92,22 @@ manifest_dto! {
         #[serde(default)] agents: Vec<SourceAgentSpec>,
         #[serde(default, rename = "channels")] removed_templates: Option<IgnoredAny>,
         #[serde(default)] cli: Vec<CliCommand>,
+    }
+    #[derive(Default)] #[serde(default)]
+    struct SourceMounts {
+        exports: Vec<SourceMountExport>,
+    }
+    struct SourceMountExport {
+        point: MountPoint,
+        #[serde(default)] topology: Option<MountTopology>,
+        #[serde(default)] mode: Option<ExecutionMode>,
+        #[serde(default)] replaces: Vec<String>,
+        #[serde(default)] before: Vec<String>,
+        #[serde(default)] after: Vec<String>,
+        #[serde(default)] contract: Option<CapabilitySpecDecl>,
+        #[serde(default)] streams: bool,
+        #[serde(default)] schema_version: Option<u32>,
+        #[serde(default)] schema_sha256: Option<String>,
     }
     #[derive(Default)] #[serde(default)]
     struct SourceRuntime {
@@ -806,11 +827,40 @@ fn prepare_bundle(
     if m.services.is_some() {
         validate_services(&bid, runtime.as_ref())?;
     }
+    let mounts = m
+        .mounts
+        .map(|raw| {
+            let decl = PreparedBundleMounts {
+                exports: raw
+                    .exports
+                    .into_iter()
+                    .map(|e| {
+                        let topology = e.topology.unwrap_or_else(|| e.point.default_topology());
+                        let mode = e.mode.unwrap_or_else(|| e.point.default_mode());
+                        MountExportDecl {
+                            point: e.point,
+                            topology,
+                            mode,
+                            replaces: e.replaces,
+                            before: e.before,
+                            after: e.after,
+                            contract: e.contract,
+                            streams: e.streams,
+                            schema_version: e.schema_version,
+                            schema_sha256: e.schema_sha256,
+                        }
+                    })
+                    .collect(),
+            };
+            validate_mounts(&bid, &decl)
+        })
+        .transpose()?;
     let mut bundle = Bundle {
         profile,
         services: m
             .services
             .filter(|s| s.run_in == PreparedServiceRunIn::Server),
+        mounts,
         format_version: PREPARED_FORMAT_VERSION,
         check: m.check.map(|c| PreparedCheck {
             command: c.command,

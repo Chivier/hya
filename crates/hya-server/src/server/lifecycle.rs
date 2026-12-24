@@ -1,6 +1,7 @@
 //! Process reload control and the first shutdown reason seen by streams.
 use super::{error::ApiError, str_enum};
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use crate::app::tool_priority::ToolOrder;
+use std::{collections::BTreeMap, future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 str_enum! {
@@ -34,6 +35,28 @@ pub trait ServerReloadControl: Send + Sync {
 
     /// Resume background filesystem-watch reloads paused by [`Self::freeze_updates`].
     fn thaw_updates(&self) {}
+
+    /// The order of each tool in `tool-priority.toml` that is in use.
+    fn tool_orders(&self) -> BTreeMap<String, ToolOrder> {
+        BTreeMap::new()
+    }
+
+    /// Save and apply the order of a tool's providers, or return the tool to
+    /// hya if there are no `providers`. With `project`, a directory, change the
+    /// order of the project that contains it instead of the user's.
+    fn set_tool_order<'a>(
+        &'a self,
+        tool: &'a str,
+        providers: Option<&'a [String]>,
+        project: Option<&'a Path>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send + 'a>> {
+        let _ = (tool, providers, project);
+        Box::pin(async {
+            Err(ApiError::failed_precondition(
+                "this server cannot change tool-priority.toml",
+            ))
+        })
+    }
 
     /// Whether background filesystem-watch reloads are currently frozen.
     fn is_update_frozen(&self) -> bool {

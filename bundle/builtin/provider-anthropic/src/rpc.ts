@@ -1,3 +1,4 @@
+import { declareMounts, mountOffer } from "../../../shared/hya-bus-process/process";
 import {
   type BundleConfig,
   type ResolvedTransport,
@@ -45,6 +46,17 @@ export const INITIALIZE_RESULT = {
   hooks: [] as unknown[],
   tools: [] as unknown[],
   providers: [ANTHROPIC_PROVIDER_INFO],
+  mounts: declareMounts([
+    mountOffer("hya.provider/anthropic", {
+      topology: "exclusive",
+      mode: "scoped",
+      supports_stream: true,
+    }),
+    mountOffer(`hya.oauth/${CLAUDE_OAUTH_INFO.oauth_type}`, {
+      topology: "exclusive",
+      mode: "scoped",
+    }),
+  ]),
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {

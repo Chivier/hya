@@ -16,10 +16,10 @@ runtime:
     - { interface_id: 4, min_revision: 1 }
     - { interface_id: 5, min_revision: 1 }
     - { interface_id: 6, min_revision: 1 }
-    - { interface_id: 7, min_revision: 1 }
     - { interface_id: 8, min_revision: 1 }
     - { interface_id: 11, min_revision: 1 }
     - { interface_id: 13, min_revision: 2 }
+    - { interface_id: 16, min_revision: 2 }
   crate_dir: native
   capabilities:
     - tools
@@ -67,3 +67,68 @@ tui:
     - tui.bundle_api
     - tui.extension_state.read
     - tui.transcript.embed
+mounts:
+  exports:
+    - point: hya.tool/list_agents
+      topology: exclusive
+      mode: scoped
+    - point: hya.tool/task
+      topology: exclusive
+      mode: scoped
+    - point: hya.tool/search_agent
+      topology: exclusive
+      mode: scoped
+    - point: hya.tool/archive
+      topology: exclusive
+      mode: scoped
+    - point: hya.tool/wait
+      topology: exclusive
+      mode: scoped
+    - point: hya.tool/report
+      topology: exclusive
+      mode: scoped
+    - point: hya.api/multi-agent
+      topology: exclusive
+      mode: scoped
+    - point: hya.hook/turn.admit
+      topology: pipeline
+      mode: scoped
+    - point: hya.hook/turn.stop
+      topology: pipeline
+      mode: scoped
+    - point: hya.hook/message.user.before
+      topology: pipeline
+      mode: scoped
+    - point: hya.hook/session.close
+      topology: pipeline
+      mode: scoped
+    - point: hya.hook/headless.run
+      topology: pipeline
+      mode: scoped
+    - point: hya.hook/session.restore
+      topology: pipeline
+      mode: scoped
+    - point: hya.hook/runtime.restored
+      topology: pipeline
+      mode: scoped
+    - point: hya.hook/tool.visibility
+      topology: pipeline
+      mode: scoped
+    - point: hya.hook/tool.execute.after
+      topology: pipeline
+      mode: scoped
+    - point: hya.hook/session.end
+      topology: fan_out
+      mode: scoped
+    - point: hya.reducer/multi-agent
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/hya-task
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/hya-scout
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/hya-reviewer
+      topology: exclusive
+      mode: pure

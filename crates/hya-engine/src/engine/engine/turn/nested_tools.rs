@@ -23,12 +23,14 @@ use super::invocation::{ExecutionContext, TurnContext, execute_body, prepare_cap
 use crate::core_kernel::CoreError;
 use crate::engine::category::{apply_agent_model_preference, resolve_configured_agent_model};
 use crate::engine::hooks::{HookChain, ToolVisibilityOutcome, TurnHookGrants};
+use crate::engine::mount_table::effect_allowed;
 use crate::engine::store_bridge::ToolResultBatch;
 use crate::provider::ReasoningEffort;
 use crate::tool::effects::{Candidate, EffectClass, Exclusivity, ToolCallEffects};
 use crate::tool::{
-    Action, NestedAgentRunOutcome, NestedAgentRunRequest, NestedTools, Notices, PermissionToolCall,
-    Resource, ToolCtx, ToolError, ToolNamespace, ToolOperation, ToolPermission,
+    Action, NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, NestedTools, NextTool,
+    NextToolError, Notices, PermissionToolCall, ResolvedTool, Resource, ToolCtx, ToolError,
+    ToolNamespace, ToolOperation, ToolPermission,
 };
 
 type ResolveEffects = Box<dyn Fn() -> ToolCallEffects + Send + Sync>;
@@ -48,6 +50,8 @@ struct NestedQueue {
 
 struct PendingCall {
     id: ToolCallId,
+    /// The nested call whose tool delegated to this one, its next layer.
+    parent: Option<ToolCallId>,
     prepared: Option<PreparedEffects>,
     started: Option<ToolCallEffects>,
 }
@@ -68,6 +72,21 @@ impl PreparedEffects {
     }
 }
 
+impl PendingCall {
+    /// Whether this started call conflicts with `later`, which is prepared.
+    fn blocks(&self, later: &Self) -> bool {
+        let (Some(started), Some(later)) = (&self.started, &later.prepared) else {
+            return false;
+        };
+        let conflicts = |own| ToolCallEffects::waits_for_earlier(Some(own), Some(&later.effects));
+        conflicts(started)
+            || self
+                .prepared
+                .as_ref()
+                .is_some_and(|prepared| conflicts(&prepared.effects))
+    }
+}
+
 fn may_mutate(effects: &ToolCallEffects) -> bool {
     effects.effect_class != EffectClass::ReadOnly
         || effects.exclusivity == Exclusivity::Exclusive
@@ -80,9 +99,10 @@ struct NestedCall<'a> {
 }
 
 impl NestedCalls {
-    fn enqueue(&self, id: ToolCallId) -> NestedCall<'_> {
+    fn enqueue(&self, id: ToolCallId, parent: Option<ToolCallId>) -> NestedCall<'_> {
         lock(&self.queue).calls.push(PendingCall {
             id,
+            parent,
             prepared: None,
             started: None,
         });
@@ -131,6 +151,7 @@ impl NestedCall<'_> {
                     .iter()
                     .position(|call| call.id == self.id)
                     .unwrap_or_else(|| unreachable!("queued nested call"));
+                let exempt = queue.exempt_for(idx, refresh_paths);
                 let (earlier, rest) = queue.calls.split_at_mut(idx);
                 let (call, later) = rest.split_first_mut().unwrap_or_else(|| unreachable!());
                 let effects = call
@@ -141,7 +162,16 @@ impl NestedCall<'_> {
                 // A later call may already be running after we waited for
                 // approval. Compare both original and refreshed destinations.
                 let running = later.iter_mut().filter(|entry| entry.started.is_some());
-                if !earlier.iter_mut().chain(running).any(|entry| {
+                let earlier = earlier
+                    .iter_mut()
+                    .filter(|entry| exempt.as_ref().is_none_or(|_| entry.started.is_some()));
+                if !earlier.chain(running).any(|entry| {
+                    if exempt
+                        .as_ref()
+                        .is_some_and(|calls| calls.contains(&entry.id))
+                    {
+                        return false;
+                    }
                     let current = entry
                         .prepared
                         .as_mut()
@@ -167,6 +197,74 @@ impl NestedCall<'_> {
 }
 
 impl NestedQueue {
+    /// Started calls that `idx` must not wait for, when it is a lower layer.
+    /// Its callers hold their reservations until it returns. Another call is
+    /// only skipped if it cannot finish before one of those callers does.
+    /// A lower layer also never waits for a call that has not started.
+    fn exempt_for(&mut self, idx: usize, refresh_paths: bool) -> Option<Vec<ToolCallId>> {
+        self.calls[idx].parent?;
+        let callers = self.callers(idx);
+        let mut exempt = callers.clone();
+        let delegating = |call: &PendingCall| {
+            call.parent
+                .is_some_and(|parent| call.started.is_none() && !callers.contains(&parent))
+        };
+        // Without another waiting lower layer there is no cycle to look for.
+        if self.calls.iter().any(delegating) {
+            let generation = self.path_generation;
+            for prepared in self.calls.iter_mut().filter_map(|c| c.prepared.as_mut()) {
+                prepared.current(generation, refresh_paths);
+            }
+            exempt.extend(
+                (0..self.calls.len())
+                    .filter(|&other| self.calls[other].started.is_some())
+                    .filter(|&other| self.waits_for_any(other, &callers))
+                    .map(|other| self.calls[other].id),
+            );
+        }
+        Some(exempt)
+    }
+
+    /// The calls that delegated to `idx`, nearest first.
+    fn callers(&self, idx: usize) -> Vec<ToolCallId> {
+        let parent = |id| self.calls.iter().find(|call| call.id == id)?.parent;
+        std::iter::successors(self.calls[idx].parent, |&id| parent(id)).collect()
+    }
+
+    /// Whether the started call `idx` waits for one of `targets`, through its
+    /// lower layers and the reservations that block them.
+    fn waits_for_any(&self, idx: usize, targets: &[ToolCallId]) -> bool {
+        let mut reached = vec![idx];
+        let mut next = 0;
+        while let Some(&current) = reached.get(next) {
+            next += 1;
+            let id = self.calls[current].id;
+            if targets.contains(&id) {
+                return true;
+            }
+            for (lower, call) in self.calls.iter().enumerate() {
+                if call.parent != Some(id) {
+                    continue;
+                }
+                let found: Vec<usize> = if call.started.is_some() {
+                    vec![lower]
+                } else {
+                    let own = self.callers(lower);
+                    (0..self.calls.len())
+                        .filter(|&other| !own.contains(&self.calls[other].id))
+                        .filter(|&other| self.calls[other].blocks(call))
+                        .collect()
+                };
+                for other in found {
+                    if !reached.contains(&other) {
+                        reached.push(other);
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn release(&mut self, id: ToolCallId) -> usize {
         let idx = self
             .calls
@@ -198,6 +296,7 @@ impl Drop for NestedCall<'_> {
 }
 
 pub(super) struct TurnNestedTools {
+    pub(super) me: Weak<TurnNestedTools>,
     pub(super) tc: Arc<TurnContext>,
     pub(super) calls: NestedCalls,
     pub(super) overloaded: Arc<AtomicBool>,
@@ -222,26 +321,207 @@ impl Deref for TurnNestedTools {
     }
 }
 
-impl TurnNestedTools {
+/// A running tool whose stack position a delegation starts from.
+#[derive(Clone)]
+struct Layer {
+    /// The name the tool runs under.
+    tool: String,
+    leaf: Weak<std::sync::Mutex<Option<Permit>>>,
+    /// Its nested call, unless the turn called it directly.
+    call: Option<ToolCallId>,
+}
+
+impl Layer {
     fn release_leaf(&self) {
         if let Some(leaf) = self.leaf.upgrade() {
             lock(&leaf).take();
         }
     }
 
-    async fn call_inner(&self, name: &str, input: Value) -> Result<Value, ToolError> {
-        let resolved = self
-            .resources
-            .resolve_tool(name)
-            .ok_or_else(|| super::super::tool_error::unknown_tool(name))?;
-        if resolved.tool.name() == self.caller {
-            return Err(ToolError::Input(format!(
-                "tool `{name}` cannot call itself"
-            )));
+    /// The slot of a bundle's private tool is the ID local to that bundle.
+    fn point(&self) -> String {
+        let slot = self
+            .tool
+            .strip_prefix("bundle:")
+            .and_then(|id| id.split_once("/tool/"))
+            .map_or(self.tool.as_str(), |(_, local)| local);
+        format!("hya.tool/{slot}")
+    }
+}
+
+/// Why a nested call has no output.
+#[derive(Debug, thiserror::Error)]
+enum NestedError {
+    /// The provider could not be called, so nothing ran.
+    #[error("the tool provider is unavailable")]
+    Unavailable,
+    #[error(transparent)]
+    Tool(#[from] ToolError),
+}
+
+/// What a nested tool gets instead of the caller's plane.
+struct LayerTools {
+    turn: Weak<TurnNestedTools>,
+    layer: Layer,
+}
+
+impl NestedTools for LayerTools {
+    fn list(&self) -> Vec<ToolSchema> {
+        Vec::new()
+    }
+
+    fn call<'a>(&'a self, _: &'a str, _: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async { Err(ToolError::Other("nested tool calls are unavailable".into())) })
+    }
+
+    fn mount_point(&self) -> Option<String> {
+        Some(self.layer.point())
+    }
+
+    fn call_next<'a>(
+        &'a self,
+        provider: &'a str,
+        instance: u64,
+        input: Value,
+    ) -> BoxFuture<'a, Result<NextTool, NextToolError>> {
+        Box::pin(async move {
+            let turn = self.turn.upgrade().ok_or(NextToolError::NotMounted)?;
+            turn.call_below(&self.layer, provider, instance, input)
+                .await
+        })
+    }
+
+    fn workspace_state<'a>(&'a self) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+impl TurnNestedTools {
+    fn layer(&self) -> Layer {
+        Layer {
+            tool: self.caller.clone(),
+            leaf: self.leaf.clone(),
+            call: None,
         }
-        self.release_leaf();
+    }
+
+    fn release_leaf(&self) {
+        self.layer().release_leaf();
+    }
+
+    /// Run the layer below the one `provider` occupies in the stack of the
+    /// running tool. The lower layer goes through every step of a nested call.
+    async fn call_below(
+        &self,
+        layer: &Layer,
+        provider: &str,
+        instance: u64,
+        input: Value,
+    ) -> Result<NextTool, NextToolError> {
+        let point = layer.point();
+        let cursor = self
+            .binding
+            .mount_table()
+            .exclusive(&point)
+            .and_then(|stack| stack.by_provider(provider))
+            .map(|(cursor, _)| cursor)
+            .ok_or(NextToolError::NotMounted)?;
+        let below: Vec<_> = self
+            .binding
+            .layers_below(provider, instance, &point, cursor)
+            .map_err(|_| NextToolError::NotMounted)?
+            .map(|(_, node)| node)
+            .collect();
+        for (i, node) in below.iter().enumerate() {
+            let below_provider = node.provider_id.clone();
+            if !self.binding.trusts(&below_provider) {
+                return Err(NextToolError::NotMounted);
+            }
+            if self.resources.effect_ceiling().is_some_and(|ceiling| {
+                !effect_allowed(
+                    node.effect_class.unwrap_or(EffectClass::ProcessExec),
+                    ceiling,
+                )
+            }) {
+                return Err(NextToolError::AboveCeiling {
+                    point,
+                    provider: below_provider,
+                });
+            }
+            let slot = point.trim_start_matches("hya.tool/");
+            let Some(resolved) = self.binding.mount_layer_tool(slot, node) else {
+                return Err(NextToolError::Unhandled {
+                    point,
+                    provider: below_provider,
+                });
+            };
+            layer.release_leaf();
+            // The last layer has nothing to fall back to.
+            let provider = (i + 1 < below.len()).then_some(below_provider.as_str());
+            if let Some(provider) = provider
+                && !self
+                    .provider_ready(provider, &resolved, &self.base.cancel)
+                    .await?
+            {
+                continue;
+            }
+            match self
+                .run_nested(slot, resolved, provider, input.clone(), layer.call)
+                .await
+            {
+                Err(NestedError::Unavailable) => {}
+                Err(NestedError::Tool(e)) => return Err(e.into()),
+                Ok(output) => {
+                    return Ok(NextTool {
+                        provider: below_provider,
+                        output,
+                    });
+                }
+            }
+        }
+        Err(NextToolError::Bottom {
+            point,
+            provider: provider.to_owned(),
+        })
+    }
+
+    async fn call_inner(&self, name: &str, input: Value) -> Result<Value, ToolError> {
+        loop {
+            let (place, resolved) = self
+                .serving_tool(name, &self.base.cancel)
+                .await?
+                .ok_or_else(|| super::super::tool_error::unknown_tool(name))?;
+            if resolved.tool.name() == self.caller {
+                return Err(ToolError::Input(format!(
+                    "tool `{name}` cannot call itself"
+                )));
+            }
+            self.release_leaf();
+            let layers = self.resources.tool_layers(name);
+            let provider = layers.get(place).filter(|_| place + 1 < layers.len());
+            let provider = provider.map(|layer| layer.provider.as_str());
+            match self
+                .run_nested(name, resolved, provider, input.clone(), None)
+                .await
+            {
+                Err(NestedError::Unavailable) => {}
+                Err(NestedError::Tool(e)) => return Err(e),
+                Ok(output) => return Ok(output),
+            }
+        }
+    }
+
+    /// `provider` is set while another one can take over from it.
+    async fn run_nested(
+        &self,
+        name: &str,
+        resolved: ResolvedTool,
+        provider: Option<&str>,
+        input: Value,
+        parent: Option<ToolCallId>,
+    ) -> Result<Value, NestedError> {
         let call = ToolCallId::new();
-        let nested_call = self.calls.enqueue(call);
+        let nested_call = self.calls.enqueue(call, parent);
         let mut hctx = self.hook_ctx(
             call,
             name,
@@ -254,7 +534,7 @@ impl TurnNestedTools {
             self.validate().await.map_err(core_err)?;
             let rw = tokio::select! {
                 biased;
-                () = self.base.cancel.cancelled() => return Err(ToolError::Cancelled),
+                () = self.base.cancel.cancelled() => return Err(ToolError::Cancelled.into()),
                 r = hctx.before(hooks, input, &self.hook_grants, self.wd()) => r,
             };
             if self
@@ -262,9 +542,9 @@ impl TurnNestedTools {
                 .as_ref()
                 .is_some_and(|h| !h.is_healthy())
             {
-                return Err(ToolError::Cancelled);
+                return Err(ToolError::Cancelled.into());
             }
-            rw.map_err(|r| super::super::tool_error::plugin_blocked(&r))?
+            rw.map_err(|r| ToolError::from(super::super::tool_error::plugin_blocked(&r)))?
         } else {
             input
         };
@@ -275,7 +555,7 @@ impl TurnNestedTools {
             }];
             tokio::select! {
                 biased;
-                () = self.base.cancel.cancelled() => return Err(ToolError::Cancelled),
+                () = self.base.cancel.cancelled() => return Err(ToolError::Cancelled.into()),
                 r = q.query(self.wd(), &cands) => r?.pop(),
             }
         } else {
@@ -298,8 +578,17 @@ impl TurnNestedTools {
             .map_err(core_err)?;
         let (authorized, mut gen_id) =
             authorize_tool_call(&resolved, &input, &perm, self.message, call, false).await?;
+        let leaf = Arc::new(std::sync::Mutex::new(None));
         let mut ctx = ToolCtx {
             permission: authorized,
+            nested: NestedToolPlane::delegating(Arc::new(LayerTools {
+                turn: self.me.clone(),
+                layer: Layer {
+                    tool: resolved.tool.name().to_owned(),
+                    leaf: Arc::downgrade(&leaf),
+                    call: Some(call),
+                },
+            })),
             operation: ToolOperation::from_tool_call(call).with_actor_claim(self.actor_claim),
             ..self.base.clone()
         };
@@ -314,6 +603,7 @@ impl TurnNestedTools {
         let started = std::time::Instant::now();
         let exec = ExecutionContext::default();
         let mut footprint_guard: Option<FootprintGuard> = None;
+        let mut unavailable = false;
         let (result, mut capture) = loop {
             let (slot, cap, queried) =
                 prepare_capture(&self.binding, &resolved, &input, &ctx, reported.as_deref())
@@ -322,7 +612,7 @@ impl TurnNestedTools {
             let run_in = (*input).clone();
             if let Some(r) = perm
                 .dispatch(gen_id, async {
-                    let _p = if resolved.controls_executions(&run_in) {
+                    let permit = if resolved.controls_executions(&run_in) {
                         None
                     } else {
                         let mut changes = self.supervisor.changes();
@@ -358,7 +648,17 @@ impl TurnNestedTools {
                             true,
                         )?
                     };
-                    staged_guard
+                    // As for a call of the turn, the last chance to fall back.
+                    if let Some(provider) = provider
+                        && !self
+                            .provider_ready(provider, &resolved, &self.base.cancel)
+                            .await?
+                    {
+                        unavailable = true;
+                        return Err(ToolError::Cancelled);
+                    }
+                    *lock(&leaf) = permit;
+                    let result = staged_guard
                         .scope(execute_body(
                             &self.tc,
                             &perm,
@@ -370,7 +670,9 @@ impl TurnNestedTools {
                             &exec,
                             slot,
                         ))
-                        .await
+                        .await;
+                    lock(&leaf).take();
+                    result
                 })
                 .await
             {
@@ -382,6 +684,9 @@ impl TurnNestedTools {
                 authorize_tool_call(&resolved, &input, &perm, self.message, call, false).await?;
             ef = nested_call.admit(&self.base.cancel).await?;
         };
+        if unavailable {
+            return Err(NestedError::Unavailable);
+        }
         exec.finish_capture(&mut capture, Some(&ef)).await;
         if matches!(&result, Err(ToolError::Overloaded(_))) {
             self.overloaded.store(true, Ordering::Relaxed);
@@ -460,7 +765,7 @@ impl TurnNestedTools {
             .await
             .extend(stamps.into_iter().map(|f| (f.path.clone(), f)));
         drop(footprint_guard.take());
-        result
+        Ok(result?)
     }
 
     async fn run_agent_inner(
@@ -710,6 +1015,22 @@ impl NestedTools for TurnNestedTools {
         Box::pin(self.call_inner(name, input))
     }
 
+    fn mount_point(&self) -> Option<String> {
+        Some(self.layer().point())
+    }
+
+    fn call_next<'a>(
+        &'a self,
+        provider: &'a str,
+        instance: u64,
+        input: Value,
+    ) -> BoxFuture<'a, Result<NextTool, NextToolError>> {
+        Box::pin(async move {
+            self.call_below(&self.layer(), provider, instance, input)
+                .await
+        })
+    }
+
     fn workspace_state<'a>(&'a self) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
         Box::pin(async move {
             let driver =
@@ -763,9 +1084,9 @@ mod tests {
     async fn nested_edits_wait_for_overlapping_paths_only() {
         let calls = NestedCalls::default();
         let cancel = CancellationToken::new();
-        let first = calls.enqueue(ToolCallId::new());
-        let overlapping = calls.enqueue(ToolCallId::new());
-        let disjoint = calls.enqueue(ToolCallId::new());
+        let first = calls.enqueue(ToolCallId::new(), None);
+        let overlapping = calls.enqueue(ToolCallId::new(), None);
+        let disjoint = calls.enqueue(ToolCallId::new(), None);
 
         first.prepare(edit("a.txt"));
         first.admit(&cancel).await.unwrap();
@@ -781,6 +1102,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lower_layer_waits_for_running_strangers_but_never_for_its_callers() {
+        let calls = NestedCalls::default();
+        let cancel = CancellationToken::new();
+        let (a, b) = (ToolCallId::new(), ToolCallId::new());
+        let first = calls.enqueue(a, None);
+        let second = calls.enqueue(b, None);
+        first.prepare(edit("a.txt"));
+        first.admit(&cancel).await.unwrap();
+        second.prepare(edit("b.txt"));
+        second.admit(&cancel).await.unwrap();
+
+        // The caller keeps its reservation of the same file while it waits.
+        let same = calls.enqueue(ToolCallId::new(), Some(a));
+        same.prepare(edit("a.txt"));
+        same.admit(&cancel).now_or_never().unwrap().unwrap();
+        drop(same);
+
+        let across = calls.enqueue(ToolCallId::new(), Some(a));
+        across.prepare(edit("b.txt"));
+        let waiting = across.admit(&cancel);
+        tokio::pin!(waiting);
+        assert!(waiting.as_mut().now_or_never().is_none());
+        // Once the other call also only waits for a lower layer, waiting for
+        // it could never end.
+        let back = calls.enqueue(ToolCallId::new(), Some(b));
+        back.prepare(edit("a.txt"));
+        back.admit(&cancel).now_or_never().unwrap().unwrap();
+        // That one runs now, so the first can wait for it after all.
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(back);
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(second);
+        waiting.now_or_never().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lower_layer_waits_for_a_caller_whose_own_lower_layer_can_finish() {
+        let calls = NestedCalls::default();
+        let cancel = CancellationToken::new();
+        let (a, b) = (ToolCallId::new(), ToolCallId::new());
+        let first = calls.enqueue(a, None);
+        let second = calls.enqueue(b, None);
+        first.prepare(edit("a.txt"));
+        first.admit(&cancel).await.unwrap();
+        second.prepare(edit("b.txt"));
+        second.admit(&cancel).await.unwrap();
+        let unrelated = calls.enqueue(ToolCallId::new(), Some(a));
+        unrelated.prepare(edit("x.txt"));
+        unrelated.admit(&cancel).await.unwrap();
+
+        let lower = calls.enqueue(ToolCallId::new(), Some(b));
+        lower.prepare(edit("a.txt"));
+        let waiting = lower.admit(&cancel);
+        tokio::pin!(waiting);
+        assert!(waiting.as_mut().now_or_never().is_none());
+        // The caller resumes and still holds its file.
+        drop(unrelated);
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(first);
+        waiting.now_or_never().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn lower_layers_never_wait_in_a_longer_cycle() {
+        let calls = NestedCalls::default();
+        let cancel = CancellationToken::new();
+        let files = ["a.txt", "b.txt", "c.txt"];
+        let ids = files.map(|_| ToolCallId::new());
+        let mut callers = Vec::new();
+        for (id, file) in ids.into_iter().zip(files) {
+            let caller = calls.enqueue(id, None);
+            caller.prepare(edit(file));
+            caller.admit(&cancel).await.unwrap();
+            callers.push(caller);
+        }
+        // Each lower layer needs the file of the next caller.
+        let lower = [1, 2, 0].map(|next: usize| {
+            let call = calls.enqueue(ToolCallId::new(), Some(ids[(next + 2) % 3]));
+            (call, files[next])
+        });
+        let [(ab, b), (bc, c), (ca, a)] = lower;
+        ab.prepare(edit(b));
+        let mut first = Box::pin(ab.admit(&cancel));
+        assert!(first.as_mut().now_or_never().is_none());
+        bc.prepare(edit(c));
+        let mut second = Box::pin(bc.admit(&cancel));
+        assert!(second.as_mut().now_or_never().is_none());
+        // Only the call that would close the cycle goes ahead.
+        ca.prepare(edit(a));
+        ca.admit(&cancel).now_or_never().unwrap().unwrap();
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(second.as_mut().now_or_never().is_none());
+        drop((ca, callers.pop()));
+        second.now_or_never().unwrap().unwrap();
+        assert!(first.as_mut().now_or_never().is_none());
+        drop((bc, callers.pop()));
+        first.now_or_never().unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn nested_mutation_refreshes_paths_without_losing_started_footprints() {
         let dir = tempfile::tempdir().unwrap();
         let wd = dir.path();
@@ -790,10 +1211,10 @@ mod tests {
 
         let calls = NestedCalls::default();
         let cancel = CancellationToken::new();
-        let reader = calls.enqueue(ToolCallId::new());
-        let shell = calls.enqueue(ToolCallId::new());
-        let new_target = calls.enqueue(ToolCallId::new());
-        let old_target = calls.enqueue(ToolCallId::new());
+        let reader = calls.enqueue(ToolCallId::new(), None);
+        let shell = calls.enqueue(ToolCallId::new(), None);
+        let new_target = calls.enqueue(ToolCallId::new(), None);
+        let old_target = calls.enqueue(ToolCallId::new(), None);
 
         let root = wd.to_path_buf();
         reader.prepare(Box::new(move || {
@@ -831,9 +1252,9 @@ mod tests {
     async fn nested_serial_call_orders_waiting_calls_and_cancellation_releases_it() {
         let calls = NestedCalls::default();
         let cancel = CancellationToken::new();
-        let first = calls.enqueue(ToolCallId::new());
-        let serial = calls.enqueue(ToolCallId::new());
-        let later = calls.enqueue(ToolCallId::new());
+        let first = calls.enqueue(ToolCallId::new(), None);
+        let serial = calls.enqueue(ToolCallId::new(), None);
+        let later = calls.enqueue(ToolCallId::new(), None);
         first.prepare(edit("a.txt"));
         first.admit(&cancel).await.unwrap();
 

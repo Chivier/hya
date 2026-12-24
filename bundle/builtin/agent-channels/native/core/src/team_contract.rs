@@ -148,7 +148,7 @@ pub async fn revive(
 ) -> Result<Option<Value>, CallError> {
     let (status, body) = invoke_bundle_api(
         host,
-        MULTI_AGENT_BUNDLE_ID,
+        "hya.api/multi-agent",
         w::HttpMethod::Post,
         from_session,
         REVIVE_PATH.into(),

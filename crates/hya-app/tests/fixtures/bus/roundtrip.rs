@@ -5,6 +5,12 @@ use super::*;
 #[path = "../../../../../tests/fixtures/bus_contract.rs"]
 mod contract;
 
+const READ: &str = r#"{
+  "schema_version": 2, "name": "read", "description": "Read through the next layer.",
+  "permission": "read_only", "overrides": "hya/bare", "entrypoint": { "native": "read" },
+  "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+}"#;
+
 fn prepare(name: &str, capabilities: &str) -> PreparedCatalog {
     let file = format!(
         "{}test_bus_{name}{}",
@@ -12,10 +18,14 @@ fn prepare(name: &str, capabilities: &str) -> PreparedCatalog {
         std::env::consts::DLL_SUFFIX
     );
     let image = crate::app::native_test_support::peer_library(&format!("test_bus_{name}"));
-    let interfaces = if name == "client" {
-        "  optional_interfaces: [{ interface_id: 16, min_revision: 1 }]"
-    } else {
-        ""
+    let interfaces = match name {
+        "client" => "  optional_interfaces: [{ interface_id: 16, min_revision: 1 }]",
+        "layer" => {
+            r"  optional_interfaces: [{ interface_id: 16, min_revision: 2 }]
+resources:
+  tools: [{ id: read, path: read.json, overrides: hya/bare }]"
+        }
+        _ => "",
     };
     let manifest = format!(
         r#"kind: Bundle
@@ -34,24 +44,17 @@ runtime:
         vec![
             SourceFile::new("bundle.yaml", manifest),
             SourceFile::new(format!("native/{file}"), image),
-        ],
+        ]
+        .into_iter()
+        .chain((name == "layer").then(|| SourceFile::new("read.json", READ)))
+        .collect(),
     ))
     .unwrap()
 }
 
-fn policy() -> String {
-    let rules=[("test/bus-a",1),("test/bus-b",2)].map(|(provider,revision)|{
-        let s=contract::spec(revision);
-        json!({"caller":"test/bus-client","provider":provider,"namespace":s.namespace,
-            "operation":s.operation,"major":s.major,"revision":s.revision,"schema_sha256":hex::encode(s.schema_sha256)})
-    });
-    json!({"rules":rules}).to_string()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hya_bus_driver_discovers_then_invokes_across_refresh() {
-    let f = Fixture::build_with_policy(Vec::new(), false, false, Vec::new(), None, Some(&policy()))
-        .await;
+    let f = Fixture::build_without_direct_load().await;
     let path = f._dir.path().join("registry.sqlite3");
     let registry = test_registry::connect(path.to_str().unwrap())
         .await
@@ -63,7 +66,7 @@ async fn hya_bus_driver_discovers_then_invokes_across_refresh() {
     // Preserve the session's original agent while replacing independent peers.
     install_host_peer(&registry, host_catalog(), 1).await;
     // The first binary call must activate a cached consumer. Its descriptor
-    // records exports, not a live directory grant.
+    // records exports, not a live directory interface.
     let consumer = prepare("client", "drivers");
     cache_host_peer_descriptor(&consumer).await;
     install_host_peer(&registry, &consumer, 2).await;
@@ -202,31 +205,9 @@ async fn hya_bus_driver_discovers_then_invokes_across_refresh() {
     {
         assert_eq!(response["value"], n.to_string());
     }
-    // A policy change must take effect even for an existing binding, without
-    // renegotiation, replacing the driver or reinstalling either provider.
-    let policy_path = f._dir.path().join("bus-policy.json");
-    let mut read_only: Value = serde_json::from_str(&policy()).unwrap();
-    read_only["discover_only"] = json!(true);
-    std::fs::write(&policy_path, read_only.to_string()).unwrap();
-    refresh.refresh_explicit(&runtime).await.unwrap();
-    // Discovery still selects B, but invocation is closed.
-    assert!(matches!(
-        binary().await,
-        Err(HostError::PermissionDenied(_))
-    ));
-    assert_eq!(
-        run(req.clone()).await,
-        json!({"error":STATUS_PERMISSION_DENIED})
-    );
-    std::fs::write(&policy_path, r#"{"rules":[]}"#).unwrap();
-    refresh.refresh_explicit(&runtime).await.unwrap();
-    assert_eq!(run(req.clone()).await, missing);
-    assert_eq!(run(exact.clone()).await, missing);
-    assert!(matches!(binary().await, Err(HostError::NotFound(_))));
-    std::fs::write(&policy_path, policy()).unwrap();
-    refresh.refresh_explicit(&runtime).await.unwrap();
-    assert_eq!(binary().await.unwrap(), normalized);
-    assert_eq!(run(req.clone()).await, b);
+    // This is the answer of the provider. The bus itself refuses nothing.
+    let fail = json!({"text":"fail:5","provider":"test/bus-a","exact_v1":true});
+    assert_eq!(run(fail).await, missing);
     registry
         .set_bundle_enabled("default", "test/bus-b", false)
         .await
@@ -308,6 +289,26 @@ mod activation;
 #[path = "execute_bounds.rs"]
 mod execute_bounds;
 
+// The layered bundle replaces the builtin `read`.
+#[cfg(feature = "builtins")]
+#[path = "layers.rs"]
+mod layers;
+
+#[path = "streams.rs"]
+mod streams;
+
+fn monotonic_ns() -> u64 {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: clock_gettime writes a timespec on success.
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) },
+        0
+    );
+    // SAFETY: the call above succeeded.
+    let now = unsafe { time.assume_init() };
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+}
+
 /// A provider already inside foreign code may outlive the caller's deadline.
 async fn check_slow_provider(
     client: &dyn NativeDriver,
@@ -317,30 +318,23 @@ async fn check_slow_provider(
     let marker = root.join("slow-provider");
     let mut request = input.clone();
     request.payload = format!("slow:{}", marker.display()).into_bytes();
-    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
-    // SAFETY: clock_gettime writes a timespec on success.
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) },
-        0
-    );
-    // SAFETY: the call above succeeded.
-    let now = unsafe { time.assume_init() };
-    request.deadline_mono_ns = now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64 + 50_000_000;
-    let start = std::time::Instant::now();
+    // Long enough for a loaded machine to reach the provider.
+    request.deadline_mono_ns = monotonic_ns() + 2_000_000_000;
     let result = tokio::time::timeout(
-        Duration::from_secs(3),
+        Duration::from_secs(15),
         client.run_binary(request, CancellationToken::new()),
     )
     .await
     .unwrap_or_else(|_| panic!("caller stuck after deadline"));
-    let elapsed = start.elapsed();
-    eprintln!("bus deadline 50 ms, provider 350 ms, caller {elapsed:?}: {result:?}");
-    assert!(matches!(result, Err(HostError::Unavailable(_))));
-    assert!(elapsed < Duration::from_millis(250));
+    assert!(
+        matches!(result, Err(HostError::Unavailable(_))),
+        "{result:?}"
+    );
     let drained = marker.join("drained");
     assert!(marker.is_dir(), "provider had not started at the deadline");
     assert!(!drained.exists(), "caller waited for the provider to drain");
-    tokio::time::timeout(Duration::from_secs(3), async {
+    std::fs::create_dir(marker.join("release")).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
         while !drained.is_dir() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

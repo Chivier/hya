@@ -16,10 +16,7 @@ async fn sdk_example_uses_real_tool_conduit() {
         "example/rust-sdk",
         "0.1.0",
         false,
-        HostRpc {
-            interfaces: vec![("hya.native.v3.host.SessionStore", 1, 1)],
-            dispatch: None,
-        },
+        HostRpc::new(vec![("hya.native.v3.host.SessionStore", 1, 1)], None),
         Some(&crate::bundle::NativeV3Metadata {
             required_interfaces: vec![requirement(dispatch::INTERFACE_SESSION_STORE, 1)],
             ..Default::default()

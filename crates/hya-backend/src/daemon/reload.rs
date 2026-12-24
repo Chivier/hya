@@ -6,6 +6,7 @@
 //! pinned generation snapshot untouched until interrupted+restarted or explicitly reloaded.
 
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -15,6 +16,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use crate::app::control::McpMap;
+use crate::app::tool_priority::ToolOrder;
 use crate::server::ApiError as V2Error;
 
 use super::launch::{DaemonSpec, upgrade_with_relay};
@@ -85,10 +87,15 @@ impl ServerReloader {
         self.catalog_refresh.watch_global();
         let reloader = Arc::clone(self);
         self.state.spawn_background_until_drained(async move {
+            let mut changed = notify.notified();
             loop {
-                notify.notified().await;
+                changed.await;
                 // Coalesce burst writes briefly (e.g. editor rename/save sequences).
                 tokio::time::sleep(Duration::from_millis(75)).await;
+                // Listen before reading, so a change during the reload starts another one.
+                changed = notify.notified();
+                // The change may have created a directory of a watched file.
+                reloader.catalog_refresh.watch_global();
                 if let Err(err) = reloader.reconcile_from_fs().await {
                     tracing::debug!(target: LOG_TARGET, error = %err.message(), "background file-watch reload skipped");
                 }
@@ -308,6 +315,16 @@ impl ServerReloader {
                 false
             });
 
+        // tool-priority.toml. The bundles and the MCP servers are up to date.
+        let priority_changed =
+            !self.flags.runtime.pure && self.catalog_refresh.refresh_tool_priority(&registry);
+        if let Some(message) = self.catalog_refresh.tool_priority_error() {
+            errors.push(pb::BundleRefreshError {
+                bundle_id: String::new(),
+                message: format!("keeping the last valid order of tool providers: {message}"),
+            });
+        }
+
         // Step 5: Optionally refresh a specific project directory's scope if requested.
         if let Some(dir) = directory
             .as_deref()
@@ -330,6 +347,7 @@ impl ServerReloader {
             || bundles_changed
             || providers_changed
             || permissions_changed
+            || priority_changed
             || config_changed;
         let (next_gen, tui_build_id) =
             self.state
@@ -344,6 +362,50 @@ impl ServerReloader {
             tui_build_id,
             errors,
         })
+    }
+
+    async fn edit_tool_order(
+        &self,
+        tool: &str,
+        providers: Option<&[String]>,
+        project: Option<&Path>,
+    ) -> Result<(), V2Error> {
+        let _guard = self.gate.lock().await;
+        if self.flags.runtime.pure {
+            return Err(V2Error::failed_precondition(
+                "this daemon runs with --pure and does not use tool-priority.toml",
+            ));
+        }
+        if self.is_update_frozen() {
+            return Err(V2Error::failed_precondition(
+                "an update of hya is in progress",
+            ));
+        }
+        let before = self.state.server_generation();
+        let registry = self.state.engine.runtime_registry();
+        let runtime = registry.active_snapshot().generation();
+        // The default order needs the bundles that are installed now.
+        let bundles_changed = self
+            .catalog_refresh
+            .installed()
+            .refresh_if_changed(&registry)
+            .await?;
+        let (edited, changed) = if let Some(dir) = project {
+            let refresh = &self.catalog_refresh;
+            let edited = refresh
+                .edit_project_tool_order(&self.state.engine, dir, tool, providers)
+                .await;
+            let changed = edited.is_ok();
+            (edited, changed)
+        } else {
+            let edited = self
+                .catalog_refresh
+                .edit_tool_order(&registry, tool, providers);
+            let changed = registry.active_snapshot().generation() != runtime;
+            (edited, changed)
+        };
+        self.state.complete_reload(before, changed, bundles_changed);
+        edited.map_err(|e| V2Error::invalid_argument(format!("{e:#}")))
     }
 
     async fn trigger_binary_upgrade(&self) -> Result<pb::ReloadServerResponse, V2Error> {
@@ -398,6 +460,19 @@ impl ServerReloadControl for ServerReloader {
         binary: bool,
     ) -> Pin<Box<dyn Future<Output = Result<pb::ReloadServerResponse, V2Error>> + Send + '_>> {
         Box::pin(self.execute_reload(directory, binary))
+    }
+
+    fn tool_orders(&self) -> std::collections::BTreeMap<String, ToolOrder> {
+        self.catalog_refresh.tool_orders()
+    }
+
+    fn set_tool_order<'a>(
+        &'a self,
+        tool: &'a str,
+        providers: Option<&'a [String]>,
+        project: Option<&'a Path>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), V2Error>> + Send + 'a>> {
+        Box::pin(self.edit_tool_order(tool, providers, project))
     }
 
     fn freeze_updates(&self, ttl: Duration) -> u64 {

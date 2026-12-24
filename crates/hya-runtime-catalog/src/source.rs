@@ -21,7 +21,13 @@ pub trait RuntimeSourceOwner: Send + Sync {
     fn tool_hooks(&self) -> Option<Arc<[HostToolHook]>> {
         None
     }
-    fn register_native_tools(&self, _registry: &ToolRegistry) -> Result<(), String> {
+    /// Add the native tools for whose names this source `serves` the calls.
+    /// Each one replaces a tool registered under the same name.
+    fn register_native_tools(
+        &self,
+        _registry: &ToolRegistry,
+        _serves: &dyn Fn(&str) -> bool,
+    ) -> Result<(), String> {
         Ok(())
     }
     fn native_tools(&self) -> Option<&ToolRegistrySnapshot> {

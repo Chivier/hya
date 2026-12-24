@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/basic-tui-components
-  version: "0.1.1"
+  version: "0.1.2"
   publisher: hya
 assets:
   - { id: main, path: tui/main.ts }
@@ -28,3 +28,5 @@ tui:
     - tui.status.read
     - tui.session.control
     - tui.project.control
+mounts:
+  exports: []

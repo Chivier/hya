@@ -19,6 +19,8 @@ pub mod bundle_config;
 pub mod bundle_control;
 pub mod bundle_runtime;
 pub mod bundle_view;
+#[cfg(all(unix, feature = "native-v3"))]
+mod bus_bridge;
 /// Core Code Mode runtime promoted into `hya-bare` (ADR-0039).
 #[cfg(feature = "code-mode")]
 mod code_mode;
@@ -100,6 +102,8 @@ pub mod session_reader;
 pub mod session_view;
 pub mod sessions;
 pub use options::RunFlags;
+/// A project's own order, in its `.hya/tool-priority.toml`.
+pub mod project_tool_priority;
 mod runtime_reconcile;
 mod runtime_source;
 /// Opt-in `HYA_STARTUP_TRACE` phase marks for `hya server` startup.
@@ -107,6 +111,8 @@ pub mod startup_trace;
 pub mod tasks;
 #[cfg(test)]
 mod test_env;
+/// The order of the providers of each tool name, in `tool-priority.toml`.
+pub mod tool_priority;
 pub mod turns;
 pub mod vcs;
 

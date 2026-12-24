@@ -57,35 +57,29 @@ fn compare(binding: &TurnBinding, caller: u64, trusted: u8, endpoints: [&Arc<Pro
         vec![wrong_major],
     ] {
         for preferred in [None, Some(A), Some(B), Some("test/missing")] {
-            for granted in 0..4 {
-                let expected = scan(&accept, preferred, granted & trusted);
-                let resolve = || {
-                    binding.resolve_bus(USER, caller, &accept, preferred, |id, _| {
-                        (id == A && granted & 1 != 0) || (id == B && granted & 2 != 0)
-                    })
-                };
-                assert_eq!(resolve().map(|r| r.discovery()), expected);
-                let single = resolve().and_then(|r| r.single());
-                match expected {
-                    Err(e) => assert_eq!(single.err(), Some(e)),
-                    Ok(d) => match d.selected_index {
-                        None => assert_eq!(single.err(), Some(Error::Ambiguous)),
-                        Some(i) => {
-                            let (selected, offer) = single.unwrap();
-                            assert_eq!(selected, d.matches[i]);
-                            let target: Arc<dyn Endpoint> =
-                                endpoints[usize::from(selected.provider == B)].clone();
-                            assert!(Arc::ptr_eq(&offer.endpoint, &target));
-                        }
-                    },
-                }
+            let expected = scan(&accept, preferred, trusted);
+            let resolve = || binding.resolve_bus(USER, caller, &accept, preferred);
+            assert_eq!(resolve().map(|r| r.discovery()), expected);
+            let single = resolve().and_then(|r| r.single());
+            match expected {
+                Err(e) => assert_eq!(single.err(), Some(e)),
+                Ok(d) => match d.selected_index {
+                    None => assert_eq!(single.err(), Some(Error::Ambiguous)),
+                    Some(i) => {
+                        let (selected, offer) = single.unwrap();
+                        assert_eq!(selected, d.matches[i]);
+                        let target: Arc<dyn Endpoint> =
+                            endpoints[usize::from(selected.provider == B)].clone();
+                        assert!(Arc::ptr_eq(&offer.endpoint, &target));
+                    }
+                },
             }
         }
     }
 }
 
 #[test]
-fn scoped_lookup_matches_scan_across_policy_root_and_session_changes() {
+fn scoped_lookup_matches_scan_across_root_and_session_changes() {
     let runtime = RuntimeRegistry::new(ToolRegistry::default(), catalog(&[]));
     let dir = tempfile::tempdir().unwrap();
     let make_project = |name: &str, caller: u64| {
@@ -123,7 +117,7 @@ fn scoped_lookup_matches_scan_across_policy_root_and_session_changes() {
     compare(&second, 72, 3, [&c, &d]);
     for (view, foreign) in [(&first, 72), (&second, 71)] {
         assert!(matches!(
-            view.resolve_bus(USER, foreign, &[contract(1)], None, |_, _| true),
+            view.resolve_bus(USER, foreign, &[contract(1)], None),
             Err(Error::Denied)
         ));
     }
@@ -146,14 +140,14 @@ fn scoped_lookup_matches_scan_across_policy_root_and_session_changes() {
     let moved_view = runtime.bind_session_sources(session, bind(&moved)).unwrap();
     compare(&moved_view, 71, 0, [&override_a, &b]);
     // The caller itself loses trust. No provider, even a trusted one, may
-    // be considered, and no policy callback may reveal it to the caller.
+    // be considered.
     let mut revoked = (*runtime.scope_overlay(&left.key()).unwrap()).clone();
     revoked
         .project_bundle_dirs
         .insert(USER.into(), left.roots()[0].join(USER));
     runtime.publish_scope(left.key(), revoked).unwrap();
     assert!(matches!(
-        composed().resolve_bus(USER, 71, &[contract(2)], Some(B), |_, _| unreachable!()),
+        composed().resolve_bus(USER, 71, &[contract(2)], Some(B)),
         Err(Error::Denied)
     ));
     runtime.drop_scope(&left.key());
@@ -205,7 +199,7 @@ fn same_digest_rotations_only_retain_pinned_and_current_endpoints() {
     assert_eq!(alive(), [true, false, false, false, false, true]);
     let bound = pinned.unwrap();
     let (_, offer) = bound
-        .resolve_bus(USER, 7, &[contract(1)], None, |_, _| true)
+        .resolve_bus(USER, 7, &[contract(1)], None)
         .unwrap()
         .single()
         .unwrap();
@@ -356,27 +350,19 @@ fn legacy_shadow_preserves_hook_order_and_api_identity_on_republication() {
 }
 
 #[tokio::test]
-async fn inflight_work_and_late_child_keep_their_generation_while_grants_change() {
+async fn inflight_work_and_late_child_keep_their_generation_while_providers_change() {
     let (engine, runtime, _store) = make_engine(Arc::new(ProviderRouter::new())).await;
     let [old, new, other] = std::array::from_fn(|_| Arc::new(Probe::default()));
     publish(&runtime, &old, &other);
     let dir = tempfile::tempdir().unwrap();
     let parent = engine.create(create_spec(None, dir.path())).await.unwrap();
     let exact = contract(1);
-    let invoke = async |session, instance, allowed: bool| {
+    let invoke = async |session, instance| {
         let mut ctx = context(session);
         ctx.caller_instance = instance;
-        engine
-            .invoke_bus(ctx, &exact, Some(A), vec![42], |_, _| allowed)
-            .await
+        engine.invoke_bus(ctx, &exact, Some(A), vec![42]).await
     };
-    let pending = engine.invoke_bus(
-        context(parent),
-        &exact,
-        Some(A),
-        b"wait".to_vec(),
-        |_, _| true,
-    );
+    let pending = engine.invoke_bus(context(parent), &exact, Some(A), b"wait".to_vec());
     let replace = async {
         old.started.notified().await;
         runtime
@@ -392,25 +378,17 @@ async fn inflight_work_and_late_child_keep_their_generation_while_grants_change(
             .await
             .unwrap();
         let fresh = engine.create(create_spec(None, dir.path())).await.unwrap();
-        assert_eq!(invoke(child, 70, true).await, Err(Error::Denied));
-        assert_eq!(invoke(fresh, 7, true).await, Err(Error::Denied));
+        assert_eq!(invoke(child, 70).await, Err(Error::Denied));
+        assert_eq!(invoke(fresh, 7).await, Err(Error::Denied));
         let found = engine
-            .discover_bus(
-                child,
-                USER,
-                7,
-                std::slice::from_ref(&exact),
-                Some(A),
-                |_, _| true,
-            )
+            .discover_bus(child, USER, 7, std::slice::from_ref(&exact), Some(A))
             .await
             .unwrap();
         assert_eq!(found.selected_index, Some(0));
-        assert_eq!(invoke(child, 7, false).await, Err(Error::Missing));
         assert_eq!(old.calls.load(Ordering::SeqCst), 1);
         assert_eq!(new.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(invoke(child, 7, true).await.unwrap().1, [1, 42]);
-        assert_eq!(invoke(fresh, 70, true).await.unwrap().1, [1, 42]);
+        assert_eq!(invoke(child, 7).await.unwrap().1.payload, [1, 42]);
+        assert_eq!(invoke(fresh, 70).await.unwrap().1.payload, [1, 42]);
         assert!(engine.cancel_service_work(parent).await);
     };
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -476,15 +454,11 @@ async fn bus_work_skips_skill_discovery_without_changing_regular_work() {
     drop(normal);
     let generation = runtime.publication_generation();
     SCANS.store(0, Ordering::SeqCst);
-    for allowed in [true, false] {
+    for (preferred, want) in [(A, Ok(vec![1, 42])), ("test/no", Err(Error::Missing))] {
         let result = engine
-            .invoke_bus(context(id), &contract(1), Some(A), vec![42], |_, _| allowed)
+            .invoke_bus(context(id), &contract(1), Some(preferred), vec![42])
             .await;
-        if allowed {
-            assert_eq!(result.unwrap().1, [1, 42]);
-        } else {
-            assert_eq!(result, Err(Error::Missing));
-        }
+        assert_eq!(result.map(|(_, reply)| reply.payload), want);
         assert_eq!(SCANS.load(Ordering::SeqCst), 0);
         assert_eq!(runtime.publication_generation(), generation);
         assert!(!engine.has_active_service_work(id));

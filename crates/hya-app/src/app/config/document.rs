@@ -19,7 +19,7 @@ pub enum ConfigEditError {
     Io(#[from] anyhow::Error),
 }
 
-pub(super) fn save_doc(path: &Path, s: &str) -> Result<(), ConfigEditError> {
+pub(crate) fn save_doc(path: &Path, s: &str) -> Result<(), ConfigEditError> {
     stage_doc(path, s)?
         .persist(path)
         .map_err(|e| anyhow::Error::from(e.error))?;

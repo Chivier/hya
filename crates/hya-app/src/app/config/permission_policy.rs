@@ -239,6 +239,7 @@ pub(crate) fn inspect_trust_snapshot(
     for a in [
         ".hya/config.toml",
         ".hya/config.local.toml",
+        ".hya/tool-priority.toml",
         ".hya/bundles",
         ".hya/plugins",
         ".hya/workflows",

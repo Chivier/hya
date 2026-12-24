@@ -121,6 +121,8 @@ export function buildBundleApiUrlPath(bundleId: string, path: unknown, o?: { rea
 export function resolveBundleApiRequest(caller: string, raw: Readonly<Record<string, unknown>>, authorize?: (t: string) => boolean): ResolvedBundleApiRequest | string {
   const err = firstErr([[typeof raw.method !== "string" || !BUNDLE_API_METHODS.includes(raw.method as BundleApiMethod), `bundle.api method must be one of ${BUNDLE_API_METHODS.join(", ")}`], [raw.bundleId !== undefined && typeof raw.bundleId !== "string", "bundle.api bundleId must be a string"], [raw.sessionId !== undefined && !isValidSessionId(raw.sessionId), "bundle.api sessionId is invalid"], [raw.body !== undefined && !isJson(raw.body), "bundle.api body must be JSON-safe"]]); if (err) return err;
   const c = checkBundleConfinement(caller, raw.bundleId as string | undefined, "bundle_api", authorize); if (!c.ok) return c.error;
+  // The host would route this parameter to another bundle, past the check above.
+  if (isRec(raw.query) && Object.hasOwn(raw.query, "provider")) return "bundle.api query must not name a provider; set bundleId";
   const query = raw.query as Readonly<Record<string, string>> | undefined, built = buildBundleApiUrlPath(c.bundleId, raw.path, defined({ sessionId: raw.sessionId as string | undefined, query }));
   return built.ok ? defined({ bundleId: c.bundleId, method: raw.method as BundleApiMethod, path: built.normalizedPath, urlPath: built.urlPath, body: raw.body as JsonValue | undefined, query, sessionId: raw.sessionId as string | undefined }) : built.error;
 }

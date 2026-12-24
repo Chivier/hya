@@ -18,6 +18,7 @@
 | **Auth, providers & models** | `hya auth login\|logout\|use\|list`, `hya provider add\|list\|remove`, `hya model list\|default` |
 | **Sessions & agents** | `hya session list\|archive\|unarchive\|events`, `hya agent list` |
 | **Bundles** | `hya bundle install\|upgrade\|remove\|enable\|disable\|refresh\|registry\|mirror\|pack\|verify\|list\|info\|search\|schema` |
+| **Bus mounts** | `hya bus tree\|inspect\|conflicts\|priority` |
 | **Diagnostics & updates** | `hya doctor`, `hya abi info`, `hya completions <SHELL>`, `hya update` |
 
 ---
@@ -65,7 +66,7 @@ Global flags work before or after core subcommands. For bundle-contributed comma
 | `acp` | yes | no | yes | yes | no |
 | `attach` | yes | no | no | no | no |
 | `config show` | yes | yes | `--bare` / `--bundles` | yes | no |
-| `auth login\|logout`, `provider add\|list`, `model list`, `doctor`, `workflow list\|info` | no | no | yes | yes | `workflow` |
+| `auth login\|logout`, `provider add\|list`, `model list`, `doctor`, `bus *`, `workflow list\|info` | no | no | yes | yes | `workflow` |
 | `agent list`, `bundle list\|search`, `completions` | no | no | yes | no | no |
 | `config validate\|paths`, `permissions *`, `server stop\|status\|reload\|upgrade\|logs`, `relay connect\|disconnect\|status\|link\|rotate`, `auth use`, `provider remove`, `session *`, `bundle install\|upgrade\|remove\|enable\|disable\|refresh`, `update` | no | no | no | yes | no |
 | `config schema`, `profile *`, `migrate`, `server list`, `trust *`, `relay proxy\|bridge\|doctor`, `auth list`, `model default`, `abi info`, `bundle registry\|mirror\|info\|schema\|pack\|verify` | no | no | no | no | no |
@@ -395,7 +396,7 @@ See [Configuration Reference](configuration.md) for file schemas and precedence.
 | Command | Description |
 | --- | --- |
 | `hya config schema [config\|models\|profile\|tui\|permissions] [-o, --output <PATH>]` | Emit the Draft 2020-12 JSON Schema for the given file kind (defaults to `config` on `stdout`). |
-| `hya config validate [--dir <PATH>] [--json]` | Validate `config.toml`, profile chain, applicable registered Project configs, `models.toml`, `permissions.toml` + active preset, and `tui.toml` (`version = 2`). |
+| `hya config validate [--dir <PATH>] [--json]` | Validate `config.toml`, profile chain, applicable registered Project configs, `models.toml`, `permissions.toml` + active preset, `tool-priority.toml`, and `tui.toml` (`version = 2`). |
 | `hya config show [--effective] [--json]` | Print merged config as JSON with secrets masked as `<redacted>`. `--effective` annotates each key with its source layer (`provenance` in `--json`). |
 | `hya config paths [--json]` | Print resolved XDG/`HYA_HOME` roots, config/data/state/cache file paths, the active profile's state directory (`profile_state_dir`), and active profile/Project files. |
 | `hya profile list` | List standalone `profiles/*.toml` names and descriptions. |
@@ -490,6 +491,33 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 | `hya bundle mirror --profile <NAME> --target <TRIPLE> --out <DIR> [--registry <NAME>]` | Export a profile and its full artifact closure into `<DIR>` for [offline installation](../advanced/offline-and-source.md). |
 | `hya bundle mirror --bundle <ID[@VERSION]> ... --registry <NAME_OR_URL> --target <TRIPLE> --out <DIR>` | Repeat `--bundle` to export a pinned set and its dependencies as the `selected` offline profile. A `registry.json` URL reads one snapshot; the output remains a v2 mirror. |
 | `hya bundle registry list\|add\|remove\|refresh` | Manage static Registry v2 roots in `~/.config/hya/bundle-registries.json` (`list [--json]`, `add <NAME> <URL>`, `remove <NAME>`, `refresh [<NAME>]`). |
+
+### `hya bus`
+
+Inspect the unified [hya-bus](../developers/hya-bus.md) mount table. The commands ask the running daemon on `--db`. Without one, they show what a new daemon would load for the directory, and `--session` fails:
+
+| Command | Description |
+| --- | --- |
+| `hya bus tree [--session <ID>] [--directory <DIR>] [--kind <KIND>] [--conflicts] [--json]` | Print the mounts by domain, each with its topology, status, active owner, and provider or pipeline order. `--conflicts` keeps only mounts with an unresolved conflict. |
+| `hya bus inspect <MOUNT_POINT> [--session <ID>] [--directory <DIR>] [--json]` | Show one mount point: its active owner, order, conflicts and candidates (tier, runtime kind, execution mode, lazy state). For a tool such as `hya.tool/read`, this is the full provider order, with unavailable providers marked. |
+| `hya bus conflicts [--session <ID>] [--directory <DIR>] [--json]` | List unresolved mount conflicts (fallback or frozen), then every tool with more than one provider, and pipeline diagnostics. A tool with several providers is no conflict: the list shows their order and the active one. |
+| `hya bus priority <TOOL> [--json]` | Show the order of the tool's providers, who set it (`auto`, `user`, or the current `project`), the active one, and those that are unavailable or not loaded, such as a disabled bundle. |
+| `hya bus priority <TOOL> <PROVIDER>... [--json]` | Set the order, highest first. A provider is a bundle ID, `plugin:<id>`, or `builtin`. Those you leave out follow in the default order. |
+| `hya bus priority <TOOL> --auto [--json]` | Return the tool to the default order. |
+| `hya bus priority <TOOL> <PROVIDER>...\|--auto --project [--json]` | Set or remove the [Project's own order](configuration.md#the-order-of-a-project). Without `--project`, the command changes your order for all Projects. |
+
+`hya bus priority` edits [`tool-priority.toml`](configuration.md#tool-provider-order-tool-prioritytoml) next to the active `config.toml` (`--config`, then `$HYA_CONFIG`). If the daemon of `--db` uses the same `config.toml`, the daemon makes the change, and the command succeeds once new turns use the order. Otherwise the command edits the file itself, unless `--pure` is set. An unknown tool, a malformed provider ID or an invalid file is an error, and nothing is written.
+
+The answer is always the order in use in the current directory, or in `--directory <DIR>`. If you change your own order where the Project has one, `hya` saves it and tells you that the Project's order decides there.
+
+With `--project`, the command edits `<project>/.hya/tool-priority.toml` instead. It refuses, before it writes anything, a directory in no Project that `hya` knows, and a Project whose saved checkout trust is not `all`. Run `hya trust all <path>` to trust it.
+
+```bash
+hya bus priority grep                     # show the order
+hya bus priority grep builtin acme/search # your order
+hya bus priority grep --auto              # back to the default
+hya bus priority grep acme/search --project # only in this Project
+```
 
 ### `hya doctor`, `hya abi info`, `hya completions` & `hya update`
 

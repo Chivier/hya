@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use hya_bus::dispatch::bundle::{hook, service};
 use hya_bus::test_host::TestHost;
 use hya_bus::wire::{self as w, bundle as b, handshake::ConduitGrant};

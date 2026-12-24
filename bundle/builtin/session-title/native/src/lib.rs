@@ -153,7 +153,7 @@ impl hook::Handler<CallContext<'_>, AttachmentData> for SessionTitle {
 hya_bus_transport::export_streaming_service!(
     SessionTitle,
     id = "hya/session-title",
-    version = "0.2.7"
+    version = "0.2.8"
 );
 
 #[cfg(test)]

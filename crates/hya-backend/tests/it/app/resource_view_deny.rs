@@ -35,7 +35,6 @@ async fn install(registry: &BundleRegistry, id: &str, manifest: &str, files: &[&
                 source_digest: [digest; 32],
                 prepared_digest: prepared.digest().to_owned(),
                 prepared_bytes: prepared.bytes().to_vec(),
-                installed_at: i64::from(digest),
             },
         )
         .await

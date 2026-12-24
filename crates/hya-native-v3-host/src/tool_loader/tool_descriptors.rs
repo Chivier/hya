@@ -147,6 +147,7 @@ pub(crate) fn register_native_tools(
     mut tools: Vec<Arc<dyn Tool>>,
     mut queries: HashMap<String, Arc<dyn EffectQuery>>,
     bundle_slots: Option<Arc<tokio::sync::Semaphore>>,
+    serves: &dyn Fn(&str) -> bool,
 ) -> Result<(), String> {
     let exported: BTreeSet<_> = tools.iter().map(|t| t.name()).collect();
     let names: BTreeSet<_> = declared.iter().map(|t| t.name.as_str()).collect();
@@ -156,38 +157,14 @@ pub(crate) fn register_native_tools(
             "{identity} library exports {list:?} but its resources.tools declare {names:?}"
         ));
     }
-    let (mut replaced, mut kept) = (BTreeSet::new(), Vec::with_capacity(declared.len()));
+    let mut kept = Vec::with_capacity(declared.len());
     for tool in declared {
-        let Some(existing) = registry.resolve(&tool.name) else {
-            kept.push(tool);
+        if !serves(&tool.name) {
             continue;
-        };
-        let owner = registry
-            .builtin_bundle_origin(&tool.name)
-            .filter(|_| existing.tool.name() == tool.name)
-            .ok_or_else(|| {
-                format!(
-                    "{identity}: `{}` is already registered as `{}`",
-                    tool.name,
-                    existing.tool.name()
-                )
-            })?;
-        match (
-            tool.overrides.as_deref() == Some(owner),
-            registry.declared_override(&tool.name).as_deref() == Some(identity),
-        ) {
-            (true, false) => {
-                replaced.insert(tool.name.clone());
-                kept.push(tool);
-            }
-            (false, true) => {}
-            _ => {
-                return Err(format!(
-                    "`{}` is exported by both {owner} and {identity}; exactly one must declare `overrides: <the other>`",
-                    tool.name
-                ));
-            }
         }
+        // This also takes the name from a tool that only has it as an alias.
+        registry.remove(&tool.name);
+        kept.push(tool);
     }
     let mut rules: Vec<(String, Vec<String>)> = Vec::new();
     for tool in &kept {
@@ -199,20 +176,19 @@ pub(crate) fn register_native_tools(
         }
     }
     let mut claimed: BTreeSet<_> = kept.iter().map(|t| t.name.clone()).collect();
-    for (alias, _) in kept.iter().flat_map(|t| &t.aliases) {
-        let taken = registry
-            .resolve(alias)
-            .is_some_and(|r| !replaced.contains(r.tool.name()));
-        if crate::tool::is_reserved_kernel_tool(alias) || taken || !claimed.insert(alias.clone()) {
-            return Err(format!(
-                "{identity}: alias `{alias}` is reserved or already registered"
-            ));
+    for tool in &mut kept {
+        for (alias, _) in &tool.aliases {
+            if crate::tool::is_reserved_kernel_tool(alias) || !claimed.insert(alias.clone()) {
+                return Err(format!(
+                    "{identity}: alias `{alias}` is reserved or declared twice"
+                ));
+            }
         }
+        // An alias yields to a tool of another provider that has the name.
+        tool.aliases
+            .retain(|(alias, _)| registry.resolve(alias).is_none());
     }
     let origin = origin(identity);
-    for name in &replaced {
-        registry.remove(name);
-    }
     for tool in kept {
         let pos = tools
             .iter()
@@ -338,7 +314,7 @@ mod tests {
         decls: Vec<DeclaredTool>,
         tools: Vec<Arc<dyn Tool>>,
     ) -> Result<(), String> {
-        register_native_tools(reg, id, decls, tools, HashMap::new(), None)
+        register_native_tools(reg, id, decls, tools, HashMap::new(), None, &|_| true)
     }
 
     fn load_wait(reg: &ToolRegistry, id: &str, overrides: Option<&str>) -> Result<(), String> {
@@ -521,69 +497,52 @@ mod tests {
     }
 
     #[test]
-    fn overrides_aliases_and_rules_are_order_independent() {
-        for order in [["acme/base", "acme/better"], ["acme/better", "acme/base"]] {
-            let reg = ToolRegistry::default();
-            for id in order {
-                load_wait(&reg, id, (id == "acme/better").then_some("acme/base")).unwrap();
-            }
-            assert_eq!(reg.builtin_bundle_origin("wait"), Some("acme/better"));
-            let wrong = ToolRegistry::default();
-            let ov = |id| (id == "acme/better").then_some("acme/third");
-            load_wait(&wrong, order[0], ov(order[0])).unwrap();
-            assert!(
-                load_wait(&wrong, order[1], ov(order[1]))
-                    .unwrap_err()
-                    .contains("exactly one must declare")
-            );
-        }
-        let both = ToolRegistry::default();
-        load_wait(&both, "acme/base", Some("acme/better")).unwrap();
-        assert!(
-            load_wait(&both, "acme/better", Some("acme/base"))
-                .unwrap_err()
-                .contains("exactly one must declare")
-        );
-        assert_eq!(both.builtin_bundle_origin("wait"), Some("acme/base"));
+    fn a_tool_takes_its_name_from_any_other_and_aliases_yield() {
+        // Which providers serve a name is decided before they register.
+        let reg = ToolRegistry::default();
+        load_wait(&reg, "acme/base", None).unwrap();
+        load_wait(&reg, "acme/better", None).unwrap();
+        assert_eq!(reg.builtin_bundle_origin("wait"), Some("acme/better"));
+        register_native_tools(
+            &reg,
+            "acme/third",
+            vec![declared(r#"{"name":"wait"}"#, None)],
+            vec![Arc::new(Named("wait"))],
+            HashMap::new(),
+            None,
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(reg.builtin_bundle_origin("wait"), Some("acme/better"));
 
-        let load_alias = |reg: &ToolRegistry, id: &str, ov: Option<&str>| {
+        let load = |reg: &ToolRegistry, id: &str| {
             if id == "acme/base" {
-                return load_wait(reg, id, ov);
+                return load_wait(reg, id, None);
             }
-            let mut a = declared(r#"{"name":"waiting"}"#, ov);
+            let mut a = declared(r#"{"name":"waiting"}"#, None);
             a.aliases.push(("wait".into(), AliasVisibility::Hidden));
             register(reg, id, vec![a], vec![Arc::new(Named("waiting"))])
         };
         for order in [["acme/base", "acme/aliased"], ["acme/aliased", "acme/base"]] {
-            for ov in [None, Some(order[0])] {
-                let reg = ToolRegistry::default();
-                load_alias(&reg, order[0], None).unwrap();
-                assert!(
-                    load_alias(&reg, order[1], ov)
-                        .unwrap_err()
-                        .contains("`wait`")
-                );
-                assert_eq!(reg.schemas().len(), 1);
+            let reg = ToolRegistry::default();
+            for id in order {
+                load(&reg, id).unwrap();
             }
+            assert_eq!(reg.resolve("wait").unwrap().tool.name(), "wait");
+            assert_eq!(reg.schemas().len(), 2);
         }
-        let with_rule = || {
-            (
-                vec![declared(
-                    r#"{"name":"wait","file_operations_rule":"Use wait"}"#,
-                    None,
-                )],
-                vec![Arc::new(Named("wait")) as Arc<dyn Tool>],
-            )
-        };
-        let (replaced, skipped) = (ToolRegistry::default(), ToolRegistry::default());
-        let (d, t) = with_rule();
-        register(&replaced, "acme/base", d, t).unwrap();
-        load_wait(&replaced, "acme/better", Some("acme/base")).unwrap();
-        load_wait(&skipped, "acme/better", Some("acme/base")).unwrap();
-        let (d, t) = with_rule();
-        register(&skipped, "acme/base", d, t).unwrap();
-        for reg in [replaced, skipped] {
-            assert_eq!(reg.snapshot().file_operations_rule(|t| t == "wait"), None);
-        }
+
+        let replaced = ToolRegistry::default();
+        let rule = r#"{"name":"wait","file_operations_rule":"Use wait"}"#;
+        register(
+            &replaced,
+            "acme/base",
+            vec![declared(rule, None)],
+            vec![Arc::new(Named("wait"))],
+        )
+        .unwrap();
+        load_wait(&replaced, "acme/better", None).unwrap();
+        let rule = replaced.snapshot();
+        assert_eq!(rule.file_operations_rule(|t| t == "wait"), None);
     }
 }

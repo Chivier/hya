@@ -39,9 +39,9 @@ Because Rust structs, traits, and Tokio executors never cross the FFI boundary:
 - **Fault & runtime isolation:** `crates/hya-bundle-sdk` gives each loaded bundle generation its own lightweight Tokio worker, catches panics at the ABI shim (`panic = "unwind"`), and manages borrowed callback lifetimes and slab releases automatically.
 - **Zero host-internal linking & security boundary:** Native bundles **never** link host internals (`crates/hya-backend` modules like `store`, `engine`, or `server`, `sqlx`, `axum`, or `tonic`). All persistence, permission checks, and session operations go through scoped v3 host RPCs, keeping execution authority in the host planes. Because a native bundle `.so`/`.dylib` is dynamically loaded into the host daemon process, it runs inside the host process's OS security boundary—users must trust installed native code. Scoped host interfaces such as `host.ProviderAccounts` and hooks such as `provider.select_account` enforce zero-secret / no-arbitrary-URL guarantees on their **ABI v3 RPC payloads** (plaintext secrets, raw upstream error bodies, and arbitrary bundle-chosen endpoints never cross those RPC contracts), rather than OS-level sandboxing of in-process native code.
 
-For [hya-bus payloads](hya-bus.md#payload-sizes), Invoke and Execute use the same representation in each direction. Up to 24 KiB (`HYA_V3_BINARY_MAX_PAYLOAD`) stays inline. For larger requests and replies up to 16 MiB (`HYA_V3_BUS_MAX_PAYLOAD`), leave the `payload` field empty and supply exactly one `HYA_V3_MEDIA_OPAQUE` attachment in that record. Mixed, extra or oversized payloads are rejected. The 64 KiB encoded control limit still applies. A native provider must set `DescribeResponse.bus_attachments` before it can receive attached requests. The Rust SDK sets this flag in `bus::offer` and handles packing and unpacking.
+For [hya-bus payloads](hya-bus.md#payload-sizes--fast-path-drivers), Invoke and Execute use the same representation in each direction. Up to 24 KiB (`HYA_V3_BINARY_MAX_PAYLOAD`) stays inline. For larger requests and replies up to 16 MiB (`HYA_V3_BUS_MAX_PAYLOAD`), leave the `payload` field empty and supply exactly one `HYA_V3_MEDIA_OPAQUE` attachment in that record. Mixed, extra or oversized payloads are rejected. The 64 KiB encoded control limit still applies. A native provider must set `DescribeResponse.bus_attachments` before it can receive attached requests. The Rust SDK sets this flag in `bus::offer` and handles packing and unpacking.
 
-The optional `binary_driver` tail slot supports [one exact hya-bus operation](hya-bus.md#call-one-exact-capability-with-binary-input-and-output). Check the full field size and a non-null function pointer. Each step receives a driver handle, phase, 32-byte schema digest, provider name and payload. Return one synchronous emission on success. During BEGIN the provider input is empty and the emitted route is a Protobuf InvokeCapabilityRequest without inline payload, at most 4 KiB. During FINISH the provider input identifies the selected instance's bundle and the emitted route is empty. Each step borrows its business payload directly as a separate byte slice of at most 16 MiB. Inputs expire when the step returns and emitted data expires when the emission callback returns. Never retain the user pointer, re-enter the host or perform asynchronous work in a step. Ordinary Run and the asynchronous RPC callback contract remain unchanged.
+The optional `binary_driver` tail slot supports [one exact hya-bus operation](hya-bus.md#payload-sizes--fast-path-drivers). Check the full field size and a non-null function pointer. Each step receives a driver handle, phase, 32-byte schema digest, provider name and payload. Return one synchronous emission on success. During BEGIN the provider input is empty and the emitted route is a Protobuf InvokeCapabilityRequest without inline payload, at most 4 KiB. During FINISH the provider input identifies the selected instance's bundle and the emitted route is empty. Each step borrows its business payload directly as a separate byte slice of at most 16 MiB. Inputs expire when the step returns and emitted data expires when the emission callback returns. Never retain the user pointer, re-enter the host or perform asynchronous work in a step. Ordinary Run and the asynchronous RPC callback contract remain unchanged.
 
 The optional `json_driver` field follows `binary_driver`. Check each field independently with `HYA_V3_HAS_FIELD` and a non-null pointer. Hosts with shorter tables and drivers without this extension continue to use `Driver.Run`. Use JSON transforms only when the same single operation can produce the handler's full stdout with empty stderr and exit code zero. Keep the ordinary handler for every other input.
 
@@ -56,10 +56,10 @@ Steps from separate calls may overlap. Within each step, use the callbacks seria
 
 ### 1. Get `hya-bundle-sdk`
 
-Select an exact [SDK release](https://github.com/chrono-foundry/hya/releases/tag/sdk-v2.0.0), not a host tag. Each `sdk-vX.Y.Z` publishes `sdk-manifest.json`, `SHA256SUMS`, and a `.sigstore.json` proof for each file. Verify the selection before extracting it. For example, with Cosign and the GitHub CLI:
+Select an exact [SDK release](https://github.com/chrono-foundry/hya/releases/tag/sdk-v4.0.0), not a host tag. Each `sdk-vX.Y.Z` publishes `sdk-manifest.json`, `SHA256SUMS`, and a `.sigstore.json` proof for each file. Verify the selection before extracting it. For example, with Cosign and the GitHub CLI:
 
 ```sh
-version=2.0.0
+version=4.0.0
 tag=sdk-v$version
 target=$(rustc -vV | awk '/^host: /{print $2}')
 archive=hya-abi-v3-sdk-$version-$target.tar.gz
@@ -89,6 +89,9 @@ supports the archive's layout. It checks the target, ABI major, workspace
 members, lock entries and resolved runtime and build dependencies.
 Check `sdk_features` for `"binary_driver"` before using `Router::binary_driver`
 and independently for `"json_driver"` before using `Router::json_driver`.
+SDK `3.0.0` adds `"unified_mounts"`, `"invoke_next"`, `"bus_streams"`, and
+`"scoped_bus"` for the unified [hya-bus](hya-bus.md) mount plane (`DescribeResponse.mount_offers`
+field 14, `CapabilityDirectory` `16@2`, and `CapabilityProvider` `112@2`).
 A missing feature is unavailable. The host must still
 accept the optional slot and authorize the operation.
 
@@ -127,7 +130,7 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-hya-bundle-sdk = { version = "2", path = "../sdk/crates/hya-bundle-sdk" }
+hya-bundle-sdk = { version = "4", path = "../sdk/crates/hya-bundle-sdk" }
 ```
 
 Implement `BundleAuthor` and a managed `tools::Tool` in `src/lib.rs`:
@@ -299,7 +302,7 @@ State in Hya is event-sourced. Instead of maintaining a side database that can d
 - **`Init` → `Apply` → `Read` → `Release`:** `Init` seeds state (at watermark `0` or from a JSON checkpoint snapshot). `Apply` folds ordered batches of up to 32 `Event::Extension` envelopes into a new immutable generation lease (`StateHandle` reporting `retained_bytes` for the host's projection cache budget) and can emit `tool_output_overrides` folded before the next model turn.
 - **Deterministic & pure:** `Apply` must be side-effect-free and depend only on its input state and event batch (never make reverse projection calls inside a reducer).
 - **Automatic `/v2` exposure:** `Read` serializes the folded JSON view, which appears automatically under `SessionInfo.extensions["<bundle-id>"]` for [TUI extensions](tui-extensions.md) and [SDK clients](protocol-and-sdk.md).
-- **Failure isolation:** If `Init` or `Apply` fails, the host logs a warning and the session reads without that reducer's state: its `extensions` entry is absent and its later `tool_output_overrides` are not applied, while the core session and other reducers stay readable. Such a fold is never cached or checkpointed, so each read retries the reducer. A checkpoint the reducer cannot restore is ignored and the log is refolded from the start.
+- **Failure isolation & cross-bundle takeover:** If `Init` or `Apply` fails, the host logs a warning and the session reads without that reducer's state: its `extensions` entry is absent and its later `tool_output_overrides` are not applied, while the core session and other reducers stay readable. Such a fold is never cached or checkpointed, so each read retries the reducer. A checkpoint the reducer cannot restore is ignored and the log is refolded from the start. By default `Event::Extension` replay stays isolated by `owner_bundle`; a replacement bundle takes over a reducer view only when it explicitly mounts `hya.reducer/<namespace>` with a matching `(schema_version, schema_sha256)` contract digest.
 
 ### 3. Hooks, Filtered Event Conduits & Stream Admission
 
@@ -326,7 +329,8 @@ Through `ctx.host().call(method, packet)` (or counted streams), bundles call aut
 | `ModelCaller` | `4` | `Complete`, counted `Stream`, `CompactWindow`, `ResolveModelRoute`, and `ModelCatalog`. |
 | `EventBus` | `5` | Filtered `Subscribe` conduits and `PublishExtension`. |
 | `CatalogReader` | `6` | Read resolved agent/bundle definitions, per-bundle TOML (`BundleConfig`), `GlobalConfig`, the executing host context (`GetRuntimeContext`, revision 2), and check agent/permission authorization. |
-| `ExtensionRegistry` & `BusyLeases` | `7`, `10` | Discover/invoke peer `BundleApi`s and hooks (`PreparedEventCapability` offers), and hold `BusyLeases` while background session work is active. |
+| `ExtensionRegistry` & `BusyLeases` | `7`, `10` | `ExtensionRegistry (7)` is **deprecated** (`removed_after: "0.70.0"`): migrate inter-bundle calls to `CapabilityDirectory (16@2)` via [hya-bus](hya-bus.md) `3.0.0` or later. `BusyLeases (10)` holds background session work leases. |
+| `CapabilityDirectory` | `16` | Revision `2` (always-on): unified `hya-bus` mount discovery, `Invoke` (`pure` and `scoped` modes with `PreparedEventCapability`), `InvokeNext` stack delegation, and `OpenStream` slab conduit negotiation. |
 | `ProviderAccounts` | `14` | Granted to both `local` and `official` trust tiers: `ListAccounts` (redacted `auth.json` + `models.toml` metadata, host-only URL, never secrets on the RPC wire), `SetActiveAccount` (switch active saved account by ID or label), and `ProbeAccount` (host-side lightweight health probe routed through the provider's real protocol/catalog request builder with bound credentials, redirect blocking, and sanitized results). SDK helpers: `HostRuntime::{list_provider_accounts, set_active_provider_account, probe_provider_account}`. |
 | `Interactions` | `15` | List and respond to pending permissions and questions within the calling bundle's session scope. |
 

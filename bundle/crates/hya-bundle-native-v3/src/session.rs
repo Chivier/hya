@@ -1,17 +1,15 @@
 //! Typed RPCs shared by consumers of native session and model services.
 
 use hya_bus::bundle::Bundle;
-use hya_bus::conversion::{decode_body, decode_bundle, encode_event, encode_message, json, model};
-use hya_bus::dispatch::host::{
-    catalog_reader, event_bus, extension_registry, model_caller, session_store,
-};
-use hya_bus::status::{STATUS_CANCELLED, STATUS_DATA_LOSS, STATUS_INTERNAL};
+use hya_bus::conversion::{decode_bundle, encode_event, encode_message, json, model};
+use hya_bus::dispatch::host::{catalog_reader, event_bus, model_caller, session_store};
+use hya_bus::status::{STATUS_CANCELLED, STATUS_DATA_LOSS, STATUS_INTERNAL, STATUS_NOT_FOUND};
 use hya_bus::wire::{self as w, host as h};
 use hya_bus::{
     AttachmentData, CallContext, CallError, Event, Message, MessageId, ModelRef, Packet, Part,
-    PartId, SessionId,
+    PartId, SessionId, bus,
 };
-use serde_json::Value;
+use serde_json::{Value, json as json_value};
 
 /// Read a verifier's final JSON object, optionally in a Markdown fence.
 /// A quoted result followed by more commentary is not a verdict. The parser
@@ -108,24 +106,66 @@ pub async fn append_events(
     Ok(())
 }
 
-/// Invoke a declared hook and decode its optional JSON reply.
+fn logical_api_mount_point(target: &str) -> String {
+    if target.starts_with("hya.api/") {
+        target.to_owned()
+    } else {
+        let service = target.rsplit_once('/').map_or(target, |(_, name)| name);
+        format!("hya.api/{service}")
+    }
+}
+
+fn http_method_name(method: w::HttpMethod) -> &'static str {
+    match method {
+        w::HttpMethod::Get => "GET",
+        w::HttpMethod::Post => "POST",
+        w::HttpMethod::Put => "PUT",
+        w::HttpMethod::Patch => "PATCH",
+        w::HttpMethod::Delete => "DELETE",
+        w::HttpMethod::Head => "HEAD",
+        w::HttpMethod::Options => "OPTIONS",
+        w::HttpMethod::Unspecified => "POST",
+    }
+}
+
+/// Invoke a declared hook through unified `hya-bus` `16@2` (`hya.hook/<point>`)
+/// and decode its optional JSON reply.
 pub async fn invoke_hook(
     host: &CallContext<'_>,
     session: Option<SessionId>,
     point: &str,
     input: Value,
 ) -> Result<Option<Value>, CallError> {
-    let mut request = Packet::new(h::InvokeHookRequest {
-        session: session.map(|id| id.to_string()),
-        point: point.into(),
-        input: None,
-    });
-    request.message.input = Some(json(&mut request, &input)?);
-    let reply = host
-        .host()
-        .call(extension_registry::INVOKE_HOOK, request)
-        .await?;
-    decode_body(&reply, &reply.message.output)
+    if !bus::available_v2(host) {
+        return Ok(None);
+    }
+    let mount_point = if point.starts_with("hya.hook/") {
+        point.to_owned()
+    } else {
+        format!("hya.hook/{point}")
+    };
+    let payload = serde_json::to_vec(&json_value!({
+        "session": session.map(|id| id.to_string()),
+        "input": input,
+    }))
+    .map_err(|err| crate::error(STATUS_INTERNAL, err.to_string()))?;
+    let reply = match bus::invoke_point(host, &mount_point, payload).await {
+        Ok(reply) => reply,
+        Err(err) if err.code == STATUS_NOT_FOUND => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if reply.payload.is_empty() {
+        return Ok(None);
+    }
+    let mut parsed: Value = serde_json::from_slice(&reply.payload)
+        .map_err(|err| crate::error(STATUS_DATA_LOSS, err.to_string()))?;
+    let Some(obj) = parsed.as_object_mut() else {
+        return Err(crate::error(
+            STATUS_DATA_LOSS,
+            "hook bus reply must be a JSON object",
+        ));
+    };
+    Ok(obj.remove("output").filter(|value| !value.is_null()))
 }
 
 /// Publish an ephemeral extension event through the host event bus.
@@ -307,7 +347,7 @@ pub async fn extension_projection(
     hya_bus::conversion::decode_projection(&reply, view, host.encoding())
 }
 
-/// Call another bundle through the host's ABI-independent routing.
+/// Call a logical service API mounted at `hya.api/<service>` through unified `hya-bus` `16@2`.
 pub async fn invoke_bundle_api(
     host: &CallContext<'_>,
     bundle: &str,
@@ -316,28 +356,33 @@ pub async fn invoke_bundle_api(
     path: String,
     body: Value,
 ) -> Result<(u32, Value), CallError> {
-    let mut request = Packet::new(w::BundleApiCall {
-        bundle: bundle.into(),
-        method: method as i32,
-        session: Some(session.to_string()),
-        path,
-        ..Default::default()
-    });
-    request.message.body = Some(json(&mut request, &body)?);
-    let reply = host
-        .host()
-        .call(extension_registry::INVOKE_BUNDLE_API, request)
-        .await?;
-    let result = reply.message.result.as_ref().ok_or(STATUS_INTERNAL)?;
-    for offer in &reply.message.prepared_events {
-        if let Some(capability) = offer.capability {
-            host.host().release_handles(&[capability.token]);
-        }
+    let mount_point = logical_api_mount_point(bundle);
+    let payload = serde_json::to_vec(&json_value!({
+        "method": http_method_name(method),
+        "path": path,
+        "session": session.to_string(),
+        "body": body,
+    }))
+    .map_err(|err| crate::error(STATUS_INTERNAL, err.to_string()))?;
+    let reply = bus::invoke_point(host, &mount_point, payload).await?;
+    for offer in &reply.prepared_events {
+        host.host().release_handles(&[offer.capability.token]);
     }
-    Ok((
-        result.status,
-        decode_body(&reply, &result.body)?.unwrap_or(Value::Null),
-    ))
+    let mut parsed: Value = serde_json::from_slice(&reply.payload)
+        .map_err(|err| crate::error(STATUS_DATA_LOSS, err.to_string()))?;
+    let Some(obj) = parsed.as_object_mut() else {
+        return Err(crate::error(
+            STATUS_DATA_LOSS,
+            "api bus reply must be a JSON object",
+        ));
+    };
+    let status = obj
+        .get("status")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| crate::error(STATUS_DATA_LOSS, "api bus reply missing numeric status"))?;
+    let body = obj.remove("body").unwrap_or(Value::Null);
+    Ok((status, body))
 }
 
 #[cfg(test)]

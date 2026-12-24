@@ -208,7 +208,7 @@ reg_structs! {
     }
     pub struct LoadedBundleRegistrySnapshot { pub generation: u64, pub bundles: Vec<LoadedBundleRegistryRecord>, pub unreadable: Vec<UnreadableBundleRegistryRecord> }
     pub struct LoadedBundleRegistryRecord { pub record: BundleRegistryRecord, pub trust_tier: TrustTier, pub prepared: PreparedCatalog }
-    #[derive(Clone, Eq, PartialEq)] pub struct BundleInstallCandidate { pub source_digest: [u8; 32], pub prepared_digest: String, pub prepared_bytes: Vec<u8>, pub installed_at: i64 }
+    #[derive(Clone, Eq, PartialEq)] pub struct BundleInstallCandidate { pub source_digest: [u8; 32], pub prepared_digest: String, pub prepared_bytes: Vec<u8> }
     #[derive(Clone)] pub struct VerifiedInstallCandidate {
         pub(crate) candidate: BundleInstallCandidate,
         stripped_bundle: Bundle,
@@ -369,6 +369,7 @@ impl BundleRegistryRecord {
         bundle: &Bundle,
         cand: BundleInstallCandidate,
         provenance: Option<BundleInstallProvenance>,
+        installed_at: i64,
         archive_cache_dir: Option<&Path>,
     ) -> Result<Self, BundleRegistryError> {
         let (archive_sha256, sigstore_bundle_json, signed_archive, trust_tier) = match provenance {
@@ -391,7 +392,7 @@ impl BundleRegistryRecord {
             source_digest: cand.source_digest,
             prepared_digest: cand.prepared_digest,
             prepared_bytes: cand.prepared_bytes,
-            installed_at: cand.installed_at,
+            installed_at,
             trust_tier,
             archive_sha256,
             sigstore_bundle_json,
@@ -599,7 +600,6 @@ impl VerifiedInstallCandidate {
     pub fn from_prepared(
         source_digest: [u8; 32],
         prepared: &PreparedCatalog,
-        installed_at: i64,
     ) -> Result<Self, BundleRegistryError> {
         let bundle = prepared.bundle();
         let stripped_bundle = crate::bundle::without_native_library_payload(bundle);
@@ -607,7 +607,6 @@ impl VerifiedInstallCandidate {
             source_digest,
             prepared_digest: prepared.digest().to_owned(),
             prepared_bytes: prepared.bytes().to_vec(),
-            installed_at,
         };
         Ok(Self {
             candidate,
@@ -1054,6 +1053,10 @@ impl BundleRegistry {
             (records, BTreeMap::new())
         };
         tx.commit().await?;
+        let installed_at = records
+            .iter()
+            .map(|r| (r.bundle_id.clone(), r.installed_at))
+            .collect();
 
         #[cfg(test)]
         if let Some((captured, resume)) = after_capture {
@@ -1082,6 +1085,7 @@ impl BundleRegistry {
         Ok(VerifiedRegistrySnapshot {
             generation,
             bundles,
+            installed_at,
             unreadable,
             profile_overrides,
         })
@@ -1396,12 +1400,14 @@ impl BundleRegistry {
             prov: Option<BundleInstallProvenance>,
             plan: BundleInstallPlan,
             needs_write: bool,
+            installed_at: i64,
         }
 
+        let first_time = next_install_time(&mut tx).await?;
         let mut planned = Vec::with_capacity(validated.len());
         let mut write_count = 0usize;
         let mut removed_or_replaced = false;
-        for item in validated {
+        for (item, installed_at) in validated.into_iter().zip(first_time..) {
             let plan =
                 match plan_registry_step(&mut state, pol, &item.stripped, &item.cand.source_digest)
                 {
@@ -1499,6 +1505,7 @@ impl BundleRegistry {
                 prov: item.prov,
                 plan,
                 needs_write,
+                installed_at,
             });
         }
 
@@ -1538,6 +1545,7 @@ impl BundleRegistry {
                         &item.stripped,
                         item.cand,
                         item.prov,
+                        item.installed_at,
                         archive_cache_dir.as_deref(),
                     )?;
                     Ok((item.plan, Some((record, is_native, item.stripped))))
@@ -3253,14 +3261,24 @@ async fn delete_bundle_rows(
     Ok(n)
 }
 
+/// The time of the next install, in milliseconds. It is later than that of
+/// every installed bundle even if the clock is not, since it orders them.
+async fn next_install_time(tx: &mut Transaction<'_, Sqlite>) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT max(CAST(unixepoch('subsec') * 1000 AS INTEGER), coalesce(max(installed_at) + 1, 0)) FROM installed_bundle")
+        .fetch_one(&mut **tx)
+        .await
+}
+
 /// Writes `r` and, in the same transaction, the listing metadata of `bundle`
 /// (the bundle `r.prepared_bytes` decodes to) so the next listing is a cache hit.
+/// A bundle that is already installed keeps its `installed_at`, which orders
+/// the providers of a tool.
 async fn write_registry_record(
     tx: &mut Transaction<'_, Sqlite>,
     r: BundleRegistryRecord,
     bundle: &Bundle,
 ) -> Result<(), BundleRegistryError> {
-    sqlx::query("INSERT INTO installed_bundle (bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at, trust_tier, archive_sha256, sigstore_bundle_json, signed_archive) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(bundle_id) DO UPDATE SET version = excluded.version, publisher = excluded.publisher, source_digest = excluded.source_digest, prepared_digest = excluded.prepared_digest, prepared_bytes = excluded.prepared_bytes, installed_at = excluded.installed_at, trust_tier = excluded.trust_tier, archive_sha256 = excluded.archive_sha256, sigstore_bundle_json = excluded.sigstore_bundle_json, signed_archive = excluded.signed_archive")
+    sqlx::query("INSERT INTO installed_bundle (bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at, trust_tier, archive_sha256, sigstore_bundle_json, signed_archive) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(bundle_id) DO UPDATE SET version = excluded.version, publisher = excluded.publisher, source_digest = excluded.source_digest, prepared_digest = excluded.prepared_digest, prepared_bytes = excluded.prepared_bytes, trust_tier = excluded.trust_tier, archive_sha256 = excluded.archive_sha256, sigstore_bundle_json = excluded.sigstore_bundle_json, signed_archive = excluded.signed_archive")
         .bind(&r.bundle_id)
         .bind(&r.version)
         .bind(&r.publisher)

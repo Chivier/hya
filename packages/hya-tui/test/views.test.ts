@@ -35,7 +35,7 @@ describe("Generic ListDetail primitives", () => {
     expect(fClear.type === "update" && fClear.view.filter).toBe("")
     expect(commonListKey(base, k("escape"), ids)).toEqual({ type: "close" })
     expect(commonListKey({ ...base, busy: { label: "Loading", startedAt: 0 } }, k("escape"), ids)).toEqual({ type: "cancelBusy" })
-    expect(viewKeyHelp).toHaveLength(7)
+    expect(viewKeyHelp).toHaveLength(8)
   })
 
   test("view helpers parse diff hunks, provider/server statuses, and effort suffixes", () => {

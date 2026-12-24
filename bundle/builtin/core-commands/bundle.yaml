@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/core-commands
-  version: "0.1.0"
+  version: "0.1.1"
   publisher: hya
 namespace: core-commands
 assets:
@@ -12,3 +12,11 @@ assets:
     path: commands/initialize.txt
   - id: review
     path: commands/review.txt
+mounts:
+  exports:
+    - point: hya.command/init
+      topology: exclusive
+      mode: pure
+    - point: hya.command/review
+      topology: exclusive
+      mode: pure

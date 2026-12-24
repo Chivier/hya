@@ -37,6 +37,15 @@ pub struct ReducerBatch {
     pub tool_output_overrides: Vec<(PartId, String)>,
 }
 
+/// Contract identity checked before allowing a cross-bundle `hya.reducer/<ns>` takeover.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReducerContract {
+    /// Reducer schema version.
+    pub schema_version: u32,
+    /// Optional schema SHA-256 digest; required to match on cross-bundle takeover.
+    pub schema_sha256: Option<[u8; 32]>,
+}
+
 /// Synchronous and async reducer interface injected into the store by the native loader.
 ///
 /// Calls may run concurrently on independent chains. Apply must keep its base
@@ -45,8 +54,25 @@ pub struct ReducerBatch {
 pub trait StatefulReducer: Send + Sync {
     /// ID of the bundle that owns this reducer.
     fn bundle_id(&self) -> &str;
+    /// Target event namespace this reducer folds (defaults to [`Self::bundle_id`]).
+    /// When different from [`Self::bundle_id`], represents a cross-bundle
+    /// `hya.reducer/<namespace>` takeover subject to contract verification.
+    fn target_namespace(&self) -> &str {
+        self.bundle_id()
+    }
     /// Version of the snapshot schema and fold semantics.
     fn schema_version(&self) -> u32;
+    /// Optional schema SHA-256 digest for cross-bundle takeover verification.
+    fn schema_sha256(&self) -> Option<[u8; 32]> {
+        None
+    }
+    /// Contract descriptor used for cross-bundle reducer takeover checks.
+    fn contract(&self) -> ReducerContract {
+        ReducerContract {
+            schema_version: self.schema_version(),
+            schema_sha256: self.schema_sha256(),
+        }
+    }
     /// Optional implementation digest (e.g. bundle prepared digest) so
     /// upgrades that keep the same `schema_version` never reuse stale snapshots.
     fn digest(&self) -> Option<&str> {
@@ -140,6 +166,23 @@ impl ReducerRegistry {
         })
     }
 
+    /// Build a validated reducer registry checking cross-bundle `hya.reducer/<ns>`
+    /// takeovers against the prior `(schema_version, schema_sha256)` contracts.
+    pub fn new_with_contracts(
+        reducers: Vec<Arc<dyn StatefulReducer>>,
+        expected_contracts: &BTreeMap<String, ReducerContract>,
+    ) -> Result<Self, StoreError> {
+        Ok(Self {
+            inner: Arc::new(Registry::new_with_contracts(reducers, expected_contracts)?),
+        })
+    }
+
+    /// Extract active `(schema_version, schema_sha256)` reducer contracts by namespace.
+    #[must_use]
+    pub fn contracts(&self) -> BTreeMap<String, ReducerContract> {
+        self.inner.contracts()
+    }
+
     pub fn from_arc(inner: Arc<Registry>) -> Self {
         Self { inner }
     }
@@ -195,18 +238,48 @@ impl Registry {
     }
 
     pub fn new(reducers: Vec<Arc<dyn StatefulReducer>>) -> Result<Self, StoreError> {
+        Self::new_with_contracts(reducers, &BTreeMap::new())
+    }
+
+    /// Build a reducer registry validating any cross-bundle `hya.reducer/<ns>`
+    /// takeover against the prior owner's `(schema_version, schema_sha256)` contract.
+    ///
+    /// `Event::Extension` stays isolated to its original `owner_bundle` unless
+    /// the replacement explicitly targets `namespace` AND matches both
+    /// `schema_version` and `schema_sha256` of `expected_contracts[namespace]`.
+    pub fn new_with_contracts(
+        reducers: Vec<Arc<dyn StatefulReducer>>,
+        expected_contracts: &BTreeMap<String, ReducerContract>,
+    ) -> Result<Self, StoreError> {
         let mut registry = Self {
             id: NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
             ..Self::default()
         };
         for reducer in reducers {
             let owner = reducer.bundle_id();
-            if owner.is_empty() || registry.by_owner.contains_key(owner) {
+            let target = reducer.target_namespace();
+            if owner.is_empty() || target.is_empty() || registry.by_owner.contains_key(target) {
                 return Err(StoreError::Reducer(format!(
-                    "invalid or duplicate reducer owner {owner:?}"
+                    "invalid or duplicate reducer owner {owner:?} (namespace {target:?})"
                 )));
             }
-            registry.by_owner.insert(owner.to_owned(), reducer);
+            if target != owner {
+                let candidate = reducer.contract();
+                let Some(expected) = expected_contracts.get(target) else {
+                    return Err(StoreError::Reducer(format!(
+                        "cross-bundle reducer takeover by {owner:?} for namespace {target:?} requires an explicit contract"
+                    )));
+                };
+                if candidate.schema_version != expected.schema_version
+                    || expected.schema_sha256.is_none()
+                    || candidate.schema_sha256 != expected.schema_sha256
+                {
+                    return Err(StoreError::Reducer(format!(
+                        "cross-bundle reducer takeover by {owner:?} for namespace {target:?} failed (schema_version, schema_sha256) contract check"
+                    )));
+                }
+            }
+            registry.by_owner.insert(target.to_owned(), reducer);
         }
         for (owner, reducer) in &registry.by_owner {
             registry.routes.insert(
@@ -230,6 +303,15 @@ impl Registry {
             }
         }
         Ok(registry)
+    }
+
+    /// Extract `(schema_version, schema_sha256)` contracts for all active namespaces.
+    #[must_use]
+    pub fn contracts(&self) -> BTreeMap<String, ReducerContract> {
+        self.by_owner
+            .iter()
+            .map(|(ns, r)| (ns.clone(), r.contract()))
+            .collect()
     }
 
     pub fn id(&self) -> u64 {
@@ -276,5 +358,121 @@ impl Registry {
             return None;
         };
         Some((bundle, self.routes.get(bundle)?))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod contract_tests {
+    use super::*;
+
+    struct StubReducer {
+        bundle: &'static str,
+        target: &'static str,
+        version: u32,
+        sha: Option<[u8; 32]>,
+    }
+
+    impl StatefulReducer for StubReducer {
+        fn bundle_id(&self) -> &str {
+            self.bundle
+        }
+        fn target_namespace(&self) -> &str {
+            self.target
+        }
+        fn schema_version(&self) -> u32 {
+            self.version
+        }
+        fn schema_sha256(&self) -> Option<[u8; 32]> {
+            self.sha
+        }
+        fn observed_bundles(&self) -> &[String] {
+            &[]
+        }
+        fn create_initial(&self, _: SessionId) -> Result<ReducerState, StoreError> {
+            Ok(ReducerState {
+                handle: StateHandle(1),
+                retained_bytes: 0,
+            })
+        }
+        fn restore_snapshot(
+            &self,
+            _: SessionId,
+            _: u64,
+            _: &[u8],
+        ) -> Result<ReducerState, StoreError> {
+            Ok(ReducerState {
+                handle: StateHandle(1),
+                retained_bytes: 0,
+            })
+        }
+        fn apply_batch(
+            &self,
+            base: StateHandle,
+            _: &[&Envelope],
+        ) -> Result<ReducerBatch, StoreError> {
+            Ok(ReducerBatch {
+                state: ReducerState {
+                    handle: base,
+                    retained_bytes: 0,
+                },
+                dirty: false,
+                tool_output_overrides: Vec::new(),
+            })
+        }
+        fn snapshot(&self, _: StateHandle) -> Result<Arc<RawJson>, StoreError> {
+            Err(StoreError::Reducer("unused".into()))
+        }
+        fn release_states(&self, _: &[StateHandle]) {}
+    }
+
+    #[test]
+    fn cross_bundle_reducer_takeover_requires_matching_schema_version_and_sha256() {
+        let orig = Arc::new(StubReducer {
+            bundle: "acme/orig",
+            target: "acme/orig",
+            version: 2,
+            sha: Some([7u8; 32]),
+        });
+        let base_reg = Registry::new(vec![orig]).expect("owner registration succeeds");
+        let contracts = base_reg.contracts();
+
+        // Matching (schema_version, schema_sha256) allows takeover.
+        let ok_takeover = Arc::new(StubReducer {
+            bundle: "other/replacement",
+            target: "acme/orig",
+            version: 2,
+            sha: Some([7u8; 32]),
+        });
+        let reg = Registry::new_with_contracts(vec![ok_takeover], &contracts)
+            .expect("matching contract takeover succeeds");
+        assert!(reg.owns("acme/orig"));
+
+        // Mismatched schema_sha256 is rejected.
+        let bad_sha = Arc::new(StubReducer {
+            bundle: "other/replacement",
+            target: "acme/orig",
+            version: 2,
+            sha: Some([9u8; 32]),
+        });
+        assert!(Registry::new_with_contracts(vec![bad_sha], &contracts).is_err());
+
+        // Mismatched schema_version is rejected.
+        let bad_ver = Arc::new(StubReducer {
+            bundle: "other/replacement",
+            target: "acme/orig",
+            version: 3,
+            sha: Some([7u8; 32]),
+        });
+        assert!(Registry::new_with_contracts(vec![bad_ver], &contracts).is_err());
+
+        // Missing prior contract is rejected.
+        let no_contract = Arc::new(StubReducer {
+            bundle: "other/replacement",
+            target: "acme/orig",
+            version: 2,
+            sha: Some([7u8; 32]),
+        });
+        assert!(Registry::new_with_contracts(vec![no_contract], &BTreeMap::new()).is_err());
     }
 }

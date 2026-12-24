@@ -353,6 +353,7 @@ impl SessionEngine {
         });
         previous.id + 1
     }
+
     pub fn with_model_fallbacks(mut self, f: HashMap<ModelRef, Vec<ModelRef>>) -> Self {
         self.model_fallbacks = model_fallbacks(f);
         self.sync_builder_generation();

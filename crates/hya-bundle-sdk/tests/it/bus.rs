@@ -2,6 +2,10 @@ mod binary;
 mod drivers;
 mod json;
 use hya_bundle_sdk::bus::{self, Spec};
+use hya_bundle_sdk::conduit::{
+    BUNDLE_TO_HOST, CONDUIT_RECORD_DATA, Conduit, ConduitConfig, DELIVERY_LOSSLESS_ORDERED,
+    HOST_TO_BUNDLE,
+};
 use hya_bundle_sdk::dispatch::host::capability_directory as dir;
 use hya_bundle_sdk::status::*;
 use hya_bundle_sdk::test_host::TestHost;
@@ -135,6 +139,7 @@ async fn exact_invoke_checks_identity_digest_and_payload() {
         Packet::new(InvokeCapabilityResponse {
             served_by: Some(matched(provider, revision)),
             payload: b"done".to_vec(),
+            prepared_events: Vec::new(),
         })
     };
     let mut digest = response("test/a", 1);
@@ -239,4 +244,172 @@ async fn watch_cancellation_preempts_the_next_recheck() {
     });
     assert_eq!(result.unwrap_err().code, STATUS_CANCELLED);
     assert_eq!(watch.next_change().await.unwrap_err().code, STATUS_CLOSED);
+}
+
+#[test]
+fn mount_builder_declares_unified_mounts_and_deduplicates_provider_export() {
+    let mut desc = DescribeResponse::default();
+    bus::mount(
+        &mut desc,
+        bus::MountBuilder::exclusive("hya.api/demo", 7)
+            .scoped_mode()
+            .replaces(["other/demo"])
+            .with_streams(),
+    );
+    bus::mount(
+        &mut desc,
+        bus::MountBuilder::exclusive("demo.eval/verify", 7)
+            .pure_mode()
+            .contract(spec(2)),
+    );
+    assert_eq!(desc.exports.len(), 1);
+    assert_eq!(desc.exports[0].interface_id, 112);
+    assert_eq!(desc.exports[0].revision, 2);
+    assert_eq!(desc.mount_offers.len(), 2);
+    assert_eq!(desc.mount_offers[0].point, "hya.api/demo");
+    assert!(desc.mount_offers[0].supports_stream);
+    assert_eq!(desc.mount_offers[0].replaces, vec!["other/demo"]);
+    assert_eq!(desc.mount_offers[1].point, "demo.eval/verify");
+    assert_eq!(desc.capability_offers.len(), 1);
+    assert_eq!(bus::requirement_v2().min_revision, 2);
+}
+
+fn stream_config(direction: u32) -> ConduitConfig {
+    ConduitConfig {
+        direction,
+        delivery_class: DELIVERY_LOSSLESS_ORDERED,
+        record_kind: CONDUIT_RECORD_DATA,
+        session_byte_cap: 1024,
+        global_byte_cap: 4096,
+        session_record_cap: 8,
+        global_record_cap: 32,
+    }
+}
+
+/// Script one `OpenStream` reply and return the caller's send and receive conduits.
+fn script_stream(host: &TestHost) -> (Conduit<'_>, Conduit<'_>) {
+    let send = host.open_conduit(stream_config(BUNDLE_TO_HOST)).unwrap();
+    let recv = host.open_conduit(stream_config(HOST_TO_BUNDLE)).unwrap();
+    let reference = |conduit: &Conduit<'_>| {
+        Some(hya_bundle_sdk::wire::ConduitRef {
+            id: conduit.id(),
+            conduit_cap: 1024,
+            max_record_bytes: 512,
+        })
+    };
+    host.script(
+        dir::OPEN_STREAM,
+        Ok(Packet::new(OpenBusStreamResponse {
+            served_by: Some(CapabilityMatch {
+                provider: "acme/stream".into(),
+                spec: None,
+            }),
+            send_conduit: reference(&send),
+            recv_conduit: reference(&recv),
+            stream_id: 42,
+        })),
+    )
+    .unwrap();
+    (send, recv)
+}
+
+#[tokio::test]
+async fn mount_point_invoke_next_and_open_stream_round_trip() {
+    use hya_bundle_sdk::wire::PreparedEventCapability;
+    use hya_bundle_sdk::{Event, SessionId, conversion::encode_event};
+
+    let host = TestHost::new("example/client");
+    let ctx = host.context();
+    assert!(bus::available_v2(&ctx));
+
+    let session = SessionId::new();
+    let mut pkt = Packet::new(InvokeCapabilityResponse {
+        served_by: Some(CapabilityMatch {
+            provider: "acme/service".into(),
+            spec: None,
+        }),
+        payload: b"ok".to_vec(),
+        prepared_events: Vec::new(),
+    });
+    let ev = Event::Extension {
+        session,
+        bundle: "acme/service".into(),
+        kind: "note".into(),
+        payload: serde_json::json!({"k": 1}),
+    };
+    let wire_ev = encode_event(&mut pkt, &ev).unwrap();
+    pkt.message.prepared_events.push(PreparedEvent {
+        event: Some(wire_ev),
+        capability: Some(PreparedEventCapability { token: 99 }),
+        session: session.to_string(),
+    });
+    host.script(dir::INVOKE, Ok(pkt)).unwrap();
+    let reply = bus::invoke_point(&ctx, "hya.api/service", b"req".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(reply.served_by.provider, "acme/service");
+    assert_eq!(reply.payload, b"ok");
+    assert_eq!(reply.prepared_events.len(), 1);
+    assert_eq!(reply.prepared_events[0].capability.token, 99);
+    assert_eq!(reply.prepared_events[0].event, ev);
+
+    host.script(
+        dir::INVOKE_NEXT,
+        Ok(Packet::new(InvokeCapabilityResponse {
+            served_by: Some(CapabilityMatch {
+                provider: "builtin".into(),
+                spec: None,
+            }),
+            payload: b"fallback".to_vec(),
+            prepared_events: Vec::new(),
+        })),
+    )
+    .unwrap();
+    let next = bus::invoke_next(&ctx, b"req".to_vec()).await.unwrap();
+    assert_eq!(next.served_by.provider, "builtin");
+    assert_eq!(next.payload, b"fallback");
+
+    script_stream(&host);
+    let stream = bus::open_stream(
+        &ctx,
+        bus::StreamTarget::Point("hya.api/stream"),
+        stream_config(BUNDLE_TO_HOST),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stream.stream_id(), 42);
+    assert_eq!(stream.served_by().provider, "acme/stream");
+}
+
+#[tokio::test]
+async fn closing_a_stream_closes_both_sides_when_the_host_closed_one() {
+    // The host closes a conduit when the peer stops, so either may be gone.
+    for (send_closed, recv_closed, undelivered) in [
+        (false, false, (1, 0)),
+        (true, false, (0, 0)),
+        (false, true, (1, 0)),
+        (true, true, (0, 0)),
+    ] {
+        let host = TestHost::new("example/client");
+        let ctx = host.context();
+        let (send, recv) = script_stream(&host);
+        let stream = bus::open_stream(
+            &ctx,
+            bus::StreamTarget::Point("hya.api/stream"),
+            stream_config(BUNDLE_TO_HOST),
+        )
+        .await
+        .unwrap();
+        stream.send_frame(1, 1, b"late".to_vec()).await.unwrap();
+        if send_closed {
+            send.close().unwrap();
+        }
+        if recv_closed {
+            recv.close().unwrap();
+        }
+        assert_eq!(stream.close().unwrap(), undelivered);
+        assert_eq!(send.close().unwrap_err().code, STATUS_CLOSED);
+        assert_eq!(recv.close().unwrap_err().code, STATUS_CLOSED);
+        assert_eq!(stream.close().unwrap(), (0, 0));
+    }
 }

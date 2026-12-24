@@ -116,6 +116,7 @@ unsafe extern "C" fn binary_step(
             } else {
                 Vec::new()
             },
+            mount_point: None,
         }
         .encode_to_vec();
         match data {
@@ -245,9 +246,11 @@ fn load<const SHORT: bool>(grant: bool) -> LoadedV3 {
 
 fn context() -> BusContext {
     BusContext {
-        session: SessionId::new(),
+        session: Some(SessionId::new()),
         deadline_mono_ns: 0,
         cancel: CancellationToken::new(),
+        layer: None,
+        call_chain: Default::default(),
     }
 }
 
@@ -304,6 +307,7 @@ impl BusHost for Directory {
                 } else {
                     req.payload
                 },
+                prepared_events: Vec::new(),
             })
         })
     }

@@ -177,7 +177,15 @@ pub(crate) fn package(root: &Path, out: &Path) -> Result<PathBuf> {
     let info = serde_json::json!({
         "abi_major": 3,
         "sdk_layout": 4,
-        "sdk_features": ["binary_driver", "json_driver", "bus_attachments"],
+        "sdk_features": [
+            "binary_driver",
+            "json_driver",
+            "bus_attachments",
+            "unified_mounts",
+            "invoke_next",
+            "bus_streams",
+            "scoped_bus",
+        ],
         "sdk_version": sdk_ver,
         "target": TARGET,
     });
@@ -211,7 +219,15 @@ mod tests {
         assert_eq!(info["sdk_layout"], 4);
         assert_eq!(
             info["sdk_features"],
-            serde_json::json!(["binary_driver", "json_driver", "bus_attachments"])
+            serde_json::json!([
+                "binary_driver",
+                "json_driver",
+                "bus_attachments",
+                "unified_mounts",
+                "invoke_next",
+                "bus_streams",
+                "scoped_bus",
+            ])
         );
         assert_eq!(info["target"], TARGET);
         assert_eq!(

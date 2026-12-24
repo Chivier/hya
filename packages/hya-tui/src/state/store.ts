@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { batch, createMemo, createSignal, untrack, type Accessor, type Setter } from "solid-js"
 import { stripTerminalControls, type WebInfo } from "../cli"
-import { type PermissionModeInfo, type RespondBody, type GroupResponse, type AgentModelState, type BackgroundJob, type AgentSummary, type AttachmentPart, type Bootstrap, type BundleSummary, type CatalogDiagnostic, type CommandSummary, type ForkSource, type Interaction, type McpServerStatus, type MessageError, type MessageInfo, type MessagePart, type ModelSummary, type PermissionGroupMember, type ProjectInfo, type PromptAttachment, type ProviderSummary, type RevertedFile, type SavedRule, type ServerGenerationAvailable, type SessionInfo, type SkillDiagnostic, type SkillListing, type SkillSummary, type StreamEvent, type TodoItem, type TokenUsage, type ToolCallPart, type UpdateProgress, type VcsStatus, type SessionPlacement, type SessionRevert } from "../client"
+import { type PermissionModeInfo, type RespondBody, type GroupResponse, type AgentModelState, type BackgroundJob, type AgentSummary, type AttachmentPart, type Bootstrap, type BundleSummary, type BusDiagnostic, type BusMountConflict, type BusMountEntry, type CatalogDiagnostic, type CommandSummary, type ForkSource, type Interaction, type McpServerStatus, type MessageError, type MessageInfo, type MessagePart, type ModelSummary, type PermissionGroupMember, type ProjectInfo, type PromptAttachment, type ProviderSummary, type RevertedFile, type SavedRule, type ServerGenerationAvailable, type SessionInfo, type SkillDiagnostic, type SkillListing, type SkillSummary, type StreamEvent, type TodoItem, type TokenUsage, type ToolCallPart, type UpdateProgress, type VcsStatus, type SessionPlacement, type SessionRevert } from "../client"
 import { apiOperationNames, operations } from "../apiOperations"
 import type { CompletionContext } from "../commandTypes"
 import { errorLine } from "./errors"
@@ -888,7 +888,7 @@ const initialState = () => ({
   skills: [] as readonly SkillSummary[], skillDiagnostics: [] as readonly SkillDiagnostic[], commandDiagnostics: [] as readonly CatalogDiagnostic[],
   contextFiles: undefined as NonNullable<Bootstrap["contextFiles"]> | undefined, startupReady: false,
   apiOutput: "Use /api METHOD /v2/path [JSON object] to call any HTTP/JSON endpoint.\n\n" + operations(), status: startupStatus,
-  activeView: undefined as ActiveView | undefined, bundles: [] as BundleSummary[], mcpServers: [] as McpServerStatus[], savedRules: [] as SavedRule[], agentModelRows: [] as AgentModelState[],
+  activeView: undefined as ActiveView | undefined, bundles: [] as BundleSummary[], busMounts: [] as BusMountEntry[], busConflicts: [] as BusMountConflict[], busDiagnostics: [] as BusDiagnostic[], busGeneration: "", busProject: "", mcpServers: [] as McpServerStatus[], savedRules: [] as SavedRule[], agentModelRows: [] as AgentModelState[],
   sidebar: "auto" as SidebarMode, columns: 80, thinking: false, vim: false, vimMode: "insert" as VimMode, vimPending: "", notifications: true, focused: true, unseenOutcome: undefined as "finished" | "failed" | undefined,
   reasoningToggles: new Map<string, boolean>() as ReadonlyMap<string, boolean>, tools: undefined as boolean | undefined, toolToggles: new Map<string, boolean>() as ReadonlyMap<string, boolean>, followTick: 0,
   shellCommands: new Map<string, string>() as ReadonlyMap<string, string>, pendingShell: undefined as { session: string; text: string } | undefined, commandDisplay: new Map<string, string>() as ReadonlyMap<string, string>,
@@ -1067,7 +1067,7 @@ export function createAppStore() {
       for (const key of [
         "picker", "activeView", "extensionOverlay", "modeConfirm", "promptMemberPage", "promptSelection", "questionAnswers",
         "pendingMode", "pendingModel", "pendingAgent", "pendingShell", "shellCommands", "commandDisplay", "apiOutput",
-        "remoteVisitor", "projects", "activeProjectId", "projectsError", "sessions", "mcpServers", "bundles", "savedRules",
+        "remoteVisitor", "projects", "activeProjectId", "projectsError", "sessions", "mcpServers", "bundles", "busMounts", "busConflicts", "busDiagnostics", "busGeneration", "busProject", "savedRules",
         "agentModelRows", "agents", "models", "providers", "backendCommands", "permissionModes", "contextFiles",
         "skills", "skillDiagnostics", "commandDiagnostics", "vcs", "gitBranch", "serverGeneration", "serverInstanceId",
         "pendingServerUpdate", "updateProgress", "updateProgressSeq", "steers",

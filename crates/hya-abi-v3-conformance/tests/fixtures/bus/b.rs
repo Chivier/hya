@@ -88,6 +88,7 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Localized {
             let mut reply = Packet::new(ExecuteCapabilityResponse {
                 exact: msg.exact,
                 payload: Vec::new(),
+                prepared_event_offers: Vec::new(),
             });
             match mode {
                 "inline" => reply.message.payload = vec![7; BINARY_MAX_PAYLOAD],
@@ -118,6 +119,7 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Localized {
         Ok(Packet::new(ExecuteCapabilityResponse {
             exact: msg.exact,
             payload: json!({"normalized":text.trim()}).to_string().into_bytes(),
+            prepared_event_offers: Vec::new(),
         }))
     }
 }
