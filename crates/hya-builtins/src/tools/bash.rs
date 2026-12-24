@@ -181,7 +181,8 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
                 preview.as_ref()?;
                 let text = String::from_utf8_lossy(bytes);
                 head_tail_preview(&text, "artifact://probe")?;
-                let path = spill_output(bytes, &wd, len).ok()?;
+                // `read` opens only UTF-8, so store the decoded text.
+                let path = spill_output(text.as_bytes(), &wd, text.len() as u64).ok()?;
                 let handle = format!("artifact://{}", path.file_name()?.to_str()?);
                 let truncated = head_tail_preview(&text, &handle)?;
                 Some((truncated, Some(path), Some(handle)))

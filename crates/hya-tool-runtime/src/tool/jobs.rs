@@ -1115,7 +1115,7 @@ pub fn finished_notice(i: &JobInfo) -> String {
         out.push_str("\n`job` op `stop` ends them.");
         if !i.service {
             out.push_str(
-                " They also end when Hya exits, and op `wait` does not wait for them: \
+                " They also end when Hya exits, and without `notify` op `wait` does not cover them: \
                  check their output, and leave out `&` when you need a command's result.",
             );
         }

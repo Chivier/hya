@@ -651,6 +651,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shortened_output_with_a_stray_byte_can_be_read_back() {
+        use crate::tool::output_cap::BASH_PREVIEW;
+        use crate::tool::preview::Preview;
+        let dir = tempfile::tempdir().unwrap();
+        let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
+        let ctx = ToolCtx::new(dir.path().to_owned(), plane, CancellationToken::new());
+        let mut log = "line\n".repeat(1500).into_bytes();
+        log.extend(b"caf\xe9 NEEDLE\n");
+        log.extend("line\n".repeat(1500).into_bytes());
+        fs::write(dir.path().join("log"), log).unwrap();
+        let out = BASH_PREVIEW
+            .scope(
+                Preview::new(1000, String::new()),
+                Registered(StandardTool::Bash).execute(&ctx, json!({"command":"cat log"})),
+            )
+            .await
+            .unwrap();
+        assert!(!out["output"].as_str().unwrap().contains("NEEDLE"));
+        let uri = out["metadata"]["artifact"].as_str().unwrap();
+        for input in [
+            json!({"path": uri, "offset": 1501, "limit": 1}),
+            json!({"path": format!("{uri}?search=NEEDLE")}),
+        ] {
+            let read = Registered(StandardTool::Read).execute(&ctx, input).await;
+            let read = read.unwrap().to_string();
+            assert!(read.contains("caf\u{fffd} NEEDLE"), "{read}");
+        }
+    }
+
+    #[tokio::test]
     async fn artifact_search_authorizes_every_source_before_loading_any() {
         use crate::tool::PermissionRuleSpec;
         let dir = tempfile::tempdir().unwrap();
