@@ -1,49 +1,25 @@
-# 5.0.0 (major)
-
-Adds background job OOM-kill reporting, raw terminating signal preservation, and
-separate residual process listings to `hya-domain` and the `hya.v2` protocol.
-The release is major only because public Rust structs and an event variant gain
-fields. Native ABI v3, `hya-bus`, `hya-bundle-sdk`, the TUI SDK, and existing
-`hya.v2` wire clients remain wire-compatible with 4.0.0, and nothing is
-deprecated or removed.
-
-Impact: Rust code that constructs or exhaustively destructures
-`hya_domain::domain::JobProjection`, `hya_domain::domain::Event::JobFinished`,
-or `hya_api::pb::BackgroundJob` without `..` or `..Default::default()` no longer
-compiles. Existing ABI v3 bundles, TUI extensions, stored event journals, and
-`hya.v2` wire clients built against 4.x keep working unchanged.
-
-Migration: change the Cargo requirement of `hya-bus` or `hya-bundle-sdk` from
-`4` to `5`. In Rust struct literals or matches on the updated structs/variants,
-supply the new fields (or end struct literals with `..Default::default()` and
-patterns with `..`).
-
-New in this release:
-
-- `hya_domain::domain::ResidualProcess` (`{ pid: u32, command: String }`) and
-  `hya.v2.ResidualProcess` represent live residual processes remaining after a
-  background job's main shell exits.
-- `hya_domain::domain::Event::JobFinished`, `hya_domain::domain::JobProjection`,
-  and `hya.v2.BackgroundJob` add `oom_killed`, `signal`, and
-  `residual_processes` (all additive and skipped/defaulted when empty on the
-  wire and in event journals).
-
 # 4.0.0 (major)
 
 Adds the order of tool providers of a Project to the `hya.v2` protocol and the
-Rust client. The release is major only because generated Rust structs gain
-fields and an enum gains a value. Native ABI v3, `hya-bus`, `hya-bundle-sdk`
-and the TUI SDK are unchanged from 3.1.0, and existing bundles keep loading.
+Rust client, and reports how a background job ended in `hya-domain` and
+`hya.v2`. The release is major only because public Rust structs and an event
+variant gain fields and an enum gains a value. Native ABI v3, `hya-bus`,
+`hya-bundle-sdk` and the TUI SDK are unchanged from 3.1.0. Existing bundles, TUI
+extensions, stored event journals and `hya.v2` wire clients keep working.
 
 Impact: Rust code no longer compiles if it
 
 - builds `SetToolPriorityRequest` (`project`, `directory`) or
-  `ListMountsResponse` (`project`) with a complete struct literal, or
-- matches `BusOrderSetBy` (`Project`) without a wildcard arm.
+  `ListMountsResponse` (`project`) with a complete struct literal,
+- matches `BusOrderSetBy` (`Project`) without a wildcard arm, or
+- builds or matches `hya_domain::domain::JobProjection`,
+  `hya_domain::domain::Event::JobFinished` or `hya_api::pb::BackgroundJob`
+  (`signal`, `oom_killed`, `residual_processes`) without `..`.
 
-Migration: set the new fields or end the literal with `..Default::default()`,
-and add an arm for `BusOrderSetBy::Project`. For `hya-bus` or
-`hya-bundle-sdk`, only change the Cargo requirement from `3` to `4`.
+Migration: set the new fields, end struct literals with
+`..Default::default()` where the type has a default, end patterns with `..`, and
+add an arm for `BusOrderSetBy::Project`. For `hya-bus` or `hya-bundle-sdk`, only
+change the Cargo requirement from `3` to `4`.
 
 New in this release:
 
@@ -54,6 +30,12 @@ New in this release:
   Project of the session or directory.
 - `project` in the answer of `Bus.ListMounts` is the Project root that can have
   its own order. It is empty without full trust.
+- `JobFinished`, `JobProjection` and `hya.v2.BackgroundJob` add `signal`, the raw
+  signal that ended the shell, `oom_killed`, set when the system likely killed
+  the job for lack of memory, and `residual_processes`, the processes still
+  running when the shell exited. Journals omit them when empty.
+- `ResidualProcess` (`pid`, `command`) in `hya-domain` and `hya.v2` describes one
+  such process.
 
 # 3.1.0 (minor)
 

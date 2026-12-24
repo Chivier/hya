@@ -35,7 +35,7 @@ edition = "2024"
 [lib]
 crate-type = ["cdylib"]
 [dependencies]
-hya-bundle-sdk = {{ package = "{entry}", version = "5" }}
+hya-bundle-sdk = {{ package = "{entry}", version = "4" }}
 """)
 
     def git(*args):
