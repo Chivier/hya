@@ -521,4 +521,5 @@ fn catalog_only_refresh_hides_old_api_and_hooks_on_new_binding_only() {
 }
 
 mod layers;
+mod providers;
 mod shadow;

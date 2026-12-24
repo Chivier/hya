@@ -197,6 +197,9 @@ impl Tool for PluginSourceTool {
     fn result_policy(&self) -> ToolResultPolicy {
         self.inner.result_policy()
     }
+    fn ready(&self) -> BoxFuture<'_, Result<(), ToolError>> {
+        self.inner.ready()
+    }
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,

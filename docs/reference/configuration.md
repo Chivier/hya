@@ -67,7 +67,7 @@ reasoning = "medium"
 | `bundles` | `table` | `{builtin = {profile = "full"}, session_idle_secs = 3600}` | Installed bundle selection, idle reload interval, and inline `[bundles."<publisher>/<name>"]` overrides. |
 | `mcp` | `map<name, Mcp>` | `{}` | Local stdio and remote HTTP/SSE MCP tool servers (`[A-Za-z0-9_-]+` server names). |
 | `plugins` | `map<id, Plugin>` | `{}` | Sidecar JSON-RPC plugins (`rust`, `bun`, `claude`, `other`) and Project plugin overrides. |
-| `tools` | `{code?: CodeToolConfig}` | `{code = {mode = "normal"}}` | Core Code Mode (`code-mode__run`) and optional Jev classifier settings. |
+| `tools` | `{code?: CodeToolConfig, priority?: map<tool, string[]>}` | `{code = {mode = "normal"}}` | Core Code Mode (`code-mode__run`), optional Jev classifier settings, and the order of [providers with the same tool name](#toolspriority). |
 | `context` | `{token_accounting?, compact_max_context?}` | `{token_accounting = "auto", compact_max_context = 400000}` | Context window occupancy accounting and auto-compaction window cap. |
 | `provider_retry` | `{max_attempts?, backoff_base_ms?, backoff_max_ms?}` | Engine defaults | Global retry budget for upstream provider routes. |
 | `catalog_scopes` | `{directory_max?, project_max?, max?, idle_ttl_secs?}` | `{directory_max = 1024, project_max = 32, idle_ttl_secs = 1800}` | Cached Directory and Project catalog overlay limits. |
@@ -185,6 +185,29 @@ mode = "with_tools"
 api_key = "{env:JEV_API_KEY}"
 timeout_ms = 20000
 ```
+
+### `tools.priority`
+
+Several bundles can provide a tool with the same name. All of them stay installed, and the first available one in this order serves the name:
+
+1. The providers you list here, in your order.
+2. Project bundles, then globally installed ones, then the built-in tool. Within one level, the bundle you installed later comes first.
+
+```toml
+#:schema https://hya.ed-aisys.com/schema/v3/config.json
+schema_version = 3
+
+[tools.priority]
+grep = ["acme/search", "builtin"]
+```
+
+A key is a tool name. A provider is a bundle ID, `plugin:<id>`, or `builtin`. IDs that are not installed are ignored. Providers you leave out follow in the default order. Changes apply after a restart. The key belongs in your user configuration or a profile, not in a project's `.hya/config.toml`.
+
+Updating a bundle keeps its place. Removing it and installing it again makes it the newest. For project bundles, `hya` records install times in `.hya/bundles/.install-times.json`. Commit this file to share the order. A bundle that you copied there by hand has no time, so it ranks below the others, by ID.
+
+If a provider cannot be called, the next one serves: it is disabled or removed, its library does not load, or its process does not start. The next provider checks the arguments and asks for permission itself. Later turns show its description of the tool. `hya bundle refresh` gives the first one another try. Once a provider has received a call, its result stands: an error, a timeout or a crash never runs the next provider.
+
+`read` is protected. A bundle can only replace it with a native tool that declares `overrides` for the built-in one.
 
 ### `plugins.<id>`
 

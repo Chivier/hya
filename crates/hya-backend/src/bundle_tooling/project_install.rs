@@ -1,6 +1,6 @@
 //! Project-scope bundle installs under `.hya/bundles`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,7 +10,10 @@ use crate::app::bundle_registry::{
     BundleInstallAction, BundleRegistryError, InstallScope, NamespaceInstallPolicy,
     check_reserved_agents, plan_install, validate_install_catalog,
 };
-use crate::app::project_bundles::{ProjectBundleError, directory_source, list_project_bundle_dirs};
+use crate::app::project_bundles::{
+    INSTALL_TIMES_FILE, ProjectBundleError, directory_source, install_times,
+    list_project_bundle_dirs,
+};
 use crate::bundle::prepare::prepare_package;
 use crate::bundle::{Bundle, BundleError, BundleSource, PreparedCatalog, SourceFile};
 
@@ -288,6 +291,28 @@ pub(crate) fn install_project_batch(
         staged.push((source, &plan.target));
     }
 
+    let times_file = dir.join(INSTALL_TIMES_FILE);
+    let mut times = install_times(dir)?;
+    let recorded = times.clone();
+    let now = hya_domain::domain::now_millis();
+    for (plan, now) in plans.iter().zip(now..) {
+        for displaced in &plan.displaced {
+            times.remove(displaced.bundle_id());
+        }
+        // An update keeps its time, and with it its place among other providers.
+        if plan.action == BundleInstallAction::Install {
+            times.insert(plan.incoming.bundle_id().to_owned(), now);
+        }
+    }
+    if times != recorded {
+        let source = staging.path().join(INSTALL_TIMES_FILE);
+        pio(&source, write_install_times(&source, &times))?;
+        if times_file.exists() {
+            paths_to_move.push(&times_file);
+        }
+        staged.push((source, &times_file));
+    }
+
     // All files are staged before moving anything. Roll back each successful rename
     // in reverse order if publishing any member fails.
     let mut moves = Vec::new();
@@ -331,6 +356,12 @@ pub(crate) fn install_project_batch(
     }
     Ok(plans)
 }
+fn write_install_times(path: &Path, times: &BTreeMap<String, i64>) -> std::io::Result<()> {
+    let mut text = serde_json::to_string_pretty(times)?;
+    text.push('\n');
+    fs::write(path, text)
+}
+
 pub(crate) fn find_project_bundle(
     dir: &Path,
     id: &str,
@@ -349,6 +380,11 @@ pub(crate) fn find_project_bundle(
 pub fn remove_project_bundle(dir: &Path, id: &str) -> Result<ProjectBundle, ProjectInstallError> {
     let _lock = dir.is_dir().then(|| lock_installs(dir)).transpose()?;
     let b = find_project_bundle(dir, id)?;
+    let mut times = install_times(dir)?;
     pio(b.dir(), fs::remove_dir_all(b.dir()))?;
+    if times.remove(id).is_some() {
+        let path = dir.join(INSTALL_TIMES_FILE);
+        pio(&path, write_install_times(&path, &times))?;
+    }
     Ok(b)
 }

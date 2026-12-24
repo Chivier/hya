@@ -637,8 +637,19 @@ impl SourceCacheState {
 }
 
 impl Composition {
-    pub(crate) fn runtime_sources(&self) -> Vec<RuntimeSource> {
-        self.sources.values().map(|c| c.source.clone()).collect()
+    pub(crate) fn runtime_sources(
+        &self,
+        installed_at: &BTreeMap<String, i64>,
+    ) -> Vec<RuntimeSource> {
+        let sources = self.sources.iter();
+        sources
+            .map(|((id, ..), cached)| {
+                // Not part of the cached source: a bundle can be installed anew
+                // with the same content.
+                let time = installed_at.get(id).copied().unwrap_or_default();
+                cached.source.clone().with_installed_at(time)
+            })
+            .collect()
     }
 }
 
@@ -889,10 +900,15 @@ impl InstalledBundleRefresh {
             .await
             .map_err(|e| CoreError::Bundle(e.into_boxed_dyn_error().into()))?;
         let generation = loaded.as_ref().map_or(0, |l| l.generation);
+        // An explicit reload also gives unavailable tool providers another try.
+        if explicit && runtime.retry_unavailable_providers() {
+            state.applied = None;
+        }
         let cfg_dirty = inspect_configs && state.watched.dirty(&self.config_file);
         if state.applied == Some(generation) && !cfg_dirty {
             return Ok(false);
         }
+        runtime.retry_unavailable_providers();
         let profile_overrides = loaded
             .as_ref()
             .map(|l| l.profile_overrides.clone())
@@ -904,7 +920,9 @@ impl InstalledBundleRefresh {
                 .map(|r| (r.bundle_id.clone(), r.error.clone()))
                 .collect()
         });
-        let installed = loaded.map_or_else(Vec::new, |l| l.bundles.clone());
+        let (installed, installed_at) = loaded
+            .map(|l| (l.bundles.clone(), l.installed_at.clone()))
+            .unwrap_or_default();
         let known_tools = known_bundle_tools(installed.iter().map(Arc::as_ref));
         let previous = self.base_catalogs();
         #[cfg(all(unix, feature = "native-v3"))]
@@ -1179,7 +1197,7 @@ impl InstalledBundleRefresh {
             })
             .cloned()
             .collect();
-        let static_sources = composition.runtime_sources();
+        let static_sources = composition.runtime_sources(&installed_at);
         let agent_catalog = Arc::new(
             crate::engine::AgentCatalog::new(Arc::clone(&composition.bundles))
                 .map_err(CoreError::bundle)?,

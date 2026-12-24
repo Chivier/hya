@@ -285,3 +285,64 @@ async fn hya_bus_native_tool_delegates_to_the_builtin_with_its_permissions() {
     assert_eq!(results[2]["error"], STATUS_PERMISSION_DENIED);
     f.engine.runtime_registry().shutdown_sources().await;
 }
+
+/// The library loads with the first call, which is too late to decide who
+/// serves the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_native_library_that_does_not_load_leaves_the_call_to_the_next_provider() {
+    struct NoLibrary;
+    impl crate::tool_loader::LazyV3Loader for NoLibrary {
+        fn load_v3(&self) -> Result<Arc<LoadedV3>, String> {
+            Err("no such library".into())
+        }
+    }
+    struct Owner(crate::tool_loader::NativeTools);
+    impl crate::engine::RuntimeSourceOwner for Owner {
+        fn register_native_tools(
+            &self,
+            registry: &crate::tool::ToolRegistry,
+            serves: &dyn Fn(&str) -> bool,
+        ) -> Result<(), String> {
+            self.0.register(registry, serves)
+        }
+        fn native_tools(&self) -> Option<&crate::tool::ToolRegistrySnapshot> {
+            Some(self.0.exports())
+        }
+    }
+    let f = layered(
+        &agent_only_catalog(),
+        vec![
+            FakeStep::tool_round("read", json!({ "path": "hello.txt" })),
+            FakeStep::text_round("done"),
+        ],
+    )
+    .await;
+    let catalog = prepare("layer", "apis, tools");
+    let generation = Negotiated::load(catalog.runtime_bundle(), false).unwrap();
+    let tools = crate::tool_loader::prepare_v3_tools_lazy(
+        catalog.bundle(),
+        &generation.loaded.description,
+        Arc::new(NoLibrary),
+    )
+    .unwrap();
+    let source = crate::engine::RuntimeSource::new(
+        crate::engine::RuntimeSourceId::bundle(LAYER),
+        [7; 32],
+        Arc::new(Owner(tools)),
+        Vec::new(),
+    );
+    let runtime = f.engine.runtime_registry();
+    runtime.refresh(|c| c.upsert_sources(vec![source])).unwrap();
+    f.engine.refresh_session_bundles(f.root).await.unwrap();
+    let owner = || {
+        let table = runtime.mount_table();
+        let stack = table.exclusive("hya.tool/read").unwrap();
+        stack.active().unwrap().provider_id.clone()
+    };
+    assert_eq!(owner(), LAYER);
+    // Output of the builtin, which no layer wrapped.
+    assert_eq!(read(&f).await, [Value::Null]);
+    assert_eq!(owner(), "builtin");
+    generation.loaded.shutdown().await;
+    runtime.shutdown_sources().await;
+}

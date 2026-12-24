@@ -739,6 +739,15 @@ impl Tool for NativeTool {
     fn notices(&self, _: &Value) -> Notices {
         self.notices
     }
+    fn ready(&self) -> BoxFuture<'_, Result<(), ToolError>> {
+        Box::pin(async move {
+            if self.client().await?.0.accepts_calls() {
+                Ok(())
+            } else {
+                Err(call_err(STATUS_UNAVAILABLE.into()))
+            }
+        })
+    }
 
     fn execute<'a>(
         &'a self,

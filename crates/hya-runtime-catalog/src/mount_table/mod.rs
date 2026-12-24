@@ -62,11 +62,13 @@ impl BusMountTable {
 
             let resolved = match expected_topology {
                 MountTopology::ExclusiveStack => {
-                    let order = point
-                        .strip_prefix("hya.tool/")
-                        .and_then(|tool| priority.get(tool))
-                        .map_or(&[][..], Vec::as_slice);
-                    let stack = exclusive::resolve(&point, matching, order, &mut diagnostics);
+                    let stack = match point.strip_prefix("hya.tool/") {
+                        Some(tool) => {
+                            let order = priority.get(tool).map_or(&[][..], Vec::as_slice);
+                            exclusive::order_tools(&point, matching, order)
+                        }
+                        None => exclusive::resolve(&point, matching, &mut diagnostics),
+                    };
                     ResolvedMount::Exclusive(stack)
                 }
                 MountTopology::OrderedPipeline => {
@@ -96,10 +98,7 @@ impl BusMountTable {
     /// Look up an exclusive mount stack by mount point.
     #[must_use]
     pub fn exclusive(&self, point: &str) -> Option<&ResolvedExclusiveStack> {
-        match self.entries.get(point)? {
-            ResolvedMount::Exclusive(stack) => Some(stack),
-            _ => None,
-        }
+        self.entries.get(point)?.exclusive()
     }
 
     /// Look up an ordered pipeline by mount point.
@@ -135,13 +134,6 @@ impl BusMountTable {
     /// Iterate over unresolved conflict and ordering diagnostics.
     pub fn conflicts(&self) -> impl Iterator<Item = &MountDiagnostic> {
         self.diagnostics.iter().filter(|d| d.is_conflict())
-    }
-
-    /// Advance an `ExclusiveStack` cursor for `bus::invoke_next`.
-    #[must_use]
-    pub fn resolve_exclusive_next(&self, point: &str, current_cursor: usize) -> Option<&MountNode> {
-        let stack = self.exclusive(point)?;
-        stack.next_after(current_cursor)
     }
 
     /// Resolve a `hya.tool/<name>` mount stack under an agent's `EffectClass` ceiling.
@@ -227,12 +219,12 @@ mod tests {
     #[test]
     fn exclusive_same_tier_tie_never_picks_alphabetical_winner_and_falls_back_to_builtin() {
         let nodes = vec![
-            tool_node("hya.tool/read", "builtin", ScopeTier::Builtin),
-            tool_node("hya.tool/read", "alpha/read", ScopeTier::Global),
-            tool_node("hya.tool/read", "zeta/read", ScopeTier::Global),
+            tool_node("hya.uri/read", "builtin", ScopeTier::Builtin),
+            tool_node("hya.uri/read", "alpha/read", ScopeTier::Global),
+            tool_node("hya.uri/read", "zeta/read", ScopeTier::Global),
         ];
         let table = BusMountTable::build(nodes, &BTreeMap::new());
-        let stack = table.exclusive("hya.tool/read").expect("stack exists");
+        let stack = table.exclusive("hya.uri/read").expect("stack exists");
         assert_eq!(stack.status, MountStatus::FallbackOnConflict);
         assert_eq!(
             stack.active().map(|n| n.provider_id.as_str()),
@@ -264,103 +256,120 @@ mod tests {
 
     #[test]
     fn exclusive_replaces_dag_establishes_stack_order() {
-        let mut replacer = tool_node("hya.tool/read", "beta/read", ScopeTier::Global);
+        let mut replacer = tool_node("hya.uri/read", "beta/read", ScopeTier::Global);
         replacer.replaces = vec!["alpha/read".into()];
         let nodes = vec![
-            tool_node("hya.tool/read", "builtin", ScopeTier::Builtin),
-            tool_node("hya.tool/read", "alpha/read", ScopeTier::Global),
+            tool_node("hya.uri/read", "builtin", ScopeTier::Builtin),
+            tool_node("hya.uri/read", "alpha/read", ScopeTier::Global),
             replacer,
         ];
         let table = BusMountTable::build(nodes, &BTreeMap::new());
-        let stack = table.exclusive("hya.tool/read").expect("stack exists");
+        let stack = table.exclusive("hya.uri/read").expect("stack exists");
         assert_eq!(stack.status, MountStatus::Active);
         let ids: Vec<_> = stack.stack.iter().map(|n| n.provider_id.as_str()).collect();
         assert_eq!(ids, vec!["beta/read", "alpha/read", "builtin"]);
-        assert_eq!(
-            table
-                .resolve_exclusive_next("hya.tool/read", 0)
-                .map(|n| n.provider_id.as_str()),
-            Some("alpha/read")
-        );
-        assert_eq!(
-            table
-                .resolve_exclusive_next("hya.tool/read", 1)
-                .map(|n| n.provider_id.as_str()),
-            Some("builtin")
-        );
-        assert!(table.resolve_exclusive_next("hya.tool/read", 2).is_none());
+        let below: Vec<_> = stack.below(0).map(|(cursor, _)| cursor).collect();
+        assert_eq!(below, [1, 2]);
+        assert!(stack.below(2).next().is_none());
     }
 
     #[test]
-    fn tool_priority_orders_the_stack_above_every_default() {
+    fn tools_have_one_order_without_conflicts() {
+        let node = |id: &str, tier, installed_at| {
+            let mut node = tool_node("hya.tool/peek", id, tier);
+            node.installed_at = installed_at;
+            node
+        };
         let nodes = || {
-            let mut replacer = tool_node("hya.tool/read", "global/c", ScopeTier::Global);
-            replacer.replaces = vec!["global/a".into()];
+            // The later of two equal bundles wins, whatever it is called and
+            // whichever of them declares `replaces`.
+            let mut old = node("global/z", ScopeTier::Global, 10);
+            old.replaces = vec!["global/a".into(), "global/b".into()];
             vec![
-                tool_node("hya.tool/read", "builtin", ScopeTier::Builtin),
-                tool_node("hya.tool/read", "global/a", ScopeTier::Global),
-                tool_node("hya.tool/read", "project/b", ScopeTier::Project),
-                replacer,
+                node("builtin", ScopeTier::Builtin, 99),
+                old,
+                node("global/b", ScopeTier::Global, 20),
+                node("global/a", ScopeTier::Global, 20),
+                node("profile/p", ScopeTier::Profile, 1),
+                node("project/old", ScopeTier::Project, 1),
+                node("project/new", ScopeTier::Project, 2),
             ]
         };
         let ids = |order: &[&str]| -> Vec<String> {
             let order = order.iter().map(|id| (*id).to_owned()).collect();
             let table =
-                BusMountTable::build(nodes(), &ToolPriority::from([("read".to_owned(), order)]));
-            let stack = table.exclusive("hya.tool/read").expect("stack exists");
+                BusMountTable::build(nodes(), &ToolPriority::from([("peek".to_owned(), order)]));
+            let stack = table.exclusive("hya.tool/peek").expect("stack exists");
             assert_eq!(stack.status, MountStatus::Active);
             assert!(table.diagnostics().is_empty());
             stack.stack.iter().map(|n| n.provider_id.clone()).collect()
         };
-        assert_eq!(ids(&[]), ["project/b", "global/c", "global/a", "builtin"]);
+        let default = [
+            "project/new",
+            "project/old",
+            "profile/p",
+            "global/a",
+            "global/b",
+            "global/z",
+            "builtin",
+        ];
+        assert_eq!(ids(&[]), default);
+        assert_eq!(ids(&["gone/x"]), default);
+        // Listed providers come first. The others follow in the default order.
         assert_eq!(
-            ids(&["global/a", "builtin"]),
-            ["global/a", "builtin", "project/b", "global/c"]
-        );
-        // Absent providers keep their place in the list, but not in the stack.
-        assert_eq!(
-            ids(&["gone/x", "builtin", "gone/y", "global/c"]),
-            ["builtin", "global/c", "project/b", "global/a"]
+            ids(&["gone/x", "global/z", "gone/y", "builtin"]),
+            [
+                "global/z",
+                "builtin",
+                "project/new",
+                "project/old",
+                "profile/p",
+                "global/a",
+                "global/b",
+            ]
         );
     }
 
     #[test]
-    fn tool_priority_settles_only_the_tool_it_names() {
-        let table = |priority: &ToolPriority| {
-            let tie =
-                |point: &str| ["a/x", "b/x"].map(|id| tool_node(point, id, ScopeTier::Global));
-            let points = ["hya.tool/read", "hya.tool/edit", "hya.uri/read"];
-            BusMountTable::build(points.into_iter().flat_map(tie).collect(), priority)
+    fn an_unavailable_provider_keeps_its_place_but_does_not_serve() {
+        let stack = |available: [bool; 3]| {
+            let ids = ["project/a", "global/b", "builtin"];
+            let tiers = [ScopeTier::Project, ScopeTier::Global, ScopeTier::Builtin];
+            let nodes = ids.into_iter().zip(tiers).zip(available);
+            let nodes = nodes.map(|((id, tier), available)| {
+                let mut node = tool_node("hya.tool/peek", id, tier);
+                node.available = available;
+                node
+            });
+            let table = BusMountTable::build(nodes.collect(), &ToolPriority::new());
+            table.exclusive("hya.tool/peek").expect("stack").clone()
         };
-        let tied = table(&ToolPriority::new());
-        let hints: Vec<_> = tied.conflicts().filter_map(MountDiagnostic::hint).collect();
-        assert_eq!(hints.len(), 3);
-        assert!(hints.iter().any(|h| h.contains("`tools.priority.read`")));
-        let settled = table(&ToolPriority::from([(
-            "read".to_owned(),
-            vec!["b/x".to_owned()],
-        )]));
-        let read = settled.exclusive("hya.tool/read").expect("stack exists");
-        assert_eq!(read.active().map(|n| n.provider_id.as_str()), Some("b/x"));
-        for point in ["hya.tool/edit", "hya.uri/read"] {
-            let stack = settled.exclusive(point).expect("stack exists");
-            assert_eq!(stack.status, MountStatus::Conflict, "{point}");
-        }
+        let cursors = |stack: &ResolvedExclusiveStack| -> Vec<usize> {
+            stack.candidates().map(|(cursor, _)| cursor).collect()
+        };
+        assert_eq!(cursors(&stack([true; 3])), [0, 1, 2]);
+        let middle = stack([true, false, true]);
+        assert_eq!(cursors(&middle), [0, 2]);
+        assert_eq!(middle.below(0).map(|(c, _)| c).collect::<Vec<_>>(), [2]);
+        assert_eq!(cursors(&stack([false, true, true])), [1, 2]);
+        // A named provider is found either way.
+        assert_eq!(middle.by_provider("global/b").map(|(c, _)| c), Some(1));
+        assert_eq!(cursors(&stack([false; 3])), [0, 1, 2]);
     }
 
     #[test]
     fn replaces_cycle_is_rejected_and_falls_back() {
-        let mut a = tool_node("hya.tool/read", "a/read", ScopeTier::Global);
+        let mut a = tool_node("hya.uri/read", "a/read", ScopeTier::Global);
         a.replaces = vec!["b/read".into()];
-        let mut b = tool_node("hya.tool/read", "b/read", ScopeTier::Global);
+        let mut b = tool_node("hya.uri/read", "b/read", ScopeTier::Global);
         b.replaces = vec!["a/read".into()];
         let nodes = vec![
-            tool_node("hya.tool/read", "builtin", ScopeTier::Builtin),
+            tool_node("hya.uri/read", "builtin", ScopeTier::Builtin),
             a,
             b,
         ];
         let table = BusMountTable::build(nodes, &BTreeMap::new());
-        let stack = table.exclusive("hya.tool/read").expect("stack exists");
+        let stack = table.exclusive("hya.uri/read").expect("stack exists");
         assert_eq!(stack.status, MountStatus::FallbackOnConflict);
         assert_eq!(
             stack.active().map(|n| n.provider_id.as_str()),

@@ -140,7 +140,7 @@ impl TurnBinding {
         dir.resolve(accept, preferred, |id| id != caller && self.trusts(id))
     }
 
-    fn trusts(&self, provider: &str) -> bool {
+    pub fn trusts(&self, provider: &str) -> bool {
         self.project_bundle_dirs()
             .get(provider)
             .is_none_or(|p| self.allows_bundle_dir(p))
@@ -173,9 +173,10 @@ impl TurnBinding {
             return Err(Error::Conflict);
         }
         let (cursor, node) = match preferred {
-            Some(provider) => stack.by_provider(provider).ok_or(Error::Missing)?,
-            None => (0, stack.active().ok_or(Error::Missing)?),
-        };
+            Some(provider) => stack.by_provider(provider),
+            None => stack.candidates().next(),
+        }
+        .ok_or(Error::Missing)?;
         if node.provider_id == caller || !self.trusts(&node.provider_id) {
             return Err(Error::Denied);
         }
@@ -215,17 +216,15 @@ impl TurnBinding {
         Ok((cursor, provider))
     }
 
-    /// Advance `stack_cursor` by one along the pinned `ExclusiveStack` for `bus::invoke_next`.
-    ///
-    /// The caller must own the layer at `current_cursor`. Returns
-    /// `Error::Missing` when that is already the bottom of the stack.
-    pub fn resolve_mount_next(
+    /// The layers below the one at `current_cursor`, which the caller must
+    /// own, for `bus::invoke_next`. Unavailable ones are left out.
+    pub fn layers_below(
         &self,
         caller: &str,
         caller_instance: u64,
         point: &str,
         current_cursor: usize,
-    ) -> Result<(usize, &MountNode), Error> {
+    ) -> Result<impl Iterator<Item = (usize, &MountNode)>, Error> {
         self.admit_caller(caller, caller_instance)?;
         let stack = self
             .snapshot
@@ -239,11 +238,24 @@ impl TurnBinding {
         {
             return Err(Error::Denied);
         }
-        let node = stack.next_after(current_cursor).ok_or(Error::Missing)?;
+        Ok(stack.below(current_cursor))
+    }
+
+    /// The first of [`Self::layers_below`]. Returns `Error::Missing` when the
+    /// caller already is the bottom of the stack.
+    pub fn resolve_mount_next(
+        &self,
+        caller: &str,
+        caller_instance: u64,
+        point: &str,
+        current_cursor: usize,
+    ) -> Result<(usize, &MountNode), Error> {
+        let mut below = self.layers_below(caller, caller_instance, point, current_cursor)?;
+        let (cursor, node) = below.next().ok_or(Error::Missing)?;
         if !self.trusts(&node.provider_id) {
             return Err(Error::Denied);
         }
-        Ok((current_cursor + 1, node))
+        Ok((cursor, node))
     }
 
     /// The contracts `provider` offers in this snapshot.

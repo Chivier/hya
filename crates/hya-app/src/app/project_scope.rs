@@ -16,7 +16,7 @@ use crate::app::installed_bundle_refresh::{
 };
 use crate::app::lock_unpoison;
 use crate::app::project_bundles::{
-    bundle_manifests_are_local, contained_bundle_root, directory_digest,
+    bundle_manifests_are_local, contained_bundle_root, directory_digest, install_times,
     prepare_project_bundle_dir, project_roots_digest, root_bundles_dir,
 };
 use crate::app::project_plugins::{ProjectPluginSettings, ProjectPlugins};
@@ -24,6 +24,7 @@ use crate::app::{runtime_reconcile::RuntimeReconciler, runtime_source::Reconcile
 use crate::bundle::installed::BundleProfileOverrides;
 use crate::bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
 use crate::core_kernel::CoreError;
+use crate::engine::mount_table::ScopeTier;
 use crate::engine::{CatalogScope, RuntimeCatalogRefresh, RuntimeRegistry, ScopeKey, ScopeOverlay};
 use crate::tool::{Action, PermissionPlane, permission_batch::saved_selector_scope};
 use futures::future::BoxFuture;
@@ -60,6 +61,8 @@ struct ProjectSources {
     plugins: ProjectPlugins,
     inline: BTreeMap<String, toml::Table>,
     bundles: BTreeMap<PathBuf, BundleRecord>,
+    /// Install times of the bundles in each `.hya/bundles` directory.
+    installed_at: BTreeMap<PathBuf, BTreeMap<String, i64>>,
 }
 struct ScopedPermission {
     snapshot: Arc<PermissionsFile>,
@@ -623,6 +626,19 @@ impl ProjectScopeRefresh {
                 })
                 .collect()
         };
+        if scan {
+            let times = roots.iter().map(|root| {
+                let dir = root_bundles_dir(root);
+                let times = install_times(&dir).unwrap_or_else(|error| {
+                    tracing::warn!(%error, "ignoring the install times of project bundles");
+                    BTreeMap::new()
+                });
+                (dir, times)
+            });
+            let times: BTreeMap<_, _> = times.collect();
+            changed |= state.installed_at != times;
+            state.installed_at = times;
+        }
         let present: BTreeSet<_> = dirs.iter().cloned().collect();
         state.bundles.retain(|d, r| {
             let keep = present.contains(d);
@@ -677,7 +693,13 @@ impl ProjectScopeRefresh {
             let need_prep = cfg_changed
                 || enabled_changed
                 || (scan && (rec.attempted != attempted || rec.attempted.is_none()))
-                || (explicit && rec.error.is_some());
+                || (explicit
+                    && (rec.error.is_some()
+                        || rec
+                            .published
+                            .iter()
+                            .flat_map(|p| p.sources.values())
+                            .any(CachedBundleSource::failed)));
             if need_prep {
                 rec.attempted = attempted;
                 let res = match digest {
@@ -766,6 +788,7 @@ impl ProjectScopeRefresh {
                 .collect();
             let mut pb_dirs = BTreeMap::new();
             let mut srcs = BTreeMap::new();
+            let mut b_srcs = Vec::new();
             for dir in &dirs {
                 let Some(p) = state.bundles[dir].published.as_ref() else {
                     continue;
@@ -773,10 +796,16 @@ impl ProjectScopeRefresh {
                 if !proj_cats.iter().any(|c| std::ptr::eq(*c, &p.catalog)) {
                     continue;
                 }
-                pb_dirs.insert(p.catalog.bundle().identity().id.clone(), dir.clone());
+                let id = &p.catalog.bundle().identity().id;
+                pb_dirs.insert(id.clone(), dir.clone());
                 srcs.extend(p.sources.clone());
+                let times = dir.parent().and_then(|root| state.installed_at.get(root));
+                let time = times.and_then(|t| t.get(id)).copied().unwrap_or_default();
+                b_srcs.extend(p.sources.values().map(|c| {
+                    let source = c.source.clone().with_scope_tier(ScopeTier::Project);
+                    source.with_installed_at(time)
+                }));
             }
-            let mut b_srcs: Vec<_> = srcs.values().map(|c| c.source.clone()).collect();
             b_srcs.extend(runtime.published_bundle_sources().into_iter().filter(|s| {
                 !s.is_stateful()
                     && ids.contains(s.id().configured_id())
@@ -823,6 +852,9 @@ impl ProjectScopeRefresh {
         explicit: bool,
     ) -> Result<bool, CoreError> {
         self.collect(runtime);
+        if explicit {
+            runtime.retry_unavailable_providers();
+        }
         if scope.roots().iter().all(|r| r.as_os_str().is_empty()) {
             if let Some(p) = &self.permissions {
                 p.refresh_global().await.map_err(inv_err)?;

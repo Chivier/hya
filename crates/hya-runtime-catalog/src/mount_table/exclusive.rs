@@ -1,9 +1,9 @@
 //! Deterministic `ExclusiveStack` adjudication.
 //!
-//! Precedence order:
-//! 1. The user's order of the tool's providers (`[tools.priority]`)
-//! 2. `ScopeTier` (`Session > Project > Profile > Global > Builtin`)
-//! 3. Intra-tier `replaces` DAG
+//! The providers of a tool always have one order, see [`order_tools`]. Every
+//! other mount uses:
+//! 1. `ScopeTier` (`Session > Project > Profile > Global > Builtin`)
+//! 2. Intra-tier `replaces` DAG
 //!
 //! Undeclared same-tier ties NEVER elect a winner by alphabetical order or
 //! installation timestamp: they emit a structured `MountConflict` and fall back
@@ -17,18 +17,38 @@ use super::types::{
     dedupe_by_provider,
 };
 
-/// Effective rank bucket ordered from lowest to highest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct RankKey {
-    /// Position in the user's order. Unlisted providers rank below all others.
-    listed: Option<Reverse<usize>>,
-    tier: ScopeTier,
+/// Order the providers of one tool name, highest first: those in the user's
+/// order, then by `ScopeTier`, then the later installed one. The provider ID
+/// only decides between equal install times. `replaces` has no effect.
+pub(super) fn order_tools(
+    point: &str,
+    nodes: Vec<MountNode>,
+    order: &[String],
+) -> ResolvedExclusiveStack {
+    let mut stack = dedupe_by_provider(nodes);
+    stack.sort_by_cached_key(|node| {
+        let listed = order.iter().position(|id| *id == node.provider_id);
+        (
+            listed.unwrap_or(usize::MAX),
+            Reverse((node.tier, node.installed_at)),
+            node.provider_id.clone(),
+        )
+    });
+    ResolvedExclusiveStack {
+        point: point.to_owned(),
+        status: if stack.is_empty() {
+            MountStatus::Empty
+        } else {
+            MountStatus::Active
+        },
+        conflicted: Vec::new(),
+        stack,
+    }
 }
 
 pub(super) fn resolve(
     point: &str,
     nodes: Vec<MountNode>,
-    order: &[String],
     diagnostics: &mut Vec<MountDiagnostic>,
 ) -> ResolvedExclusiveStack {
     let deduped = dedupe_by_provider(nodes);
@@ -41,24 +61,17 @@ pub(super) fn resolve(
         };
     }
 
-    // Group by rank key; BTreeMap iterates ascending, so `.rev()` yields highest rank first.
-    let mut buckets: BTreeMap<RankKey, Vec<MountNode>> = BTreeMap::new();
+    // Group by tier; BTreeMap iterates ascending, so `.rev()` yields highest rank first.
+    let mut buckets: BTreeMap<ScopeTier, Vec<MountNode>> = BTreeMap::new();
     for node in deduped {
-        let key = RankKey {
-            listed: order
-                .iter()
-                .position(|id| *id == node.provider_id)
-                .map(Reverse),
-            tier: node.tier,
-        };
-        buckets.entry(key).or_default().push(node);
+        buckets.entry(node.tier).or_default().push(node);
     }
 
     let mut conflicted_top: Vec<MountNode> = Vec::new();
     let mut stack: Vec<MountNode> = Vec::new();
     let mut conflict_recorded: Option<(ScopeTier, Vec<String>, ConflictReason)> = None;
 
-    for (key, bucket) in buckets.into_iter().rev() {
+    for (tier, bucket) in buckets.into_iter().rev() {
         let is_top_stage = stack.is_empty();
         let outcome = resolve_bucket(point, bucket, is_top_stage, diagnostics);
 
@@ -73,7 +86,7 @@ pub(super) fn resolve(
                     let reason = outcome
                         .conflict_reason
                         .unwrap_or(ConflictReason::UndeclaredSameTierTie);
-                    conflict_recorded = Some((key.tier, ids, reason));
+                    conflict_recorded = Some((tier, ids, reason));
                 }
                 conflicted_top.extend(outcome.conflicted);
             }
@@ -122,7 +135,7 @@ struct BucketOutcome {
     conflict_reason: Option<ConflictReason>,
 }
 
-/// Resolve a single equal-rank bucket using its intra-bucket `replaces` DAG.
+/// Resolve a single tier using its intra-bucket `replaces` DAG.
 fn resolve_bucket(
     point: &str,
     bucket: Vec<MountNode>,

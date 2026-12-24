@@ -588,9 +588,92 @@ struct DetachedCall {
 struct PreparedCall {
     input: Value,
     tool: Result<(ResolvedTool, Invocation), ToolError>,
+    /// Place of the tool's provider among those that may serve the call.
+    place: usize,
+    /// Grants given while another provider was to serve the call.
+    void: Vec<GrantId>,
     effects: Option<ToolCallEffects>,
     reported: Option<Arc<ReportedEffects>>,
     approval: Option<(u64, CallApproval, PathFence)>,
+}
+
+impl PreparedCall {
+    fn new(
+        ctx: &StepCtx,
+        c: &ToolCall,
+        input: Value,
+        serving: Option<(usize, ResolvedTool)>,
+    ) -> Self {
+        let (place, tool) = serving.map_or((0, None), |(place, tool)| (place, Some(tool)));
+        let tool = Self::check(ctx, c, &input, tool);
+        let effects = tool.as_ref().ok();
+        let effects = effects.map(|(r, _)| ctx.effects(r, &input, None));
+        Self {
+            input,
+            tool,
+            place,
+            void: Vec::new(),
+            effects,
+            reported: None,
+            approval: None,
+        }
+    }
+
+    fn check(
+        ctx: &StepCtx,
+        c: &ToolCall,
+        input: &Value,
+        tool: Option<ResolvedTool>,
+    ) -> Result<(ResolvedTool, Invocation), ToolError> {
+        if ctx.engine.action_mode.is_some() {
+            crate::core_kernel::kernel::tools::check_action(&ctx.offered, &c.name, input)?;
+        }
+        let r = tool.ok_or_else(|| unknown_tool(&c.name))?;
+        if !ctx.own_call
+            && let Some(code) = hidden_behind(
+                &ctx.offered,
+                ctx.engine
+                    .generation_for_session(Some(ctx.session))
+                    .code_tool
+                    .as_ref(),
+                &c.name,
+                r.is_code_only(),
+            )
+        {
+            return Err(ToolError::Other(format!(
+                "`{}` is not offered here: call it from a `{code}` program",
+                c.name
+            )));
+        }
+        let invocation = r.invocation(input)?;
+        Ok((r, invocation))
+    }
+
+    /// Prepare a call again, for the next provider that can take it.
+    async fn reroute(
+        ctx: &StepCtx,
+        c: &ToolCall,
+        perm: &ToolPermission,
+        cancel: &CancellationToken,
+    ) -> Result<Self, String> {
+        let serving = ctx.serving_tool(&c.name, cancel).await;
+        let serving = serving.map_err(|e| e.to_string())?;
+        let mut call = Self::new(ctx, c, c.input.clone(), serving);
+        call.void = perm.one_time_grants();
+        if let Ok((r, _)) = &call.tool
+            && let Some(query) = &r.effect_query
+        {
+            let candidate = Candidate {
+                input: &call.input,
+                raw: c.raw_input.as_deref(),
+            };
+            let reported = query.query(ctx.wd(), &[candidate]).await;
+            let reported = reported.map_err(|e| format!("v3 tool effects query: {e}"))?;
+            call.reported = reported.into_iter().next().map(Arc::new);
+            call.effects = Some(ctx.effects(r, &call.input, call.reported.as_deref()));
+        }
+        Ok(call)
+    }
 }
 
 struct DeferredApproval {
@@ -623,6 +706,9 @@ struct RunningFootprint {
 enum Progress {
     Done(DoneCall),
     Parked(Box<(ToolCall, PreparedCall, DeferredApproval)>),
+    /// The provider became unavailable before the call was handed to it. The
+    /// next one needs its own checks, approval and reservations.
+    Rerouted(Box<(ToolCall, Result<PreparedCall, String>)>),
     /// A steer stopped the call before any side effect started. The call is
     /// what Stop would commit; the gate decides whether the steer or Stop
     /// took the batch.
@@ -697,6 +783,7 @@ impl StepEnv {
         inv: &Invocation,
         input: &Value,
         prepared: &mut Option<(u64, CallApproval, PathFence)>,
+        void: &[GrantId],
         consent: &mut CallConsent,
         deferred: &mut Option<DeferredApproval>,
         audit: &mut Option<AuditDecision>,
@@ -733,7 +820,7 @@ impl StepEnv {
                 };
                 let (mut dec, paths) = (cached.1.clone(), cached.2.clone());
                 let parent_roots = perm.live_parent_roots().await;
-                perm.apply_grants(call.call, &mut dec, parent_roots.as_ref());
+                perm.apply_grants(call.call, &mut dec, parent_roots.as_ref(), void);
                 let mut ev =
                     AuditDecision::new(gen_id, Some(&dec), Some(perm), AuditOutcome::Denied);
                 if !consent.is_empty() && ev.grants.is_empty() {
@@ -942,6 +1029,23 @@ impl OwnedGate {
         ctx.validate().await?;
         let act_hooks = activation_hook_for(ctx.session);
         let tool_hooks = ctx.engine.active_hook_dispatcher(ctx.session);
+        // Everything below applies to the provider that will run.
+        let mut serving = HashMap::new();
+        for c in calls {
+            if !ctx.resources.tool_layers(&c.name).is_empty()
+                && !serving.contains_key(c.name.as_str())
+                && let Some(found) = ctx
+                    .serving_tool(&c.name, &ctx.cancel)
+                    .await
+                    .map_err(|_| CoreError::Cancelled)?
+            {
+                serving.insert(c.name.as_str(), found);
+            }
+        }
+        let serving = |name: &str| match serving.get(name) {
+            Some(found) => Some(found.clone()),
+            None => ctx.resources.resolve_tool(name).map(|tool| (0, tool)),
+        };
         let inputs = if let Some(hooks) = tool_hooks
             .as_ref()
             .filter(|h| h.handles(HookPoint::ToolExecuteBefore))
@@ -954,11 +1058,7 @@ impl OwnedGate {
             for c in calls {
                 let ef = hooks
                     .needs_before_effects(&c.name, calls.len() > 1)
-                    .then(|| {
-                        ctx.resources
-                            .resolve_tool(&c.name)
-                            .map(|t| ctx.effects(&t, &c.input, None))
-                    })
+                    .then(|| serving(&c.name).map(|(_, t)| ctx.effects(&t, &c.input, None)))
                     .flatten();
                 if wave.len() == cap
                     || wave
@@ -995,20 +1095,7 @@ impl OwnedGate {
         for (c, inp) in inputs {
             prepared.insert(
                 c.call,
-                inp.map(|input| {
-                    let tool = self.resolve_tool(c, &input);
-                    let effects = tool
-                        .as_ref()
-                        .ok()
-                        .map(|(r, _)| ctx.effects(r, &input, None));
-                    PreparedCall {
-                        input,
-                        tool,
-                        effects,
-                        reported: None,
-                        approval: None,
-                    }
-                }),
+                inp.map(|input| PreparedCall::new(ctx, c, input, serving(&c.name))),
             );
         }
         let mut queries =
@@ -1120,39 +1207,6 @@ impl OwnedGate {
         Ok(out)
     }
 
-    fn resolve_tool(
-        &self,
-        c: &ToolCall,
-        input: &Value,
-    ) -> Result<(ResolvedTool, Invocation), ToolError> {
-        if self.ctx.engine.action_mode.is_some() {
-            crate::core_kernel::kernel::tools::check_action(&self.ctx.offered, &c.name, input)?;
-        }
-        let r = self
-            .ctx
-            .resources
-            .resolve_tool(&c.name)
-            .ok_or_else(|| unknown_tool(&c.name))?;
-        if !self.ctx.own_call
-            && let Some(code) = hidden_behind(
-                &self.ctx.offered,
-                self.ctx
-                    .engine
-                    .generation_for_session(Some(self.ctx.session))
-                    .code_tool
-                    .as_ref(),
-                &c.name,
-                r.is_code_only(),
-            )
-        {
-            return Err(ToolError::Other(format!(
-                "`{}` is not offered here: call it from a `{code}` program",
-                c.name
-            )));
-        }
-        Ok((r.clone(), r.invocation(input)?))
-    }
-
     async fn run(
         &mut self,
         calls: Vec<ToolCall>,
@@ -1244,7 +1298,7 @@ impl OwnedGate {
                     continue;
                 };
                 let mut dec = appr.1.clone();
-                perm.apply_grants(slot.call.call, &mut dec, parent_roots.as_ref());
+                perm.apply_grants(slot.call.call, &mut dec, parent_roots.as_ref(), &[]);
                 let cp = plane.for_tool_call(
                     ctx.message,
                     Arc::new(PermissionToolCall {
@@ -1320,6 +1374,7 @@ impl OwnedGate {
                         inv,
                         &p.input,
                         &mut p.approval,
+                        &p.void,
                         consent,
                         &mut None,
                         &mut decided,
@@ -1574,6 +1629,16 @@ impl OwnedGate {
                             refused: None,
                         });
                     }
+                    Ok(Progress::Rerouted(call)) => {
+                        let (call, prepared) = *call;
+                        seen_gen = None;
+                        slots[idx] = Some(Slot {
+                            call,
+                            prepared,
+                            consent: Some(Ok(CallConsent::default())),
+                            refused: None,
+                        });
+                    }
                     Err(e) => {
                         pending.remove(&idx);
                         failure.get_or_insert(e);
@@ -1700,7 +1765,7 @@ impl OwnedGate {
                             Ok(Progress::Done(DoneCall::Blocked(call, reason))) => {
                                 finish_detached_blocked(&ctx, call, reason, dc).await;
                             }
-                            Ok(Progress::Parked(_) | Progress::Skipped(_)) => {}
+                            Ok(Progress::Parked(_) | Progress::Rerouted(_) | Progress::Skipped(_)) => {}
                             Err(e) => finish_detached_error(&ctx, e, dc).await,
                         }
                     }
@@ -1748,6 +1813,8 @@ impl OwnedGate {
         let PreparedCall {
             input,
             tool,
+            place,
+            void,
             effects,
             reported,
             mut approval,
@@ -1775,6 +1842,7 @@ impl OwnedGate {
         let (mut result, mut policy) = (Err(ToolError::Cancelled), ToolResultPolicy::Default);
         let mut dispatched = false;
         let mut preempt_skipped = false;
+        let mut unavailable = false;
         let mut exec_guard: Option<ExecutionGuard> = None;
         let mut footprint_guard: Option<FootprintGuard> = None;
         if let Ok((resolved, inv)) = &tool {
@@ -1793,6 +1861,7 @@ impl OwnedGate {
                     inv,
                     &call.input,
                     &mut approval,
+                    &void,
                     &mut consent,
                     &mut deferred,
                     &mut actual,
@@ -1878,6 +1947,7 @@ impl OwnedGate {
                                     inv,
                                     &call.input,
                                     &mut approval,
+                                    &void,
                                     &mut consent,
                                     &mut deferred,
                                     &mut actual,
@@ -1980,6 +2050,13 @@ impl OwnedGate {
                                             .await?;
                                         footprint_guard = Some(footprint);
                                     }
+                                    // The last chance to fall back: from here on
+                                    // the provider may have run.
+                                    if !ctx.can_serve(&call.name, place, &cancel).await? {
+                                        unavailable = true;
+                                        lock(&leaf).take();
+                                        return Err(ToolError::Cancelled);
+                                    }
                                     if cancel.is_cancelled()
                                         || preempt.is_cancelled()
                                         || !gate.try_dispatch(call.call, actual.as_ref())
@@ -2057,10 +2134,17 @@ impl OwnedGate {
                 }
             };
         }
+        if unavailable {
+            drop(footprint_guard.take());
+            let next = PreparedCall::reroute(&ctx, &call, env.perm(), &cancel).await;
+            return Ok(Progress::Rerouted(Box::new((call, next))));
+        }
         if let Some(def) = deferred {
             let prep = PreparedCall {
                 input: call.input.clone(),
                 tool,
+                place,
+                void,
                 effects,
                 reported,
                 approval: None,

@@ -48,6 +48,11 @@ pub struct MountNode {
     pub canonical_name: Option<String>,
     /// Optional schema digest (for contracts and `hya.reducer/<ns>` takeover checks).
     pub contract_digest: Option<[u8; 32]>,
+    /// When the provider was first installed, in milliseconds. It orders `hya.tool/*`.
+    pub installed_at: i64,
+    /// Whether the provider can be called. One that cannot keeps its place in
+    /// the stack of a tool, but the next one serves.
+    pub available: bool,
 }
 
 impl MountNode {
@@ -76,6 +81,8 @@ impl MountNode {
             needs_start: false,
             canonical_name: None,
             contract_digest: None,
+            installed_at: 0,
+            available: true,
         }
     }
 }
@@ -96,7 +103,7 @@ pub enum MountStatus {
 /// Reason an exclusive mount point experienced a conflict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictReason {
-    /// Two or more providers at the same effective rank had neither a user order nor `replaces`.
+    /// Two or more providers at the same effective rank did not declare `replaces`.
     UndeclaredSameTierTie,
     /// Providers formed a cycle in their `replaces` declarations.
     ReplacesCycle,
@@ -116,16 +123,24 @@ pub struct ResolvedExclusiveStack {
 }
 
 impl ResolvedExclusiveStack {
-    /// Return the active owner at the top of the stack, if any.
-    #[must_use]
-    pub fn active(&self) -> Option<&MountNode> {
-        self.stack.first()
+    /// The layers that may serve a call, highest first: those of available
+    /// providers, or every layer if no provider is available.
+    pub fn candidates(&self) -> impl Iterator<Item = (usize, &MountNode)> {
+        let any = self.stack.iter().any(|node| node.available);
+        let layers = self.stack.iter().enumerate();
+        layers.filter(move |(_, node)| node.available || !any)
     }
 
-    /// Return the next fallback provider below `current_cursor` for `bus::invoke_next`.
+    /// Return the layer that serves the mount point, if any.
     #[must_use]
-    pub fn next_after(&self, current_cursor: usize) -> Option<&MountNode> {
-        self.stack.get(current_cursor.checked_add(1)?)
+    pub fn active(&self) -> Option<&MountNode> {
+        self.candidates().next().map(|(_, node)| node)
+    }
+
+    /// The layers below `current_cursor` that `bus::invoke_next` may reach.
+    pub fn below(&self, current_cursor: usize) -> impl Iterator<Item = (usize, &MountNode)> {
+        let layers = self.stack.iter().enumerate();
+        layers.filter(move |(cursor, node)| *cursor > current_cursor && node.available)
     }
 
     /// Look up a provider explicitly by ID within the resolved active stack.
@@ -185,6 +200,15 @@ impl ResolvedMount {
             Self::Exclusive(e) => &e.point,
             Self::Pipeline(p) => &p.point,
             Self::FanOut(f) => &f.point,
+        }
+    }
+
+    /// Return the stack of an exclusive mount.
+    #[must_use]
+    pub const fn exclusive(&self) -> Option<&ResolvedExclusiveStack> {
+        match self {
+            Self::Exclusive(stack) => Some(stack),
+            _ => None,
         }
     }
 
@@ -255,20 +279,6 @@ impl MountDiagnostic {
                 | Self::PipelineCycle { .. }
                 | Self::UnlockedPipelineOrder { .. }
         )
-    }
-
-    /// How to settle a conflict on an exclusive mount point.
-    #[must_use]
-    pub fn hint(&self) -> Option<String> {
-        let Self::MountConflict { point, .. } = self else {
-            return None;
-        };
-        Some(match point.strip_prefix("hya.tool/") {
-            Some(tool) => {
-                format!("list the providers under `tools.priority.{tool}` in config.toml")
-            }
-            None => "disable one of the bundles, or let one declare `replaces`".to_owned(),
-        })
     }
 
     /// Return the mount point associated with this diagnostic.

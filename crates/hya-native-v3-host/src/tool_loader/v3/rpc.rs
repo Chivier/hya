@@ -1068,6 +1068,11 @@ impl Outbound {
         self.invoke_scoped(id, opts, payload, frame, scope, teardown)
     }
 
+    pub(super) fn accepts_calls(&self) -> bool {
+        let st = lock(&self.state);
+        st.callable && st.accepting
+    }
+
     pub(super) fn invoke_scoped(
         self: &Arc<Self>,
         id: u64,

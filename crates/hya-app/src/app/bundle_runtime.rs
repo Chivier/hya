@@ -67,10 +67,12 @@ pub(crate) struct CachedBundleSource {
     pub(crate) providers: Option<Arc<BundleKinds>>,
     #[cfg(all(unix, feature = "native-v3"))]
     pub(crate) native: Option<Arc<NativeGeneration>>,
+    process: Option<std::sync::Weak<PluginHost>>,
 }
 
 impl CachedBundleSource {
-    /// Whether the source's native services failed to start, which shut its library down.
+    /// Whether the source can only be replaced: its native services failed to
+    /// start, which shut its library down, or its process will not start again.
     pub(crate) fn failed(&self) -> bool {
         #[cfg(all(unix, feature = "native-v3"))]
         let failed = self
@@ -80,6 +82,11 @@ impl CachedBundleSource {
         #[cfg(not(all(unix, feature = "native-v3")))]
         let failed = false;
         failed
+            || self
+                .process
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some_and(|host| host.is_disabled())
     }
 }
 
@@ -783,6 +790,7 @@ pub(crate) async fn prepare_source(
     let mut resources = BTreeMap::new();
     let mut hooks = None;
     let mut api_provider = None;
+    let mut process_host = None;
     let mut decl = Sha256::new();
     decl.update(fp);
     if process.is_some() || !bundle.mcp().is_empty() {
@@ -856,6 +864,7 @@ pub(crate) async fn prepare_source(
                 }
                 h
             };
+            process_host = Some(Arc::downgrade(&host));
             let declared_providers = host.declared_providers();
             if declares_providers {
                 ensure_inv!(
@@ -1222,6 +1231,7 @@ pub(crate) async fn prepare_source(
         providers: bundle_providers,
         #[cfg(all(unix, feature = "native-v3"))]
         native,
+        process: process_host,
     })
 }
 

@@ -414,6 +414,13 @@ impl ScopedGrants {
             })
         })
     }
+    pub(super) fn one_time(&self, session: SessionId) -> Vec<GrantId> {
+        let state = self.state();
+        let own = state.grants.get(&session).into_iter().flatten();
+        own.filter(|e| matches!(e.grant.scope, ApprovalScope::Call | ApprovalScope::Step))
+            .map(|e| e.id)
+            .collect()
+    }
     pub(super) fn has_inheritable_grants(&self, root: SessionId) -> bool {
         self.state().grants.get(&root).is_some_and(|grants| {
             grants.iter().any(|e| {
@@ -421,6 +428,7 @@ impl ScopedGrants {
             })
         })
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply(
         &self,
         session: SessionId,
@@ -429,6 +437,7 @@ impl ScopedGrants {
         call: ToolCallId,
         approval: &mut CallApproval,
         parent_roots: Option<&LiveParentRoots>,
+        void: &[GrantId],
     ) {
         let st = self.state();
         let own = st.grants.get(&session).into_iter().flatten();
@@ -455,7 +464,12 @@ impl ScopedGrants {
             });
         approval.apply_grants(|key: &ApprovalGroupKey, target| {
             own.clone()
-                .find(|e| e.active() && e.call.is_none_or(|c| c == call) && e.grant.matches(key))
+                .find(|e| {
+                    e.active()
+                        && !void.contains(&e.id)
+                        && e.call.is_none_or(|c| c == call)
+                        && e.grant.matches(key)
+                })
                 .or_else(|| {
                     inherited.clone().find(|e| {
                         e.active()

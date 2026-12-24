@@ -344,6 +344,10 @@ impl V3Client {
         self.tools().metrics.snapshot()
     }
 
+    /// Whether this generation still admits new calls.
+    pub fn accepts_calls(&self) -> bool {
+        self.outbound.accepts_calls()
+    }
     pub(super) fn tools(&self) -> &Arc<CompletionHub> {
         &self.bindings.tools
     }

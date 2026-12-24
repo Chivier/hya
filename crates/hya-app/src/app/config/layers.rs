@@ -423,6 +423,12 @@ pub fn validate_project(cfg: &Path, t: &toml::Table) -> anyhow::Result<()> {
             p.display()
         );
     }
+    ensure!(
+        t.get("tools")
+            .and_then(|tools| tools.get("priority"))
+            .is_none(),
+        "forbidden project key tools.priority; move it to your user configuration"
+    );
     if let Some(pl) = t.get("plugins") {
         for (id, e) in pl.as_table().context("plugins must be a table")? {
             for k in e
