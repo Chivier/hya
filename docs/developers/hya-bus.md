@@ -54,7 +54,7 @@ Use the [independent SDK release](native-abi.md#1-get-hya-bundle-sdk) (layout 4,
 
 ```toml
 [dependencies]
-hya-bus = { version = "2.1", path = "../sdk/crates/hya-bus" }
+hya-bus = { version = "3", path = "../sdk/crates/hya-bus" }
 ```
 
 ### Declare mounts in `bundle.yaml`

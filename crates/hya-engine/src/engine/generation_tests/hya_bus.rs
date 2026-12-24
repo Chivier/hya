@@ -31,7 +31,7 @@ impl Endpoint for Probe {
     fn execute<'a>(
         &'a self,
         ctx: CallContext,
-        spec: &'a Spec,
+        spec: Option<&'a Spec>,
         mut body: Vec<u8>,
     ) -> BoxFuture<'a, Result<Vec<u8>, Error>> {
         Box::pin(async move {
@@ -42,7 +42,7 @@ impl Endpoint for Probe {
                 return Err(Error::Cancelled);
             }
             if !self.echo {
-                body.insert(0, spec.revision as u8);
+                body.insert(0, spec.map_or(0, |s| s.revision as u8));
             }
             Ok(body)
         })
@@ -558,4 +558,5 @@ fn catalog_only_refresh_hides_old_api_and_hooks_on_new_binding_only() {
     }
 }
 
+mod layers;
 mod shadow;

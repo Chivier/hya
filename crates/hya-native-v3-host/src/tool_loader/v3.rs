@@ -38,11 +38,14 @@ mod rpc;
 mod scope;
 
 #[cfg(unix)]
+pub use scope::BusLayer;
+
+#[cfg(unix)]
 use hya_native_v3_transport::conduit;
 use hya_native_v3_transport::payload;
 
 #[cfg(unix)]
-pub use bus::{BUS_INTERFACE, BusCallPort, BusContext, BusHost};
+pub use bus::{BUS_INTERFACE, BusCallPort, BusContext, BusFrame, BusHost};
 #[cfg(unix)]
 pub use completions::ToolBatchMetrics;
 #[cfg(unix)]

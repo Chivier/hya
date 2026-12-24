@@ -2,6 +2,7 @@
 //! offline hosts) is unchanged until the backend attaches a bus explicitly.
 use std::sync::{Arc, Mutex};
 
+use futures::future::BoxFuture;
 use hya_native_v3_wire::{
     dispatch::host::capability_directory as directory,
     ffi::*,
@@ -14,6 +15,7 @@ use hya_native_v3_wire::{
 };
 
 use super::{HOST_MESSAGE_BYTES, HostRpc, Incoming, Reply};
+use crate::tool::NextTool;
 use crate::tool_loader::v3::{
     Attachment, BUS_INTERFACE, BusCallPort, BusContext, BusHost, Conduit, Payload,
 };
@@ -40,6 +42,27 @@ impl BusCallPort for DirectoryPort {
 
     fn open_bus_conduit(&self, cfg: ConduitConfig) -> Result<(ConduitHandle, Conduit), StatusCode> {
         self.incoming.open_bus_conduit(cfg)
+    }
+
+    fn tool_point(&self) -> Option<String> {
+        self.incoming.scope()?.tool?.ctx.nested.mount_point()
+    }
+
+    fn call_next_tool<'a>(
+        &'a self,
+        caller: &'a str,
+        instance: u64,
+        input: serde_json::Value,
+    ) -> BoxFuture<'a, Result<NextTool, CallError>> {
+        Box::pin(async move {
+            let tool = self
+                .incoming
+                .scope()
+                .and_then(|s| s.tool)
+                .ok_or(STATUS_FAILED_PRECONDITION)?;
+            tool.call_next(&self.incoming, caller, instance, input)
+                .await
+        })
     }
 }
 

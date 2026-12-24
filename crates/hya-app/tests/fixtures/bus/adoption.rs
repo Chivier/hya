@@ -59,24 +59,7 @@ async fn hya_bus_external_driver() {
         .with_config_file(f._dir.path().join("config.toml"))
         .with_host_runtime(f.host.clone());
     let runtime = f.engine.runtime_registry();
-    // Only install an agent here. Keep the host-peer synchronization hooks out of these turns.
-    let agents = crate::bundle::prepare::prepare_package(BundleSource::new(
-        "driver-agent",
-        vec![
-            SourceFile::new(
-                "bundle.yaml",
-                r#"kind: Bundle
-schema_version: 2
-identity: { id: test/host-peer, version: 1.0.0, publisher: test }
-default_agent: build
-agents: [{ id: build, role: main, prompt: build.md }]
-"#,
-            ),
-            SourceFile::new("build.md", "Follow the user's request."),
-        ],
-    ))
-    .unwrap();
-    install_host_peer(&registry, &agents, 1).await;
+    install_host_peer(&registry, &agent_only_catalog(), 1).await;
     install_host_peer(&registry, &package("HYA_BUS_CONSUMER"), 2).await;
     install_host_peer(&registry, &package("HYA_BUS_PROVIDER"), 3).await;
     assert!(refresh.refresh_explicit(&runtime).await.unwrap());

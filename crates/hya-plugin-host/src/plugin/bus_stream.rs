@@ -48,6 +48,8 @@ impl ActiveBusStream {
     }
 
     pub(crate) fn close(self, reason: Option<String>) {
+        // Release a sender waiting for credit that can no longer arrive.
+        self.send_credits.close();
         let _ = self.tx.try_send(BusStreamEvent::Closed(reason));
     }
 }
@@ -63,6 +65,7 @@ pub struct BusStreamHandle {
     send_credits: Arc<Semaphore>,
     unacked_recv: u32,
     window: u32,
+    sent: u64,
     closed: bool,
 }
 
@@ -75,7 +78,7 @@ impl BusStreamHandle {
     ) -> (Self, ActiveBusStream) {
         let window = window.max(1);
         let (tx, rx) = mpsc::channel((window as usize).saturating_add(1));
-        let send_credits = Arc::new(Semaphore::new(window as usize));
+        let send_credits = Arc::new(Semaphore::new(0));
         let active = ActiveBusStream {
             tx,
             send_credits: Arc::clone(&send_credits),
@@ -88,6 +91,7 @@ impl BusStreamHandle {
             send_credits,
             unacked_recv: 0,
             window,
+            sent: 0,
             closed: false,
         };
         (handle, active)
@@ -114,7 +118,7 @@ impl BusStreamHandle {
                             METHOD_BUS_STREAM_CREDIT,
                             json!({
                                 "stream_id": self.stream_id,
-                                "credits": grant,
+                                "credit": grant,
                             }),
                         )
                         .await;
@@ -127,8 +131,13 @@ impl BusStreamHandle {
         Some(ev)
     }
 
-    /// Send one frame to the JS child, awaiting send credit if the 64-frame window is full.
-    pub async fn send(&self, payload: &[u8]) -> Result<(), PluginError> {
+    /// Admit the frames the child granted in its `bus/stream_open` reply.
+    pub(crate) fn grant_initial_send_credit(&self, credit: u32) {
+        self.send_credits.add_permits(credit as usize);
+    }
+
+    /// Send one frame to the JS child, awaiting send credit if its window is full.
+    pub async fn send(&mut self, payload: &[u8]) -> Result<(), PluginError> {
         if self.closed {
             return Err(PluginError::Closed);
         }
@@ -138,12 +147,14 @@ impl BusStreamHandle {
             .await
             .map_err(|_| PluginError::Closed)?;
         permit.forget();
+        self.sent += 1;
         let encoded = encode_base64(payload);
         self.io
             .notify(
                 METHOD_BUS_STREAM_FRAME,
                 json!({
                     "stream_id": self.stream_id,
+                    "seq": self.sent,
                     "payload_base64": encoded,
                 }),
             )
@@ -195,23 +206,15 @@ impl Drop for BusStreamHandle {
     }
 }
 
+/// Raw bytes travel as `payload_base64`. Any other `payload` is a JSON value,
+/// which reaches the consumer in its JSON encoding.
 pub(crate) fn decode_frame_payload(params: &Value) -> Result<Vec<u8>, String> {
     if let Some(b64) = params.get("payload_base64").and_then(Value::as_str) {
-        decode_base64(b64)
-    } else if let Some(arr) = params.get("payload").and_then(Value::as_array) {
-        let mut out = Vec::with_capacity(arr.len());
-        for v in arr {
-            let b = v
-                .as_u64()
-                .and_then(|n| u8::try_from(n).ok())
-                .ok_or_else(|| "invalid byte in stream frame payload".to_owned())?;
-            out.push(b);
-        }
-        Ok(out)
-    } else if let Some(text) = params.get("text").and_then(Value::as_str) {
-        Ok(text.as_bytes().to_vec())
-    } else {
-        Ok(Vec::new())
+        return decode_base64(b64);
+    }
+    match params.get("payload") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(value) => serde_json::to_vec(value).map_err(|e| e.to_string()),
     }
 }
 

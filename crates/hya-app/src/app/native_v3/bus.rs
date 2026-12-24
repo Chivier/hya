@@ -1,6 +1,6 @@
 //! hya-bus transport boundary (`CapabilityDirectory 16@2`).
-//! Handles exact contract calls, system mount-point routing (`hya.api/*`,
-//! `hya.hook/*`), `InvokeNext` stack delegation, `PreparedEventCapability`
+//! Handles exact contract calls, mount-point routing, `InvokeNext` stack
+//! delegation from a mounted capability, API or tool, `PreparedEventCapability`
 //! minting, and Slab-backed `OpenStream` conduits.
 mod drivers;
 mod provider;
@@ -12,10 +12,11 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use crate::engine::hya_bus::{self as bus, Error};
+use crate::app::host_runtime::bus::Dispatch;
+use crate::engine::hya_bus::{self as bus, Access, Error, LayerReply};
 use crate::engine::mount_table::{MountStatus, ResolvedMount};
 use crate::tool::host_runtime::{BundleApiInvocation, ports::ExtensionDispatch as _};
-use crate::tool_loader::{Attachment, BusCallPort, BusContext, BusHost};
+use crate::tool_loader::{Attachment, BusCallPort, BusContext, BusFrame, BusHost, BusLayer};
 use futures::future::BoxFuture;
 use hya_domain::domain::{
     SessionId,
@@ -29,6 +30,7 @@ use hya_native_v3_wire::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 use crate::app::host_runtime::AppHostRuntime;
 use crate::app::host_runtime::bus::RouteDecision;
@@ -38,13 +40,11 @@ use crate::app::native_generation::bus::{read_spec, write_spec};
 
 static NEXT_BUS_STREAM_ID: AtomicU64 = AtomicU64::new(1);
 
-struct ApiMountCall<'a> {
-    caller_id: &'a str,
-    point: &'a str,
-    service: &'a str,
-    preferred: Option<&'a str>,
-    stack_cursor: usize,
-    payload: Vec<u8>,
+/// The bundle API that serves one layer of a `hya.api/*` stack.
+struct ApiLayer {
+    provider: String,
+    instance: u64,
+    cursor: usize,
 }
 
 fn public(row: bus::Match) -> h::CapabilityMatch {
@@ -78,6 +78,54 @@ fn status(error: Error) -> CallError {
         message: error.to_string(),
         detail: Vec::new(),
     }
+}
+
+fn refused(code: StatusCode, message: impl Into<String>) -> CallError {
+    CallError {
+        code,
+        message: message.into(),
+        detail: Vec::new(),
+    }
+}
+
+fn served(
+    provider: String,
+    spec: Option<bus::Spec>,
+    payload: Vec<u8>,
+) -> Packet<h::InvokeCapabilityResponse, Attachment> {
+    Packet::new(h::InvokeCapabilityResponse {
+        served_by: Some(h::CapabilityMatch {
+            provider,
+            spec: spec.map(write_spec),
+        }),
+        payload,
+        prepared_events: Vec::new(),
+    })
+}
+
+fn unhandled(point: &str, provider: &str) -> CallError {
+    refused(
+        STATUS_UNIMPLEMENTED,
+        format!("mount `{point}` provider `{provider}` has no handler for bus calls"),
+    )
+}
+
+/// The engine derives the layer from the caller's own entry in the stack.
+async fn next_tool(
+    ctx: &BusContext,
+    port: &dyn BusCallPort,
+    caller: &LazyLoaded,
+    payload: &[u8],
+) -> Result<Packet<h::InvokeCapabilityResponse, Attachment>, CallError> {
+    let input = serde_json::from_slice(payload)
+        .map_err(|e| refused(STATUS_INVALID_ARGUMENT, format!("invalid tool input: {e}")))?;
+    let next = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => return Err(status(Error::Cancelled)),
+        next = port.call_next_tool(&caller.description.bundle_id, caller.bus.id(), input) => next?,
+    };
+    let output = serde_json::to_vec(&next.output).map_err(|_| status(Error::BadReply))?;
+    Ok(served(next.provider, None, output))
 }
 
 #[derive(Deserialize)]
@@ -296,21 +344,99 @@ impl Directory {
         }
     }
 
+    /// Describe a call that borrows `ctx`. Its cancellation never reaches siblings.
+    fn call_context(
+        ctx: &BusContext,
+        caller: &LazyLoaded,
+        session: SessionId,
+        access: Access,
+    ) -> bus::CallContext {
+        let mut call = bus::CallContext::new(
+            session,
+            caller.description.bundle_id.clone(),
+            caller.bus.id(),
+            ctx.deadline_mono_ns,
+            ctx.cancel.child_token(),
+        );
+        call.call_chain = ctx.call_chain.clone();
+        call.access = access;
+        call
+    }
+
+    /// Run a dispatch until it ends, or cancel it when the caller retires.
+    async fn until_retired<T>(
+        caller: &LazyLoaded,
+        cancel: &CancellationToken,
+        dispatch: impl Future<Output = Result<T, Error>>,
+    ) -> Result<T, CallError> {
+        tokio::pin!(dispatch);
+        tokio::select! {
+            biased;
+            () = caller.bus.retiring() => {
+                cancel.cancel();
+                let _ = dispatch.await;
+                Err(status(Error::Unavailable))
+            }
+            result = &mut dispatch => result.map_err(status),
+        }
+    }
+
+    fn permits(
+        &self,
+        call: &bus::CallContext,
+        point: &str,
+        provider: &str,
+        spec: Option<&bus::Spec>,
+    ) -> bool {
+        let target = Dispatch {
+            access: call.access,
+            caller: &call.caller,
+            provider,
+            point: Some(point),
+            session: call.session,
+        };
+        self.host.bus.policy.snapshot().permits(target, spec)
+    }
+
+    /// Call the active or preferred layer of a stack by its mount point.
+    async fn invoke_point(
+        &self,
+        ctx: &BusContext,
+        caller: &LazyLoaded,
+        point: &str,
+        preferred: Option<&str>,
+        payload: Vec<u8>,
+    ) -> Result<Packet<h::InvokeCapabilityResponse, Attachment>, CallError> {
+        let session = ctx.session.ok_or(STATUS_PERMISSION_DENIED)?;
+        let engine = self.host.engine().map_err(|_| status(Error::Unavailable))?;
+        let call = Self::call_context(ctx, caller, session, Access::Point);
+        let (cancel, authority) = (call.cancel.clone(), call.clone());
+        let work = engine.invoke_bus_point(call, point, preferred, payload, |provider, spec| {
+            self.permits(&authority, point, provider, spec)
+        });
+        let reply = Self::until_retired(caller, &cancel, work).await?;
+        ctx.check()?;
+        match reply {
+            LayerReply::Served {
+                provider,
+                spec,
+                payload,
+            } => Ok(served(provider, spec, payload)),
+            LayerReply::Unhandled { provider, .. } => Err(unhandled(point, &provider)),
+        }
+    }
+
     async fn invoke_api_mount(
         &self,
         ctx: &BusContext,
         port: &dyn BusCallPort,
-        call: ApiMountCall<'_>,
+        caller: &LazyLoaded,
+        point: &str,
+        preferred: Option<&str>,
+        payload: Vec<u8>,
     ) -> Result<Packet<h::InvokeCapabilityResponse, Attachment>, CallError> {
-        let ApiMountCall {
-            caller_id,
-            point,
-            service,
-            preferred,
-            stack_cursor,
-            payload,
-        } = call;
         let policy = self.host.bus.policy.snapshot();
+        let caller_id = &caller.description.bundle_id;
         if policy.route_decision(caller_id, point, false) != RouteDecision::Allow {
             return Err(status(Error::Denied));
         }
@@ -333,39 +459,89 @@ impl Directory {
             .or(global_table.as_deref())
             .ok_or_else(|| status(Error::Unavailable))?;
 
-        let provider = if let Some(stack) = mount_table.exclusive(point) {
+        let layer = if let Some(stack) = mount_table.exclusive(point) {
             if stack.status == MountStatus::Conflict {
                 return Err(status(Error::Conflict));
             }
-            if let Some(pref) = preferred {
-                stack
-                    .by_provider(pref)
-                    .map(|(_, n)| n.provider_id.clone())
-                    .ok_or_else(|| status(Error::Missing))?
-            } else {
-                stack
-                    .stack
-                    .get(stack_cursor)
-                    .map(|n| n.provider_id.clone())
-                    .ok_or_else(|| status(Error::Missing))?
+            let (cursor, node) = match preferred {
+                Some(provider) => stack.by_provider(provider),
+                None => stack.active().map(|node| (0, node)),
             }
-        } else if stack_cursor == 0 {
+            .ok_or_else(|| status(Error::Missing))?;
+            ApiLayer {
+                provider: node.provider_id.clone(),
+                instance: node.instance_id,
+                cursor,
+            }
+        } else {
+            let service = point.trim_start_matches("hya.api/");
             let published = match &binding {
                 Some(b) => b.published_bundle_apis(),
                 None => engine.runtime_registry().published_bundle_apis(),
             };
-            published
+            let provider = published
                 .into_iter()
                 .map(|p| p.bundle)
                 .find(|b| {
                     let svc = b.split_once('/').map_or(b.as_str(), |(_, n)| n);
                     (svc == service || b == service) && preferred.is_none_or(|p| p == b)
                 })
-                .ok_or_else(|| status(Error::Missing))?
-        } else {
-            return Err(status(Error::Missing));
+                .ok_or_else(|| status(Error::Missing))?;
+            ApiLayer {
+                instance: binding.as_ref().map_or(0, |b| b.bus_instance(&provider)),
+                provider,
+                cursor: 0,
+            }
         };
+        match &binding {
+            Some(b) if b.mount_handler(&layer.provider, point).is_some() => {
+                let provider = Some(layer.provider.as_str());
+                self.invoke_point(ctx, caller, point, provider, payload)
+                    .await
+            }
+            None if engine
+                .runtime_registry()
+                .handles_mount(&layer.provider, point) =>
+            {
+                Err(refused(
+                    STATUS_FAILED_PRECONDITION,
+                    format!(
+                        "mount `{point}` provider `{}` needs a session",
+                        layer.provider
+                    ),
+                ))
+            }
+            _ => self.call_api(ctx, port, point, layer, payload).await,
+        }
+    }
 
+    async fn call_api(
+        &self,
+        ctx: &BusContext,
+        port: &dyn BusCallPort,
+        point: &str,
+        layer: ApiLayer,
+        payload: Vec<u8>,
+    ) -> Result<Packet<h::InvokeCapabilityResponse, Attachment>, CallError> {
+        let ApiLayer {
+            provider,
+            instance,
+            cursor,
+        } = layer;
+        let frame = BusFrame {
+            call_chain: ctx
+                .call_chain
+                .enter_hop(instance, point)
+                .map_err(|e| status(e.into()))?,
+            api_layer: Some((
+                provider.clone(),
+                BusLayer {
+                    point: point.to_owned(),
+                    cursor: cursor as u32,
+                    exact: None,
+                },
+            )),
+        };
         let req_json: ApiMountRequest =
             serde_json::from_slice(&payload).map_err(|e| CallError {
                 code: STATUS_INVALID_ARGUMENT,
@@ -388,24 +564,27 @@ impl Directory {
             query: req_json.query,
             body: req_json.body,
         };
-        let (res, offered) = self.host.invoke_api_with_offers(inv).await.map_err(|e| {
-            use crate::tool::host_runtime::HostError;
-            let code = match e {
-                HostError::NotFound(_) => STATUS_NOT_FOUND,
-                HostError::InvalidInput(_) => STATUS_INVALID_ARGUMENT,
-                HostError::PermissionDenied(_) => STATUS_PERMISSION_DENIED,
-                HostError::Unavailable(_) => STATUS_UNAVAILABLE,
-                HostError::Cancelled => STATUS_CANCELLED,
-                HostError::Conflict(_) => STATUS_ABORTED,
-                HostError::StaleClaim(_) => STATUS_FAILED_PRECONDITION,
-                HostError::Storage(_) | HostError::Internal(_) => STATUS_INTERNAL,
-            };
-            CallError {
-                code,
-                message: e.to_string(),
-                detail: Vec::new(),
-            }
-        })?;
+        let (res, offered) = frame
+            .scope(self.host.invoke_api_with_offers(inv))
+            .await
+            .map_err(|e| {
+                use crate::tool::host_runtime::HostError;
+                let code = match e {
+                    HostError::NotFound(_) => STATUS_NOT_FOUND,
+                    HostError::InvalidInput(_) => STATUS_INVALID_ARGUMENT,
+                    HostError::PermissionDenied(_) => STATUS_PERMISSION_DENIED,
+                    HostError::Unavailable(_) => STATUS_UNAVAILABLE,
+                    HostError::Cancelled => STATUS_CANCELLED,
+                    HostError::Conflict(_) => STATUS_ABORTED,
+                    HostError::StaleClaim(_) => STATUS_FAILED_PRECONDITION,
+                    HostError::Storage(_) | HostError::Internal(_) => STATUS_INTERNAL,
+                };
+                CallError {
+                    code,
+                    message: e.to_string(),
+                    detail: Vec::new(),
+                }
+            })?;
         let reply_bytes = serde_json::to_vec(&json!({
             "status": res.status,
             "body": res.body,
@@ -463,9 +642,19 @@ impl Directory {
                     .map_err(|_| status(Error::Invalid))?,
             ),
         };
-        let out = self
-            .host
-            .invoke_hook(target_session, hook_point, req_json.input)
+        // A hook owns no exclusive layer, but its bus calls stay on this chain.
+        let frame = BusFrame {
+            call_chain: ctx
+                .call_chain
+                .enter_hop(0, point)
+                .map_err(|e| status(e.into()))?,
+            api_layer: None,
+        };
+        let out = frame
+            .scope(
+                self.host
+                    .invoke_hook(target_session, hook_point, req_json.input),
+            )
             .await
             .map_err(|e| CallError {
                 code: STATUS_NOT_FOUND,
@@ -549,19 +738,21 @@ impl BusHost for Directory {
             let id = &caller.description.bundle_id;
             let session = ctx.session.ok_or(STATUS_PERMISSION_DENIED)?;
             let exact = read_spec(req.exact.ok_or(STATUS_INVALID_ARGUMENT)?).map_err(status)?;
+            if req
+                .mount_point
+                .is_some_and(|point| point != format!("{}/{}", exact.namespace, exact.operation))
+            {
+                return Err(refused(
+                    STATUS_INVALID_ARGUMENT,
+                    "mount point does not name the requested contract",
+                ));
+            }
             let engine = self.host.engine().map_err(|_| status(Error::Unavailable))?;
             let policy = self.host.bus.policy.snapshot();
             if policy.discover_only {
                 return Err(status(Error::Denied));
             }
-            let mut call = bus::CallContext::new(
-                session,
-                id.clone(),
-                caller.bus.id(),
-                ctx.deadline_mono_ns,
-                ctx.cancel.child_token(),
-            );
-            call.mount_point = req.mount_point;
+            let call = Self::call_context(&ctx, &caller, session, Access::Contract);
             let cancel = call.cancel.clone();
             let invocation = engine.invoke_bus(
                 call,
@@ -570,16 +761,7 @@ impl BusHost for Directory {
                 req.payload,
                 |provider, spec| policy.allows(id, provider, spec, session),
             );
-            tokio::pin!(invocation);
-            let (who, payload) = tokio::select! {
-                biased;
-                () = caller.bus.retiring() => {
-                    cancel.cancel();
-                    let _ = invocation.await;
-                    return Err(status(Error::Unavailable));
-                }
-                result = &mut invocation => result.map_err(status)?,
-            };
+            let (who, payload) = Self::until_retired(&caller, &cancel, invocation).await?;
             ctx.check()?;
             Ok(h::InvokeCapabilityResponse {
                 served_by: Some(public(who)),
@@ -602,22 +784,19 @@ impl BusHost for Directory {
                 && let Some(point) = req.mount_point.as_deref()
             {
                 let parsed = MountPoint::parse(point).map_err(|_| status(Error::Invalid))?;
+                let preferred = req.preferred_provider.as_deref();
                 return match parsed {
                     MountPoint::System {
                         kind: SystemMountKind::Api,
-                        target,
+                        ..
                     } => {
                         self.invoke_api_mount(
                             &ctx,
                             port.as_ref(),
-                            ApiMountCall {
-                                caller_id: id,
-                                point,
-                                service: &target,
-                                preferred: req.preferred_provider.as_deref(),
-                                stack_cursor: 0,
-                                payload: req.payload,
-                            },
+                            &caller,
+                            point,
+                            preferred,
+                            req.payload,
                         )
                         .await
                     }
@@ -628,7 +807,10 @@ impl BusHost for Directory {
                         self.invoke_hook_mount(&ctx, id, point, &target, req.payload)
                             .await
                     }
-                    _ => Err(status(Error::Missing)),
+                    _ => {
+                        self.invoke_point(&ctx, &caller, point, preferred, req.payload)
+                            .await
+                    }
                 };
             }
             let reply = self.invoke(ctx, req).await?;
@@ -644,35 +826,78 @@ impl BusHost for Directory {
     ) -> BoxFuture<'a, Result<Packet<h::InvokeCapabilityResponse, Attachment>, CallError>> {
         Box::pin(self.host.on_host(async move {
             let caller = self.authorize(&ctx)?;
-            let id = &caller.description.bundle_id;
-            let point = req
-                .mount_point
-                .or_else(|| ctx.mount_point.clone())
-                .ok_or_else(|| status(Error::Invalid))?;
-            let next_cursor = (ctx.stack_cursor as usize)
-                .checked_add(1)
-                .ok_or_else(|| status(Error::Missing))?;
-            let parsed = MountPoint::parse(&point).map_err(|_| status(Error::Invalid))?;
-            match parsed {
-                MountPoint::System {
-                    kind: SystemMountKind::Api,
-                    target,
-                } => {
-                    self.invoke_api_mount(
-                        &ctx,
-                        port.as_ref(),
-                        ApiMountCall {
-                            caller_id: id,
-                            point: &point,
-                            service: &target,
-                            preferred: None,
-                            stack_cursor: next_cursor,
-                            payload: req.payload,
-                        },
-                    )
-                    .await
+            let session = ctx.session.ok_or(STATUS_PERMISSION_DENIED)?;
+            // Only the layer that is running may delegate, on its own point.
+            let Some(point) = ctx
+                .layer
+                .as_ref()
+                .map(|layer| layer.point.clone())
+                .or_else(|| port.tool_point())
+            else {
+                return Err(refused(
+                    STATUS_FAILED_PRECONDITION,
+                    "the caller is not serving a mount point",
+                ));
+            };
+            if let Some(other) = req.mount_point.filter(|requested| *requested != point) {
+                return Err(refused(
+                    STATUS_PERMISSION_DENIED,
+                    format!("cannot delegate on `{other}` while serving `{point}`"),
+                ));
+            }
+            let mut call = Self::call_context(&ctx, &caller, session, Access::Next);
+            let Some(layer) = &ctx.layer else {
+                if !self.permits(&call, &point, "", None) {
+                    return Err(status(Error::Denied));
                 }
-                _ => Err(status(Error::Missing)),
+                return next_tool(&ctx, port.as_ref(), &caller, &req.payload).await;
+            };
+            let exact = layer
+                .exact
+                .clone()
+                .map(read_spec)
+                .transpose()
+                .map_err(status)?;
+            call.stack_cursor = layer.cursor as usize;
+            let engine = self.host.engine().map_err(|_| status(Error::Unavailable))?;
+            let (cancel, authority) = (call.cancel.clone(), call.clone());
+            let work = engine.invoke_bus_next(
+                call,
+                &point,
+                exact.as_ref(),
+                req.payload,
+                |provider, spec| self.permits(&authority, &point, provider, spec),
+            );
+            let reply = Self::until_retired(&caller, &cancel, work).await?;
+            ctx.check()?;
+            match reply {
+                LayerReply::Served {
+                    provider,
+                    spec,
+                    payload,
+                } => Ok(served(provider, spec, payload)),
+                LayerReply::Unhandled {
+                    provider,
+                    instance,
+                    cursor,
+                    payload,
+                } if matches!(
+                    MountPoint::parse(&point),
+                    Ok(MountPoint::System {
+                        kind: SystemMountKind::Api,
+                        ..
+                    })
+                ) =>
+                {
+                    let layer = ApiLayer {
+                        provider,
+                        instance,
+                        cursor,
+                    };
+                    self.call_api(&ctx, port.as_ref(), &point, layer, payload)
+                        .await
+                }
+                LayerReply::Unhandled { provider, .. } => Err(unhandled(&point, &provider)),
             }
         }))
     }

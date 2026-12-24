@@ -1542,8 +1542,9 @@ pub struct BusStreamCreditParams {
 #[serde(deny_unknown_fields)]
 pub struct BusStreamCloseParams {
     pub stream_id: String,
+    /// Zero for a normal close, otherwise a JSON-RPC error code, often negative.
     #[serde(default)]
-    pub code: u32,
+    pub code: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -1823,5 +1824,15 @@ mod tests {
                 .unwrap(),
             frame
         );
+
+        // The spellings and value ranges the JavaScript ProcessBus sends.
+        let credit: BusStreamCreditParams =
+            serde_json::from_value(serde_json::json!({"stream_id": "s-1", "credit": 32})).unwrap();
+        assert_eq!(credit.credit, 32);
+        let close: BusStreamCloseParams = serde_json::from_value(
+            serde_json::json!({"stream_id": "s-1", "code": -32603, "reason": "handler failed"}),
+        )
+        .unwrap();
+        assert_eq!(close.code, -32603);
     }
 }

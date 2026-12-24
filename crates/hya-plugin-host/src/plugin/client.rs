@@ -21,9 +21,9 @@ use crate::plugin::child_io::codec::{FrameError, MAX_LINE_BYTES};
 use crate::plugin::child_io::rpc::scope_reverse_rpc;
 use crate::plugin::child_io::{ChildReaper, StdioTransport, lock, spawn_child};
 use crate::plugin::messages::{
-    ActivationMetadata, ApiRequestParams, ApiRequestResult, FULL_HISTORY_FRAME_BYTES,
-    HostCapabilityParams, HostInfo, InitializeParams, InitializeResult, METHOD_API_REQUEST,
-    METHOD_HOST_CAPABILITY, METHOD_INITIALIZE, METHOD_PROVIDER_MODELS,
+    ActivationMetadata, ApiRequestParams, ApiRequestResult, BusStreamOpenResult,
+    FULL_HISTORY_FRAME_BYTES, HostCapabilityParams, HostInfo, InitializeParams, InitializeResult,
+    METHOD_API_REQUEST, METHOD_HOST_CAPABILITY, METHOD_INITIALIZE, METHOD_PROVIDER_MODELS,
     METHOD_PROVIDER_OAUTH_EXCHANGE, METHOD_PROVIDER_OAUTH_REFRESH, METHOD_PROVIDER_OAUTH_REVOKE,
     METHOD_PROVIDER_OAUTH_START, METHOD_PROVIDER_STREAM_CANCEL, METHOD_PROVIDER_STREAM_END,
     METHOD_PROVIDER_STREAM_EVENT, METHOD_PROVIDER_STREAM_START, METHOD_SHUTDOWN, METHOD_TOOL_CALL,
@@ -444,15 +444,15 @@ impl PluginClient {
                         let stream_id = n.params["stream_id"]
                             .as_str()
                             .ok_or_else(|| PluginError::Json("missing bus stream_id".into()))?;
-                        let credits = n.params["credits"]
+                        let credit = n.params["credit"]
                             .as_u64()
                             .and_then(|v| u32::try_from(v).ok())
-                            .unwrap_or(0);
-                        if credits > 0
+                            .ok_or_else(|| PluginError::Json("invalid bus stream credit".into()))?;
+                        if credit > 0
                             && let Some(map) = lock(&bstreams).as_mut()
                             && let Some(stream) = map.get(stream_id)
                         {
-                            stream.grant_send_credits(credits);
+                            stream.grant_send_credits(credit);
                         }
                         return Ok(None);
                     }
@@ -675,13 +675,6 @@ impl PluginClient {
         *lock(&self.bus_handler) = Some(handler);
     }
 
-    pub(crate) fn remove_bus_stream(&self, stream_id: &str) -> bool {
-        lock(&self.bus_streams)
-            .as_mut()
-            .and_then(|m| m.remove(stream_id))
-            .is_some()
-    }
-
     /// Invoke a mount point on this JS `ProcessBus` v2 child.
     pub async fn bus_invoke(&self, params: Value, timeout: Duration) -> Result<Value, PluginError> {
         self.call(METHOD_BUS_INVOKE, params, timeout).await
@@ -692,10 +685,10 @@ impl PluginClient {
         &self,
         stream_id: String,
         mount_point: &str,
-        initial_credits: Option<u32>,
+        initial_credit: Option<u32>,
         timeout: Duration,
     ) -> Result<BusStreamHandle, PluginError> {
-        let window = initial_credits.unwrap_or(BUS_STREAM_CREDIT_WINDOW);
+        let window = initial_credit.unwrap_or(BUS_STREAM_CREDIT_WINDOW);
         let (handle, active) = BusStreamHandle::new(
             stream_id.clone(),
             Arc::clone(&self.io),
@@ -709,15 +702,24 @@ impl PluginClient {
                 json!({
                     "stream_id": stream_id,
                     "mount_point": mount_point,
-                    "initial_credits": window,
+                    "initial_credit": window,
                 }),
                 timeout,
             )
-            .await;
-        if let Err(err) = res {
-            self.remove_bus_stream(&stream_id);
-            return Err(err);
-        }
+            .await
+            .and_then(|reply| {
+                let reply: BusStreamOpenResult = serde_json::from_value(reply)
+                    .map_err(|e| PluginError::Json(format!("invalid bus stream reply: {e}")))?;
+                if reply.stream_id == stream_id {
+                    Ok(reply.initial_credit)
+                } else {
+                    Err(PluginError::Json(
+                        "bus stream reply names another stream".into(),
+                    ))
+                }
+            });
+        // Dropping the handle on failure removes the stream and tells the child.
+        handle.grant_initial_send_credit(res?);
         Ok(handle)
     }
 
@@ -1011,6 +1013,95 @@ mod tests {
             .unwrap();
         assert!(reader.is_finished());
         assert!(client.is_closed());
+    }
+
+    /// The child speaks the field names of `bundle/shared/hya-bus-process/process.ts`.
+    #[tokio::test]
+    async fn bus_stream_replenishes_both_windows_and_unblocks_on_close() {
+        use crate::plugin::bus_stream::BusStreamEvent;
+        use serde_json::Value;
+        use std::time::Duration;
+
+        const FRAMES: u64 = 9;
+        let (client_io, server_io) = duplex(8192);
+        let (read, write) = tokio::io::split(client_io);
+        let client = PluginClient::new(read, write);
+        let (peer_read, mut peer) = tokio::io::split(server_io);
+        let child = tokio::spawn(async move {
+            let mut lines = BufReader::new(peer_read).lines();
+            let open: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(open["method"], "bus/stream_open");
+            let mut window = open["params"]["initial_credit"].as_u64().unwrap();
+            assert_eq!(window, 2);
+            let mut write = async |frame: Value| {
+                peer.write_all(format!("{frame}\n").as_bytes())
+                    .await
+                    .unwrap();
+            };
+            // The child admits one frame at a time, less than the host's window.
+            write(json!({"jsonrpc":"2.0","id":open["id"],
+                "result":{"stream_id":"s","initial_credit":1}}))
+            .await;
+            for seq in 1..=FRAMES {
+                while window == 0 {
+                    let note: Value =
+                        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                    assert_eq!(note["method"], "bus/stream_credit");
+                    window += note["params"]["credit"].as_u64().unwrap();
+                }
+                window -= 1;
+                write(json!({"jsonrpc":"2.0","method":"bus/stream_frame",
+                    "params":{"stream_id":"s","seq":seq,"payload":{"n":seq}}}))
+                .await;
+            }
+            for seq in 1..=FRAMES {
+                let frame = loop {
+                    let note: Value =
+                        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                    if note["method"] == "bus/stream_frame" {
+                        break note;
+                    }
+                };
+                assert_eq!(frame["params"]["seq"], seq);
+                assert_eq!(frame["params"]["payload_base64"], "aGk=");
+                if seq < FRAMES {
+                    write(json!({"jsonrpc":"2.0","method":"bus/stream_credit",
+                        "params":{"stream_id":"s","credit":1}}))
+                    .await;
+                }
+            }
+            write(json!({"jsonrpc":"2.0","method":"bus/stream_close",
+                "params":{"stream_id":"s","code":-32603,"reason":"done"}}))
+            .await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = client
+                .open_bus_stream(
+                    "s".into(),
+                    "demo.eval/verify",
+                    Some(2),
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+            for n in 1..=FRAMES {
+                let want = serde_json::to_vec(&json!({ "n": n })).unwrap();
+                assert_eq!(stream.recv().await, Some(BusStreamEvent::Data(want)));
+            }
+            for _ in 0..FRAMES {
+                stream.send(b"hi").await.unwrap();
+            }
+            // No credit is left. The peer's close must release this sender.
+            assert!(stream.send(b"hi").await.is_err());
+            assert_eq!(
+                stream.recv().await,
+                Some(BusStreamEvent::Closed(Some("done".into())))
+            );
+            child.await.unwrap();
+        })
+        .await
+        .expect("neither credit window may stall");
     }
 
     async fn shutdown_joins_child_host_capability_requests() {

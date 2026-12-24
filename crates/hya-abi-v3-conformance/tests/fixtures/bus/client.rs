@@ -85,6 +85,16 @@ fn finish_v1(reply: Result<(&str, &[u8]), u32>) -> Result<String, CallError> {
     Ok(out)
 }
 
+fn reply_stdout(reply: Result<bus::Reply, CallError>) -> Result<String, CallError> {
+    let reply = reply?;
+    Ok(json!({
+        "provider": reply.served_by.provider,
+        "revision": reply.served_by.spec.revision,
+        "payload": String::from_utf8_lossy(&reply.payload),
+    })
+    .to_string())
+}
+
 async fn normalize(ctx: &CallContext<'_>, args: &Value) -> Result<String, CallError> {
     let preferred = args["provider"].as_str();
     let exact = if args["exact_v1"] == true {
@@ -141,8 +151,16 @@ impl driver::Handler<CallContext<'_>, AttachmentData> for Client {
         ctx: &CallContext<'_>,
         req: Packet<b::RunRequest, AttachmentData>,
     ) -> Result<Packet<b::RunResponse, AttachmentData>, CallError> {
-        let args = decode_body(&req, &req.message.args)?.ok_or(STATUS_INVALID_ARGUMENT)?;
-        let output = match normalize(ctx, &args).await {
+        let args: Value = decode_body(&req, &req.message.args)?.ok_or(STATUS_INVALID_ARGUMENT)?;
+        let called = if let Some(point) = args["point"].as_str() {
+            let payload = args["payload"].to_string().into_bytes();
+            reply_stdout(bus::invoke_point(ctx, point, payload).await)
+        } else if args["next"] == true {
+            reply_stdout(bus::invoke_next(ctx, b"{}".to_vec()).await)
+        } else {
+            normalize(ctx, &args).await
+        };
+        let output = match called {
             Ok(value) => value,
             Err(e) => error_stdout(e.code),
         };
