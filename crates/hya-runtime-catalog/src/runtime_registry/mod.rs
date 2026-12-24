@@ -369,6 +369,10 @@ impl RuntimeSnapshot {
     pub fn mount_table(&self) -> &BusMountTable {
         &self.mount_table
     }
+    /// The user's order of the providers of each tool name.
+    pub fn tool_priority(&self) -> &ToolPriority {
+        &self.tool_priority
+    }
     pub fn generation(&self) -> ConfigGeneration {
         self.generation
     }

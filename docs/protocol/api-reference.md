@@ -200,6 +200,7 @@ by system mount points (`hya.<kind>/<target>`) or extension contracts
 | `ListMounts` | `GET /v2/bus/mounts` | `hya.v2.Bus.ListMounts` | `ListMountsRequest` | `ListMountsResponse` |
 | `InspectMount` | `GET /v2/bus/mounts/{point}` | `hya.v2.Bus.InspectMount` | `InspectMountRequest` | `InspectMountResponse` |
 | `ListConflicts` | `GET /v2/bus/conflicts` | `hya.v2.Bus.ListConflicts` | `ListConflictsRequest` | `ListConflictsResponse` |
+| `SetToolPriority` | `PUT /v2/bus/priority` | `hya.v2.Bus.SetToolPriority` | `SetToolPriorityRequest` | `SetToolPriorityResponse` |
 | `InvokeGlobalLogicalApi` | `ANY /v2/bus/apis/{service}/{path}` | `hya.v2.Bus.InvokeGlobalLogicalApi` | `InvokeGlobalLogicalApiRequest` | `BundleApiResponse` |
 | `InvokeSessionLogicalApi` | `ANY /v2/sessions/{session}/bus/apis/{service}/{path}` | `hya.v2.Bus.InvokeSessionLogicalApi` | `InvokeSessionLogicalApiRequest` | `BundleApiResponse` |
 
@@ -220,6 +221,14 @@ as one path segment (for example `hya.tool%2Fread`).
 
 List unresolved mount conflicts, tools with more than one provider, and
 pipeline diagnostics in the requested scope.
+
+
+### `Bus.SetToolPriority`
+
+Set the order of the providers of one tool, or return the tool to hya.
+The daemon saves it in the user's `tool-priority.toml` and answers once new
+turns use it. It fails with `invalid_argument` for an unknown tool, a
+malformed provider id or an invalid file, and then writes nothing.
 
 
 ### `Bus.InvokeGlobalLogicalApi`
@@ -1609,6 +1618,8 @@ Resolved mount state for one mount point.
 | `conflicting_providers` (9) | `repeated string` | Providers participating in an unresolved conflict, if any. |
 | `conflict_reason` (10) | `string` | Human-readable conflict explanation when `status` is `FALLBACK` or `CONFLICT`. |
 | `diagnostics` (11) | `repeated string` | Non-fatal diagnostic notes attached to this mount point. |
+| `set_by` (12) | `BusOrderSetBy` | Who decides the order of a tool's providers. |
+| `provider_order` (13) | `repeated string` | For a tool, the ids of `candidates` together with the providers in `tool-priority.toml` that this catalog does not have, such as a disabled bundle. Highest first. |
 
 ### `BusMountConflict`
 
@@ -1690,6 +1701,23 @@ Non-blocking diagnostic emitted by the mount table (such as `unlocked_pipeline_o
 | `shared_tools` (2) | `repeated BusMountEntry` | Tools with more than one provider, sorted by mount point. These are no conflicts: `candidates` lists the order, and the active provider serves. |
 | `diagnostics` (3) | `repeated BusDiagnostic` | Pipeline and guard diagnostics sorted by mount point. |
 | `generation` (4) | `string` | Catalog generation identifier for this view. |
+
+### `SetToolPriorityRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `tool` (1) | `string` | Tool name (for example `grep`). |
+| `providers` (2) | `repeated string` | The new order, highest first: bundle ids, `plugin:<id>` or `builtin`. The providers that are left out follow in the default order. |
+| `auto` (3) | `bool` | Return the tool to hya, which uses the default order. Set either this or `providers`. |
+
+### `SetToolPriorityResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `mount` (1) | `BusMountEntry` | The tool in the global catalog with its new order. |
+| `generation` (2) | `string` | Catalog generation identifier for this view. |
 
 ### `InvokeGlobalLogicalApiRequest`
 
@@ -4801,6 +4829,16 @@ Resolution state of a mount point.
 | `BUS_MOUNT_STATUS_FALLBACK` | 2 | Undeclared same-tier conflict fell back deterministically to a lower tier. |
 | `BUS_MOUNT_STATUS_CONFLICT` | 3 | Undeclared conflict with no conflict-free lower tier; calls fail with `failed_precondition` unless they name a provider. |
 | `BUS_MOUNT_STATUS_EMPTY` | 4 | No active candidate remains. |
+
+### `BusOrderSetBy`
+
+Who decides the order of the providers of a tool.
+
+| Value | Number | Description |
+|---|---|---|
+| `BUS_ORDER_SET_BY_UNSPECIFIED` | 0 | Not a tool. |
+| `BUS_ORDER_SET_BY_AUTO` | 1 | Hya: the default order. |
+| `BUS_ORDER_SET_BY_USER` | 2 | The user, in `tool-priority.toml`. |
 
 ### `BusScopeTier`
 

@@ -15,6 +15,7 @@ use hya_domain::domain::bus_mount::{ExecutionMode, MountPoint, MountTopology, Sc
 use hya_domain::domain::effects::EffectClass;
 use serde_json::Value;
 
+use crate::app::tool_priority::ToolOrder;
 use crate::engine::mount_table::{
     BusMountTable, ConflictReason, MountDiagnostic, MountNode, MountStatus, ResolvedExclusiveStack,
     ResolvedMount,
@@ -286,6 +287,43 @@ pub fn entry_to_pb(
     resolved: &ResolvedMount,
     conflicts: &[pb::BusMountConflict],
     diags: &[pb::BusDiagnostic],
+    orders: &BTreeMap<String, ToolOrder>,
+) -> pb::BusMountEntry {
+    let mut entry = mount_to_pb(resolved, conflicts, diags);
+    if let Some(tool) = entry.point.strip_prefix("hya.tool/") {
+        let order = orders.get(tool);
+        entry.set_by = set_by_pb(order);
+        let running = entry.candidates.iter().map(|c| c.provider_id.clone());
+        entry.provider_order = merged_order(running.collect(), order.map_or(&[], |o| &o.providers));
+    }
+    entry
+}
+
+fn set_by_pb(order: Option<&ToolOrder>) -> i32 {
+    if order.is_some_and(|o| o.by_user) {
+        pb::BusOrderSetBy::User as i32
+    } else {
+        pb::BusOrderSetBy::Auto as i32
+    }
+}
+
+/// The `running` providers in their order, with the others of `listed` in
+/// front of the next one that runs.
+fn merged_order(mut running: Vec<String>, listed: &[String]) -> Vec<String> {
+    let mut at = running.len();
+    for id in listed.iter().rev() {
+        match running.iter().position(|r| r == id) {
+            Some(i) => at = i,
+            None => running.insert(at, id.clone()),
+        }
+    }
+    running
+}
+
+fn mount_to_pb(
+    resolved: &ResolvedMount,
+    conflicts: &[pb::BusMountConflict],
+    diags: &[pb::BusDiagnostic],
 ) -> pb::BusMountEntry {
     let point = resolved.point();
     let (domain, kind) = point_domain_and_kind(point);
@@ -334,6 +372,7 @@ pub fn entry_to_pb(
                     .collect(),
                 conflict_reason,
                 diagnostics: point_diags,
+                ..Default::default()
             }
         }
         ResolvedMount::Pipeline(pipe) => {
@@ -367,6 +406,7 @@ pub fn entry_to_pb(
                     .collect(),
                 conflict_reason,
                 diagnostics: point_diags,
+                ..Default::default()
             }
         }
         ResolvedMount::FanOut(fan) => {
@@ -392,6 +432,7 @@ pub fn entry_to_pb(
                 conflicting_providers: Vec::new(),
                 conflict_reason,
                 diagnostics: point_diags,
+                ..Default::default()
             }
         }
     }
@@ -402,13 +443,14 @@ pub fn shared_tools(
     table: &BusMountTable,
     conflicts: &[pb::BusMountConflict],
     diags: &[pb::BusDiagnostic],
+    orders: &BTreeMap<String, ToolOrder>,
 ) -> Vec<pb::BusMountEntry> {
     let mounts = table.entries().iter();
     mounts
         .filter(|(point, mount)| {
             point.starts_with("hya.tool/") && mount.exclusive().is_some_and(|s| s.stack.len() > 1)
         })
-        .map(|(_, mount)| entry_to_pb(mount, conflicts, diags))
+        .map(|(_, mount)| entry_to_pb(mount, conflicts, diags, orders))
         .collect()
 }
 
@@ -429,16 +471,23 @@ async fn scoped_mount_table(
     Ok(Arc::new(binding.mount_table().clone()))
 }
 
+fn tool_orders(st: &ServerState) -> BTreeMap<String, ToolOrder> {
+    st.reload_control()
+        .map(|c| c.tool_orders())
+        .unwrap_or_default()
+}
+
 // --- Inspection RPCs ---
 
 ep!(list_mounts(st, query req: pb::ListMountsRequest) -> pb::ListMountsResponse {
     let table = scoped_mount_table(&st, &req.session, &req.directory).await?;
     let (conflicts, diagnostics) = diagnostics_to_pb(table.diagnostics(), &table);
+    let orders = tool_orders(&st);
     let kind_filter = req.kind.trim().to_ascii_lowercase();
     let mounts: Vec<pb::BusMountEntry> = table
         .entries()
         .values()
-        .map(|resolved| entry_to_pb(resolved, &conflicts, &diagnostics))
+        .map(|resolved| entry_to_pb(resolved, &conflicts, &diagnostics, &orders))
         .filter(|entry| {
             if !kind_filter.is_empty() && entry.kind != kind_filter {
                 return false;
@@ -468,7 +517,7 @@ ep!(inspect_mount(st, path point as "point", query req: pb::InspectMountRequest)
         .get(point)
         .ok_or_else(|| V2Error::not_found(format!("mount point not found: {point}")))?;
     let (all_conflicts, all_diags) = diagnostics_to_pb(table.diagnostics(), &table);
-    let mount = entry_to_pb(resolved, &all_conflicts, &all_diags);
+    let mount = entry_to_pb(resolved, &all_conflicts, &all_diags, &tool_orders(&st));
     let conflicts = all_conflicts
         .into_iter()
         .filter(|c| c.point == point)
@@ -488,12 +537,53 @@ ep!(list_conflicts(st, query req: pb::ListConflictsRequest) -> pb::ListConflicts
     let table = scoped_mount_table(&st, &req.session, &req.directory).await?;
     let (conflicts, diagnostics) = diagnostics_to_pb(table.diagnostics(), &table);
     pb::ListConflictsResponse {
-        shared_tools: shared_tools(&table, &conflicts, &diagnostics),
+        shared_tools: shared_tools(&table, &conflicts, &diagnostics, &tool_orders(&st)),
         conflicts,
         diagnostics,
         generation: st.server_generation().to_string(),
     }
 });
+
+ep!(set_tool_priority(st, json req: pb::SetToolPriorityRequest) -> pb::SetToolPriorityResponse {
+    if req.auto != req.providers.is_empty() {
+        return Err(V2Error::invalid_argument("set either `providers` or `auto`"));
+    }
+    let tool = req.tool.strip_prefix("hya.tool/").unwrap_or(&req.tool);
+    let control = st.reload_control().ok_or_else(|| {
+        V2Error::failed_precondition("this server cannot change tool-priority.toml")
+    })?;
+    let providers = (!req.auto).then_some(req.providers.as_slice());
+    control.set_tool_order(tool, providers).await?;
+    pb::SetToolPriorityResponse {
+        mount: Some(tool_entry(&st.engine.bus_mount_table(), tool, &control.tool_orders())),
+        generation: st.server_generation().to_string(),
+    }
+});
+
+/// The entry of a tool, which has no mount while none of its providers runs.
+pub fn tool_entry(
+    table: &BusMountTable,
+    tool: &str,
+    orders: &BTreeMap<String, ToolOrder>,
+) -> pb::BusMountEntry {
+    let point = format!("hya.tool/{tool}");
+    if let Some(mount) = table.get(&point) {
+        let (conflicts, diags) = diagnostics_to_pb(table.diagnostics(), table);
+        return entry_to_pb(mount, &conflicts, &diags, orders);
+    }
+    let order = orders.get(tool);
+    let (domain, kind) = point_domain_and_kind(&point);
+    pb::BusMountEntry {
+        point,
+        domain,
+        kind,
+        topology: pb::BusMountTopology::ExclusiveStack as i32,
+        status: pb::BusMountStatus::Empty as i32,
+        set_by: set_by_pb(order),
+        provider_order: order.map(|o| o.providers.clone()).unwrap_or_default(),
+        ..Default::default()
+    }
+}
 
 // --- Logical API & Backward-Compatible Bundle API Resolution ---
 
@@ -884,6 +974,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn providers_that_do_not_run_keep_their_place() {
+        let ids = |ids: &[&str]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+        for (running, listed, merged) in [
+            (
+                &["p", "a", "z"][..],
+                &["b", "a", "z"][..],
+                &["p", "b", "a", "z"][..],
+            ),
+            (
+                &["a", "z"],
+                &["a", "b", "c", "z", "d"],
+                &["a", "b", "c", "z", "d"],
+            ),
+            (&["a", "z"], &[], &["a", "z"]),
+            (&[], &["b", "c"], &["b", "c"]),
+        ] {
+            assert_eq!(merged_order(ids(running), &ids(listed)), ids(merged));
+        }
+    }
+
+    #[test]
     fn converts_exclusive_conflict_and_pipeline_entries_to_proto() {
         let nodes = vec![
             MountNode::new(
@@ -929,7 +1040,12 @@ mod tests {
         assert_eq!(conflicts[0].fallback_owner, "builtin");
         assert_eq!(conflicts[0].status, pb::BusMountStatus::Fallback as i32);
 
-        let read_entry = entry_to_pb(table.get("hya.uri/read").unwrap(), &conflicts, &diags);
+        let read_entry = entry_to_pb(
+            table.get("hya.uri/read").unwrap(),
+            &conflicts,
+            &diags,
+            &BTreeMap::new(),
+        );
         assert_eq!(read_entry.domain, "hya.uri");
         assert_eq!(read_entry.kind, "uri");
         assert_eq!(read_entry.active_owner, "builtin");
@@ -939,10 +1055,16 @@ mod tests {
             table.get("hya.hook/tool.execute.before").unwrap(),
             &conflicts,
             &diags,
+            &BTreeMap::new(),
         );
         assert_eq!(hook_entry.pipeline_order, vec!["hya/direct-shell"]);
 
-        let events_entry = entry_to_pb(table.get("hya.events/turn").unwrap(), &conflicts, &diags);
+        let events_entry = entry_to_pb(
+            table.get("hya.events/turn").unwrap(),
+            &conflicts,
+            &diags,
+            &BTreeMap::new(),
+        );
         assert_eq!(events_entry.domain, "hya.events");
         assert_eq!(events_entry.kind, "events");
         assert_eq!(events_entry.topology, pb::BusMountTopology::FanOut as i32);
@@ -1036,7 +1158,7 @@ mod tests {
             let (conflicts, diags) = diagnostics_to_pb(table.diagnostics(), &table);
             assert_eq!(conflicts.len(), 1);
             assert_eq!(conflicts[0].point, "hya.api/files");
-            let shared = shared_tools(&table, &conflicts, &diags);
+            let shared = shared_tools(&table, &conflicts, &diags, &BTreeMap::new());
             assert_eq!(shared.len(), 1);
             let entry = &shared[0];
             assert_eq!(entry.status(), pb::BusMountStatus::Active);

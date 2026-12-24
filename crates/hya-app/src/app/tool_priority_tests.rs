@@ -558,3 +558,87 @@ fn protected_and_private_tools_are_not_listed() {
     h.refresh();
     assert!(!h.path().exists());
 }
+
+impl Host {
+    fn set(&self, tool: &str, providers: &[&str]) -> anyhow::Result<()> {
+        let providers: Vec<_> = providers.iter().map(ToString::to_string).collect();
+        let (runtime, installed) = (&self.runtime, &self.installed);
+        self.file.set_order(runtime, installed, tool, &providers)
+    }
+    fn reset(&self, tool: &str) -> anyhow::Result<()> {
+        let (runtime, installed) = (&self.runtime, &self.installed);
+        self.file.reset_order(runtime, installed, tool)
+    }
+}
+
+#[test]
+fn an_order_is_set_and_returned_to_hya() {
+    let mut h = Host::new();
+    h.install("acme/a", 1, "grep");
+    h.install("acme/b", 2, "grep, glob");
+    // Without a file, only the entry of this tool is written.
+    h.set("grep", &["acme/a"]).unwrap();
+    h.expect(&["grep: acme/a acme/b builtin (user)"]);
+    h.refresh();
+    let glob = "glob: acme/b builtin (auto)";
+    h.expect(&["grep: acme/a acme/b builtin (user)", glob]);
+    assert_eq!(h.in_use(), ["acme/a", "acme/b", "builtin", "acme/c"]);
+
+    // A tool with one provider can be ordered in advance.
+    h.set("read", &["acme/later"]).unwrap();
+    h.set("grep", &["builtin", "acme/b"]).unwrap();
+    let read = "read: acme/later builtin (user)";
+    h.expect(&["grep: builtin acme/b acme/a (user)", glob, read]);
+    let orders = h.file.read().unwrap();
+    assert!(orders["grep"].by_user && !orders["glob"].by_user);
+
+    h.reset("grep").unwrap();
+    h.reset("read").unwrap();
+    h.expect(&["grep: acme/b acme/a builtin (auto)", glob]);
+    // Hya goes on with the entry as with its own.
+    h.install("acme/c", 3, "grep");
+    h.restart();
+    h.expect(&["grep: acme/c acme/b acme/a builtin (auto)", glob]);
+}
+
+#[test]
+fn setting_one_order_keeps_the_edits_of_others() {
+    let mut h = Host::new();
+    h.install("acme/a", 1, "grep, glob");
+    h.refresh();
+    // Not seen by hya yet.
+    let glob = "[glob]\nproviders = [\"acme/a\", \"builtin\"]";
+    h.edit(
+        glob,
+        "# mine\n[glob]\nproviders = [\"builtin\", \"acme/a\"]",
+    );
+    h.set("grep", &["builtin"]).unwrap();
+    assert!(h.text().contains("# mine\n[glob]"), "{}", h.text());
+    assert!(h.file.read().unwrap()["glob"].by_user);
+    h.refresh();
+    let glob = "glob: builtin acme/a (user)";
+    h.expect(&["grep: builtin acme/a (user)", glob]);
+}
+
+#[test]
+fn a_refused_order_writes_nothing() {
+    let mut h = Host::new();
+    h.install("acme/a", 1, "grep");
+    h.refresh();
+    let text = h.text();
+    let error = |r: anyhow::Result<()>| format!("{:#}", r.unwrap_err());
+    let twice = ["builtin", "builtin"];
+    assert!(error(h.set("nope", &["acme/a"])).contains("unknown tool \"nope\""));
+    assert!(error(h.reset("nope")).contains("unknown tool \"nope\""));
+    assert!(error(h.set("grep", &["Bad id"])).contains("lists \"Bad id\""));
+    assert!(error(h.set("grep", &twice)).contains("twice"));
+    assert!(h.set("grep", &[]).is_err());
+    assert_eq!(h.text(), text);
+
+    let broken = "[grep]\nproviders = 1\n";
+    std::fs::write(h.path(), broken).unwrap();
+    for result in [h.set("grep", &["acme/a"]), h.reset("grep")] {
+        assert!(error(result).contains("grep.providers must be a list"));
+    }
+    assert_eq!(h.text(), broken);
+}

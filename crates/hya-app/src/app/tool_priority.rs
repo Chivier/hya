@@ -90,15 +90,7 @@ fn parse_entry(tool: &str, value: toml::Value) -> anyhow::Result<(Vec<String>, O
                 let list: Vec<String> = value
                     .try_into()
                     .map_err(|_| anyhow::anyhow!("{tool}.providers must be a list of strings"))?;
-                let mut seen = BTreeSet::new();
-                for id in &list {
-                    let plugin = id.strip_prefix(PLUGIN).is_some_and(|p| !p.is_empty());
-                    ensure!(
-                        plugin || id == BUILTIN_MOUNT_PEER || is_bundle_identity(id),
-                        "{tool}.providers lists {id:?}; expected publisher/name, plugin:<id> or \"builtin\""
-                    );
-                    ensure!(seen.insert(id), "{tool}.providers lists {id:?} twice");
-                }
+                check_providers(tool, &list)?;
                 providers = Some(list);
             }
             "set_by" => {
@@ -113,6 +105,19 @@ fn parse_entry(tool: &str, value: toml::Value) -> anyhow::Result<(Vec<String>, O
     }
     let providers = providers.with_context(|| format!("{tool}.providers is missing"))?;
     Ok((providers, set_by))
+}
+
+fn check_providers(tool: &str, list: &[String]) -> anyhow::Result<()> {
+    let mut seen = BTreeSet::new();
+    for id in list {
+        let plugin = id.strip_prefix(PLUGIN).is_some_and(|p| !p.is_empty());
+        ensure!(
+            plugin || id == BUILTIN_MOUNT_PEER || is_bundle_identity(id),
+            "{tool}.providers lists {id:?}; expected publisher/name, plugin:<id> or \"builtin\""
+        );
+        ensure!(seen.insert(id), "{tool}.providers lists {id:?} twice");
+    }
+    Ok(())
 }
 
 /// The entries that the file should have. `order` is the default order of
@@ -357,6 +362,8 @@ struct State {
     seen: Option<(u64, ConfigGeneration, Option<String>)>,
     /// The default order that the file was last brought up to date with.
     order: Option<ToolPriority>,
+    /// The entries in use.
+    orders: BTreeMap<String, ToolOrder>,
     error: Option<String>,
 }
 
@@ -434,6 +441,11 @@ impl ToolPriorityFile {
             }
         };
         state.error = None;
+        let orders = entries.iter().map(|(tool, e)| {
+            let (providers, by_user) = (e.providers.clone(), e.set_by == SetBy::User);
+            (tool.clone(), ToolOrder { providers, by_user })
+        });
+        state.orders = orders.collect();
         let user = entries.into_iter().filter(|(_, e)| e.set_by == SetBy::User);
         let user = user.map(|(tool, e)| (tool, e.providers)).collect();
         let after = match runtime.publish_tool_priority(user) {
@@ -527,6 +539,10 @@ impl ToolPriorityFile {
         Ok((text, entries, order))
     }
 
+    /// The entries that hya uses, as of the last refresh.
+    pub(crate) fn orders_in_use(&self) -> BTreeMap<String, ToolOrder> {
+        lock_unpoison(&self.state).orders.clone()
+    }
     /// The entries that the file has now.
     pub fn read(&self) -> anyhow::Result<BTreeMap<String, ToolOrder>> {
         let raw = read_opt(&self.path)?.unwrap_or_default();
@@ -537,6 +553,86 @@ impl ToolPriorityFile {
             (tool, ToolOrder { providers, by_user })
         });
         Ok(orders.collect())
+    }
+
+    /// Give `tool` the user's order. Providers that are not in `providers`
+    /// follow in the default order.
+    pub fn set_order(
+        &self,
+        runtime: &RuntimeRegistry,
+        installed: &VerifiedRegistrySnapshot,
+        tool: &str,
+        providers: &[String],
+    ) -> anyhow::Result<()> {
+        ensure!(!providers.is_empty(), "no providers for {tool}");
+        check_providers(tool, providers)?;
+        self.edit(runtime, installed, tool, |order| {
+            let rest = order.iter().filter(|id| !providers.contains(id));
+            Some(Entry {
+                providers: providers.iter().chain(rest).cloned().collect(),
+                set_by: SetBy::User,
+            })
+        })
+    }
+    /// Return `tool` to hya, which keeps it in the default order.
+    pub fn reset_order(
+        &self,
+        runtime: &RuntimeRegistry,
+        installed: &VerifiedRegistrySnapshot,
+        tool: &str,
+    ) -> anyhow::Result<()> {
+        self.edit(runtime, installed, tool, |order| {
+            (order.len() > 1).then(|| Entry {
+                providers: order.to_vec(),
+                set_by: SetBy::Auto,
+            })
+        })
+    }
+    /// Replace the entry of `tool` with what `entry` makes of its default
+    /// order. The other entries stay as they are.
+    fn edit(
+        &self,
+        runtime: &RuntimeRegistry,
+        installed: &VerifiedRegistrySnapshot,
+        tool: &str,
+        entry: impl FnOnce(&[String]) -> Option<Entry>,
+    ) -> anyhow::Result<()> {
+        let _lock = lock_for(&self.path)?;
+        let raw = read_opt(&self.path)?.unwrap_or_default();
+        let edited = parse(&self.path, &raw)?;
+        let order = self.default_order(runtime, installed, &edited);
+        let order = order.get(tool);
+        ensure!(
+            order.is_some() || edited.contains_key(tool),
+            "unknown tool {tool:?}: neither hya nor an installed bundle or a running plugin provides it"
+        );
+        let entry = entry(order.map_or(&[], Vec::as_slice));
+        let mut entries: Entries = edited
+            .into_iter()
+            .map(|(tool, (providers, set_by))| {
+                let set_by = set_by.unwrap_or(SetBy::User);
+                (tool, Entry { providers, set_by })
+            })
+            .collect();
+        entries.remove(tool);
+        entries.extend(entry.clone().map(|e| (tool.to_owned(), e)));
+        let text = render(&raw, &entries)?;
+        // As in `write`. Without a record, hya takes every `auto` entry for its own.
+        let mut record = self.record();
+        if let (Some(record), Some(entry)) = (&mut record, &entry) {
+            let versions = record.entry(tool.to_owned()).or_default();
+            versions.push(entry.clone());
+            self.write_record(record)?;
+        }
+        if text != raw {
+            save_doc(&self.path, &text)?;
+        }
+        if let Some(mut record) = record {
+            record.remove(tool);
+            record.extend(entry.map(|e| (tool.to_owned(), vec![e])));
+            self.write_record(&record)?;
+        }
+        Ok(())
     }
 
     fn default_order(

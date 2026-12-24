@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use crate::app::control::McpMap;
+use crate::app::tool_priority::ToolOrder;
 use crate::server::ApiError as V2Error;
 
 use super::launch::{DaemonSpec, upgrade_with_relay};
@@ -357,6 +358,39 @@ impl ServerReloader {
         })
     }
 
+    async fn edit_tool_order(
+        &self,
+        tool: &str,
+        providers: Option<&[String]>,
+    ) -> Result<(), V2Error> {
+        let _guard = self.gate.lock().await;
+        if self.flags.runtime.pure {
+            return Err(V2Error::failed_precondition(
+                "this daemon runs with --pure and does not use tool-priority.toml",
+            ));
+        }
+        if self.is_update_frozen() {
+            return Err(V2Error::failed_precondition(
+                "an update of hya is in progress",
+            ));
+        }
+        let before = self.state.server_generation();
+        let registry = self.state.engine.runtime_registry();
+        let runtime = registry.active_snapshot().generation();
+        // The default order needs the bundles that are installed now.
+        let bundles_changed = self
+            .catalog_refresh
+            .installed()
+            .refresh_if_changed(&registry)
+            .await?;
+        let edited = self
+            .catalog_refresh
+            .edit_tool_order(&registry, tool, providers);
+        let changed = registry.active_snapshot().generation() != runtime;
+        self.state.complete_reload(before, changed, bundles_changed);
+        edited.map_err(|e| V2Error::invalid_argument(format!("{e:#}")))
+    }
+
     async fn trigger_binary_upgrade(&self) -> Result<pb::ReloadServerResponse, V2Error> {
         let Some(paths) = crate::daemon::paths(&self.db) else {
             return Err(V2Error::failed_precondition(
@@ -409,6 +443,18 @@ impl ServerReloadControl for ServerReloader {
         binary: bool,
     ) -> Pin<Box<dyn Future<Output = Result<pb::ReloadServerResponse, V2Error>> + Send + '_>> {
         Box::pin(self.execute_reload(directory, binary))
+    }
+
+    fn tool_orders(&self) -> std::collections::BTreeMap<String, ToolOrder> {
+        self.catalog_refresh.tool_orders()
+    }
+
+    fn set_tool_order<'a>(
+        &'a self,
+        tool: &'a str,
+        providers: Option<&'a [String]>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), V2Error>> + Send + 'a>> {
+        Box::pin(self.edit_tool_order(tool, providers))
     }
 
     fn freeze_updates(&self, ttl: Duration) -> u64 {

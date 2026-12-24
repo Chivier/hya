@@ -414,6 +414,17 @@
         "x-server-streaming": false
       }
     },
+    "/v2/bus/priority": {
+      "put": {
+        "operationId": "Bus.SetToolPriority",
+        "summary": "Set the order of the providers of one tool, or return the tool to hya.",
+        "tags": [
+          "Bus"
+        ],
+        "x-grpc-method": "hya.v2.Bus.SetToolPriority",
+        "x-server-streaming": false
+      }
+    },
     "/v2/commands": {
       "get": {
         "operationId": "Catalog.ListCommands",
@@ -2467,6 +2478,15 @@
             "items": {
               "type": "string"
             }
+          },
+          "setBy": {
+            "$ref": "#/components/schemas/BusOrderSetBy"
+          },
+          "providerOrder": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
@@ -2633,6 +2653,36 @@
             "items": {
               "$ref": "#/components/schemas/BusDiagnostic"
             }
+          },
+          "generation": {
+            "type": "string"
+          }
+        }
+      },
+      "SetToolPriorityRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "tool": {
+            "type": "string"
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "auto": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SetToolPriorityResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "mount": {
+            "$ref": "#/components/schemas/BusMountEntry"
           },
           "generation": {
             "type": "string"
@@ -8056,6 +8106,15 @@
           "BUS_MOUNT_STATUS_FALLBACK",
           "BUS_MOUNT_STATUS_CONFLICT",
           "BUS_MOUNT_STATUS_EMPTY"
+        ]
+      },
+      "BusOrderSetBy": {
+        "type": "string",
+        "description": "Who decides the order of the providers of a tool.",
+        "enum": [
+          "BUS_ORDER_SET_BY_UNSPECIFIED",
+          "BUS_ORDER_SET_BY_AUTO",
+          "BUS_ORDER_SET_BY_USER"
         ]
       },
       "BusScopeTier": {

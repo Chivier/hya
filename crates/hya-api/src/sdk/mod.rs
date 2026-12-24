@@ -341,6 +341,7 @@ impl Client {
         list_bundle_apis(sess: Option<&str>, dir: Option<&str>) -> pb::ListBundleApisResponse : GET "/v2/bundle-apis", q = jq([sess.map(|v| format!("session={}", enc(v))), dir.map(|v| format!("directory={}", enc(v)))]);
         list_bus_mounts(sess: Option<&str>, dir: Option<&str>, kind: Option<&str>, conflicts_only: bool) -> pb::ListMountsResponse : GET "/v2/bus/mounts", q = jq([sess.map(|v| format!("session={}", enc(v))), dir.map(|v| format!("directory={}", enc(v))), kind.map(|v| format!("kind={}", enc(v))), conflicts_only.then(|| "conflictsOnly=true".into())]);
         inspect_bus_mount(point: &str, sess: Option<&str>, dir: Option<&str>) -> pb::InspectMountResponse : GET format!("/v2/bus/mounts/{}", enc(point)), q = jq([sess.map(|v| format!("session={}", enc(v))), dir.map(|v| format!("directory={}", enc(v)))]);
+        set_tool_priority(r: &pb::SetToolPriorityRequest) -> pb::SetToolPriorityResponse : PUT "/v2/bus/priority", b = r;
         list_bus_conflicts(sess: Option<&str>, dir: Option<&str>) -> pb::ListConflictsResponse : GET "/v2/bus/conflicts", q = jq([sess.map(|v| format!("session={}", enc(v))), dir.map(|v| format!("directory={}", enc(v)))]);
         reload_server(r: &pb::ReloadServerRequest) -> pb::ReloadServerResponse : POST "/v2/server:reload", b = r;
         reload_session(r: &pb::ReloadSessionRequest) -> pb::ReloadSessionResponse : POST format!("/v2/sessions/{}/reload", enc(&r.session)), b = r;
@@ -624,6 +625,7 @@ impl Sdk {
         list_interaction_members(id: &str, p: &pb::PageRequest) -> pb::ListInteractionMembersResponse : GET format!("/v2/interactions/{}/members", enc(id)), q = Some(pq(p));
         list_session_grants(id: &str, p: &pb::PageRequest) -> pb::ListSessionGrantsResponse : GET "/v2/permissions/grants", q = Some(format!("session={}&{}", enc(id), pq(p)));
         revoke_session_grant(id: &str, g: &str) -> bool : DELETE format!("/v2/permissions/grants/{}", enc(g)), q = Some(format!("session={}", enc(id))) => pb::RevokeSessionGrantResponse, field.revoked;
+        set_tool_priority(r: &pb::SetToolPriorityRequest) -> pb::SetToolPriorityResponse : PUT "/v2/bus/priority", b = r;
         get_settings() -> pb::SettingsState : GET "/v2/settings";
         update_settings(r: pb::UpdateSettingsRequest) -> pb::SettingsState : PATCH "/v2/settings", b = &r;
         list_providers() -> pb::ListProvidersResponse : GET "/v2/providers";
