@@ -363,8 +363,13 @@ Hya SDK has one release number, independent of the host and of bundle versions.
 Change `crates/hya-bundle-sdk/Cargo.toml`, mirror it in `crates/hya-bus/Cargo.toml`,
 refresh `Cargo.lock`, and prepend one `# X.Y.Z (patch|minor|major)` section to
 `sdk/CHANGELOG.md` for every SDK change. Include the impact, migration steps and
-replacement for deprecated APIs. Never rewrite previous entries. Rebase before
-merging if another SDK change landed first.
+replacement for deprecated APIs. Rebase before merging if another SDK change
+landed first.
+
+While the version on `main` has no `sdk-vX.Y.Z` tag, a change that fits its level
+joins it: keep the version and add the change to its entry. A change that needs a
+higher level takes the next version. Once a version is tagged, its entry is
+final. Never rewrite earlier entries.
 
 - **Patch**: fixes only, with no interface or observable behavior change.
 - **Minor**: add features or mark APIs deprecated without removing them. An

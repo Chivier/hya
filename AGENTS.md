@@ -101,7 +101,8 @@ or removing a crate, update its role, the crate map and affected tests together.
   Put UI tests in `packages/hya-tui/test` (`testRender`); real-PTY specs in
   `packages/hya-tui-web/e2e` only for terminal, daemon, transport, or bundle seams.
 - For SDK changes, bump the SDK version and its mirror and prepend a
-  `sdk/CHANGELOG.md` entry per `docs/developers/contributing.md#sdk-releases`.
+  `sdk/CHANGELOG.md` entry, or extend the entry of a version that has no tag
+  yet, per `docs/developers/contributing.md#sdk-releases`.
   Do not bump host versions or edit root `CHANGELOG.md` unless the user asks for a
   release; then follow `docs/developers/contributing.md#releasing`.
 

@@ -47,6 +47,36 @@ class SdkGate(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sdk.metadata((after | {file: read(file)}).__getitem__)
 
+    def test_unreleased_version_takes_more_changes(self):
+        path = 'crates/hya-bus/src/lib.rs'
+        history = '# 1.2.2 (patch)\n\nOlder notes.\n'
+        before = self.base | snapshot('1.2.3', 'minor', history)
+        def check(after, released=False):
+            return sdk.gate(before.__getitem__, after.__getitem__, {path, sdk.LOG}, lambda _: released)
+        more = before | {sdk.LOG: before[sdk.LOG].replace('notes.', 'notes. More.', 1)}
+        self.assertEqual(check(more), 'minor')
+        with self.assertRaisesRegex(ValueError, 'require a new version'):
+            check(more, released=True)
+        with self.assertRaisesRegex(ValueError, 'describe the change'):
+            check(before)
+        for old, new in [('(minor)', '(major)'), ('Older', 'Changed')]:
+            with self.assertRaisesRegex(ValueError, 'keep the level'):
+                check(more | {sdk.LOG: more[sdk.LOG].replace(old, new)})
+        # The level still limits what an unreleased version can take.
+        proto = 'proto/hya/v2/rpc.proto'
+        before[proto] = more[proto] = 'message M {\n  string foo = 1;\n}\n'
+        more[proto] = 'message M {\n}\n'
+        with self.assertRaisesRegex(ValueError, 'incompatible minor'):
+            sdk.gate(before.__getitem__, more.__getitem__, {proto}, lambda _: False)
+
+    @patch('sdk_release.git')
+    def test_tag_lookup_asks_origin(self, git):
+        git.return_value = b'abc\trefs/tags/sdk-v1.2.3\n'
+        self.assertTrue(sdk.tagged('1.2.3'))
+        git.assert_called_once_with('ls-remote', '--tags', 'origin', 'refs/tags/sdk-v1.2.3')
+        git.return_value = b''
+        self.assertFalse(sdk.tagged('1.2.3'))
+
     def test_code_comments_stay_in_the_entry(self):
         notes = 'Migration:\n\n```toml\n# Cargo.toml\nhya-bus = "1.3"\n```'
         after = self.base | snapshot('1.3.0', 'minor', self.base[sdk.LOG])

@@ -136,8 +136,13 @@ def check_interfaces(old, new, kind):
             raise ValueError(f"{row['name']}: keep the existing API through this SDK major")
 
 
-def gate(base, current, changed):
-    sdk, kind, _, history = metadata(current)
+def tagged(sdk):
+    """Ask origin: a shallow or stale clone may lack the tag."""
+    return bool(git('ls-remote', '--tags', 'origin', f'refs/tags/sdk-v{sdk}').strip())
+
+
+def gate(base, current, changed, released=lambda sdk: True):
+    sdk, kind, notes, history = metadata(current)
     previous = tomllib.loads(base(SDK))['package']['version']
     relevant = {f for f in changed if f.startswith(INPUTS) or f in FILES}
     if not relevant and changed & {'Cargo.toml', 'Cargo.lock'}:
@@ -146,16 +151,24 @@ def gate(base, current, changed):
     if not relevant and previous == sdk:
         return 'unchanged'
     if previous == sdk:
-        raise ValueError(f'SDK changes require a new version and changelog: {sorted(relevant)[:5]}')
-    check_step(previous, sdk, kind)
-    try:
-        old_log = base(LOG)
-    except FileNotFoundError:
-        if (previous, sdk) != ('0.1.0', '1.0.0'):
-            raise ValueError('missing previous SDK changelog') from None
-        old_log = ''
-    if history != old_log:
-        raise ValueError('prepend exactly one SDK entry; preserve released history')
+        if released(sdk):
+            raise ValueError(f'SDK changes require a new version and changelog: {sorted(relevant)[:5]}')
+        # Nobody can depend on a version without a tag, so it can take more changes.
+        _, old_kind, old_notes, old_history = metadata(base)
+        if (kind, history) != (old_kind, old_history):
+            raise ValueError(f'keep the level of unreleased SDK {sdk} and all earlier entries')
+        if notes == old_notes:
+            raise ValueError(f'describe the change in the {sdk} entry of {LOG}: {sorted(relevant)[:5]}')
+    else:
+        check_step(previous, sdk, kind)
+        try:
+            old_log = base(LOG)
+        except FileNotFoundError:
+            if (previous, sdk) != ('0.1.0', '1.0.0'):
+                raise ValueError('missing previous SDK changelog') from None
+            old_log = ''
+        if history != old_log:
+            raise ValueError('prepend exactly one SDK entry; preserve released history')
     if kind != 'major':
         if LEDGER in relevant:
             check_interfaces(json.loads(base(LEDGER)), json.loads(current(LEDGER)), kind)
@@ -200,7 +213,7 @@ def check_base(ref):
         return git('show', f'{commit}:{path}').decode()
     changed = set(git('diff', '--no-renames', '--name-only', '-z', commit, '--').decode().split('\0'))
     changed.update(git('ls-files', '-z', '--others', '--exclude-standard').decode().split('\0'))
-    return gate(prior, lambda path: (ROOT / path).read_text(), changed)
+    return gate(prior, lambda path: (ROOT / path).read_text(), changed, tagged)
 
 
 def assets(sdk):
