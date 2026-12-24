@@ -78,7 +78,8 @@ class SdkGate(unittest.TestCase):
             with patch('builtins.print') as out:
                 sdk.check_amended('1.2.3', notes, old, {'x'})
             return [c.args[0] for c in out.call_args_list]
-        self.assertEqual(warnings('New intro.\n\n- first item\n- second\n  item\n- third'), [])
+        self.assertEqual(warnings('Intro.\n\n- first item\n- second\n  item\n- third'), [])
+        self.assertRegex(''.join(warnings('- first item\n- second item\n- third')), '::warning .*removed: Intro')
         self.assertRegex(''.join(warnings('Intro.\n\n- first item\n- reworded')), '::warning .*- second item')
         for lost in ('x', 'Intro.\n\n- first item\n\nMore text.'):
             with self.assertRaisesRegex(ValueError, 'lost'):
@@ -184,7 +185,10 @@ class SdkGate(unittest.TestCase):
         sdk.check_newest(Mock(get=lambda path: {'object': {'sha': 'old'}}), '1.2.3', 'old')
         check(old, old)
         check(old | {'README.md': 'host only'}, old)
-        check(old | snapshot('1.3.0', history=old[sdk.LOG]), old)
+        next_version = snapshot('1.3.0', history=old[sdk.LOG])
+        check(next_version, old)
+        with self.assertRaisesRegex(ValueError, 'main completed SDK 1.2.3 after this commit'):
+            check(next_version, old | {sdk.LOG: old[sdk.LOG].replace('notes.', 'notes', 1)})
         for path in ('proto/hya/v2/message.proto', 'crates/hya-domain/src/lib.rs'):
             with self.assertRaisesRegex(ValueError, 'main has a newer SDK 1.2.3'):
                 check(old | {path: 'added later'}, old)

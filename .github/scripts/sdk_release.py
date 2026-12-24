@@ -65,6 +65,9 @@ def check_newest(client, sdk, sha):
         return {(e['path'], e['mode'], e['sha']) for e in tree['tree'] if e['type'] != 'tree'}
     tagged_files, main_files = reader(sha), reader(main)
     if tomllib.loads(main_files(SDK))['package']['version'] != sdk:
+        # The gate keeps the last entry of a superseded version, and every SDK change extends its entry.
+        if not main_files(LOG).endswith('\n' + tagged_files(LOG)):
+            raise ValueError(f'main completed SDK {sdk} after this commit; tag the last commit of that version instead')
         return
     changed = {path for path, _, _ in files(sha) ^ files(main)}
     if relevant := sdk_changes(tagged_files, main_files, changed):
@@ -170,20 +173,26 @@ def sdk_changes(base, current, changed):
     return relevant
 
 
+def blocks(notes):
+    """The paragraphs and list items of an entry, each on one line."""
+    return [' '.join(block.split()) for block in re.split(r'\n\s*\n|\n(?=- )', notes) if block.strip()]
+
+
 def items(notes):
-    """The list items of an entry, each on one line."""
-    return [' '.join(item.split()) for item in re.findall(r'^- .*(?:\n(?!- )[ \t]+\S.*)*', notes, re.M)]
+    return [block for block in blocks(notes) if block.startswith('- ')]
 
 
 def check_amended(sdk, notes, old_notes, relevant):
     if ' '.join(notes.split()) == ' '.join(old_notes.split()):
         raise ValueError(f'describe the change in the {sdk} entry of {LOG}: {sorted(relevant)[:5]}')
-    before, after = items(old_notes), items(notes)
-    if len(after) < len(before):
-        raise ValueError(f'the {sdk} entry of {LOG} lost {len(before) - len(after)} list item(s) of earlier changes')
-    for item in before:
-        if item not in after:
-            print(f'::warning file={LOG}::Unreleased SDK {sdk} note changed or removed: {item}')
+    lost = len(items(old_notes)) - len(items(notes))
+    if lost > 0:
+        raise ValueError(f'the {sdk} entry of {LOG} lost {lost} list item(s) of earlier changes; '
+                         'if you revert a change, keep its item and say that it was reverted')
+    after = blocks(notes)
+    for block in blocks(old_notes):
+        if block not in after:
+            print(f'::warning file={LOG}::Unreleased SDK {sdk} note changed or removed: {block}')
 
 
 def tagged(sdk):
