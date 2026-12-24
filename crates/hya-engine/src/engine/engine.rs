@@ -354,16 +354,6 @@ impl SessionEngine {
         previous.id + 1
     }
 
-    /// Publish the user's `[tools.priority]`. Idle sessions pick it up on their
-    /// next turn. Active turns stay pinned.
-    pub fn publish_tool_priority(
-        &self,
-        priority: crate::engine::mount_table::ToolPriority,
-    ) -> Result<hya_domain::domain::ConfigGeneration, crate::engine::RuntimeRefreshError> {
-        let generation = self.runtime.publish_tool_priority(priority)?;
-        self.scope_invalidations.advance();
-        Ok(generation)
-    }
     pub fn with_model_fallbacks(mut self, f: HashMap<ModelRef, Vec<ModelRef>>) -> Self {
         self.model_fallbacks = model_fallbacks(f);
         self.sync_builder_generation();

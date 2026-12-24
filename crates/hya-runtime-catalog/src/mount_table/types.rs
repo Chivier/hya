@@ -11,8 +11,9 @@ pub use hya_domain::domain::bus_mount::{
 };
 use hya_domain::domain::effects::EffectClass;
 
-/// The user's order of the providers of each tool name (`[tools.priority]`).
-/// The first listed provider that is present ranks highest.
+/// An order of the providers of each tool name, highest first. As the user's
+/// order (`tool-priority.toml`), it ranks above the default one. Providers
+/// that it does not list follow.
 pub type ToolPriority = BTreeMap<String, Vec<String>>;
 
 /// A single registered mount candidate before adjudication.

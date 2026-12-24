@@ -396,7 +396,7 @@ See [Configuration Reference](configuration.md) for file schemas and precedence.
 | Command | Description |
 | --- | --- |
 | `hya config schema [config\|models\|profile\|tui\|permissions] [-o, --output <PATH>]` | Emit the Draft 2020-12 JSON Schema for the given file kind (defaults to `config` on `stdout`). |
-| `hya config validate [--dir <PATH>] [--json]` | Validate `config.toml`, profile chain, applicable registered Project configs, `models.toml`, `permissions.toml` + active preset, and `tui.toml` (`version = 2`). |
+| `hya config validate [--dir <PATH>] [--json]` | Validate `config.toml`, profile chain, applicable registered Project configs, `models.toml`, `permissions.toml` + active preset, `tool-priority.toml`, and `tui.toml` (`version = 2`). |
 | `hya config show [--effective] [--json]` | Print merged config as JSON with secrets masked as `<redacted>`. `--effective` annotates each key with its source layer (`provenance` in `--json`). |
 | `hya config paths [--json]` | Print resolved XDG/`HYA_HOME` roots, config/data/state/cache file paths, the active profile's state directory (`profile_state_dir`), and active profile/Project files. |
 | `hya profile list` | List standalone `profiles/*.toml` names and descriptions. |

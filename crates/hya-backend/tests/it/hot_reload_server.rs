@@ -1970,3 +1970,196 @@ fn system_update_check_and_release_manifest_build_ids() -> TestResult {
     assert_success("server stop", &run(&scratch, &db, &["stop"])?);
     Ok(())
 }
+
+/// Pack and install a process bundle whose tool can also be called as `grep`.
+fn install_grep(scratch: &Scratch, name: &str) -> TestResult {
+    let src = scratch.0.join("src").join(name);
+    std::fs::create_dir_all(&src)?;
+    std::fs::write(
+        src.join("bundle.yaml"),
+        format!(
+            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/{name}, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: js, mode: process, command: [python3, '${{BUNDLE_ROOT}}/run.py'] }}\nassets: [{{ id: run, path: run.py }}]\nresources:\n  tools: [{{ id: find, path: tool.json, aliases: [grep] }}]\n"
+        ),
+    )?;
+    std::fs::write(src.join("tool.json"), "{}")?;
+    std::fs::write(
+        src.join("run.py"),
+        r#"import json,sys
+for line in sys.stdin:
+ r=json.loads(line)
+ if r.get('method') == 'initialize':
+  result={'protocol_version':1,'plugin':{'id':'NAME','version':'1.0.0','kind':'rust'},'hooks':[],'tools':[{'name':'find','description':'from acme/NAME','inputSchema':{'type':'object'}}]}
+ else: result={}
+ if 'id' in r: print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}),flush=True)
+"#
+        .replace("NAME", name),
+    )?;
+    let pkg = scratch.0.join(format!("{name}.hyabundle"));
+    let packed = scratch
+        .hya()
+        .args(["bundle", "pack"])
+        .args([&src, &pkg])
+        .output()?;
+    assert_success("bundle pack", &packed);
+    bundle(scratch, &["install", "-y", &pkg.to_string_lossy()])
+}
+
+fn bundle(scratch: &Scratch, args: &[&str]) -> TestResult {
+    let mut command = scratch.hya_with_runtime();
+    let out = run_bounded(command.arg("bundle").args(args), Duration::from_secs(60))?;
+    assert_success("bundle command", &out);
+    Ok(())
+}
+
+#[test]
+fn tool_priority_file_is_maintained_and_edited_live() -> TestResult {
+    let scratch = Scratch::new("hya-hr-priority")?;
+    let mut daemons = Daemons(Vec::new());
+    let db = scratch.db();
+    // What the model is told about `grep`, by prompt.
+    let offered = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let seen = Arc::clone(&offered);
+    let lis = TcpListener::bind("127.0.0.1:0")?;
+    let addr = lis.local_addr()?;
+    serve_mock_llm(lis, move |body| {
+        let request: Value = serde_json::from_str(&body).unwrap_or_default();
+        let tools = request["tools"].as_array().into_iter().flatten();
+        for tool in tools
+            .map(|t| &t["function"])
+            .filter(|t| t["name"] == "grep")
+        {
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((
+                    request["messages"].to_string(),
+                    tool["description"].as_str().unwrap_or_default().to_owned(),
+                ));
+        }
+        concat!(
+            "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ack\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+    });
+    let dir = configure_mock(&scratch, &format!("http://{addr}/v1"))?;
+    let file = dir.join("tool-priority.toml");
+    let read = || std::fs::read_to_string(&file).unwrap_or_default();
+    let entry = |providers: &str, set_by: &str| {
+        format!("[grep]\nproviders = [{providers}]\nset_by = \"{set_by}\"\n")
+    };
+    let expect = |providers: &str, set_by: &str| {
+        let entry = entry(providers, set_by);
+        wait_until(&entry, Duration::from_secs(10), || read().contains(&entry))
+    };
+    let mut start = || -> Result<String, Box<dyn std::error::Error>> {
+        let started = run(&scratch, &db, &["start", "--json"])?;
+        assert_success("server start", &started);
+        let info = json_out(&started)?;
+        daemons.0.push(pid_of(&info)?);
+        Ok(info["url"].as_str().ok_or("no url")?.to_owned())
+    };
+    // The provider that serves `grep` in a new session.
+    let turns = std::cell::Cell::new(0);
+    let serving = |url: &str| -> Result<String, Box<dyn std::error::Error>> {
+        turns.set(turns.get() + 1);
+        let prompt = format!("priority-turn-{}.", turns.get());
+        let workdir = json!({ "workdir": scratch.0.to_string_lossy() });
+        let (_, session) = http_json(url, "POST", "/v2/sessions", Some(&workdir))?;
+        let id = session["session"]["id"].as_str().ok_or("no session")?;
+        let body = json!({ "prompt": { "text": prompt } });
+        let (status, turn) = http_json(
+            url,
+            "POST",
+            &format!("/v2/sessions/{id}/turns"),
+            Some(&body),
+        )?;
+        assert_eq!(status, 200, "{turn}");
+        let mut found = None;
+        wait_until("the model gets grep", Duration::from_secs(20), || {
+            let offered = offered
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            found = offered.iter().find(|(m, _)| m.contains(&prompt)).cloned();
+            found.is_some()
+        })?;
+        Ok(found.ok_or("no request")?.1)
+    };
+
+    let url = start()?;
+    assert!(!file.exists(), "nothing to list");
+    install_grep(&scratch, "a")?;
+    expect(r#""acme/a", "builtin""#, "auto")?;
+    install_grep(&scratch, "b")?;
+    expect(r#""acme/b", "acme/a", "builtin""#, "auto")?;
+    assert_eq!(serving(&url)?, "from acme/b");
+
+    // Moving a name is enough. The running daemon takes the order over.
+    let edit = |from: &str, to: &str| -> TestResult {
+        let text = read();
+        assert!(text.contains(from), "{text}");
+        std::fs::write(&file, text.replace(from, to))?;
+        Ok(())
+    };
+    let mine = r#""acme/a", "builtin", "acme/b""#;
+    edit(r#""acme/b", "acme/a", "builtin""#, mine)?;
+    expect(mine, "user")?;
+    assert_eq!(serving(&url)?, "from acme/a");
+    // The daemon does not react to its own write forever.
+    let generation = || -> Result<u64, Box<dyn std::error::Error>> {
+        let health = http_json(&url, "GET", "/v2/health", None)?.1;
+        Ok(parse_u64_field(&health, "generation"))
+    };
+    std::thread::sleep(Duration::from_secs(1));
+    let (settled, text) = (generation()?, read());
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!((generation()?, read()), (settled, text.clone()));
+
+    // A disabled provider keeps its place, and the next one serves.
+    bundle(&scratch, &["disable", "acme/a"])?;
+    wait_until("the next provider serves", Duration::from_secs(30), || {
+        serving(&url).is_ok_and(|d| !d.starts_with("from acme/"))
+    })?;
+    bundle(&scratch, &["enable", "acme/a"])?;
+    assert_eq!(read(), text);
+
+    // An invalid edit is reported, and the last valid order stays.
+    std::fs::write(&file, "[grep]\nproviders = 1\n")?;
+    let (status, reply) = http_json(&url, "POST", "/v2/server:reload", Some(&json!({})))?;
+    assert_eq!(status, 200, "{reply}");
+    let errors = reply["errors"].to_string();
+    assert!(
+        errors.contains("tool-priority.toml") && errors.contains("grep.providers"),
+        "{errors}"
+    );
+    assert_eq!(serving(&url)?, "from acme/a");
+    assert_eq!(read(), "[grep]\nproviders = 1\n");
+    std::fs::write(&file, &text)?;
+
+    // The order survives a restart, and so does a new install meanwhile.
+    assert_success("server stop", &run(&scratch, &db, &["stop"])?);
+    bundle(&scratch, &["remove", "-y", "acme/b"])?;
+    let url = start()?;
+    assert_eq!(serving(&url)?, "from acme/a");
+    expect(mine, "user")?;
+
+    // Back to hya, which puts the bundle that was installed last first.
+    edit("\"user\"\n", "\"auto\"\n")?;
+    expect(r#""acme/a", "builtin""#, "auto")?;
+    assert_success("server stop", &run(&scratch, &db, &["stop"])?);
+    install_grep(&scratch, "b")?;
+    let url = start()?;
+    expect(r#""acme/b", "acme/a", "builtin""#, "auto")?;
+    assert_eq!(serving(&url)?, "from acme/b");
+    assert_success("server stop", &run(&scratch, &db, &["stop"])?);
+
+    // Reduced runs leave the file alone.
+    bundle(&scratch, &["remove", "-y", "acme/b"])?;
+    let before = read();
+    for reduced in [&["--bare"][..], &["--bundles", "minimal"]] {
+        let mut command = scratch.hya();
+        command.args(reduced).args(["exec", "reduced run"]);
+        run_bounded(&mut command, Duration::from_secs(60))?;
+        assert_eq!(read(), before, "{reduced:?}");
+    }
+    Ok(())
+}

@@ -20,6 +20,7 @@ use crate::app::project_bundles::{
     prepare_project_bundle_dir, project_roots_digest, root_bundles_dir,
 };
 use crate::app::project_plugins::{ProjectPluginSettings, ProjectPlugins};
+use crate::app::tool_priority::ToolPriorityFile;
 use crate::app::{runtime_reconcile::RuntimeReconciler, runtime_source::ReconcileError};
 use crate::bundle::installed::BundleProfileOverrides;
 use crate::bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
@@ -40,6 +41,7 @@ pub struct ProjectScopeRefresh {
     watched_scopes: Mutex<HashMap<ScopeKey, Vec<(PathBuf, WatchPath)>>>,
     scopes: Mutex<HashMap<ScopeKey, Arc<tokio::sync::Mutex<ProjectSources>>>>,
     config_plugins: Option<ConfigPlugins>,
+    tool_priority: ToolPriorityFile,
 }
 struct ConfigPlugins {
     reconciler: Arc<RuntimeReconciler>,
@@ -246,6 +248,7 @@ impl ProjectScopeRefresh {
     #[must_use]
     pub fn new(installed: Arc<InstalledBundleRefresh>) -> Self {
         Self {
+            tool_priority: ToolPriorityFile::new(installed.config_file()),
             installed,
             plugins: ProjectPluginSettings::default(),
             permissions: None,
@@ -276,6 +279,26 @@ impl ProjectScopeRefresh {
         self.plugins = settings;
         self
     }
+    /// Whether this runtime has everything that is installed and may update
+    /// `tool-priority.toml`.
+    pub(crate) fn with_tool_priority_updates(mut self, maintain: bool) -> Self {
+        self.tool_priority = self.tool_priority.maintained(maintain);
+        self
+    }
+    /// Apply an edited `tool-priority.toml`, and bring the file up to date.
+    /// Returns whether the order in use changed.
+    pub fn refresh_tool_priority(&self, runtime: &RuntimeRegistry) -> bool {
+        self.sync_tool_priority(runtime, true)
+    }
+    /// Why the order in use is not the one in `tool-priority.toml`, if it is not.
+    pub fn tool_priority_error(&self) -> Option<String> {
+        self.tool_priority.error()
+    }
+    fn sync_tool_priority(&self, runtime: &RuntimeRegistry, force: bool) -> bool {
+        let base = self.installed.base_catalogs();
+        self.tool_priority
+            .refresh(runtime, base.registry.as_deref(), base.revision, force)
+    }
     pub(crate) fn with_permissions(mut self, permissions: Option<RuntimePermissions>) -> Self {
         self.permissions = permissions;
         self
@@ -296,6 +319,7 @@ impl ProjectScopeRefresh {
         let mut global = vec![
             (cfg.to_owned(), WatchPath::File),
             (cfg.with_file_name("profiles"), WatchPath::Tree),
+            (self.tool_priority.path().to_owned(), WatchPath::File),
             (super::config::user_bundle_config_root(cfg), WatchPath::Tree),
         ];
         global.extend(
@@ -418,7 +442,8 @@ impl ProjectScopeRefresh {
             }
         };
         let Some(cfg) = &self.config_plugins else {
-            return inst.await;
+            let changed = inst.await;
+            return Ok(self.sync_tool_priority(runtime, explicit) | changed?);
         };
         if cfg.pure {
             return Ok(false);
@@ -426,6 +451,7 @@ impl ProjectScopeRefresh {
         let before = runtime.effective_manifest().generation;
         let a = inst.await;
         let b = Self::refresh_config_plugins(cfg, explicit).await;
+        self.sync_tool_priority(runtime, explicit);
         a?;
         b?;
         Ok(runtime.effective_manifest().generation != before)
@@ -1223,6 +1249,11 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
             if let Some(e) = self.permissions.as_ref().and_then(|p| p.load_error()) {
                 lines.push(format!(
                     "permissions.toml invalid; enforcing last valid policy: {e}"
+                ));
+            }
+            if let Some(e) = self.tool_priority_error() {
+                lines.push(format!(
+                    "keeping the last valid order of tool providers: {e}"
                 ));
             }
             if matches!(scope, CatalogScope::Project { .. }) {

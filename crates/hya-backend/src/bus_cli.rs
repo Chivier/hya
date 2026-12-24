@@ -12,7 +12,8 @@ use hya_api::sdk::Sdk;
 use hya_api::v2 as pb;
 use hya_domain::domain::bus_mount::{ExecutionMode, MountTopology, ScopeTier};
 
-use crate::app::config::{self, active_config_path, load_effective_config};
+use crate::app::config::{self, active_config_path};
+use crate::app::tool_priority::ToolPriorityFile;
 use crate::cli_args::BusCommand;
 use crate::cli_io::{print_json, write_stdout_ok};
 use crate::engine::mount_table::{BusMountTable, MountNode};
@@ -101,8 +102,14 @@ async fn build_offline_table(rt: &crate::app::RuntimeFlags) -> Result<BusMountTa
         }
     }
 
-    let config = load_effective_config(&active_config_path(), &[])?;
-    let priority = config.settings.tool_priority();
+    // As in the daemon, `--pure` ignores the file.
+    let orders = if rt.pure {
+        BTreeMap::new()
+    } else {
+        ToolPriorityFile::new(&active_config_path()).read()?
+    };
+    let user = orders.into_iter().filter(|(_, order)| order.by_user);
+    let priority = user.map(|(tool, order)| (tool, order.providers)).collect();
     Ok(BusMountTable::build(nodes, &priority))
 }
 

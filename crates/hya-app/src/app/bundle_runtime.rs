@@ -293,7 +293,7 @@ impl crate::engine::RuntimeSourceOwner for BundleOwner {
     }
 }
 
-fn is_native_runtime(b: &Bundle) -> bool {
+pub(super) fn is_native_runtime(b: &Bundle) -> bool {
     b.runtime()
         .is_some_and(|rt| rt.kind == crate::bundle::PreparedRuntimeKind::Native)
 }
