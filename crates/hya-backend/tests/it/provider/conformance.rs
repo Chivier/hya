@@ -616,7 +616,7 @@ fn openai_chat_reasoning_content_decoding_replay_and_deepseek_empty_padding() {
             turn2_body["messages"][1]["reasoning_content"], "",
             "turn 2 rt=0 should carry empty reasoning_content for {model_id}"
         );
-        assert_eq!(turn2_body["messages"][1]["content"], "");
+        assert_eq!(turn2_body["messages"][1]["content"], "ok");
 
         let mut turn3 = turn2.clone();
         let mut step2 = turn2.messages[1].clone();
