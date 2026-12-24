@@ -576,6 +576,49 @@ mod tests {
         );
     }
 
+    /// Every hook that a built-in driver offers must be declared in its
+    /// manifest, or the default policy hides it without an error.
+    #[test]
+    fn built_in_drivers_may_reach_the_hooks_they_offer() -> anyhow::Result<()> {
+        use crate::bundle::{BundleSource, SourceFile, prepare::prepare_package};
+        let policy = Policy::from_path(None);
+        for (id, manifest, hooks) in [
+            (
+                "hya/goal",
+                include_str!("../../../../../../bundle/builtin/goal/bundle.yaml"),
+                &["evaluate"][..],
+            ),
+            (
+                "hya/loop",
+                include_str!("../../../../../../bundle/builtin/loop/bundle.yaml"),
+                &["verifier", "planner", "should_stop"],
+            ),
+        ] {
+            // The rest of the manifest needs the bundle's files.
+            let consumes = manifest
+                .split_once("\n  consumes:\n")
+                .map_or("", |(_, s)| s);
+            let manifest = format!(
+                "kind: Bundle\nschema_version: 2\nidentity: {{ id: {id}, version: 1.0.0, \
+                 publisher: hya }}\nmounts:\n  consumes:\n{consumes}"
+            );
+            let files = vec![SourceFile::new("bundle.yaml", manifest)];
+            let catalog = prepare_package(BundleSource::new("manifest", files))?;
+            let mounts = crate::bundle::effective_mounts(&catalog.bundles()[0]);
+            let mut targets = HashSet::new();
+            for consume in &mounts.consumes {
+                targets.insert(consume.effective_point()?.canonical());
+            }
+            policy.register_declared_consumes(id, targets);
+            for hook in hooks {
+                let point = format!("hya.hook/{id}:{hook}");
+                let decision = policy.snapshot().route_decision(id, &point, false);
+                assert_eq!(decision, RouteDecision::Allow, "{point}");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_layer_owner_delegates_without_consumes_until_a_policy_denies() -> anyhow::Result<()> {
         let session = SessionId::new();
