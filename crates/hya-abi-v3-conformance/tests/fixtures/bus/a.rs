@@ -3,10 +3,10 @@
 use hya_bus::bus::{
     self, ExecuteCapabilityRequest, ExecuteCapabilityResponse, MountBuilder, provider,
 };
-use hya_bus::dispatch::bundle::hook;
+use hya_bus::dispatch::bundle::{bundle_api, hook};
 use hya_bus::status::*;
 use hya_bus::wire::{
-    bundle as b,
+    self as w, bundle as b,
     handshake::{DescribeResponse, Registration, registration},
 };
 use hya_bus::{AttachmentData, BundleAuthor, CallContext, CallError, Packet, Router};
@@ -20,14 +20,29 @@ impl BundleAuthor for Basic {
     }
     fn describe(&self) -> DescribeResponse {
         let mut d = DescribeResponse {
-            registrations: vec![Registration {
-                handle: 1,
-                interface_id: hook::ID,
-                descriptor: Some(registration::Descriptor::Hook(b::HookRegistration {
-                    declared_points: vec!["test/bus-a:legacy".into()],
-                    ..Default::default()
-                })),
-            }],
+            registrations: vec![
+                Registration {
+                    handle: 1,
+                    interface_id: hook::ID,
+                    descriptor: Some(registration::Descriptor::Hook(b::HookRegistration {
+                        declared_points: vec!["test/bus-a:legacy".into()],
+                        ..Default::default()
+                    })),
+                },
+                Registration {
+                    handle: 2,
+                    interface_id: bundle_api::ID,
+                    descriptor: Some(registration::Descriptor::Api(b::ApiRegistration {
+                        endpoints: vec![b::Endpoint {
+                            id: "hold".into(),
+                            method: w::HttpMethod::Post as i32,
+                            scope: b::ApiScope::Session as i32,
+                            path: "/hold".into(),
+                            ..Default::default()
+                        }],
+                    })),
+                },
+            ],
             ..Default::default()
         };
         bus::offer(&mut d, 42, "normalize", false, [contract::spec(1)]);
@@ -43,6 +58,7 @@ impl BundleAuthor for Basic {
     fn route(router: &mut Router<Self>) {
         hya_bus::register_interface!(router, provider);
         hya_bus::register_interface!(router, hook);
+        hya_bus::register_interface!(router, bundle_api);
     }
 }
 
@@ -56,6 +72,23 @@ impl hook::Handler<CallContext<'_>, AttachmentData> for Basic {
         let out = hya_bus::conversion::json(&mut reply, &serde_json::json!("legacy"))?;
         reply.message.output = Some(out);
         Ok(reply)
+    }
+}
+
+/// `POST /hold` returns only when it is cancelled, and records that.
+impl bundle_api::Handler<CallContext<'_>, AttachmentData> for Basic {
+    async fn handle(
+        &self,
+        ctx: &CallContext<'_>,
+        req: Packet<b::HandleRequest, AttachmentData>,
+    ) -> Result<Packet<w::BundleApiResult, AttachmentData>, CallError> {
+        let body: serde_json::Value = hya_bus::conversion::decode_body(&req, &req.message.body)?
+            .ok_or(STATUS_INVALID_ARGUMENT)?;
+        let marker = std::path::Path::new(body["marker"].as_str().ok_or(STATUS_INVALID_ARGUMENT)?);
+        std::fs::create_dir(marker).map_err(|_| STATUS_INTERNAL)?;
+        ctx.cancellation().cancelled().await;
+        std::fs::create_dir(marker.join("cancelled")).map_err(|_| STATUS_INTERNAL)?;
+        Err(STATUS_CANCELLED.into())
     }
 }
 

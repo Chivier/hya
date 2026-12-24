@@ -2,6 +2,7 @@
 //! never a transferable reference to the selected implementation.
 use std::sync::Arc;
 
+use crate::bundle_apis::SourceApis;
 use futures::future::BoxFuture;
 use hya_domain::domain::SessionId;
 use hya_tool_runtime::tool::call_chain::{CallChain, ChainRefused};
@@ -208,7 +209,7 @@ pub struct StreamHandler {
 }
 
 /// Outcome of calling one layer of an exclusive stack.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum LayerReply {
     Served {
         provider: String,
@@ -217,11 +218,14 @@ pub enum LayerReply {
         payload: Vec<u8>,
     },
     /// The layer was selected but exports no capability handler for the
-    /// point. Nothing ran. An adapter for that mount kind may still serve it.
+    /// point. Nothing ran.
     Unhandled {
         provider: String,
         instance: u64,
         cursor: usize,
+        /// The bundle API of the selected generation, which can still serve a
+        /// `hya.api/*` point.
+        apis: Option<SourceApis>,
         payload: Vec<u8>,
     },
 }

@@ -1,6 +1,7 @@
 //! `test_bus_layer` owns the top of several stacks and delegates below itself.
 use super::*;
 use crate::app::config::{BusConfigFile, BusRouteAction, BusRouteRuleFile};
+use crate::tool::host_runtime::DriverReport;
 
 const CLIENT: &str = "test/bus-client";
 const LAYER: &str = "test/bus-layer";
@@ -15,6 +16,13 @@ fn route(caller: &str, target: &str, action: BusRouteAction) -> BusRouteRuleFile
 
 /// Install the client, the delegating bundle and its lower layer.
 async fn layered(agents: &PreparedCatalog, scripts: Vec<Vec<FakeStep>>) -> Fixture {
+    refreshable(agents, scripts).await.0
+}
+
+async fn refreshable(
+    agents: &PreparedCatalog,
+    scripts: Vec<Vec<FakeStep>>,
+) -> (Fixture, InstalledBundleRefresh) {
     let f = Fixture::build_with_policy(scripts, false, false, Vec::new(), None, None).await;
     let path = f._dir.path().join("registry.sqlite3");
     let registry = test_registry::connect(path.to_str().unwrap())
@@ -34,14 +42,14 @@ async fn layered(agents: &PreparedCatalog, scripts: Vec<Vec<FakeStep>>) -> Fixtu
     {
         install_host_peer(&registry, &prepare(name, capabilities), revision as u8 + 2).await;
     }
-    assert!(
-        refresh
-            .refresh_explicit(&f.engine.runtime_registry())
-            .await
-            .unwrap()
-    );
+    publish(&f, &refresh).await;
     f.engine.refresh_session_bundles(f.root).await.unwrap();
-    f
+    (f, refresh)
+}
+
+async fn publish(f: &Fixture, refresh: &InstalledBundleRefresh) {
+    let runtime = f.engine.runtime_registry();
+    assert!(refresh.refresh_explicit(&runtime).await.unwrap());
 }
 
 fn allow(f: &Fixture, denied: &[&str]) {
@@ -49,6 +57,8 @@ fn allow(f: &Fixture, denied: &[&str]) {
         "hya.api/layered",
         "hya.api/alone",
         "hya.api/host-peer",
+        "hya.api/bus-a",
+        "hya.api/bus-layer",
         "hya.tool/read",
         "test/text/normalize",
     ];
@@ -57,6 +67,7 @@ fn allow(f: &Fixture, denied: &[&str]) {
         routes: points
             .map(|point| route(CLIENT, point, BusRouteAction::Allow))
             .into_iter()
+            .chain([route(LAYER, "hya.api/bus-layer", BusRouteAction::Allow)])
             .chain(
                 denied
                     .iter()
@@ -67,6 +78,15 @@ fn allow(f: &Fixture, denied: &[&str]) {
 }
 
 async fn drive(f: &Fixture, args: Value) -> Value {
+    let report = run(f, args, CancellationToken::new()).await.unwrap();
+    serde_json::from_str(&report.stdout).unwrap()
+}
+
+async fn run(
+    f: &Fixture,
+    args: Value,
+    cancel: CancellationToken,
+) -> Result<DriverReport, HostError> {
     let driver = f
         .engine
         .runtime_registry()
@@ -79,14 +99,9 @@ async fn drive(f: &Fixture, args: Value) -> Value {
         workdir: f._dir.path().into(),
         args,
     };
-    let report = tokio::time::timeout(
-        Duration::from_secs(15),
-        driver.run(request, CancellationToken::new()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    serde_json::from_str(&report.stdout).unwrap()
+    tokio::time::timeout(Duration::from_secs(15), driver.run(request, cancel))
+        .await
+        .unwrap()
 }
 
 /// Call `point` and return what its top layer got from the layer below.
@@ -111,18 +126,22 @@ async fn hya_bus_native_layers_delegate_capabilities_and_apis() {
         below(&f, "test/text/normalize", json!("  x")).await,
         json!({ "provider": "test/bus-a", "revision": 1, "payload": "\"  x\"" })
     );
-    // Without a capability handler, the next layer answers through its API.
-    let api = below(
-        &f,
-        "hya.api/host-peer",
-        json!({ "method": "POST", "path": "/offer", "session": f.root.to_string() }),
-    )
-    .await;
-    assert_eq!(api["provider"], ID, "{api}");
-    let answer: Value = serde_json::from_str(api["payload"].as_str().unwrap()).unwrap();
-    assert_eq!(answer["status"], 200);
+    // Without a capability handler, the next layer answers through its API. It
+    // inherits the session, which the payload may only repeat.
+    let offer = |session: Value| json!({ "method": "POST", "path": "/offer", "session": session });
+    for session in [Value::Null, json!(f.root.to_string())] {
+        let api = below(&f, "hya.api/host-peer", offer(session)).await;
+        assert_eq!(api["provider"], ID, "{api}");
+        let answer: Value = serde_json::from_str(api["payload"].as_str().unwrap()).unwrap();
+        assert_eq!(answer["status"], 200);
+    }
 
     let error = async |point: &str, payload| below(&f, point, payload).await["error"].clone();
+    let other = offer(json!(SessionId::new().to_string()));
+    assert_eq!(
+        error("hya.api/host-peer", other).await,
+        STATUS_PERMISSION_DENIED
+    );
     assert_eq!(
         error("hya.api/alone", json!({})).await,
         STATUS_NOT_FOUND,
@@ -158,6 +177,60 @@ async fn hya_bus_native_layers_delegate_capabilities_and_apis() {
         assert_eq!(error(point, json!({})).await, STATUS_PERMISSION_DENIED);
     }
     f.engine.runtime_registry().shutdown_sources().await;
+}
+
+/// The API calls itself with no session, so only its call chain can stop it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hya_bus_native_api_cannot_reenter_itself_without_a_session() {
+    let f = layered(host_catalog(), Vec::new()).await;
+    allow(&f, &[]);
+    let request = json!({ "method": "GET", "path": "/again" });
+    let reply = drive(
+        &f,
+        json!({ "point": "hya.api/bus-layer", "payload": request }),
+    )
+    .await;
+    let answer: Value = serde_json::from_str(reply["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        answer["body"],
+        json!({ "depth": 0, "error": STATUS_UNAVAILABLE })
+    );
+    f.engine.runtime_registry().shutdown_sources().await;
+}
+
+/// The API below a layer stops with the call that delegated to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hya_bus_native_api_layer_ends_with_its_caller() {
+    for retire in [false, true] {
+        let (f, refresh) = refreshable(host_catalog(), Vec::new()).await;
+        allow(&f, &[]);
+        let marker = f._dir.path().join("held");
+        let payload = json!({ "method": "POST", "path": "/hold", "body": { "marker": marker } });
+        let cancel = CancellationToken::new();
+        let args = json!({ "point": "hya.api/bus-a", "payload": payload });
+        let call = run(&f, args, cancel.clone());
+        let stop = async {
+            while !marker.is_dir() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if retire {
+                let path = f._dir.path().join("registry.sqlite3");
+                let registry = test_registry::connect(path.to_str().unwrap())
+                    .await
+                    .unwrap();
+                registry.uninstall(LAYER).await.unwrap();
+                publish(&f, &refresh).await;
+            } else {
+                cancel.cancel();
+            }
+            while !marker.join("cancelled").is_dir() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let (_, stopped) = tokio::join!(call, tokio::time::timeout(Duration::from_secs(10), stop));
+        assert!(stopped.is_ok(), "retire: {retire}");
+        f.engine.runtime_registry().shutdown_sources().await;
+    }
 }
 
 async fn read(f: &Fixture) -> Vec<Value> {

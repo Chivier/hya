@@ -57,6 +57,11 @@ pub struct BusFrame {
     /// Bundle ID and layer, when the request reaches a stack through
     /// that bundle's API.
     pub api_layer: Option<(String, BusLayer)>,
+    /// Session that a delegated API request keeps, even at a global endpoint,
+    /// so that its layer can delegate further.
+    pub session: Option<SessionId>,
+    /// Deadline of the request, or zero.
+    pub deadline_mono_ns: u64,
 }
 
 tokio::task_local! { static FRAME: BusFrame; }
@@ -76,17 +81,26 @@ impl BusFrame {
     }
 
     /// Fill what an ordinary call from `bundle`'s host adapter left open.
-    pub(super) fn apply(scope: &mut Scope, bundle: &str, interface: u32) {
+    pub(super) fn apply(scope: &mut Scope, opts: &mut CallOptions, bundle: &str) {
         if scope.call_chain.is_some() {
             return;
         }
         let _ = FRAME.try_with(|frame| {
             scope.call_chain = Some(frame.call_chain.clone());
-            scope.layer = frame
-                .api_layer
-                .as_ref()
-                .filter(|(id, _)| id == bundle && interface == bundle_api::ID)
-                .map(|(_, layer)| layer.clone());
+            // Serving the request can cause other calls, such as lifecycle hooks.
+            let serves = match &frame.api_layer {
+                Some((id, _)) => id == bundle && opts.interface_id == bundle_api::ID,
+                None => opts.interface_id == hook::ID,
+            };
+            if !serves {
+                return;
+            }
+            scope.layer = frame.api_layer.as_ref().map(|(_, layer)| layer.clone());
+            scope.session = scope.session.or(frame.session);
+            opts.deadline_mono_ns = match (opts.deadline_mono_ns, frame.deadline_mono_ns) {
+                (0, t) | (t, 0) => t,
+                (a, b) => a.min(b),
+            };
         });
     }
 }

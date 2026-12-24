@@ -1126,8 +1126,8 @@ impl Outbound {
                 let scope = scope.or_else(|| super::BusFrame::sessionless(&opts));
                 scope.map(|mut s| {
                     opts.context_token = id;
+                    super::BusFrame::apply(&mut s, &mut opts, &self.bundle_id);
                     (s.run, s.deadline_mono_ns) = (Some(run), opts.deadline_mono_ns);
-                    super::BusFrame::apply(&mut s, &self.bundle_id, opts.interface_id);
                     lock(&self.scopes).insert(id, s);
                     id
                 })

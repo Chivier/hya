@@ -147,24 +147,38 @@ async fn reverse_calls_continue_the_chain_and_layer_of_the_call_they_borrow() {
     let frame = BusFrame {
         call_chain: chain.clone(),
         api_layer: Some(("acme/files".into(), layer.clone())),
+        session: Some(SessionId::new()),
+        deadline_mono_ns: 50,
     };
     let served = |bundle: &'static str, interface| {
-        let mut scope = scope();
+        let (mut scope, mut opts) = (scope(), call_opts(interface, 1, ffi::ENCODING_PROTOBUF));
         frame.clone().scope(async move {
-            BusFrame::apply(&mut scope, bundle, interface);
-            (scope.layer, scope.call_chain)
+            BusFrame::apply(&mut scope, &mut opts, bundle);
+            (scope.layer, scope.call_chain, opts.deadline_mono_ns)
         })
     };
     let own = served("acme/files", bundle_api::ID).await;
-    assert_eq!(own, (Some(layer), Some(chain.clone())));
+    assert_eq!(own, (Some(layer), Some(chain.clone()), 50));
+    // A global endpoint keeps the session, and an earlier deadline stays.
+    let (session, deadline) = frame
+        .clone()
+        .scope(async {
+            let (mut scope, mut opts) = (Scope::default(), call_opts(bundle_api::ID, 1, 1));
+            opts.deadline_mono_ns = 40;
+            BusFrame::apply(&mut scope, &mut opts, "acme/files");
+            (scope.session, opts.deadline_mono_ns)
+        })
+        .await;
+    assert_eq!((session, deadline), (frame.session, 40));
     for other in [
         served("acme/files", hook::ID).await,
         served("acme/other", bundle_api::ID).await,
     ] {
-        assert_eq!(other, (None, Some(chain.clone())));
+        assert_eq!(other, (None, Some(chain.clone()), 0));
     }
     let mut root = scope();
-    BusFrame::apply(&mut root, "acme/files", bundle_api::ID);
+    let mut opts = call_opts(bundle_api::ID, 1, ffi::ENCODING_PROTOBUF);
+    BusFrame::apply(&mut root, &mut opts, "acme/files");
     assert!(root.layer.is_none() && root.call_chain.is_none());
 }
 

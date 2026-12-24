@@ -269,6 +269,8 @@ async fn sessionless_calls_that_serve_a_bus_request_keep_its_chain() {
     let frame = BusFrame {
         call_chain: chain.clone(),
         api_layer: None,
+        session: None,
+        deadline_mono_ns: 0,
     };
     for (interface, framed, kept) in [
         (bundle_api::ID, true, true),

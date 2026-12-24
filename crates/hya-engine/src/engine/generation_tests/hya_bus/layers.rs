@@ -7,7 +7,10 @@ use crate::engine::hya_bus::{
 use crate::engine::mount_table::{
     ExecutionMode, MountNode, MountPolicyOverride, MountTopology, ScopeTier,
 };
-use crate::engine::{RuntimeSourceExport, RuntimeSourceOwner};
+use crate::engine::{
+    ApiMethod, ApiPathTemplate, ApiScope, BundleApiCall, BundleApiProvider, BundleApiReply,
+    BundleApiRequest, RuntimeSourceExport, RuntimeSourceOwner, SourceApi,
+};
 use crate::provider_test_support::{FakeProvider, FakeStep};
 use crate::tool::{NamedTool, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistrySnapshot};
 use hya_domain::domain::{Event, ToolSchema};
@@ -193,9 +196,110 @@ async fn layers_keep_their_contract_position_owner_and_call_chain() {
             provider: B.into(),
             instance: 9,
             cursor: 1,
+            apis: None,
             payload: b"x".to_vec(),
         })
     );
+    assert!(!engine.has_active_service_work(id));
+}
+
+/// Answers with its own generation and the session it was given.
+struct Api(&'static str);
+
+impl BundleApiProvider for Api {
+    fn request<'a>(
+        &'a self,
+        req: BundleApiRequest,
+    ) -> BoxFuture<'a, Result<BundleApiReply, String>> {
+        Box::pin(async move {
+            Ok(BundleApiReply {
+                status: 200,
+                body: json!({ "generation": self.0, "session": req.session }),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_delegated_api_runs_the_selected_generation_in_the_callers_session() {
+    let (engine, runtime, _store) = make_engine(Arc::new(ProviderRouter::new())).await;
+    let handler = Arc::new(Layer::default());
+    let below = |generation| {
+        let api = |id: &str, scope| SourceApi {
+            id: id.into(),
+            method: ApiMethod::Get,
+            scope,
+            path: ApiPathTemplate::parse(&format!("/{id}")).unwrap(),
+            description: String::new(),
+            request_schema: None,
+            response_schema: None,
+        };
+        layer(B, &handler, &[], false).with_apis(
+            vec![
+                api("files", ApiScope::Session),
+                api("status", ApiScope::Global),
+            ],
+            Arc::new(Api(generation)),
+        )
+    };
+    runtime
+        .refresh(|c| {
+            c.replace_catalog(catalog(&[USER, A, B]));
+            c.replace_bus_policies(order(&[FILES]));
+            c.upsert_sources(vec![layer(A, &handler, &[], true), below("old")])
+        })
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let id = engine.create(create_spec(None, dir.path())).await.unwrap();
+    let ctx = CallContext::new(id, A, 8, 0, CancellationToken::new());
+    let selected = engine
+        .invoke_bus_next(ctx, FILES, None, Vec::new(), |_, _| true)
+        .await;
+    let Ok(LayerReply::Unhandled {
+        apis: Some(apis), ..
+    }) = selected
+    else {
+        panic!("{selected:?}");
+    };
+    runtime
+        .refresh(|c| c.upsert_sources(vec![below("new")]))
+        .unwrap();
+    engine.refresh_session_bundles(id).await.unwrap();
+
+    let call = |path: &str, session| BundleApiCall {
+        bundle: B.into(),
+        method: ApiMethod::Get,
+        session,
+        path: path.into(),
+        query: BTreeMap::new(),
+        body: Value::Null,
+    };
+    let body = async |path: &str, session| {
+        engine
+            .invoke_bundle_api_layer(call(path, session), id, &apis)
+            .await
+            .map(|out| out.body)
+    };
+    assert_eq!(
+        engine
+            .invoke_bundle_api(call("/files", Some(id)))
+            .await
+            .unwrap()
+            .body["generation"],
+        "new"
+    );
+    for session in [None, Some(id)] {
+        assert_eq!(
+            body("/files", session).await.unwrap(),
+            json!({ "generation": "old", "session": id })
+        );
+    }
+    // A layer passes a request for a global endpoint on unchanged.
+    assert_eq!(
+        body("/status", None).await.unwrap(),
+        json!({ "generation": "old", "session": null })
+    );
+    assert!(body("/status", Some(id)).await.is_err());
     assert!(!engine.has_active_service_work(id));
 }
 

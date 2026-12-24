@@ -167,6 +167,10 @@ impl SessionEngine {
                 return if allow(&provider, None) {
                     Ok(LayerReply::Unhandled {
                         instance: binding.bus_instance(&provider),
+                        apis: point
+                            .starts_with("hya.api/")
+                            .then(|| binding.bundle_apis(&provider))
+                            .flatten(),
                         provider,
                         cursor,
                         payload,

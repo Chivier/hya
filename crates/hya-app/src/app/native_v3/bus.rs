@@ -17,6 +17,7 @@ use std::sync::{
 
 use crate::app::bus_bridge::{self, NativeSide};
 use crate::app::host_runtime::bus::Dispatch;
+use crate::engine::SourceApis;
 use crate::engine::hya_bus::{self as bus, Access, Error, LayerReply, StreamRequest, StreamTarget};
 use crate::engine::mount_table::{MountStatus, ResolvedMount};
 use crate::tool::host_runtime::{BundleApiInvocation, ports::ExtensionDispatch as _};
@@ -50,6 +51,9 @@ struct ApiLayer {
     provider: String,
     instance: u64,
     cursor: usize,
+    /// The caller's session and the generation selected for it, when the
+    /// request comes from the layer above.
+    below: Option<(SessionId, SourceApis)>,
 }
 
 fn public(row: bus::Match) -> h::CapabilityMatch {
@@ -389,6 +393,21 @@ impl Directory {
         }
     }
 
+    /// Run an adapter's call until it ends, the request is cancelled or the
+    /// caller retires. Dropping `work` cancels the native call it waits for.
+    async fn bounded<T>(
+        ctx: &BusContext,
+        caller: &LazyLoaded,
+        work: impl Future<Output = T>,
+    ) -> Result<T, CallError> {
+        tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => Err(status(Error::Cancelled)),
+            () = caller.bus.retiring() => Err(status(Error::Unavailable)),
+            result = work => Ok(result),
+        }
+    }
+
     fn permits(
         &self,
         call: &bus::CallContext,
@@ -493,6 +512,7 @@ impl Directory {
                 provider: node.provider_id.clone(),
                 instance: node.instance_id,
                 cursor,
+                below: None,
             }
         } else {
             let service = point.trim_start_matches("hya.api/");
@@ -512,6 +532,7 @@ impl Directory {
                 instance: binding.as_ref().map_or(0, |b| b.bus_instance(&provider)),
                 provider,
                 cursor: 0,
+                below: None,
             }
         };
         match &binding {
@@ -532,7 +553,10 @@ impl Directory {
                     ),
                 ))
             }
-            _ => self.call_api(ctx, port, point, layer, payload).await,
+            _ => {
+                self.call_api(ctx, port, caller, point, layer, payload)
+                    .await
+            }
         }
     }
 
@@ -540,6 +564,7 @@ impl Directory {
         &self,
         ctx: &BusContext,
         port: &dyn BusCallPort,
+        caller: &LazyLoaded,
         point: &str,
         layer: ApiLayer,
         payload: Vec<u8>,
@@ -548,6 +573,7 @@ impl Directory {
             provider,
             instance,
             cursor,
+            below,
         } = layer;
         let frame = BusFrame {
             call_chain: ctx
@@ -562,6 +588,8 @@ impl Directory {
                     exact: None,
                 },
             )),
+            session: below.as_ref().map(|(session, _)| *session),
+            deadline_mono_ns: ctx.deadline_mono_ns,
         };
         let req_json: ApiMountRequest =
             serde_json::from_slice(&payload).map_err(|e| CallError {
@@ -577,6 +605,14 @@ impl Directory {
             ),
             _ => None,
         };
+        if let (Some((own, _)), Some(named)) = (&below, session)
+            && *own != named
+        {
+            return Err(refused(
+                STATUS_PERMISSION_DENIED,
+                "a layer delegates only in its own session",
+            ));
+        }
         let inv = BundleApiInvocation {
             bundle: provider.clone(),
             method,
@@ -585,27 +621,25 @@ impl Directory {
             query: req_json.query,
             body: req_json.body,
         };
-        let (res, offered) = frame
-            .scope(self.host.invoke_api_with_offers(inv))
-            .await
-            .map_err(|e| {
-                use crate::tool::host_runtime::HostError;
-                let code = match e {
-                    HostError::NotFound(_) => STATUS_NOT_FOUND,
-                    HostError::InvalidInput(_) => STATUS_INVALID_ARGUMENT,
-                    HostError::PermissionDenied(_) => STATUS_PERMISSION_DENIED,
-                    HostError::Unavailable(_) => STATUS_UNAVAILABLE,
-                    HostError::Cancelled => STATUS_CANCELLED,
-                    HostError::Conflict(_) => STATUS_ABORTED,
-                    HostError::StaleClaim(_) => STATUS_FAILED_PRECONDITION,
-                    HostError::Storage(_) | HostError::Internal(_) => STATUS_INTERNAL,
-                };
-                CallError {
-                    code,
-                    message: e.to_string(),
-                    detail: Vec::new(),
-                }
-            })?;
+        let work = frame.scope(self.host.invoke_selected_api(inv, below));
+        let (res, offered) = Self::bounded(ctx, caller, work).await?.map_err(|e| {
+            use crate::tool::host_runtime::HostError;
+            let code = match e {
+                HostError::NotFound(_) => STATUS_NOT_FOUND,
+                HostError::InvalidInput(_) => STATUS_INVALID_ARGUMENT,
+                HostError::PermissionDenied(_) => STATUS_PERMISSION_DENIED,
+                HostError::Unavailable(_) => STATUS_UNAVAILABLE,
+                HostError::Cancelled => STATUS_CANCELLED,
+                HostError::Conflict(_) => STATUS_ABORTED,
+                HostError::StaleClaim(_) => STATUS_FAILED_PRECONDITION,
+                HostError::Storage(_) | HostError::Internal(_) => STATUS_INTERNAL,
+            };
+            CallError {
+                code,
+                message: e.to_string(),
+                detail: Vec::new(),
+            }
+        })?;
         let reply_bytes = serde_json::to_vec(&json!({
             "status": res.status,
             "body": res.body,
@@ -634,12 +668,13 @@ impl Directory {
     async fn invoke_hook_mount(
         &self,
         ctx: &BusContext,
-        caller_id: &str,
+        caller: &LazyLoaded,
         point: &str,
         hook_point: &str,
         payload: Vec<u8>,
     ) -> Result<Packet<h::InvokeCapabilityResponse, Attachment>, CallError> {
         let policy = self.host.bus.policy.snapshot();
+        let caller_id = &caller.description.bundle_id;
         if policy.route_decision(caller_id, point, false) != RouteDecision::Allow {
             return Err(status(Error::Denied));
         }
@@ -670,13 +705,15 @@ impl Directory {
                 .enter_hop(0, point)
                 .map_err(|e| status(e.into()))?,
             api_layer: None,
+            session: None,
+            deadline_mono_ns: ctx.deadline_mono_ns,
         };
-        let out = frame
-            .scope(
-                self.host
-                    .invoke_hook(target_session, hook_point, req_json.input),
-            )
-            .await
+        let work = frame.scope(
+            self.host
+                .invoke_hook(target_session, hook_point, req_json.input),
+        );
+        let out = Self::bounded(ctx, caller, work)
+            .await?
             .map_err(|e| CallError {
                 code: STATUS_NOT_FOUND,
                 message: e.to_string(),
@@ -801,7 +838,6 @@ impl BusHost for Directory {
     ) -> BoxFuture<'a, Result<Packet<h::InvokeCapabilityResponse, Attachment>, CallError>> {
         Box::pin(self.host.on_host(async move {
             let caller = self.authorize(&ctx)?;
-            let id = &caller.description.bundle_id;
             if req.exact.is_none()
                 && let Some(point) = req.mount_point.as_deref()
             {
@@ -826,7 +862,7 @@ impl BusHost for Directory {
                         kind: SystemMountKind::Hook,
                         target,
                     } => {
-                        self.invoke_hook_mount(&ctx, id, point, &target, req.payload)
+                        self.invoke_hook_mount(&ctx, &caller, point, &target, req.payload)
                             .await
                     }
                     _ => {
@@ -902,21 +938,16 @@ impl BusHost for Directory {
                     provider,
                     instance,
                     cursor,
+                    apis: Some(apis),
                     payload,
-                } if matches!(
-                    MountPoint::parse(&point),
-                    Ok(MountPoint::System {
-                        kind: SystemMountKind::Api,
-                        ..
-                    })
-                ) =>
-                {
+                } => {
                     let layer = ApiLayer {
                         provider,
                         instance,
                         cursor,
+                        below: Some((session, apis)),
                     };
-                    self.call_api(&ctx, port.as_ref(), &point, layer, payload)
+                    self.call_api(&ctx, port.as_ref(), &caller, &point, layer, payload)
                         .await
                 }
                 LayerReply::Unhandled { provider, .. } => Err(unhandled(&point, &provider)),
