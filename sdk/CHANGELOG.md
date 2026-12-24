@@ -40,6 +40,9 @@ New in this release:
   `StreamTarget`, and `PreparedEventGrant`.
 - `CapabilityProvider` `112@2` adds `mount_point`, `stack_cursor`, and
   `prepared_event_offers` on `Execute`, plus `OpenStream` (method 2).
+- Every bundle in a session's catalog can discover and call every other one.
+  `HYA_BUS_POLICY` and `HYA_BUS_DRIVER_POLICY` are gone from the host, and a
+  manifest declares no access.
 - Layout 4 `abi-manifest.json` `sdk_features` now advertises
   `"unified_mounts"`, `"invoke_next"`, `"bus_streams"`, and `"scoped_bus"`.
 
