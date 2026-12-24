@@ -87,6 +87,21 @@ pub struct SourceApis {
     pub(crate) _owner: Option<Arc<dyn crate::RuntimeSourceOwner>>,
 }
 
+impl std::fmt::Debug for SourceApis {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceApis")
+            .field("apis", &self.apis)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Equal only for one and the same provider generation.
+impl PartialEq for SourceApis {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.provider, &other.provider) && self.apis == other.apis
+    }
+}
+
 impl SourceApis {
     pub fn from_provider(apis: Vec<SourceApi>, provider: Arc<dyn BundleApiProvider>) -> Self {
         Self {
@@ -97,6 +112,13 @@ impl SourceApis {
     }
     pub fn apis(&self) -> &[SourceApi] {
         &self.apis
+    }
+    /// Whether an endpoint of `scope` serves the call's method and path.
+    pub fn serves(&self, call: &BundleApiCall, scope: ApiScope) -> bool {
+        crate::bundle::split_request_path(&call.path).is_ok_and(|segs| {
+            self.route(&call.bundle, call.method, scope, &call.path, &segs)
+                .is_ok()
+        })
     }
     pub(crate) fn route(
         &self,

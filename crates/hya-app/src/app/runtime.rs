@@ -44,7 +44,7 @@ pub use lifecycle::BuiltSessionEngine;
 use lifecycle::{RuntimeOwnerGuard, RuntimeTaskOwner};
 pub use selection::{
     OfflineNotice, RuntimeConfig, agent_for_runtime, installed_agent_catalog, offline_router,
-    offline_runtime, resolve_for_process, resolve_runtime, resolve_runtime_at, resolve_with_bus,
+    offline_runtime, resolve_runtime, resolve_runtime_at,
 };
 // Preserve the app::runtime path for callers of the server adapter.
 use super::host_info;
@@ -117,31 +117,6 @@ pub async fn build_session_engine<S: ApplicationStorage>(
     tool_config: (PermissionModel, config::EngineSettings),
     options: EngineBuild,
 ) -> anyhow::Result<BuiltSessionEngine<S>> {
-    build_session_engine_with_driver_policy(
-        store,
-        router,
-        agent,
-        mcp,
-        plugins,
-        tool_config,
-        options,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-/// Only an explicitly configured CLI driver may request the bus.
-pub async fn build_session_engine_with_driver_policy<S: ApplicationStorage>(
-    store: S,
-    router: ProviderRouter,
-    agent: &AgentSpec,
-    mcp: BTreeMap<String, McpServerConfig>,
-    plugins: Vec<PluginSpec>,
-    tool_config: (PermissionModel, config::EngineSettings),
-    options: EngineBuild,
-    driver_policy: Option<std::path::PathBuf>,
-) -> anyhow::Result<BuiltSessionEngine<S>> {
     build_session_engine_inner_excluding(
         store,
         router,
@@ -152,7 +127,6 @@ pub async fn build_session_engine_with_driver_policy<S: ApplicationStorage>(
         options,
         None,
         &HashSet::new(),
-        driver_policy,
     )
     .await
 }
@@ -168,7 +142,6 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
     options: EngineBuild,
     preloaded_bundles: Option<PreloadedRegistry>,
     exclude_recovery: &HashSet<SessionId>,
-    driver_policy: Option<std::path::PathBuf>,
 ) -> anyhow::Result<BuiltSessionEngine<S>> {
     let (process_model, mut settings) = tool_config;
     let code_mode = settings.code_mode();
@@ -207,15 +180,6 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
             options.process_kind,
         )?);
     }
-    #[cfg(all(unix, feature = "native-v3"))]
-    if !options.pure
-        && matches!(options.process_kind, HostProcessKind::Cli)
-        && let Some(path) = driver_policy
-    {
-        app_host_runtime = app_host_runtime.with_bus_policy(Some(path));
-    }
-    #[cfg(not(all(unix, feature = "native-v3")))]
-    let _ = driver_policy;
     let app_host_runtime = Arc::new(app_host_runtime);
     let host_runtime: Arc<dyn HostRuntime> = Arc::new(app_host_runtime.ports());
     let project_plugins = if options.pure || !options.project_plugins {
@@ -230,6 +194,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         )
     };
     let defer_mcp = options.defer_mcp && !mcp.is_empty();
+    let whole = !options.pure && settings.has_whole_installation();
     let tools = settings
         .take_base_tools()
         .unwrap_or_else(bare_tool_registry);
@@ -302,6 +267,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
         ProjectScopeRefresh::new(Arc::clone(&installed_refresh))
             .with_project_plugins(project_plugins)
             .with_permissions(permissions)
+            .with_tool_priority_updates(whole)
             .with_config_plugins(reconciler.clone(), options.pure)?,
     );
     let (interaction, questions) = InteractionPlane::new();
@@ -465,6 +431,9 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
     {
         eprintln!("hya: startup runtime reconciliation rejected ({e})");
     }
+    if !options.pure {
+        catalog_refresh.refresh_tool_priority(&engine.runtime_registry());
+    }
     startup_trace::mark("engine_runtime", None);
     let (weak_eng, stop) = (Arc::downgrade(&engine), lifecycle.work.stop.clone());
     spawn_service(
@@ -554,7 +523,6 @@ impl<S: ApplicationStorage> PreparedServer<S> {
             options,
             preloaded,
             exclude_recovery,
-            None,
         )
         .await?;
         Ok(Self {

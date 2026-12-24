@@ -119,7 +119,101 @@ pub mod codec {
         #[error("stdio reply queue full")]
         ReplyQueueFull,
         #[error("line exceeded {limit} bytes")]
-        OversizedLine { limit: usize, id: Option<u64> },
+        OversizedLine {
+            limit: usize,
+            /// The request that a response answers.
+            id: Option<u64>,
+            route: NotificationRoute,
+        },
+    }
+
+    /// Where a notification goes, read without keeping the rest of its line.
+    #[derive(Debug, Default)]
+    pub struct NotificationRoute {
+        pub method: Option<String>,
+        /// `params.stream_id`
+        pub stream_id: Option<String>,
+    }
+
+    impl NotificationRoute {
+        pub(crate) fn of(line: &[u8]) -> Self {
+            let mut scan = RouteScan::default();
+            scan.feed(line);
+            scan.route
+        }
+    }
+
+    /// Longest key or ID that a route keeps.
+    const ROUTE_TOKEN_BYTES: usize = 1024;
+
+    #[derive(Default)]
+    struct RouteScan {
+        route: NotificationRoute,
+        depth: usize,
+        in_string: bool,
+        escaped: bool,
+        /// After a colon, so that the next token is a value.
+        value: bool,
+        in_params: bool,
+        token: Vec<u8>,
+        key: Option<String>,
+    }
+
+    impl RouteScan {
+        fn feed(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                if self.in_string {
+                    if self.token.len() <= ROUTE_TOKEN_BYTES {
+                        self.token.push(b);
+                    }
+                    if self.escaped {
+                        self.escaped = false;
+                    } else if b == b'\\' {
+                        self.escaped = true;
+                    } else if b == b'"' {
+                        self.in_string = false;
+                        self.end_string();
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' => {
+                        self.in_string = true;
+                        self.token.clear();
+                        self.token.push(b);
+                    }
+                    b'{' | b'[' => {
+                        if self.depth == 1 {
+                            let params = self.value && self.key.as_deref() == Some("params");
+                            self.in_params = params && b == b'{';
+                        }
+                        self.depth += 1;
+                        self.value = false;
+                    }
+                    b'}' | b']' => {
+                        self.depth = self.depth.saturating_sub(1);
+                        self.value = false;
+                    }
+                    b':' => self.value = true,
+                    b',' => self.value = false,
+                    _ => {}
+                }
+            }
+        }
+
+        fn end_string(&mut self) {
+            if self.depth != 1 && !(self.depth == 2 && self.in_params) {
+                return;
+            }
+            let token = serde_json::from_slice(&self.token).ok();
+            if !self.value {
+                self.key = token;
+            } else if self.depth == 1 && self.key.as_deref() == Some("method") {
+                self.route.method = token;
+            } else if self.depth == 2 && self.key.as_deref() == Some("stream_id") {
+                self.route.stream_id = token;
+            }
+        }
     }
 
     pub async fn read_line_with_limit<R: AsyncRead + Unpin>(
@@ -128,7 +222,7 @@ pub mod codec {
         max_limit: impl Fn() -> usize,
     ) -> Result<usize, FrameError> {
         buf.clear();
-        let (mut over, mut limit) = (None::<ResponseId>, MAX_LINE_BYTES);
+        let (mut over, mut limit) = (None::<(ResponseId, RouteScan)>, MAX_LINE_BYTES);
         loop {
             let avail = r
                 .fill_buf()
@@ -139,22 +233,29 @@ pub mod codec {
             if over.is_none() && buf.len() + take > limit {
                 limit = max_limit();
             }
-            if let Some(s) = &mut over {
-                s.feed(&avail[..take]);
+            if let Some((id, route)) = &mut over {
+                id.feed(&avail[..take]);
+                route.feed(&avail[..take]);
             } else if buf.len() + take > limit {
-                let mut s = ResponseId::default();
-                s.feed(buf);
-                s.feed(&avail[..take]);
+                let (mut id, mut route) = <(ResponseId, RouteScan)>::default();
+                for part in [buf.as_slice(), &avail[..take]] {
+                    id.feed(part);
+                    route.feed(part);
+                }
                 buf.clear();
                 buf.shrink_to_fit();
-                over = Some(s);
+                over = Some((id, route));
             } else {
                 buf.extend_from_slice(&avail[..take]);
             }
             r.consume(take);
             if take == 0 || nl.is_some() {
-                return over.map_or(Ok(buf.len()), |s| {
-                    Err(FrameError::OversizedLine { limit, id: s.id() })
+                return over.map_or(Ok(buf.len()), |(id, scan)| {
+                    Err(FrameError::OversizedLine {
+                        limit,
+                        id: id.id(),
+                        route: scan.route,
+                    })
                 });
             }
         }
@@ -427,7 +528,11 @@ pub mod writer {
         ) -> Result<T, E> {
             let b = encode_frame(f).map_err(&map)?;
             if b.len() > limit {
-                return Err(map(FrameError::OversizedLine { limit, id: None }));
+                return Err(map(FrameError::OversizedLine {
+                    limit,
+                    id: None,
+                    route: Default::default(),
+                }));
             }
             tokio::select! {
                 biased;
@@ -686,22 +791,33 @@ impl<E: RpcError> StdioTransport<E> {
             + Send
             + 'static,
     {
-        Self::new_with_on_close(reader, writer, on_line, |_| {})
+        Self::new_with_hooks(reader, writer, on_line, |_, err, _| Err(err), |_| {})
     }
 
-    pub(crate) fn new_with_on_close<
+    /// `on_oversized` gets each notification that was too long to keep, with the
+    /// error that ends the connection unless it can contain the loss.
+    pub(crate) fn new_with_hooks<
         R: AsyncRead + Send + Unpin + 'static,
         W: AsyncWrite + Send + Unpin + 'static,
         F,
+        O,
         C,
     >(
         reader: R,
         writer: W,
         mut on_line: F,
+        mut on_oversized: O,
         on_close: C,
     ) -> Arc<Self>
     where
         F: FnMut(&[u8], &writer::WriterLane, &Closer<E>) -> Result<Option<SpawnedHandler>, E>
+            + Send
+            + 'static,
+        O: FnMut(
+                codec::NotificationRoute,
+                E,
+                &writer::WriterLane,
+            ) -> Result<Option<SpawnedHandler>, E>
             + Send
             + 'static,
         C: FnOnce(&E) + Send + 'static,
@@ -724,19 +840,19 @@ impl<E: RpcError> StdioTransport<E> {
                 BufReader::new(reader),
                 Vec::new(),
             );
-            let reject_over = |id: Option<u64>, lim: usize| -> Option<E> {
+            let mut reject_over = |id: Option<u64>, route, lim: usize| {
                 match id {
                     Some(req_id) => {
                         let lim = p.reply_limit(req_id);
                         if let Some(tx) = p.take(req_id) {
                             let _ = tx.send(Err(E::oversized(lim)));
                         }
-                        None
+                        Ok(None)
                     }
-                    // Unroutable oversized frame (e.g. child notification with no JSON-RPC id):
-                    // closing the transport fails active streams explicitly rather than silently
-                    // dropping a notification and letting a later stream_end look successful.
-                    None => Some(E::oversized(lim)),
+                    // Unless the hook ends exactly the stream that lost the notification,
+                    // closing the transport fails active streams explicitly rather than
+                    // letting a later stream_end look successful.
+                    None => on_oversized(route, E::oversized(lim), &pri),
                 }
             };
             let err = loop {
@@ -757,8 +873,10 @@ impl<E: RpcError> StdioTransport<E> {
                             |id| p.reply_limit(id),
                         );
                         if sz > allowed {
-                            if let Some(fatal) = reject_over(id, allowed) {
-                                break fatal;
+                            let route = codec::NotificationRoute::of(&buf);
+                            match reject_over(id, route, allowed) {
+                                Ok(notice) => reqs.extend(notice),
+                                Err(fatal) => break fatal,
                             }
                             buf.clear();
                             buf.shrink_to_fit();
@@ -766,9 +884,10 @@ impl<E: RpcError> StdioTransport<E> {
                         }
                     }
                     Ok(_) => {}
-                    Err(codec::FrameError::OversizedLine { id, limit }) => {
-                        if let Some(fatal) = reject_over(id, limit) {
-                            break fatal;
+                    Err(codec::FrameError::OversizedLine { id, limit, route }) => {
+                        match reject_over(id, route, limit) {
+                            Ok(notice) => reqs.extend(notice),
+                            Err(fatal) => break fatal,
                         }
                         continue;
                     }

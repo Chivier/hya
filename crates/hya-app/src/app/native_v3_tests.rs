@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::app::InstalledBundleRefresh;
 use crate::app::bundle_config::BundleConfigResolver;
 use crate::app::bundle_runtime::{BundleRuntimeConfig, fingerprint};
-use crate::app::native_test_support::{host_catalog, prepare_host_peer};
+use crate::app::native_test_support::{agent_only_catalog, host_catalog, prepare_host_peer};
 use crate::app::test_registry;
 use crate::bundle::{BundleCatalog, BundleSource, PreparedCatalog, SourceFile};
 use crate::engine::{
@@ -131,17 +131,6 @@ impl Fixture {
         tools: Vec<(Arc<dyn crate::tool::Tool>, crate::tool::ToolPermission)>,
         extra_hook: Option<crate::engine::HookEntry>,
     ) -> Self {
-        Self::build_with_policy(scripts, install_hooks, direct_load, tools, extra_hook, None).await
-    }
-
-    async fn build_with_policy(
-        scripts: Vec<Vec<FakeStep>>,
-        install_hooks: bool,
-        direct_load: bool,
-        tools: Vec<(Arc<dyn crate::tool::Tool>, crate::tool::ToolPermission)>,
-        extra_hook: Option<crate::engine::HookEntry>,
-        policy: Option<&str>,
-    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let workdir = dir.path().to_str().unwrap().to_string();
         let config = dir.path().join("config.toml");
@@ -169,11 +158,6 @@ impl Fixture {
                 agent,
                 Arc::new(CategoryRegistry::default()),
             )
-            .with_bus_policy(policy.map(|json| {
-                let file = dir.path().join("bus-policy.json");
-                std::fs::write(&file, json).unwrap();
-                file
-            }))
             .with_account_files(dir.path().join("auth.json"), dir.path().join("models.toml")),
         );
         host.declare_native_v3_hook_points(&[format!("{ID}:probe")]);
@@ -333,7 +317,6 @@ async fn install_host_peer(registry: &BundleRegistry, catalog: &PreparedCatalog,
                 source_digest: [revision; 32],
                 prepared_digest: catalog.digest().to_owned(),
                 prepared_bytes: catalog.bytes().to_vec(),
-                installed_at: revision.into(),
             },
         )
         .await
@@ -748,10 +731,7 @@ async fn failed_native_catalog_binds_cache_failure_until_explicit_refresh() {
 // A cold descriptor cache loads the peer eagerly, so there is no deferred START.
 async fn cache_host_peer_descriptor(catalog: &PreparedCatalog) {
     let bundle = catalog.runtime_bundle();
-    if Negotiated::try_load_cached(bundle, false)
-        .unwrap()
-        .is_none()
-    {
+    if Negotiated::cached(bundle, false).unwrap().is_none() {
         let primed = Negotiated::load(bundle, false).unwrap();
         if let Some(raw) = primed.loaded.get_if_loaded() {
             raw.shutdown().await;
@@ -767,7 +747,7 @@ async fn cached_service_observer_is_loaded_before_the_first_event() {
     cache_host_peer_descriptor(host_catalog()).await;
     let bundle = host_catalog().runtime_bundle();
     for bound in [false, true] {
-        let mut generation = Negotiated::try_load_cached(bundle, false).unwrap().unwrap();
+        let mut generation = Negotiated::cached(bundle, false).unwrap().unwrap();
         let lazy = Arc::get_mut(&mut generation.loaded).unwrap();
         let desc = Arc::make_mut(&mut lazy.description);
         let service = desc

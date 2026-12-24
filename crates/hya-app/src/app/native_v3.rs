@@ -44,7 +44,7 @@ pub(super) use super::lock_unpoison as lock;
 use super::native_generation::{GOVERNOR_INTERFACE, Negotiated, declares_providers};
 use super::native_rpc::{
     LazyLoaded, Peer, attach_json, attachment, box_async, decode_json, offer_dispatch,
-    offer_host_rpc, rpc_error, rpc_handler,
+    offer_host_rpc, offered_events, rpc_error, rpc_handler,
 };
 
 /// Offline callers can supply a catalog only. Use the normal unconfigured
@@ -63,15 +63,14 @@ pub(super) fn load_read_only(
     source: &RuntimeBundle,
     host: impl crate::tool::host_runtime::ports::OfflineCatalogRead + 'static,
 ) -> Result<LoadedV3, V3LoadError> {
-    let loaded = crate::tool_loader::load_runtime_bundle_v3_with_host(
-        source,
-        crate::tool_loader::runtime_host_rpc_with_ports(
-            &source.bundle().identity().id,
-            offline_ports(host),
-            None,
-            None,
-        ),
-    )?;
+    let mut rpc = crate::tool_loader::runtime_host_rpc_with_ports(
+        &source.bundle().identity().id,
+        offline_ports(host),
+        None,
+        None,
+    );
+    rpc.interfaces.push(crate::tool_loader::BUS_INTERFACE);
+    let loaded = crate::tool_loader::load_runtime_bundle_v3_with_host(source, rpc)?;
     loaded.manage_services_externally();
     Ok(loaded)
 }
@@ -107,17 +106,14 @@ pub(crate) async fn load_generation_async(
 ) -> anyhow::Result<(Arc<Negotiated>, Registrations, Vec<Arc<Service>>)> {
     let gen_ = match preload {
         Some(g) => g,
-        None => match Negotiated::cached_for_host(source, official, host.bus_enabled())? {
+        None => match Negotiated::cached(source, official)? {
             Some(c) => Arc::new(c),
             None => {
                 let source = source.clone();
-                let offer_bus = host.bus_enabled();
-                tokio::task::spawn_blocking(move || {
-                    Negotiated::load_for_host(&source, official, offer_bus)
-                })
-                .await
-                .map_err(|e| anyhow::anyhow!("join native v3 load task: {e}"))??
-                .into()
+                tokio::task::spawn_blocking(move || Negotiated::load(&source, official))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("join native v3 load task: {e}"))??
+                    .into()
             }
         },
     };
@@ -153,30 +149,19 @@ fn attach_generation(
         Some(host.clone()),
         Some(Arc::new(move |i| ev.subscribe_native_events(i))),
     );
-    anyhow::ensure!(
-        host.bus_enabled()
-            || !gen_
-                .loaded
-                .description
-                .requires
-                .iter()
-                .any(|r| r.interface == crate::tool_loader::BUS_INTERFACE.0),
-        "required hya-bus interface is disabled"
-    );
-    let directory = (gen_
+    let directory = gen_
         .loaded
         .description
         .requires
         .iter()
         .chain(&gen_.loaded.description.optional)
         .any(|r| r.interface == crate::tool_loader::BUS_INTERFACE.0)
-        && host.bus_enabled())
-    .then(|| {
-        Arc::new(bus::Directory {
-            host: host.clone(),
-            caller: Arc::downgrade(&gen_.loaded),
-        })
-    });
+        .then(|| {
+            Arc::new(bus::Directory {
+                host: host.clone(),
+                caller: Arc::downgrade(&gen_.loaded),
+            })
+        });
     let rpc = if let Some(directory) = &directory {
         crate::tool_loader::with_bus(rpc, directory.clone())
     } else {
@@ -345,6 +330,7 @@ impl PeerSource<'_> {
         )))
     }
 }
+
 impl BundleApiProvider for Provider {
     box_async! { self;
         request(req: BundleApiRequest) -> Result<BundleApiReply, String> { self.request_with_offers(req).await.map(|(r, _)| r) }
@@ -361,15 +347,11 @@ impl BundleApiProvider for Provider {
             let dec = |r: Option<&w::AttachmentRef>| decode_json(&res, r).map(|v| v.unwrap_or(Value::Null)).map_err(|e| e.to_string());
             let status = u16::try_from(res.message.status).map_err(|e| e.to_string())?;
             let body = dec(res.message.body.as_ref())?;
-            let mut events = Vec::new();
-            if (200..300).contains(&status) {
-                for ev in &res.message.prepared_event_offers {
-                    events.push(Event::Extension {
-                        session: ev.session.parse::<SessionId>().map_err(|e| e.to_string())?,
-                        bundle: self.bundle.clone(), kind: ev.kind.clone(), payload: dec(ev.payload.as_ref())?,
-                    });
-                }
-            }
+            let events = if (200..300).contains(&status) {
+                offered_events(&res, &res.message.prepared_event_offers, &self.bundle)?
+            } else {
+                Vec::new()
+            };
             Ok((BundleApiReply { status, body }, events))
         }
     }

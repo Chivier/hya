@@ -85,10 +85,15 @@ impl ServerReloader {
         self.catalog_refresh.watch_global();
         let reloader = Arc::clone(self);
         self.state.spawn_background_until_drained(async move {
+            let mut changed = notify.notified();
             loop {
-                notify.notified().await;
+                changed.await;
                 // Coalesce burst writes briefly (e.g. editor rename/save sequences).
                 tokio::time::sleep(Duration::from_millis(75)).await;
+                // Listen before reading, so a change during the reload starts another one.
+                changed = notify.notified();
+                // The change may have created a directory of a watched file.
+                reloader.catalog_refresh.watch_global();
                 if let Err(err) = reloader.reconcile_from_fs().await {
                     tracing::debug!(target: LOG_TARGET, error = %err.message(), "background file-watch reload skipped");
                 }
@@ -308,6 +313,16 @@ impl ServerReloader {
                 false
             });
 
+        // tool-priority.toml. The bundles and the MCP servers are up to date.
+        let priority_changed =
+            !self.flags.runtime.pure && self.catalog_refresh.refresh_tool_priority(&registry);
+        if let Some(message) = self.catalog_refresh.tool_priority_error() {
+            errors.push(pb::BundleRefreshError {
+                bundle_id: String::new(),
+                message: format!("keeping the last valid order of tool providers: {message}"),
+            });
+        }
+
         // Step 5: Optionally refresh a specific project directory's scope if requested.
         if let Some(dir) = directory
             .as_deref()
@@ -330,6 +345,7 @@ impl ServerReloader {
             || bundles_changed
             || providers_changed
             || permissions_changed
+            || priority_changed
             || config_changed;
         let (next_gen, tui_build_id) =
             self.state

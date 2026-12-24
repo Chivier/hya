@@ -19,6 +19,8 @@ pub mod bundle_config;
 pub mod bundle_control;
 pub mod bundle_runtime;
 pub mod bundle_view;
+#[cfg(all(unix, feature = "native-v3"))]
+mod bus_bridge;
 /// Core Code Mode runtime promoted into `hya-bare` (ADR-0039).
 #[cfg(feature = "code-mode")]
 mod code_mode;
@@ -107,6 +109,8 @@ pub mod startup_trace;
 pub mod tasks;
 #[cfg(test)]
 mod test_env;
+/// The order of the providers of each tool name, in `tool-priority.toml`.
+pub mod tool_priority;
 pub mod turns;
 pub mod vcs;
 

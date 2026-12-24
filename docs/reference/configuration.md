@@ -8,7 +8,7 @@ Authoritative reference for Hya's TOML configuration files, profile inheritance,
 
 ### Live server reload
 
-The daemon watches `config.toml` and the selected models and permissions files. To reload explicitly, run `hya server reload` or POST `{}` to `/v2/server:reload`. An invalid file rejects the request with HTTP 400 (`invalid_argument`); automatic reload keeps the last valid settings. Successful changes advance the server generation and publish `CatalogUpdated`. `GET /v2/config` returns redacted effective settings under `values`. Changes to `default_agent` affect new sessions; running turns keep their pinned runtime settings.
+The daemon watches `config.toml`, `tool-priority.toml` and the selected models and permissions files. To reload explicitly, run `hya server reload` or POST `{}` to `/v2/server:reload`. An invalid file rejects the request with HTTP 400 (`invalid_argument`); automatic reload keeps the last valid settings. An invalid `tool-priority.toml` is the exception: the request returns HTTP 200 with the reason in `errors`, the other files still apply, and the last valid order of the providers stays. Successful changes advance the server generation and publish `CatalogUpdated`. `GET /v2/config` returns redacted effective settings under `values`. Changes to `default_agent` affect new sessions; running turns keep their pinned runtime settings.
 
 ### Configuration files
 
@@ -20,6 +20,7 @@ All user configuration files default to `~/.config/hya/` (or `$XDG_CONFIG_HOME/h
 | `profiles/<name>.toml` | `schema/v3/profile.json` *(no `schema_version`)* | Composable overrides (`extends = "default"`) selected via `--profile <name>` or `$HYA_PROFILE`. |
 | `models.toml` | `schema_version = 1` (`schema/v3/models.json`) | Provider endpoints, catalog discovery settings, compatibility flags, and model metadata overrides. |
 | `permissions.toml` | `schema_version = 1` (`schema/v3/permissions.json`) | Global and per-Project `allow`/`ask`/`deny` rules, named presets, remembered grants, and checkout trust. |
+| `tool-priority.toml` | None | [Order of the providers](#tool-provider-order-tool-prioritytoml) of tools with the same name. `hya` maintains it, and you can reorder it. |
 | `tui.toml` | `version = 2` (`schema/v3/tui.json`) | Declarative TUI layout preset, theme, statusline segments, composer behavior, and default shortcuts. |
 | `bundles/<publisher>/<name>.toml` | Extension-owned TOML | External per-bundle settings merged underneath inline `[bundles."<publisher>/<name>"]` tables. |
 | `<project>/.hya/config.toml` | Subset of `config.toml` | Shared repository overrides (loaded only when Project checkout trust is `all`). |
@@ -479,6 +480,49 @@ schema_version = 1
 [providers.ollama]
 models = ["qwen3-coder:30b"]
 ```
+
+---
+
+## Tool provider order (`tool-priority.toml`)
+
+Several bundles can provide a tool with the same name. All of them stay installed, and the first available one in this order serves the name:
+
+1. Your order in `tool-priority.toml`, if you set one for that tool.
+2. Project bundles, then globally installed ones, then the built-in tool. Within one level, the bundle you installed later comes first.
+
+`hya` maintains `tool-priority.toml` next to `config.toml`. It lists every tool name that several installed bundles, plugins or `hya` itself provide:
+
+```toml
+[grep]
+providers = ["acme/semantic-grep", "builtin"]
+set_by = "auto"
+
+[glob]
+providers = ["builtin", "acme/fast-glob"]
+set_by = "user"
+```
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `<tool>.providers` | `string[]` | The providers of the tool, highest first: a bundle ID, `plugin:<id>`, or `builtin`. |
+| `<tool>.set_by` | `"auto"` or `"user"` | Who decides the order. An entry without this key is yours. |
+
+- **To change an order**, move the names in `providers`. `hya` then sets `set_by = "user"` and keeps your order. You can also add an entry yourself.
+- **To return a tool to `hya`**, set `set_by` to `"auto"` or delete the entry. To return every tool, delete or empty the file. `hya` waits a second before it writes a new one, because some editors empty a file before they save it.
+- **`auto` entries** follow the default order, so a newly installed bundle goes first. The entry disappears when only one provider is left.
+- **`user` entries** never change their order. New providers go to the end. Absent ones keep their place, and the entry stays when only one provider is left.
+
+An edit applies to the running daemon without a restart. Active turns keep the order they started with. Your comments stay. If the file is a symbolic link, `hya` writes the file it points to. If the file is invalid, `hya` reports the path and the key and does not write to it. A running daemon keeps the last valid order, and a new one starts with the default order. `hya config validate` checks the file, and `hya config paths` prints its location.
+
+The file covers everything that is installed, so it stays the same when you disable a bundle or switch profiles. Runs with `--bare`, `--pure` or `--bundles` never write it, and `--pure` does not read it. If the directory is read-only, `hya` logs a warning and still applies your order. `hya` keeps its own record of the last written order in `.tool-priority.json`; do not edit that one.
+
+Project bundles are not listed. Inside their project, they come first by default. If you set an order for a tool, they follow the providers you listed. You can add the ID of a project bundle to your entry to rank it.
+
+Updating a bundle keeps its place. Removing it and installing it again makes it the newest. For project bundles, `hya` records install times in `.hya/bundles/.install-times.json`. Commit this file to share the order. A bundle that you copied there by hand has no time, so it ranks below the others, by ID.
+
+If a provider cannot be called, the next one serves: it is disabled or removed, its library does not load, or its process does not start. The next provider checks the arguments and asks for permission itself. Later turns show its description of the tool. `hya bundle refresh` gives the first one another try. Once a provider has received a call, its result stands: an error, a timeout or a crash never runs the next provider.
+
+`read` is protected. A bundle can only replace it with a native tool that declares `overrides` for the built-in one. Other bundles with a `read` tool are not listed.
 
 ---
 

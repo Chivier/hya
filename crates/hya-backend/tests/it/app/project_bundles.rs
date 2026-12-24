@@ -103,7 +103,6 @@ async fn install(registry_path: &Path, source: hya_backend::bundle::BundleSource
                 source_digest: [digest; 32],
                 prepared_digest: prepared.digest().to_owned(),
                 prepared_bytes: prepared.bytes().to_vec(),
-                installed_at: 1,
             },
         )
         .await
@@ -887,4 +886,105 @@ fn project_bundles_refuses_symlinks_escaping_dot_hya_bundles() {
         )
     ));
     let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[tokio::test]
+async fn providers_of_one_tool_follow_the_install_order_across_scopes() {
+    let _env = crate::environment::env_read_lock().await;
+    let state = temp_path("order-state");
+    let root = temp_path("order-root");
+    let manifest = |id: &str, version: &str| {
+        process_manifest(id)
+            .replace("version: 1.0.0", &format!("version: {version}"))
+            .replace("path: tool.json }", "path: tool.json, aliases: [grep] }")
+    };
+    for name in ["old", "new"] {
+        write_project_process(&root, name, &format!("acme/proj-{name}"));
+        let file = root.join(".hya/bundles").join(name).join("bundle.yaml");
+        std::fs::write(file, manifest(&format!("acme/proj-{name}"), "1.0.0")).unwrap();
+    }
+    // Sorted by ID, `proj-new` would come first as well.
+    let record = |times: &str| {
+        std::fs::write(root.join(".hya/bundles/.install-times.json"), times).unwrap();
+    };
+    record(r#"{"acme/proj-new": 1, "acme/proj-old": 2}"#);
+    let registry = BundleRegistry::connect(state.join("registry.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let install = async |name: &str, version: &str| {
+        let file = hya_backend::bundle::SourceFile::new;
+        let source = hya_backend::bundle::BundleSource::new(
+            name,
+            vec![
+                file("bundle.yaml", manifest(&format!("acme/{name}"), version)),
+                file("runtime.py", pid_script(name)),
+                file("tool.json", "{}".to_string()),
+            ],
+        );
+        let prepared = hya_backend::bundle::prepare::prepare_package(source).unwrap();
+        let candidate = BundleInstallCandidate {
+            source_digest: Sha256::digest(prepared.bytes()).into(),
+            prepared_digest: prepared.digest().to_owned(),
+            prepared_bytes: prepared.bytes().to_vec(),
+        };
+        registry
+            .install(&[], NamespaceInstallPolicy::DenyConflicts, candidate)
+            .await
+            .unwrap();
+    };
+    install("alpha", "1.0.0").await;
+    install("beta", "1.0.0").await;
+    let (h, refresh) = project_harness(&state, &[&root]).await;
+    let grep = hya_builtins::tools::builtin();
+    let grep = grep.into_iter().find(|t| t.name() == "grep").unwrap();
+    h.runtime.refresh(|c| c.register_tool(grep)).unwrap();
+    let scope = project(&[&root]);
+    let order = |binding: &TurnBinding| {
+        let stack = binding.mount_table().exclusive("hya.tool/grep").unwrap();
+        // The tool that the model gets belongs to the first provider.
+        let policy = binding
+            .agent_resource_policy(hya_backend::engine::BARE_AGENT_ID)
+            .unwrap();
+        let view = binding.compile_agent_resources(&policy).unwrap();
+        let served = view.resolve_tool("grep").unwrap().tool.schema().description;
+        let first = stack.active().unwrap().canonical_name.clone().unwrap();
+        let expected = binding.resolve_tool(&first).unwrap().tool.schema();
+        assert_eq!(served, expected.description);
+        assert_eq!(binding.masks()["grep"], first);
+        let ids = stack.stack.iter().map(|n| n.provider_id.clone());
+        ids.collect::<Vec<_>>()
+    };
+    let global = async || {
+        let binding = h.bind(&CatalogScope::Directory(root.clone())).await;
+        order(&binding)
+    };
+    assert_eq!(global().await, ["acme/beta", "acme/alpha", "builtin"]);
+    let installed = ["acme/beta", "acme/alpha", "builtin"];
+    let in_project = async || order(&h.bind(&scope).await);
+    let projects =
+        |first: &'static str, second: &'static str| [&[first, second][..], &installed].concat();
+    assert_eq!(
+        in_project().await,
+        projects("acme/proj-old", "acme/proj-new")
+    );
+    record(r#"{"acme/proj-new": 3, "acme/proj-old": 2}"#);
+    refresh
+        .refresh_scope_explicit(&h.runtime, &scope)
+        .await
+        .unwrap();
+    assert_eq!(
+        in_project().await,
+        projects("acme/proj-new", "acme/proj-old")
+    );
+
+    install("alpha", "2.0.0").await;
+    assert_eq!(global().await, installed, "an update keeps the place");
+    registry.uninstall("acme/alpha").await.unwrap();
+    install("alpha", "2.0.0").await;
+    assert_eq!(global().await, ["acme/alpha", "acme/beta", "builtin"]);
+    registry
+        .set_bundle_enabled("default", "acme/alpha", false)
+        .await
+        .unwrap();
+    assert_eq!(global().await, ["acme/beta", "builtin"]);
 }

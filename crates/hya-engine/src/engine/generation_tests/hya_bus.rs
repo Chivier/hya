@@ -1,13 +1,12 @@
 //! Real catalog composition, session bindings and dispatch; no transport involved.
 use super::{create_spec, empty_bundle_source, make_engine};
 use crate::bundle::{AgentRole, BundleCatalog};
-use crate::engine::hya_bus::{CallContext, Endpoint, Error, Offer, Spec};
+use crate::engine::hya_bus::{CallContext, Endpoint, Error, Offer, Reply, Spec};
 use crate::engine::{AgentCatalog, RuntimeRegistry, RuntimeSource, TurnBinding};
 use crate::provider::ProviderRouter;
 use crate::tool::ToolRegistry;
 use futures::future::BoxFuture;
 use hya_domain::domain::SessionId;
-use std::cell::Cell;
 use std::path::Path;
 use std::sync::{
     Arc,
@@ -31,9 +30,9 @@ impl Endpoint for Probe {
     fn execute<'a>(
         &'a self,
         ctx: CallContext,
-        spec: &'a Spec,
+        spec: Option<&'a Spec>,
         mut body: Vec<u8>,
-    ) -> BoxFuture<'a, Result<Vec<u8>, Error>> {
+    ) -> BoxFuture<'a, Result<Reply, Error>> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.started.notify_one();
@@ -42,9 +41,9 @@ impl Endpoint for Probe {
                 return Err(Error::Cancelled);
             }
             if !self.echo {
-                body.insert(0, spec.revision as u8);
+                body.insert(0, spec.map_or(0, |s| s.revision as u8));
             }
-            Ok(body)
+            Ok(body.into())
         })
     }
 }
@@ -111,19 +110,13 @@ fn publish(runtime: &RuntimeRegistry, a: &Arc<Probe>, b: &Arc<Probe>) {
 
 fn choose(binding: &TurnBinding, want: &[Spec]) -> Result<String, Error> {
     binding
-        .resolve_bus(USER, 7, want, None, |_, _| true)?
+        .resolve_bus(USER, 7, want, None)?
         .single()
         .map(|(row, _)| row.provider)
 }
 
 fn context(session: SessionId) -> CallContext {
-    CallContext {
-        session,
-        caller: USER.into(),
-        caller_instance: 7,
-        deadline_mono_ns: 0,
-        cancel: CancellationToken::new(),
-    }
+    CallContext::new(session, USER, 7, 0, CancellationToken::new())
 }
 
 #[test]
@@ -190,11 +183,7 @@ fn invalid_publication_does_not_replace_view_and_equal_digest_replacement_is_dis
     assert_ne!(rotated, first.generation());
     assert_eq!(choose(&first, &[contract(1)]).unwrap(), A);
     assert_eq!(choose(&bind(), &[contract(1)]), Err(Error::Denied));
-    assert!(
-        bind()
-            .resolve_bus(USER, 10, &[contract(1)], None, |_, _| true)
-            .is_ok()
-    );
+    assert!(bind().resolve_bus(USER, 10, &[contract(1)], None).is_ok());
     runtime
         .refresh(|c| c.upsert_sources(vec![previous]))
         .unwrap();
@@ -235,7 +224,7 @@ fn offer_and_accept_limits_are_inclusive() {
     assert_eq!(binding.generation(), generation);
     let discover = |accept: &[Spec]| {
         binding
-            .resolve_bus(USER, 7, accept, None, |_, _| true)
+            .resolve_bus(USER, 7, accept, None)
             .map(|r| r.discovery())
     };
     let accept: Vec<_> = (56..=64).map(contract).collect();
@@ -305,7 +294,7 @@ fn names_are_checked_on_publication_and_discovery() {
 }
 
 #[test]
-fn visibility_before_version_and_no_order_based_tie_break() {
+fn a_provider_is_matched_before_its_version_and_ties_are_not_broken_by_order() {
     let runtime = RuntimeRegistry::new(ToolRegistry::default(), catalog(&[]));
     let probe = Arc::new(Probe::default());
     publish(&runtime, &probe, &probe);
@@ -313,54 +302,44 @@ fn visibility_before_version_and_no_order_based_tie_break() {
         .refresh(|c| c.upsert_sources(vec![source(B, &probe, &[1, 2])]))
         .unwrap();
     let b = runtime.bind_turn(Path::new(".")).unwrap();
-    let discover = |want: &[Spec], pref: Option<&str>, visible: bool| {
-        b.resolve_bus(USER, 7, want, pref, |_, _| visible)
-            .map(|r| r.discovery())
+    let discover = |want: &[Spec], pref: Option<&str>| {
+        b.resolve_bus(USER, 7, want, pref).map(|r| r.discovery())
     };
     let mut bad = contract(1);
     bad.major = 2;
-    assert_eq!(discover(&[bad.clone()], None, false), Err(Error::Missing));
-    assert_eq!(discover(&[bad], None, true), Err(Error::Incompatible));
+    assert_eq!(discover(&[bad], None), Err(Error::Incompatible));
     let mut mismatch = contract(1);
     mismatch.schema_sha256 = [0; 32];
-    assert_eq!(discover(&[mismatch], None, true), Err(Error::Incompatible));
+    assert_eq!(discover(&[mismatch], None), Err(Error::Incompatible));
     assert_eq!(
-        discover(&[contract(1)], Some("test/no"), true),
+        discover(&[contract(1)], Some("test/no")),
         Err(Error::Missing)
     );
     assert_eq!(
-        discover(&[contract(1), contract(1)], None, true),
+        discover(&[contract(1), contract(1)], None),
         Err(Error::Invalid)
     );
-    let d = discover(&[contract(1)], None, true).unwrap();
+    let d = discover(&[contract(1)], None).unwrap();
     assert_eq!(d.matches.len(), 2);
     assert_eq!(d.selected_index, None);
     assert_eq!(choose(&b, &[contract(1)]), Err(Error::Ambiguous));
-    let visible = b
-        .resolve_bus(USER, 7, &[contract(1)], None, |id, _| id == A)
-        .unwrap()
-        .discovery();
-    assert_eq!(visible.matches.len(), 1);
-    assert_eq!(visible.matches[visible.selected_index.unwrap()].provider, A);
     assert_eq!(choose(&b, &[contract(1), contract(2)]).unwrap(), B);
     assert_eq!(
-        discover(&[contract(1)], Some(B), true)
-            .unwrap()
-            .selected_index,
+        discover(&[contract(1)], Some(B)).unwrap().selected_index,
         Some(0)
     );
     assert!(matches!(
-        b.resolve_bus("test/no", 7, &[contract(1)], None, |_, _| true),
+        b.resolve_bus("test/no", 7, &[contract(1)], None),
         Err(Error::Denied)
     ));
     assert!(matches!(
-        b.resolve_bus(A, 8, &[contract(1)], Some(A), |_, _| true),
+        b.resolve_bus(A, 8, &[contract(1)], Some(A)),
         Err(Error::Missing)
     ));
 }
 
 #[test]
-fn index_only_visits_requested_operation_and_does_not_truncate() {
+fn index_finds_every_operation_and_does_not_truncate() {
     let probe = Arc::new(Probe::default());
     let ids: Vec<_> = (0..64).map(|i| format!("test/p{i}")).collect();
     let all: Vec<_> = std::iter::once(USER)
@@ -387,29 +366,21 @@ fn index_only_visits_requested_operation_and_does_not_truncate() {
     }
     runtime.refresh(|c| c.upsert_sources(sources)).unwrap();
     let b = runtime.bind_turn(Path::new(".")).unwrap();
-    let count = Cell::new(0);
     for i in 0..1024 {
-        let selected = b
-            .resolve_bus(USER, 7, &[spec(i)], None, |_, _| {
-                count.set(count.get() + 1);
-                true
-            })
-            .unwrap()
-            .single()
-            .unwrap()
-            .0;
-        assert_eq!(selected.provider, ids[i / 16]);
+        let resolved = b.resolve_bus(USER, 7, &[spec(i)], None).unwrap();
+        assert_eq!(resolved.single().unwrap().0.provider, ids[i / 16]);
     }
-    assert_eq!(count.get(), 1024);
     assert!(matches!(
-        b.resolve_bus(USER, 7, &[contract(1)], None, |_, _| true),
+        b.resolve_bus(USER, 7, &[contract(1)], None),
         Err(Error::Limit)
     ));
-    let discover = |visible: usize| {
-        b.resolve_bus(USER, 7, &[contract(1)], None, |id, _| {
-            ids[..visible].iter().any(|x| x == id)
-        })
-        .map(|r| r.discovery())
+    let discover = |providers: usize| {
+        runtime
+            .publish_catalog(catalog(&all[..=providers]))
+            .unwrap();
+        let b = runtime.bind_turn(Path::new(".")).unwrap();
+        b.resolve_bus(USER, 7, &[contract(1)], None)
+            .map(|r| r.discovery())
     };
     let d = discover(32).unwrap();
     assert_eq!(d.matches.len(), 32);
@@ -430,26 +401,20 @@ async fn payload_limit_applies_before_dispatch_and_after_response() {
     let id = engine.create(create_spec(None, dir.path())).await.unwrap();
     let body = vec![0; crate::engine::hya_bus::MAX_PAYLOAD];
     let (_, reply) = engine
-        .invoke_bus(context(id), &contract(1), None, body.clone(), |_, _| true)
+        .invoke_bus(context(id), &contract(1), None, body.clone())
         .await
         .unwrap();
-    assert_eq!(reply, body);
+    assert_eq!(reply.payload, body);
     assert_eq!(
         engine
-            .invoke_bus(
-                context(id),
-                &contract(1),
-                None,
-                vec![0; body.len() + 1],
-                |_, _| true
-            )
+            .invoke_bus(context(id), &contract(1), None, vec![0; body.len() + 1])
             .await,
         Err(Error::Limit)
     );
     assert_eq!(echo.calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         engine
-            .invoke_bus(context(id), &contract(2), None, body, |_, _| true)
+            .invoke_bus(context(id), &contract(2), None, body)
             .await,
         Err(Error::Limit)
     );
@@ -465,29 +430,20 @@ async fn exact_dispatch_after_discovery_and_session_cancellation() {
     let dir = tempfile::tempdir().unwrap();
     let id = engine.create(create_spec(None, dir.path())).await.unwrap();
     let want = [contract(1), contract(2)];
-    let d = engine
-        .discover_bus(id, USER, 7, &want, None, |_, _| true)
-        .await
-        .unwrap();
+    let d = engine.discover_bus(id, USER, 7, &want, None).await.unwrap();
     assert_eq!(d.matches[d.selected_index.unwrap()].provider, B);
     assert!(!engine.has_active_service_work(id));
-    assert_eq!(
-        engine
-            .invoke_bus(context(id), &want[0], None, vec![42], |_, _| false)
-            .await,
-        Err(Error::Missing)
-    );
     let (selected, result) = engine
-        .invoke_bus(context(id), &want[0], None, vec![42], |_, _| true)
+        .invoke_bus(context(id), &want[0], None, vec![42])
         .await
         .unwrap();
     assert_eq!(selected.provider, A);
-    assert_eq!(result, [1, 42]);
+    assert_eq!(result.payload, [1, 42]);
     assert_eq!(a.calls.load(Ordering::SeqCst), 1);
     assert_eq!(b.calls.load(Ordering::SeqCst), 0);
     let ctx = context(id);
     let parent = ctx.cancel.clone();
-    let work = engine.invoke_bus(ctx, &want[1], None, b"wait".to_vec(), |_, _| true);
+    let work = engine.invoke_bus(ctx, &want[1], None, b"wait".to_vec());
     let abort = async {
         b.started.notified().await;
         assert!(engine.has_active_service_work(id));
@@ -564,4 +520,6 @@ fn catalog_only_refresh_hides_old_api_and_hooks_on_new_binding_only() {
     }
 }
 
+mod layers;
+mod providers;
 mod shadow;

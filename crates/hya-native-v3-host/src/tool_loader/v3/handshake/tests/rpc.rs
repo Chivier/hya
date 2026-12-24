@@ -38,14 +38,14 @@ fn decode(encoding: u32, bytes: &[u8]) -> u64 {
 }
 
 fn with_dispatch(dispatch: Arc<HostDispatch>) -> HostRpc {
-    HostRpc {
-        interfaces: vec![(
+    HostRpc::new(
+        vec![(
             "hya.native.v3.host.SessionStore",
             dispatch::INTERFACE_SESSION_STORE,
             1,
         )],
-        dispatch: Some(dispatch),
-    }
+        Some(dispatch),
+    )
 }
 
 fn load_peer(rpc: HostRpc) -> LoadedV3 {

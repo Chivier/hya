@@ -5,13 +5,17 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use hya_domain::domain::SessionId;
-use hya_native_v3_wire::{rpc::CallError, wire::bundle as b};
+use hya_native_v3_wire::{
+    rpc::CallError,
+    wire::{CapabilitySpec, bundle as b},
+};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::ffi;
 use crate::tool::{
     ToolCtx,
+    call_chain::CallChain,
     deadline::{self, RunDeadline},
 };
 
@@ -72,6 +76,17 @@ pub(super) fn apply_run(options: &mut CallOptions, run: Option<&RunDeadline>) {
     }
 }
 
+/// One layer of an `ExclusiveStack` while a provider executes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BusLayer {
+    /// Mount point of the stack.
+    pub point: String,
+    /// Position in the stack, where 0 is the active owner.
+    pub cursor: u32,
+    /// Contract of the current call, or `None` for a system mount.
+    pub exact: Option<CapabilitySpec>,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Scope {
     pub session: Option<SessionId>,
@@ -80,6 +95,9 @@ pub(super) struct Scope {
     pub stage: Option<Arc<EventStager>>,
     pub tool: Option<Arc<ToolScope>>,
     pub bus_lifetime: Option<CancellationToken>,
+    pub layer: Option<BusLayer>,
+    /// Set for a call that serves a bus request. Any other call is a root.
+    pub call_chain: Option<CallChain>,
 }
 
 impl Scope {

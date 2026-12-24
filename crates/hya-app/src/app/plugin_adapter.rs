@@ -52,6 +52,10 @@ pub struct PluginHostAdapter {
 }
 
 impl PluginHostAdapter {
+    pub(crate) fn plugins(&self) -> &[PreparedPlugin] {
+        self.host.plugins()
+    }
+
     #[must_use]
     pub fn new(host: Arc<PluginHost>) -> Self {
         let (mut points, mut declared) = (Vec::new(), Vec::new());
@@ -192,6 +196,9 @@ impl Tool for PluginSourceTool {
     }
     fn result_policy(&self) -> ToolResultPolicy {
         self.inner.result_policy()
+    }
+    fn ready(&self) -> BoxFuture<'_, Result<(), ToolError>> {
+        self.inner.ready()
     }
     fn execute<'a>(
         &'a self,

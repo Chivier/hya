@@ -1,6 +1,9 @@
 //! Verified installed bundles and per-profile selection, independent of storage.
 use super::{Bundle, PreparedCatalog};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UnreadableBundleRegistryRecord {
@@ -16,6 +19,9 @@ pub struct UnreadableBundleRegistryRecord {
 pub struct VerifiedRegistrySnapshot<T = Arc<PreparedCatalog>> {
     pub generation: u64,
     pub bundles: Vec<T>,
+    /// When each bundle was first installed, in milliseconds. An update keeps
+    /// this time. Removing a bundle and installing it again sets a new one.
+    pub installed_at: BTreeMap<String, i64>,
     pub unreadable: Vec<UnreadableBundleRegistryRecord>,
     pub profile_overrides: BundleProfileOverrides,
 }

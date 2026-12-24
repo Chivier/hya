@@ -232,6 +232,7 @@ impl ToolPermission {
         call: ToolCallId,
         approval: &mut CallApproval,
         parent_roots: Option<&LiveParentRoots>,
+        void: &[GrantId],
     ) {
         let policy = rlock(&self.approver.policy);
         self.approver.modes.grants.apply(
@@ -241,7 +242,13 @@ impl ToolPermission {
             call,
             approval,
             parent_roots,
+            void,
         );
+    }
+    /// The live approvals of single calls and of this step.
+    pub(super) fn one_time_grants(&self) -> Vec<GrantId> {
+        let approver = &self.approver;
+        approver.modes.grants.one_time(approver.session)
     }
     pub(super) fn grant_audit_refs(
         &self,

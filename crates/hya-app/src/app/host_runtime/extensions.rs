@@ -1,5 +1,5 @@
 use super::{AppHostRuntime, bad, map_core};
-use crate::engine::{BundleApiCall, BundleApiError, HookChain, SessionEngine};
+use crate::engine::{BundleApiCall, BundleApiError, HookChain, SessionEngine, SourceApis};
 use crate::tool::host_runtime::{BundleApiInvocation, BundleApiResult, HostError, ports};
 #[cfg(all(unix, feature = "native-v3"))]
 use futures::future::BoxFuture;
@@ -65,15 +65,25 @@ impl AppHostRuntime {
         .await
     }
 
-    pub(super) async fn invoke_api_with_offers(
+    pub(in crate::app) async fn invoke_api_with_offers(
         &self,
         c: BundleApiInvocation,
+    ) -> Result<(BundleApiResult, Vec<Event>), HostError> {
+        self.invoke_selected_api(c, None).await
+    }
+
+    /// Call the generation in `layer` for its session, or resolve the bundle.
+    pub(in crate::app) async fn invoke_selected_api(
+        &self,
+        c: BundleApiInvocation,
+        layer: Option<(SessionId, SourceApis)>,
     ) -> Result<(BundleApiResult, Vec<Event>), HostError> {
         self.on_host(async move {
             let engine = self.engine()?;
             // A bundle's call on a session (such as mail through
             // `hya/agent-channels`) can wake that session or its parent.
-            let _active = c.session.map(|s| engine.note_bundle_activity(s));
+            let session = layer.as_ref().map(|(s, _)| *s).or(c.session);
+            let _active = session.map(|s| engine.note_bundle_activity(s));
             let call = BundleApiCall {
                 bundle: c.bundle,
                 method: c.method,
@@ -82,7 +92,11 @@ impl AppHostRuntime {
                 query: c.query,
                 body: c.body,
             };
-            let out = engine.invoke_bundle_api(call).await.map_err(|e| match e {
+            let out = match &layer {
+                Some((session, apis)) => engine.invoke_bundle_api_layer(call, *session, apis).await,
+                None => engine.invoke_bundle_api(call).await,
+            };
+            let out = out.map_err(|e| match e {
                 BundleApiError::NotFound { .. } | BundleApiError::SessionNotFound(_) => {
                     HostError::NotFound(e.to_string())
                 }
