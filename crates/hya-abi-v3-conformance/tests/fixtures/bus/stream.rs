@@ -228,8 +228,12 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Streams {
             API => ("hya.api/stream", None),
             _ => return Err(STATUS_INVALID_ARGUMENT.into()),
         };
-        if msg.exact != exact || msg.mount_point.as_deref() != Some(point) || msg.stack_cursor != 0
-        {
+        // Two bundles that tie on the contract's mount occupy no layer of it.
+        let placed = match msg.mount_point.as_deref() {
+            Some(at) => at == point,
+            None => exact.is_some(),
+        };
+        if msg.exact != exact || !placed || msg.stack_cursor != 0 {
             return Err(STATUS_INVALID_ARGUMENT.into());
         }
         let args: Value = serde_json::from_slice(&msg.metadata).unwrap_or_default();

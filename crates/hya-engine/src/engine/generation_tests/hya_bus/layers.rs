@@ -551,6 +551,11 @@ async fn contract_streams_resolve_like_calls_on_a_tied_mount() {
             want,
             "{revision} {preferred:?}"
         );
+        // Tied providers occupy no layer, so they get none to delegate from.
+        if let Ok(provider) = &want {
+            let seen = if provider == A { a.last() } else { b.last() };
+            assert_eq!((seen.stack_cursor, seen.mount_point), (0, None));
+        }
         let exact = contract(revision);
         let call = engine
             .invoke_bus(context(id), &exact, preferred, b"x".to_vec(), |_, _| true)
