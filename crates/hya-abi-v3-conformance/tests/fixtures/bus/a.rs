@@ -127,6 +127,12 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Basic {
             return Err(STATUS_INVALID_ARGUMENT.into());
         }
         let text = std::str::from_utf8(&msg.payload).map_err(|_| STATUS_INVALID_ARGUMENT)?;
+        if let Some(code) = text.strip_prefix("fail:") {
+            return Err(code
+                .parse::<u32>()
+                .map_err(|_| STATUS_INVALID_ARGUMENT)?
+                .into());
+        }
         if let Some(marker) = text.strip_prefix("slow:") {
             let path = std::path::Path::new(marker);
             // Publish each transition in one filesystem operation. A waiter

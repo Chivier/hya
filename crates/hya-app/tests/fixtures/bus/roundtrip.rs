@@ -240,6 +240,19 @@ async fn hya_bus_driver_discovers_then_invokes_across_refresh() {
     refresh.refresh_explicit(&runtime).await.unwrap();
     assert_eq!(binary().await.unwrap(), normalized);
     assert_eq!(run(req.clone()).await, b);
+    // The exact grant outranks this route, so NOT_FOUND here is the answer of
+    // the provider and not a refusal by the policy.
+    let fail = json!({"text":"fail:5","provider":"test/bus-a","exact_v1":true});
+    assert_eq!(run(fail.clone()).await, missing);
+    let mut routed: Value = serde_json::from_str(&policy()).unwrap();
+    routed["routes"] =
+        json!([{"caller":"test/bus-client","target":"test/text/*","action":"discover_only"}]);
+    std::fs::write(&policy_path, routed.to_string()).unwrap();
+    f.host.bus.policy.reload();
+    assert_eq!(run(exact.clone()).await, a);
+    assert_eq!(run(fail).await, missing);
+    std::fs::write(&policy_path, policy()).unwrap();
+    f.host.bus.policy.reload();
     registry
         .set_bundle_enabled("default", "test/bus-b", false)
         .await

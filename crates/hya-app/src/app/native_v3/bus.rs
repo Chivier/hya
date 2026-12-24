@@ -440,14 +440,14 @@ impl Directory {
     }
 
     /// Resolution hides providers that the caller may not call. Say so when
-    /// the caller may still discover them.
-    fn refusal(&self, caller: &str, exact: &bus::Spec, error: CallError) -> CallError {
+    /// the caller may still discover them. A provider's own status is its answer.
+    fn refusal(&self, caller: &str, exact: &bus::Spec, error: Error) -> Error {
         let point = format!("{}/{}", exact.namespace, exact.operation);
         let policy = self.host.bus.policy.snapshot();
-        if error.code == STATUS_NOT_FOUND
+        if matches!(error, Error::Missing)
             && policy.route_decision(caller, &point, false) == RouteDecision::DiscoverOnly
         {
-            return status(Error::Denied);
+            return Error::Denied;
         }
         error
     }
@@ -513,9 +513,12 @@ impl Directory {
             req.payload,
             |provider, spec| self.permits(&authority, "", provider, Some(spec)),
         );
-        let reply = Self::until_retired(caller, &cancel, invocation)
-            .await
-            .map_err(|error| self.refusal(id, &exact, error))?;
+        let invocation = async {
+            invocation
+                .await
+                .map_err(|error| self.refusal(id, &exact, error))
+        };
+        let reply = Self::until_retired(caller, &cancel, invocation).await?;
         ctx.check()?;
         Ok(reply)
     }
@@ -1047,14 +1050,15 @@ impl BusHost for Directory {
                     self.permits(&authority, point, provider, spec)
                 },
             );
-            let opened = Self::until_retired(&caller, &cancel, open)
-                .await
-                .map_err(|error| match target {
+            let open = async {
+                open.await.map_err(|error| match target {
                     StreamTarget::Contract(exact) => {
                         self.refusal(&caller.description.bundle_id, exact, error)
                     }
                     StreamTarget::Point(_) => error,
-                })?;
+                })
+            };
+            let opened = Self::until_retired(&caller, &cancel, open).await?;
             ctx.check()?;
             let provider = opened
                 .peer
