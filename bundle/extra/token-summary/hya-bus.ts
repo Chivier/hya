@@ -148,8 +148,8 @@ export interface BusHandlers {
   /**
    * Handle an incoming `bus/stream_open` request with a credit-windowed stream.
    * Throw or reject before accepting to refuse it. A `BusRpcError` sets the reply.
-   * `stream.accept()`, the first read, send, credit grant or close, and a normal
-   * return all accept. The host sends no frames until then.
+   * `stream.accept()`, the first read, send, credit grant, end or close, and a
+   * normal return all accept. The host sends no frames until then.
    */
   streamOpen?: (stream: BusStream, params: BusStreamOpenParams) => void | Promise<void>;
   /** Strict endpoints report protocol errors by default. Hooks may ignore invalid input. */
@@ -209,17 +209,21 @@ export function flushFrame(frame: unknown): Promise<void> {
   });
 }
 
-/** Encode one `bus/stream_frame` JSON-RPC notification frame (`BusStreamFrameParams`). */
+/**
+ * Encode one `bus/stream_frame` JSON-RPC notification frame (`BusStreamFrameParams`).
+ * With `end`, the frame carries no payload and means that its sender sends no more.
+ */
 export function streamFrame(
   streamId: string,
   seq: number,
   payload: unknown,
-  options?: { flags?: number; payload_base64?: string },
+  options?: { flags?: number; payload_base64?: string; end?: boolean },
 ): Record<string, unknown> {
   const params: Record<string, unknown> = { stream_id: streamId, seq };
   if (options?.flags !== undefined) params.flags = options.flags;
   if (payload !== undefined) params.payload = payload;
   if (options?.payload_base64 !== undefined) params.payload_base64 = options.payload_base64;
+  if (options?.end) params.end = true;
   return {
     jsonrpc: "2.0",
     method: "bus/stream_frame",
@@ -261,6 +265,12 @@ export class BusStream implements AsyncIterable<BusStreamFrame> {
   }> = [];
   private consumedSinceReplenish = 0;
   private isClosed = false;
+  private sendEnded = false;
+  private endWritten = false;
+  private receiveEnded = false;
+  /** Sends that wait for credit. `end()` lets them go first. */
+  private blockedSends = 0;
+  private readonly endWaiters: Array<() => void> = [];
   private closeError: Error | null = null;
 
   constructor(
@@ -280,7 +290,7 @@ export class BusStream implements AsyncIterable<BusStreamFrame> {
     return this.availablePeerCredit;
   }
 
-  /** Whether the stream has been closed locally or by the remote peer. */
+  /** Whether the stream was closed by either side, or both directions have ended. */
   get closed(): boolean {
     return this.isClosed;
   }
@@ -298,15 +308,26 @@ export class BusStream implements AsyncIterable<BusStreamFrame> {
     if (this.isClosed) {
       throw this.closeError ?? new BusRpcError(-32000, `Stream ${this.streamId} is closed`);
     }
+    if (this.sendEnded) {
+      throw new BusRpcError(-32000, `Stream ${this.streamId} has ended its sending direction`);
+    }
     this.accept();
-    while (this.availablePeerCredit <= 0) {
-      await new Promise<void>((resolve, reject) => {
-        if (this.isClosed) {
-          reject(this.closeError ?? new BusRpcError(-32000, `Stream ${this.streamId} is closed`));
-          return;
-        }
-        this.creditWaiters.push({ resolve, reject });
-      });
+    this.blockedSends += 1;
+    try {
+      while (this.availablePeerCredit <= 0) {
+        await new Promise<void>((resolve, reject) => {
+          if (this.isClosed) {
+            reject(this.closeError ?? new BusRpcError(-32000, `Stream ${this.streamId} is closed`));
+            return;
+          }
+          this.creditWaiters.push({ resolve, reject });
+        });
+      }
+    } finally {
+      this.blockedSends -= 1;
+      if (this.blockedSends === 0) {
+        for (const resolve of this.endWaiters.splice(0)) resolve();
+      }
     }
     if (this.isClosed) {
       throw this.closeError ?? new BusRpcError(-32000, `Stream ${this.streamId} is closed`);
@@ -323,7 +344,24 @@ export class BusStream implements AsyncIterable<BusStreamFrame> {
     this.sendRaw(streamCredit(this.streamId, credit));
   }
 
-  /** Close the stream and notify the remote peer with `bus/stream_close`. */
+  /**
+   * End only this side's sending, after every earlier send. The peer reads to a
+   * normal end and can keep sending. Needs no credit. Later calls do nothing.
+   */
+  async end(): Promise<void> {
+    if (this.isClosed || this.sendEnded) return;
+    this.accept();
+    this.sendEnded = true;
+    if (this.blockedSends > 0) await new Promise<void>((resolve) => this.endWaiters.push(resolve));
+    if (this.isClosed) return;
+    this.outboundSeq += 1;
+    const flushed = this.flushRaw(streamFrame(this.streamId, this.outboundSeq, undefined, { end: true }));
+    this.endWritten = true;
+    this.closeWhenEnded();
+    await flushed;
+  }
+
+  /** Close both directions and notify the remote peer with `bus/stream_close`. */
   async close(code = 0, reason?: string): Promise<void> {
     if (this.isClosed) return;
     this.accept();
@@ -334,6 +372,10 @@ export class BusStream implements AsyncIterable<BusStreamFrame> {
   /** @internal Deliver an inbound `bus/stream_frame` payload from the transport loop. */
   pushInbound(frame: BusStreamFrame): void {
     if (this.isClosed) return;
+    if (this.receiveEnded) {
+      void this.close(-32603, "Frame after the end of its direction");
+      return;
+    }
     const waiter = this.inboundWaiters.shift();
     if (waiter) {
       waiter.resolve({ value: frame, done: false });
@@ -341,6 +383,19 @@ export class BusStream implements AsyncIterable<BusStreamFrame> {
     } else {
       this.inboundQueue.push(frame);
     }
+  }
+
+  /** @internal Handle an inbound `end` frame. Queued frames stay readable. */
+  endInbound(): void {
+    if (this.isClosed || this.receiveEnded) return;
+    this.receiveEnded = true;
+    for (const waiter of this.inboundWaiters.splice(0)) waiter.resolve({ value: undefined, done: true });
+    this.closeWhenEnded();
+  }
+
+  /** Both directions have ended, so nothing is left to close on the wire. */
+  private closeWhenEnded(): void {
+    if (this.endWritten && this.receiveEnded) this.terminateLocal(null);
   }
 
   /** @internal Apply an inbound `bus/stream_credit` grant from the remote peer. */
@@ -370,6 +425,7 @@ export class BusStream implements AsyncIterable<BusStreamFrame> {
   }
 
   private recordConsumed(): void {
+    if (this.receiveEnded) return;
     this.consumedSinceReplenish += 1;
     const threshold = Math.max(1, Math.floor(this.initialCredit / 2));
     if (this.consumedSinceReplenish >= threshold) {
@@ -388,6 +444,7 @@ export class BusStream implements AsyncIterable<BusStreamFrame> {
           this.recordConsumed();
           return Promise.resolve({ value: frame, done: false });
         }
+        if (this.receiveEnded) return Promise.resolve({ value: undefined, done: true });
         if (this.isClosed) {
           if (this.closeError) return Promise.reject(this.closeError);
           return Promise.resolve({ value: undefined, done: true });
@@ -415,6 +472,7 @@ export class ProcessBus {
   private streamSeq = 0;
   private readonly pendingBus = new Map<string, PendingBusCall>();
   private readonly streams = new Map<string, BusStream>();
+  private hadStream = false;
 
   constructor(options: ProcessBusOptions = {}) {
     this.writeRaw = options.write ?? sendFrame;
@@ -474,6 +532,7 @@ export class ProcessBus {
       (frame) => this.flushRaw(frame),
       (id) => this.streams.delete(id),
     );
+    this.hadStream = true;
     this.streams.set(resolvedId, stream);
     return stream;
   }
@@ -501,6 +560,10 @@ export class ProcessBus {
     if (method === "bus/stream_frame" && params && typeof params.stream_id === "string") {
       const stream = this.streams.get(params.stream_id);
       if (!stream) return false;
+      if (params.end === true) {
+        stream.endInbound();
+        return true;
+      }
       stream.pushInbound({
         stream_id: params.stream_id,
         seq: typeof params.seq === "number" ? params.seq : 0,
@@ -567,6 +630,7 @@ export class ProcessBus {
       () => reply({ result: { stream_id: streamId, initial_credit: this.defaultStreamCredit } }),
     );
     // Registered while undecided so that such a close reaches the handler.
+    this.hadStream = true;
     this.streams.set(streamId, stream);
     const failed = (err: unknown) => {
       const message = err instanceof Error ? err.message : String(err);
@@ -644,6 +708,8 @@ export class ProcessBus {
           continue;
         }
         if (this.dispatchBusFrame(message, handlers)) continue;
+        // The host may close, or grant credit to, a stream that has already finished here.
+        if (this.hadStream && id === undefined && /^bus\/stream_(frame|credit|close)$/.test(message.method)) continue;
         if (await handlers.request(message as BusRequest)) break;
       }
     } finally {

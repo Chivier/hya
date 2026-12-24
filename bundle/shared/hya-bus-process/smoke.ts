@@ -2,6 +2,8 @@
 // verify their asset lists independently of the source checkout.
 import { strict as assert } from "node:assert";
 import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { Readable } from "node:stream";
 import {
   BusRpcError,
   type BusStream,
@@ -233,6 +235,64 @@ async function exerciseStreamOpen(): Promise<void> {
   await settled();
   assert.deepEqual(sent.splice(0), [accepted("sends"), streamFrame("sends", 1, "hi"), streamClose("sends")]);
 
+  // The end of the peer's direction ends the loop, and replies still go out.
+  let received = 0;
+  open("upload", async (stream) => {
+    for await (const _ of stream) received += 1;
+    await stream.sendFrame({ received });
+    await stream.end();
+    assert.equal(stream.closed, true);
+    await stream.end();
+    await stream.close();
+  });
+  for (const seq of [1, 2, 3]) bus.dispatchBusFrame(streamFrame("upload", seq, { seq }));
+  await settled();
+  assert.equal(received, 3);
+  assert.deepEqual(sent.splice(0).filter((frame) => frame.method === "bus/stream_frame"), []);
+  assert.equal(bus.dispatchBusFrame(streamFrame("upload", 4, null, { end: true })), true);
+  await settled();
+  assert.deepEqual(sent.splice(0), [
+    streamFrame("upload", 1, { received: 3 }),
+    { jsonrpc: "2.0", method: "bus/stream_frame", params: { stream_id: "upload", seq: 2, end: true } },
+  ]);
+  assert.equal(bus.dispatchBusFrame(streamCredit("upload", 1)), false, "an ended stream is forgotten");
+
+  // Ending waits for sends that lack credit, but needs none itself. Reading goes on.
+  let half: BusStream | undefined;
+  open("half", (stream) => { half = stream; });
+  await settled();
+  const sends = [half!.sendFrame(1), half!.sendFrame(2)];
+  const ending = half!.end();
+  await assert.rejects(half!.sendFrame(3), /ended its sending direction/);
+  await settled();
+  assert.deepEqual(sent.splice(0), [accepted("half"), streamFrame("half", 1, 1)]);
+  bus.dispatchBusFrame(streamCredit("half", 1));
+  await Promise.all([...sends, ending]);
+  assert.deepEqual(sent.splice(0), [streamFrame("half", 2, 2), streamFrame("half", 3, undefined, { end: true })]);
+  assert.equal(half!.closed, false);
+  const reader = half![Symbol.asyncIterator]();
+  bus.dispatchBusFrame(streamFrame("half", 1, "late"));
+  // A frame queued before the end is still delivered.
+  bus.dispatchBusFrame(streamFrame("half", 2, undefined, { end: true }));
+  const queued = await reader.next();
+  assert.equal(queued.value.payload, "late");
+  assert.equal((await reader.next()).done, true);
+  assert.equal(half!.closed, true);
+  assert.equal(sent.length, 0, "no close frame after both ends");
+
+  // Data after the end fails only that stream.
+  let broken: BusStream | undefined;
+  open("broken", (stream) => { broken = stream; });
+  await settled();
+  bus.dispatchBusFrame(streamFrame("broken", 1, undefined, { end: true }));
+  bus.dispatchBusFrame(streamFrame("broken", 2, "too late"));
+  await settled();
+  assert.deepEqual(sent.splice(0), [
+    accepted("broken"),
+    streamClose("broken", -32603, "Frame after the end of its direction"),
+  ]);
+  await assert.rejects(broken!.sendFrame(1), /after the end/);
+
   // An explicit accept replies while the handler keeps working. A later failure closes.
   open("explicit", async (stream) => {
     stream.accept();
@@ -269,7 +329,52 @@ async function exerciseStreamOpen(): Promise<void> {
   assert.equal(late!.closed, true);
   assert.deepEqual(sent.splice(0).map((frame) => [frame.id, frame.error?.code]), [["abandoned", -32000]]);
   bus.close();
-  console.log("ProcessBus v2 accept/refuse stream PASS");
+  console.log("ProcessBus v2 accept/refuse/end stream PASS");
 }
 
 await exerciseStreamOpen();
+
+// Over real pipes, an upload is answered after its end. What the host still sends
+// about the finished stream does not reach the request handler.
+async function exerciseUpload(): Promise<void> {
+  const source = `
+    import { ProcessBus, sendFrame } from ${JSON.stringify(join(import.meta.dir, "process.ts"))};
+    const bus = new ProcessBus();
+    await bus.serve({
+      request: (frame) => { sendFrame({ request: frame.method }); return frame.method === "shutdown"; },
+      streamOpen: async (stream) => {
+        let received = 0;
+        for await (const _ of stream) received += 1;
+        await stream.sendFrame({ received });
+        await stream.end();
+      },
+    });`;
+  const child = Bun.spawn([process.execPath, "-e", source], { stdin: "pipe", stdout: "pipe", timeout: 5000 });
+  const write = (frames: unknown[]) => {
+    child.stdin.write(frames.map((frame) => JSON.stringify(frame) + "\n").join(""));
+    child.stdin.flush();
+  };
+  write([
+    { jsonrpc: "2.0", id: 1, method: "bus/stream_open", params: { stream_id: "s", initial_credit: 4 } },
+    streamFrame("s", 1, "a"),
+    streamFrame("s", 2, "b"),
+    streamFrame("s", 3, undefined, { end: true }),
+  ]);
+  const seen: unknown[] = [];
+  for await (const line of createInterface({ input: Readable.fromWeb(child.stdout as any) })) {
+    seen.push(JSON.parse(line));
+    if (JSON.parse(line).params?.end) {
+      write([streamCredit("s", 1), streamClose("s"), { jsonrpc: "2.0", id: 2, method: "shutdown" }]);
+    }
+  }
+  assert.equal(await child.exited, 0);
+  assert.deepEqual(seen, [
+    { jsonrpc: "2.0", id: 1, result: { stream_id: "s", initial_credit: 64 } },
+    streamFrame("s", 1, { received: 2 }),
+    streamFrame("s", 2, undefined, { end: true }),
+    { request: "shutdown" },
+  ]);
+  console.log("ProcessBus v2 upload stream PASS");
+}
+
+await exerciseUpload();
