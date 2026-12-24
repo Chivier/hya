@@ -26,7 +26,7 @@ Four core invariants hold the workspace together:
 
 ## Workspace & Crate Map
 
-First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/chrono-foundry/hya-bundles) and publish to [`chrono-foundry/hya-registry`](https://github.com/chrono-foundry/hya-registry). This repository contains the core host, wire contracts, SDKs, frontend, and test harnesses:
+This repository contains the core host, wire contracts, SDKs, frontend, first-party bundles, and test harnesses. The bundles live in [`bundle/`](../../bundle/README.md), a separate Cargo workspace that builds against the host and SDK in the same checkout:
 
 | Path | Ring / Role | What lives here |
 | --- | --- | --- |
@@ -67,6 +67,10 @@ First-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/ch
 | `crates/hya-backend` | Host (`entry`) | The `hya` executable, CLI, database open modes, daemon wiring, ACP and server assembly. |
 | `crates/hya-bus` | Bundle SDK | [Public plugin interface](hya-bus.md) for registration, discovery and typed calls. Re-exports the standalone SDK without depending on host crates. |
 | `crates/hya-bundle-sdk` | Bundle SDK | Standalone Rust SDK (`BundleAuthor`, `Tools`, `Reducers`, `Conduit`, `TestHost`) for authoring Native ABI v3 `cdylib` bundles. |
+| `bundle/builtin` | Bundles | First-party `hya/*` bundles. `bundle/profiles.json` lists the ones in the `default` profile. |
+| `bundle/extra` | Bundles | Optional first-party bundles, installed individually. |
+| `bundle/examples` | Bundles | Reference bundles for authors. |
+| `bundle/shared`, `bundle/crates` | Bundles | Code shared by several bundles. |
 | `crates/hya-e2e` | Tooling | Process-level E2E suite driving the real `hya` binary against a scripted `FakeLlm` (`crates/hya-e2e/matrix.toml`). |
 | `crates/xtask` | Tooling | Workspace automation: `gen-api`, `gen-native`, `gen-relay`, `gen-plugin`, `check-abi-v3`, `check-native`, `matrix-check`, `package-abi-v3-sdk`, and `prune-target`. |
 | `packages/hya-tui` | Client | Interactive Bun + `@opentui/solid` terminal frontend (`hya.v2` HTTP/SSE & gRPC clients, core panes, overlays). |
@@ -213,6 +217,7 @@ a fresh grant for a retry.
 | Model selection, metadata, and retry policy for HTTP and process providers | `crates/hya-providers/src/provider/route.rs` |
 | Provider routing, OpenAI-compatible transport, or Code Mode | `crates/hya-model/src/provider`, `crates/hya-providers/src/provider` and `crates/hya-code-mode/src` |
 | `hya bundle` CLI, `.hyabundle` packaging, or Sigstore verification | `crates/hya-bundle-package/src/bundle`, `crates/hya-backend/src/bundle_tooling`, and `crates/hya-bundle-trust/src/bundle_trust` |
+| A first-party bundle's behavior, tools, or TUI panes | `bundle/builtin/<name>` or `bundle/extra/<name>`. Follow [Building the Native ABI v3 workspace](../../bundle/README.md#building-the-native-abi-v3-workspace) to build and test. |
 | Core TUI layout, slash commands, keybindings, or `@hya/tui-sdk` | `packages/hya-tui` and `packages/hya-tui-sdk` |
 
 ---
