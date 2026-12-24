@@ -56,10 +56,10 @@ Steps from separate calls may overlap. Within each step, use the callbacks seria
 
 ### 1. Get `hya-bundle-sdk`
 
-Select an exact [SDK release](https://github.com/chrono-foundry/hya/releases/tag/sdk-v2.1.0), not a host tag. Each `sdk-vX.Y.Z` publishes `sdk-manifest.json`, `SHA256SUMS`, and a `.sigstore.json` proof for each file. Verify the selection before extracting it. For example, with Cosign and the GitHub CLI:
+Select an exact [SDK release](https://github.com/chrono-foundry/hya/releases/tag/sdk-v3.0.0), not a host tag. Each `sdk-vX.Y.Z` publishes `sdk-manifest.json`, `SHA256SUMS`, and a `.sigstore.json` proof for each file. Verify the selection before extracting it. For example, with Cosign and the GitHub CLI:
 
 ```sh
-version=2.1.0
+version=3.0.0
 tag=sdk-v$version
 target=$(rustc -vV | awk '/^host: /{print $2}')
 archive=hya-abi-v3-sdk-$version-$target.tar.gz

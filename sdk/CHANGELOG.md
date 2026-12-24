@@ -1,10 +1,45 @@
+# 3.0.0 (major)
+
+Adds background job OOM-kill reporting, raw terminating signal preservation,
+separate residual process listings, and `tool.execute.after` `running_jobs`
+synchronization to `hya-domain`, `hya-native-v3-wire`, and the `hya.v2`
+protocol. The release is major only because public Rust structs and an event
+variant gain fields. Native ABI v3, `hya-bus`, `hya-bundle-sdk`, the TUI SDK,
+and existing `hya.v2` wire clients remain wire-compatible with 2.1.0, and
+nothing is deprecated or removed.
+
+Impact: Rust code that constructs or exhaustively destructures
+`hya_domain::domain::JobProjection`, `hya_domain::domain::Event::JobFinished`,
+`hya_domain::plugin::messages::ToolExecuteAfterParams`,
+`hya_native_v3_wire::bundle::ToolAfterInput`, or `hya_api::pb::BackgroundJob`
+without `..` or `..Default::default()` no longer compiles. Existing ABI v3
+bundles, TUI extensions, stored event journals, and `hya.v2` wire clients built
+against 2.x keep working unchanged.
+
+Migration: change the Cargo requirement of `hya-bus` or `hya-bundle-sdk` from
+`2` to `3`. In Rust struct literals or matches on the updated structs/variants,
+supply the new fields (or end struct literals with `..Default::default()` and
+patterns with `..`).
+
+New in this release:
+
+- `hya_domain::domain::ResidualProcess` (`{ pid: u32, command: String }`) and
+  `hya.v2.ResidualProcess` represent live residual processes remaining after a
+  background job's main shell exits.
+- `hya_domain::domain::Event::JobFinished`, `hya_domain::domain::JobProjection`,
+  and `hya.v2.BackgroundJob` add `oom_killed`, `signal`, and
+  `residual_processes` (all additive and skipped/defaulted when empty on the
+  wire and in event journals).
+- `ToolExecuteAfterParams` and `hya.native.v3.bundle.ToolAfterInput` add
+  `running_jobs` listing currently active finite background job handles for the
+  session on every `tool.execute.after` dispatch.
+
 # 2.1.0 (minor)
 
 Adds unified `hya-bus` dynamic mount declarations, `ExclusiveStack` delegation
-(`invoke_next`), bidirectional Slab Conduit bus streams (`open_stream`),
-scoped prepared event minting across Native ABI v3 revision 2, and background
-job OOM-kill / residual-process reporting in `hya-domain` and `hya.v2`.
-Existing bundles built with `2.0.0` continue loading without recompilation.
+(`invoke_next`), bidirectional Slab Conduit bus streams (`open_stream`), and
+scoped prepared event minting across Native ABI v3 revision 2. Existing bundles
+built with `2.0.0` continue loading without recompilation.
 
 New in this release:
 
@@ -23,10 +58,6 @@ New in this release:
   `prepared_event_offers` on `Execute`, plus `OpenStream` (method 2).
 - Layout 4 `abi-manifest.json` `sdk_features` now advertises
   `"unified_mounts"`, `"invoke_next"`, `"bus_streams"`, and `"scoped_bus"`.
-- `hya_domain::domain::ResidualProcess` (`{ pid: u32, command: String }`) and
-  `hya.v2.ResidualProcess` represent live residual processes remaining after a
-  background job's main shell exits; `Event::JobFinished`, `JobProjection`, and
-  `hya.v2.BackgroundJob` add `oom_killed`, `signal`, and `residual_processes`.
 
 # 2.0.0 (major)
 
