@@ -17,11 +17,10 @@ pub fn lock_for(path: &Path) -> anyhow::Result<File> {
     if !parent.as_os_str().is_empty() {
         fs::create_dir_all(parent)?;
     }
-    let name = path
-        .file_name()
-        .context("missing file name")?
-        .to_string_lossy();
-    let lock = parent.join(format!(".{name}.lock"));
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().context("missing file name")?);
+    name.push(".lock");
+    let lock = parent.join(name);
     let mut opts = OpenOptions::new();
     opts.create(true).read(true).write(true);
     #[cfg(unix)]
@@ -31,6 +30,21 @@ pub fn lock_for(path: &Path) -> anyhow::Result<File> {
     fs::set_permissions(&lock, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     file.lock()?;
     Ok(file)
+}
+
+#[cfg(unix)]
+#[test]
+fn distinct_non_utf8_names_have_independent_locks() -> anyhow::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let dir = tempfile::tempdir()?;
+    let lock_inode = |name: &[u8]| -> anyhow::Result<u64> {
+        let path = dir.path().join(std::ffi::OsStr::from_bytes(name));
+        Ok(lock_for(&path)?.metadata()?.ino())
+    };
+    assert_ne!(lock_inode(b"a\xfe")?, lock_inode(b"a\xff")?);
+    Ok(())
 }
 
 pub(crate) fn atomic_replace(path: &Path, body: &str) -> anyhow::Result<()> {
