@@ -40,7 +40,9 @@ export type BusExecutionMode = "BUS_EXECUTION_MODE_UNSPECIFIED" | "BUS_EXECUTION
 export type BusMountStatus = "BUS_MOUNT_STATUS_UNSPECIFIED" | "BUS_MOUNT_STATUS_ACTIVE" | "BUS_MOUNT_STATUS_FALLBACK" | "BUS_MOUNT_STATUS_CONFLICT" | "BUS_MOUNT_STATUS_EMPTY"
 export type BusScopeTier = "BUS_SCOPE_TIER_UNSPECIFIED" | "BUS_SCOPE_TIER_BUILTIN" | "BUS_SCOPE_TIER_GLOBAL" | "BUS_SCOPE_TIER_PROFILE" | "BUS_SCOPE_TIER_PROJECT" | "BUS_SCOPE_TIER_SESSION"
 export type BusMountCandidate = { providerId: string; runtimeKind?: string; tier?: BusScopeTier | string; mode?: BusExecutionMode | string; effectClass?: string; active?: boolean; shadowed?: boolean; isolated?: boolean; unavailable?: boolean; lazy?: boolean; instanceId?: string; replaces?: string[]; before?: string[]; after?: string[]; supportsStream?: boolean; contractMajor?: number; contractRevision?: number; schemaSha256?: string }
-export type BusMountEntry = { point: string; domain?: string; kind?: string; topology?: BusMountTopology | string; status?: BusMountStatus | string; activeOwner?: string; candidates?: BusMountCandidate[]; pipelineOrder?: string[]; conflictingProviders?: string[]; conflictReason?: string; diagnostics?: string[] }
+export type BusMountEntry = { point: string; domain?: string; kind?: string; topology?: BusMountTopology | string; status?: BusMountStatus | string; activeOwner?: string; candidates?: BusMountCandidate[]; pipelineOrder?: string[]; conflictingProviders?: string[]; conflictReason?: string; diagnostics?: string[]; setBy?: BusOrderSetBy | string; providerOrder?: string[] }
+export type BusOrderSetBy = "BUS_ORDER_SET_BY_UNSPECIFIED" | "BUS_ORDER_SET_BY_AUTO" | "BUS_ORDER_SET_BY_USER"
+export type SetToolPriorityResponse = { mount?: BusMountEntry; generation?: string }
 export type BusMountConflict = { point: string; topology?: BusMountTopology | string; status?: BusMountStatus | string; tier?: BusScopeTier | string; candidates?: string[]; fallbackOwner?: string; reason?: string }
 export type BusDiagnostic = { point: string; code?: string; message?: string; providers?: string[] }
 export type ListBusMountsResponse = { mounts?: BusMountEntry[]; conflictCount?: number; generation?: string; diagnostics?: BusDiagnostic[] }
@@ -247,6 +249,9 @@ export class HyaClient {
   }
   inspectBusMount = (point: string, session?: string, sig?: AbortSignal) =>
     this.get<InspectBusMountResponse>(this.scoped(`/v2/bus/mounts/${enc(point)}${session ? `?session=${enc(session)}` : ""}`), sig)
+  /** Without `providers`, hya uses the default order again. */
+  setToolPriority = (tool: string, providers: string[] | undefined, sig?: AbortSignal) =>
+    this.put<SetToolPriorityResponse>("/v2/bus/priority", providers ? { tool, providers } : { tool, auto: true }, sig)
   listBusConflicts = (session?: string, sig?: AbortSignal) =>
     this.get<ListBusConflictsResponse>(this.scoped(`/v2/bus/conflicts${session ? `?session=${enc(session)}` : ""}`), sig)
   listCommands = async (s?: string) => (await this.listCommandCatalog(s)).commands; listCommandCatalog = async (s?: string): Promise<CommandListing> => { const { rows, diagnostics } = await this.catalogPages<CommandSummary>("/v2/commands", "commands", s); return { commands: rows, diagnostics } }

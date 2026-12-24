@@ -6,6 +6,7 @@ import {
   busDetailHeaderLines,
   busMountLinesGrouped,
   busMountSummary,
+  busMovedOrder,
   busProviderOrder,
 } from "../src/views/busView"
 import { renderApp } from "./support/appHarness"
@@ -161,6 +162,20 @@ describe("busView pure helpers", () => {
     expect(busCandidateRows(peek).map((r) => r.role)).toEqual(["UNAVAILABLE", "ACTIVE", "SHADOWED"])
   })
 
+  test("moves a provider past the next loaded one and keeps the others in place", () => {
+    const peek: BusMountEntry = {
+      ...sampleMounts[3]!,
+      setBy: "BUS_ORDER_SET_BY_USER",
+      providerOrder: ["acme/peek", "acme/off", "other/fast-peek", "builtin"],
+    }
+    expect(busProviderOrder(peek)[1]).toBe("acme/off (not loaded)")
+    expect(busDetailHeaderLines(peek, [], [])[1]).toStartWith("Provider order (user): acme/peek (unavailable) → acme/off (not loaded)")
+    expect(busMovedOrder(peek, "other/fast-peek", -1)).toEqual(["other/fast-peek", "acme/peek", "acme/off", "builtin"])
+    expect(busMovedOrder(peek, "acme/peek", 1)).toEqual(["acme/off", "other/fast-peek", "acme/peek", "builtin"])
+    expect(busMovedOrder(peek, "acme/peek", -1)).toBeUndefined()
+    expect(busMovedOrder(peek, "builtin", 1)).toBeUndefined()
+  })
+
   test("shows a diagnostic once when the server lists it twice", () => {
     const point = "hya.hook/turn.admit"
     const message = "multiple mutable interceptors at global tier without explicit order: hya/agent-channels, hya/multi-agent"
@@ -209,6 +224,57 @@ describe("TUI /bus interactive view", () => {
       await app.waitForText("Bus Mounts")
       await app.press("ESCAPE")
       expect(app.store.state.activeView).toBeUndefined()
+    } finally {
+      await app.dispose()
+    }
+  })
+
+  test("moves a tool provider and returns the tool to the default order", async () => {
+    const app = await renderApp({ seed: { busMounts: sampleMounts } })
+    const sent = () => app.backend.calls.filter((c) => c.path === "/v2/bus/priority").map((c) => c.body)
+    try {
+      await app.submit("/bus peek")
+      await app.waitForText("hya.tool")
+      await app.press("RETURN")
+      await app.waitForText("u/d move up/down")
+      await app.press("u")
+      await app.waitForText("acme/peek is already first")
+      await app.press("ARROW_DOWN")
+      await app.press("d")
+      await app.waitForText("builtin serves peek")
+      expect(app.frame()).toContain("Provider order (user): acme/peek (unavailable) → builtin → other/fast-peek")
+      expect(app.store.state.activeView?.busCandidate).toBe("other/fast-peek")
+      await app.press("a")
+      await app.waitForText("other/fast-peek serves peek · default order")
+      expect(app.frame()).toContain("Provider order (auto): ")
+      expect(sent()).toEqual([
+        { tool: "peek", providers: ["acme/peek", "builtin", "other/fast-peek"] },
+        { tool: "peek", auto: true },
+      ])
+    } finally {
+      await app.dispose()
+    }
+  })
+
+  test("reports a refused order and leaves other mounts alone", async () => {
+    const app = await renderApp({ seed: { busMounts: sampleMounts } })
+    try {
+      await app.submit("/bus workspace-files")
+      await app.waitForText("hya.api")
+      await app.press("RETURN")
+      await app.waitForText("Bus › hya.api/workspace-files")
+      await app.press("u")
+      await app.waitForText("Only a tool with several providers")
+      // Back to the list, clear the filter, close.
+      for (let i = 0; i < 3 && app.store.state.activeView; i++) await app.press("ESCAPE")
+      expect(app.store.state.activeView).toBeUndefined()
+      await app.submit("/bus peek")
+      await app.waitForText("hya.tool")
+      await app.press("RETURN")
+      await app.waitForText("u/d move up/down")
+      app.backend.busMounts = []
+      await app.press("d")
+      await app.waitForText("Order not changed: ")
     } finally {
       await app.dispose()
     }

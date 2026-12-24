@@ -11,7 +11,7 @@ import { createDebounce } from "../app/debounce"
 import { errorText } from "../state/errors"
 import { defaultModelRef } from "../state/modelSelection"
 import { type ViewKind, type ViewBusy, type ViewNotice, type FormField, type FormState, type DiffFile, type ActiveView, plural, offlineProviderId, localModelId, shownProviders, shownModels, shownServers, skillLinesGrouped, wrapBody, bundleRows, shownBundles, agentRef, agentLinesGrouped, ruleRowId, shownRules, agentSec } from "./model"
-import { busCandidateRows, busMountLinesGrouped } from "./busView"
+import { busCandidateRows, busMountLinesGrouped, busMovedOrder, busTargetOf, isBusToolShared } from "./busView"
 
 const isPrintable = (k: KeyLike) => !k.ctrl && !k.meta && k.sequence.length === 1 && k.sequence >= " " && k.sequence !== "\x7f"
 const isEnter = (k: KeyLike) => !k.meta && (k.name === "return" || k.name === "enter" || k.name === "kpenter")
@@ -201,6 +201,20 @@ export function createViewsController({ store, client, directory, ui, refresh, o
       else if (ch === "c") { if (row.configured) info(`${row.agentId}'s model is pinned in ${row.configurationPath || "its configuration"}; m changes it`); else if (!row.preference?.providerId) info(`${row.agentId} has no remembered preference`); else saveModel(undefined) }
     } else if (v.kind === "bus") {
       if (ch === "r") { act("Refreshing bus mounts", (s) => loadBus(s), () => { r.patch((c) => ({ ...settle(c), notice: { tone: "ok", text: `Refreshed · ${plural(store.state.busMounts.length, "mount")}` } })) }, { errPfx: "Bus refresh failed: " }); return }
+      if (v.screen === "detail" && ["u", "d", "a"].includes(ch)) {
+        const mount = store.state.busMounts.find((m) => m.point === v.selected), id = v.busCandidate
+        if (!mount || !isBusToolShared(mount)) { info("Only a tool with several providers has an order to change"); return }
+        const tool = busTargetOf(mount)
+        if (ch !== "a" && !id) { info("No provider selected"); return }
+        const order = ch === "a" ? undefined : busMovedOrder(mount, id!, ch === "u" ? -1 : 1)
+        if (ch !== "a" && !order) { info(`${id} is already ${ch === "u" ? "first" : "last"}`); return }
+        act(`Changing the order of ${tool}`, async (s) => { const saved = (await client.setToolPriority(tool, order, s)).mount; await loadBus(s); return saved }, (saved) => {
+          const shown = store.state.busMounts.find((m) => m.point === mount.point)
+          const later = saved?.activeOwner !== shown?.activeOwner ? " · this session follows with its next turn" : ""
+          r.patch((c) => ({ ...settle(c), notice: { tone: "ok", text: `${saved?.activeOwner || "No provider"} serves ${tool}${ch === "a" ? " · default order" : ""}${later}` } }))
+        }, { errPfx: "Order not changed: ", onCancel: () => void reload("bus") })
+        return
+      }
       if (ch === "c" && v.screen === "list") { const next = !v.busConflictsOnly; r.set(settle({ ...v, busConflictsOnly: next, notice: { tone: "info", text: next ? "Showing conflicts and tools with several providers" : "Showing all mounts" } })); return }
     } else if (v.kind === "rules") {
       if (ch === "r") { act("Refreshing", () => reload("rules"), () => r.notify({ tone: "ok", text: "Refreshed" }), { clear: false, errPfx: "Refresh failed: " }); return }

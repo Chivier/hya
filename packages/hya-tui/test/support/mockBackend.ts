@@ -623,6 +623,19 @@ export class FakeBackend {
       if (!mount) return errorResponse(404, "not_found", `mount not found: ${point}`)
       return jsonResponse({ mount, conflicts: this.busConflicts.filter((c) => c.point === point), diagnostics: this.busDiagnostics.filter((d) => d.point === point) })
     }
+    if (method === "PUT" && path === "/v2/bus/priority") {
+      const tool = String(body?.tool ?? ""), mount = this.busMounts.find((mt) => mt.point === `hya.tool/${tool}`)
+      const known = new Set((mount?.providerOrder ?? mount?.candidates?.map((c) => c.providerId)) ?? [])
+      const providers = body?.auto ? [...known].sort((a, b) => Number(a === "builtin") - Number(b === "builtin") || a.localeCompare(b)) : (body?.providers ?? []) as string[]
+      if (!mount || !providers.length) return errorResponse(400, "invalid_argument", `unknown tool "${tool}"`)
+      mount.providerOrder = [...new Set([...providers, ...known])]
+      mount.setBy = body?.auto ? "BUS_ORDER_SET_BY_AUTO" : "BUS_ORDER_SET_BY_USER"
+      mount.candidates = mount.providerOrder.flatMap((id) => mount.candidates?.find((c) => c.providerId === id) ?? [])
+      const top = mount.candidates.findIndex((c) => !c.unavailable)
+      mount.candidates.forEach((c, i) => { c.active = i === top; c.shadowed = i > top })
+      mount.activeOwner = mount.candidates[top]?.providerId ?? ""
+      return jsonResponse({ mount, generation: this.busGeneration })
+    }
     if (method === "GET" && path === "/v2/bus/conflicts") {
       return jsonResponse({ conflicts: this.busConflicts, sharedTools: this.busMounts.filter(isBusToolShared), diagnostics: this.busDiagnostics, generation: this.busGeneration })
     }

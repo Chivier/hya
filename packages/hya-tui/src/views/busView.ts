@@ -114,9 +114,29 @@ export function busMountLinesGrouped(
 
 /** The ranked providers of an exclusive mount, without tied ones. */
 export const busProviderOrder = (mount: BusMountEntry): string[] =>
-  (mount.candidates ?? [])
-    .filter((c) => !mount.conflictingProviders?.includes(c.providerId))
-    .map((c) => c.unavailable ? `${c.providerId} (unavailable)` : c.providerId)
+  busProviderIds(mount)
+    .filter((id) => !mount.conflictingProviders?.includes(id))
+    .map((id) => {
+      const candidate = mount.candidates?.find((c) => c.providerId === id)
+      return !candidate ? `${id} (not loaded)` : candidate.unavailable ? `${id} (unavailable)` : id
+    })
+
+/** All providers in order. For a tool, this includes those that are not loaded. */
+const busProviderIds = (mount: BusMountEntry): string[] =>
+  mount.providerOrder?.length ? mount.providerOrder : (mount.candidates ?? []).map((c) => c.providerId)
+
+export const busSetBy = (mount: BusMountEntry): string | undefined =>
+  ({ BUS_ORDER_SET_BY_AUTO: "auto", BUS_ORDER_SET_BY_USER: "user" })[mount.setBy ?? ""]
+
+/** The order with `id` moved past the next loaded provider, if there is one. */
+export function busMovedOrder(mount: BusMountEntry, id: string, step: -1 | 1): string[] | undefined {
+  const loaded = (mount.candidates ?? []).map((c) => c.providerId)
+  const at = loaded.indexOf(id), other = loaded[at + step]
+  if (at < 0 || other === undefined) return undefined
+  const order = busProviderIds(mount).filter((x) => x !== id)
+  order.splice(order.indexOf(other) + (step > 0 ? 1 : 0), 0, id)
+  return order
+}
 
 export function busMountSummary(mount: BusMountEntry): string {
   const topology = busTopologyLabel(mount.topology)
@@ -201,7 +221,7 @@ export function busDetailHeaderLines(
     `${mount.point} · ${busTopologyLabel(mount.topology)} · ${busStatusLabel(mount.status)}${mount.activeOwner ? ` · owner ${mount.activeOwner}` : ""}`,
   ]
   const order = busTopologyLabel(mount.topology) === "exclusive" ? busProviderOrder(mount) : []
-  if (order.length > 1) lines.push(`Provider order: ${order.join(" → ")}`)
+  if (order.length > 1) lines.push(`Provider order${busSetBy(mount) ? ` (${busSetBy(mount)})` : ""}: ${order.join(" → ")}`)
   if (mount.pipelineOrder?.length) {
     lines.push(`Pipeline order: ${mount.pipelineOrder.join(" → ")}`)
   }
