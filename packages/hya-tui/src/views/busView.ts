@@ -1,4 +1,4 @@
-import type { BusDiagnostic, BusMountCandidate, BusMountConflict, BusMountEntry, BusRouteRule } from "../client"
+import type { BusDiagnostic, BusMountCandidate, BusMountConflict, BusMountEntry } from "../client"
 import { matchesFilter, plural, viewCell } from "./model"
 
 export const busTopologyLabel = (topology?: string): string => {
@@ -28,8 +28,6 @@ export const busTierLabel = (tier?: string): string => {
     PROFILE: "profile",
     PROJECT: "project",
     SESSION: "session",
-    POLICY_PIN: "pin",
-    ADMIN_ENV_LOCK: "admin-lock",
   }[short]) ?? (short ? short.toLowerCase().replace(/_/g, "-") : "—")
 }
 
@@ -39,15 +37,6 @@ export const busModeLabel = (mode?: string): string => {
     PURE: "pure",
     SCOPED: "scoped",
   }[short]) ?? (short ? short.toLowerCase() : "—")
-}
-
-export const busRouteActionLabel = (action?: string): string => {
-  const short = (action ?? "").replace(/^BUS_ROUTE_ACTION_/, "")
-  return ({
-    ALLOW: "allow",
-    DENY: "deny",
-    DISCOVER_ONLY: "discover-only",
-  }[short]) ?? (short ? short.toLowerCase().replace(/_/g, "-") : "—")
 }
 
 export const busDomainOf = (mount: BusMountEntry): string => {
@@ -66,6 +55,10 @@ export const isBusMountConflicted = (mount: BusMountEntry): boolean => {
   return status === "CONFLICT" || status === "fallback" || (mount.conflictingProviders?.length ?? 0) > 0
 }
 
+/** A tool with several providers has an order, not a conflict. */
+export const isBusToolShared = (mount: BusMountEntry): boolean =>
+  busDomainOf(mount) === "hya.tool" && (mount.candidates?.length ?? 0) > 1
+
 export const busConflictBanner = (conflicts: readonly BusMountConflict[]): string | undefined => {
   if (!conflicts.length) return undefined
   const frozen = conflicts.filter((c) => busStatusLabel(c.status) === "CONFLICT").length
@@ -74,7 +67,7 @@ export const busConflictBanner = (conflicts: readonly BusMountConflict[]): strin
     frozen ? `${frozen} frozen` : "",
     fallback ? `${fallback} fallback` : "",
   ].filter(Boolean).join(", ")
-  return `⚠ ${plural(conflicts.length, "mount conflict")}${detail ? ` (${detail})` : ""} · c filters conflicts · Enter inspects · p pins owner`
+  return `⚠ ${plural(conflicts.length, "mount conflict")}${detail ? ` (${detail})` : ""} · c filters conflicts · Enter inspects`
 }
 
 export type BusTreeLine =
@@ -87,11 +80,11 @@ export function busMountLinesGrouped(
   conflictsOnly = false,
 ): BusTreeLine[] {
   const kept = mounts.filter((m) => {
-    if (conflictsOnly && !isBusMountConflicted(m)) return false
+    if (conflictsOnly && !isBusMountConflicted(m) && !isBusToolShared(m)) return false
     if (!filter) return true
     const candidates = (m.candidates ?? []).map((c) => `${c.providerId} ${c.runtimeKind ?? ""} ${c.effectClass ?? ""}`).join("\n")
     return matchesFilter(
-      `${m.point}\n${busDomainOf(m)}\n${m.kind ?? ""}\n${busTopologyLabel(m.topology)}\n${busStatusLabel(m.status)}\n${m.activeOwner ?? ""}\n${m.pinnedOwner ?? ""}\n${(m.pipelineOrder ?? []).join(" ")}\n${candidates}`,
+      `${m.point}\n${busDomainOf(m)}\n${m.kind ?? ""}\n${busTopologyLabel(m.topology)}\n${busStatusLabel(m.status)}\n${m.activeOwner ?? ""}\n${(m.pipelineOrder ?? []).join(" ")}\n${candidates}`,
       filter,
     )
   })
@@ -111,12 +104,19 @@ export function busMountLinesGrouped(
   for (const domain of domains) {
     const rows = groups.get(domain)!.sort((a, b) => a.point.localeCompare(b.point))
     const conflictCount = rows.filter(isBusMountConflicted).length
-    const title = `${domain} (${rows.length}${conflictCount ? ` · ${conflictCount} conflict${conflictCount === 1 ? "" : "s"}` : ""})`
+    const shared = rows.filter(isBusToolShared).length
+    const title = `${domain} (${[rows.length, conflictCount ? plural(conflictCount, "conflict") : "", shared ? `${shared} shared` : ""].filter(Boolean).join(" · ")})`
     out.push({ kind: "divider", domain, title })
     for (const mount of rows) out.push({ kind: "mount", mount })
   }
   return out
 }
+
+/** The ranked providers of an exclusive mount, without tied ones. */
+export const busProviderOrder = (mount: BusMountEntry): string[] =>
+  (mount.candidates ?? [])
+    .filter((c) => !mount.conflictingProviders?.includes(c.providerId))
+    .map((c) => c.unavailable ? `${c.providerId} (unavailable)` : c.providerId)
 
 export function busMountSummary(mount: BusMountEntry): string {
   const topology = busTopologyLabel(mount.topology)
@@ -124,18 +124,17 @@ export function busMountSummary(mount: BusMountEntry): string {
   if (topology === "pipeline") {
     const chain = mount.pipelineOrder?.length
       ? mount.pipelineOrder
-      : candidates.filter((c) => !c.disabled).map((c) => c.providerId)
+      : candidates.filter((c) => !c.isolated).map((c) => c.providerId)
     return chain.length ? chain.join(" → ") : "—"
   }
   if (topology === "fan-out") {
-    const subs = candidates.filter((c) => !c.disabled).map((c) => c.providerId)
+    const subs = candidates.filter((c) => !c.isolated).map((c) => c.providerId)
     return subs.length ? `${plural(subs.length, "subscriber")}: ${subs.join(", ")}` : "0 subscribers"
   }
   const owner = mount.activeOwner || candidates.find((c) => c.active)?.providerId || "—"
-  const shadowed = candidates.filter((c) => c.shadowed && !c.disabled).length
   const parts = [owner]
-  if (mount.pinnedOwner) parts.push("[pinned]")
-  if (shadowed > 0) parts.push(`(+${shadowed} shadowed)`)
+  const others = busProviderOrder(mount)
+  if (others.length > 1) parts.push(`· order: ${others.join(" → ")}`)
   if (mount.conflictingProviders?.length) parts.push(`tie: ${mount.conflictingProviders.join(" vs ")}`)
   return parts.join(" ")
 }
@@ -153,7 +152,7 @@ export interface BusCandidateRow {
   id: string
   index: number
   candidate: BusMountCandidate
-  role: "ACTIVE" | "SHADOWED" | "CONFLICT" | "DISABLED" | "MEMBER"
+  role: "ACTIVE" | "SHADOWED" | "CONFLICT" | "ISOLATED" | "UNAVAILABLE" | "MEMBER"
 }
 
 export function busCandidateRows(mount: BusMountEntry | undefined): BusCandidateRow[] {
@@ -161,27 +160,27 @@ export function busCandidateRows(mount: BusMountEntry | undefined): BusCandidate
   const topology = busTopologyLabel(mount.topology)
   const conflictSet = new Set(mount.conflictingProviders ?? [])
   return (mount.candidates ?? []).map((candidate, index) => {
-    const role: BusCandidateRow["role"] = candidate.disabled
-      ? "DISABLED"
+    const role: BusCandidateRow["role"] = candidate.isolated
+      ? "ISOLATED"
       : conflictSet.has(candidate.providerId) && !candidate.active
         ? "CONFLICT"
         : candidate.active
           ? (topology === "exclusive" ? "ACTIVE" : "MEMBER")
           : candidate.shadowed
             ? "SHADOWED"
-            : "MEMBER"
+            : candidate.unavailable ? "UNAVAILABLE" : "MEMBER"
     return { id: candidate.providerId, index, candidate, role }
   })
 }
 
-export function busCandidateRowText(row: BusCandidateRow, mount: BusMountEntry, width: number): string {
+export function busCandidateRowText(row: BusCandidateRow, width: number): string {
   const c = row.candidate
   const rank = `#${row.index + 1}`
-  const pin = mount.pinnedOwner === c.providerId ? "★" : " "
   const roleTag = `[${row.role}]`
   const meta = [
     c.runtimeKind || "—",
     busTierLabel(c.tier),
+    c.unavailable && row.role !== "UNAVAILABLE" ? "unavailable" : "",
     busModeLabel(c.mode),
     c.effectClass || "",
     c.lazy ? "lazy" : (c.instanceId ? `inst:${c.instanceId.slice(0, 8)}` : "ready"),
@@ -190,22 +189,19 @@ export function busCandidateRowText(row: BusCandidateRow, mount: BusMountEntry, 
     c.after?.length ? `after:${c.after.join(",")}` : "",
   ].filter(Boolean).join(" · ")
   const providerWidth = Math.max(18, Math.min(28, Math.floor(width * 0.28)))
-  return `${viewCell(rank, 3)} ${pin} ${viewCell(c.providerId, providerWidth)} ${viewCell(roleTag, 11)} ${meta}`.trimEnd()
+  return `${viewCell(rank, 3)}   ${viewCell(c.providerId, providerWidth)} ${viewCell(roleTag, 13)} ${meta}`.trimEnd()
 }
-
-/** Mirrors `route_matches_point` in the server: `*` matches any characters, also `/`. */
-export const busRouteCovers = (route: BusRouteRule, point: string): boolean =>
-  new RegExp(`^${route.target.split(/\*+/).map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`, "s").test(point)
 
 export function busDetailHeaderLines(
   mount: BusMountEntry,
   conflicts: readonly BusMountConflict[],
   diagnostics: readonly BusDiagnostic[],
-  routes: readonly BusRouteRule[],
 ): string[] {
   const lines: string[] = [
-    `${mount.point} · ${busTopologyLabel(mount.topology)} · ${busStatusLabel(mount.status)}${mount.activeOwner ? ` · owner ${mount.activeOwner}` : ""}${mount.pinnedOwner ? ` · pinned ${mount.pinnedOwner}` : ""}`,
+    `${mount.point} · ${busTopologyLabel(mount.topology)} · ${busStatusLabel(mount.status)}${mount.activeOwner ? ` · owner ${mount.activeOwner}` : ""}`,
   ]
+  const order = busTopologyLabel(mount.topology) === "exclusive" ? busProviderOrder(mount) : []
+  if (order.length > 1) lines.push(`Provider order: ${order.join(" → ")}`)
   if (mount.pipelineOrder?.length) {
     lines.push(`Pipeline order: ${mount.pipelineOrder.join(" → ")}`)
   }
@@ -220,23 +216,5 @@ export function busDetailHeaderLines(
   // The server repeats a mount's own diagnostics in the list for the whole scope.
   const notes = diagnostics.filter((x) => x.point === mount.point).map((d) => `${d.code || "diagnostic"}: ${d.message || ""}`)
   for (const note of new Set([...notes, ...(mount.diagnostics ?? [])])) lines.push(`! ${note}`)
-  const matchedRoutes = routes.filter((r) => busRouteCovers(r, mount.point))
-  if (matchedRoutes.length) {
-    lines.push(`Routes: ${matchedRoutes.map((r) => `${r.caller} → ${busRouteActionLabel(r.action)} (${r.source || "config"})`).join(" · ")}`)
-  }
   return lines
-}
-
-export function busPinTarget(mount: BusMountEntry | undefined, selectedCandidate?: string): { point: string; owner: string } | undefined {
-  if (!mount) return undefined
-  if (busTopologyLabel(mount.topology) !== "exclusive") return undefined
-  const candidates = (mount.candidates ?? []).filter((c) => !c.disabled)
-  if (!candidates.length) return undefined
-  if (selectedCandidate && candidates.some((c) => c.providerId === selectedCandidate)) {
-    return { point: mount.point, owner: selectedCandidate }
-  }
-  const conflictCandidate = (mount.conflictingProviders ?? []).find((id) => candidates.some((c) => c.providerId === id))
-  if (conflictCandidate) return { point: mount.point, owner: conflictCandidate }
-  const preferred = candidates.find((c) => c.providerId !== mount.pinnedOwner) ?? candidates[0]!
-  return { point: mount.point, owner: preferred.providerId }
 }

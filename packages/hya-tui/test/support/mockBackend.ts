@@ -3,14 +3,14 @@ import { readFileSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import { minimumBackendVersion } from "../../frontend-version"
 import type {
-  AgentModelState, AgentSummary, Bootstrap, BundleSummary, BusDiagnostic, BusMountConflict, BusMountEntry, BusRouteRule, CatalogDiagnostic, CommandSummary,
+  AgentModelState, AgentSummary, Bootstrap, BundleSummary, BusDiagnostic, BusMountConflict, BusMountEntry, CatalogDiagnostic, CommandSummary,
   FetchLike, HydrateTuiRequest, HydrateTuiResponse, Interaction, McpServerStatus, MessageInfo,
   ModelEffortPreference, ModelSummary, ProjectInfo, ProviderInfo, ProviderProtocol, ProviderSummary,
   ProviderTestResponse, SavedRule, SessionInfo, SkillDiagnostic, SkillSummary, StreamEvent,
   StreamFrame, TodoItem, TurnInfo, VcsStatus,
 } from "../../src/client"
 import type { PermissionModeInfo } from "../../src/state/modes"
-import { busRouteCovers } from "../../src/views/busView"
+import { isBusToolShared } from "../../src/views/busView"
 
 export interface WorkflowSummary { name: string; description?: string }
 export interface RecordedCall { method: string; path: string; body?: unknown }
@@ -34,7 +34,7 @@ export interface FakeBackendSeed {
   contextFiles?: NonNullable<Bootstrap["contextFiles"]>; permissionModes?: PermissionModeInfo[]
   todos?: Record<string, TodoItem[]>; mcpServers?: McpServerStatus[]; savedRules?: SavedRule[]
   agentModels?: AgentModelState[]; modelEffortPrefs?: ModelEffortPreference[]; bundles?: BundleSummary[]
-  busMounts?: BusMountEntry[]; busConflicts?: BusMountConflict[]; busDiagnostics?: BusDiagnostic[]; busRoutes?: BusRouteRule[]
+  busMounts?: BusMountEntry[]; busConflicts?: BusMountConflict[]; busDiagnostics?: BusDiagnostic[]
   tuiExtensions?: unknown[]; bundleApi?: Record<string, BundleApiRoutes>; hydrate?: boolean
   workflowsUnavailable?: boolean; vcs?: VcsStatus; diff?: string; files?: Record<string, string | Uint8Array>
   autoReply?: string | ((text: string, sessionId: string) => string | { text: string; reasoning?: string; finish?: string })
@@ -197,7 +197,7 @@ export class FakeBackend {
   contextFiles: NonNullable<Bootstrap["contextFiles"]>; permissionModes: PermissionModeInfo[]
   todos = new Map<string, TodoItem[]>(); mcpServers: McpServerStatus[]; savedRules: SavedRule[]
   agentModels: AgentModelState[]; modelEffortPrefs: ModelEffortPreference[]; bundles: BundleSummary[]
-  busMounts: BusMountEntry[]; busConflicts: BusMountConflict[]; busDiagnostics: BusDiagnostic[]; busRoutes: BusRouteRule[]; busGeneration = "gen-1"
+  busMounts: BusMountEntry[]; busConflicts: BusMountConflict[]; busDiagnostics: BusDiagnostic[]; busGeneration = "gen-1"
   tuiExtensions: unknown[]; workflowsUnavailable: boolean; vcs: VcsStatus; diff: string
   files = new Map<string, Uint8Array>(); calls: RecordedCall[] = []
   bundleApi = new Map<string, BundleApiRoutes>(); busy = new Map<string, string>()
@@ -254,7 +254,6 @@ export class FakeBackend {
     this.busMounts = structuredClone(seed.busMounts ?? [])
     this.busConflicts = structuredClone(seed.busConflicts ?? [])
     this.busDiagnostics = structuredClone(seed.busDiagnostics ?? [])
-    this.busRoutes = structuredClone(seed.busRoutes ?? [])
     this.workflowsUnavailable = seed.workflowsUnavailable === true
     this.vcs = structuredClone(seed.vcs ?? { branch: "main" }); this.diff = seed.diff ?? ""
     for (const [p, d] of Object.entries(seed.files ?? {})) this.files.set(p, typeof d === "string" ? enc.encode(d) : d)
@@ -617,43 +616,15 @@ export class FakeBackend {
       const kind = url.searchParams.get("kind") ?? ""
       const conflictsOnly = url.searchParams.get("conflictsOnly") === "true"
       const mounts = this.busMounts.filter((mt) => (!kind || mt.kind === kind) && (!conflictsOnly || mt.status === "BUS_MOUNT_STATUS_CONFLICT" || mt.status === "BUS_MOUNT_STATUS_FALLBACK" || (mt.conflictingProviders?.length ?? 0) > 0))
-      return jsonResponse({ mounts, conflictCount: this.busConflicts.length, generation: this.busGeneration, routes: this.busRoutes, diagnostics: this.busDiagnostics })
+      return jsonResponse({ mounts, conflictCount: this.busConflicts.length, generation: this.busGeneration, diagnostics: this.busDiagnostics })
     }
     if (method === "GET" && (m = /^\/v2\/bus\/mounts\/([^/]+)$/.exec(path))) {
       const point = decodeURIComponent(m[1]!), mount = this.busMounts.find((mt) => mt.point === point)
       if (!mount) return errorResponse(404, "not_found", `mount not found: ${point}`)
-      return jsonResponse({ mount, routes: this.busRoutes.filter((r) => busRouteCovers(r, point)), conflicts: this.busConflicts.filter((c) => c.point === point), diagnostics: this.busDiagnostics.filter((d) => d.point === point) })
+      return jsonResponse({ mount, conflicts: this.busConflicts.filter((c) => c.point === point), diagnostics: this.busDiagnostics.filter((d) => d.point === point) })
     }
     if (method === "GET" && path === "/v2/bus/conflicts") {
-      return jsonResponse({ conflicts: this.busConflicts, diagnostics: this.busDiagnostics, generation: this.busGeneration })
-    }
-    if (method === "POST" && path === "/v2/bus/policy") {
-      const pin = body?.pinOwner as { point?: string; owner?: string } | undefined
-      const unpin = body?.unpinOwner as { point?: string } | undefined
-      const genNum = Number(this.busGeneration.replace(/^gen-/, "")) || 1
-      this.busGeneration = `gen-${genNum + 1}`
-      let affected: BusMountEntry | undefined
-      if (pin?.point && pin?.owner) {
-        affected = this.busMounts.find((mt) => mt.point === pin.point)
-        if (!affected) return errorResponse(404, "not_found", `mount not found: ${pin.point}`)
-        affected.pinnedOwner = pin.owner
-        affected.activeOwner = pin.owner
-        affected.status = "BUS_MOUNT_STATUS_ACTIVE"
-        affected.conflictingProviders = []
-        affected.conflictReason = ""
-        affected.candidates = (affected.candidates ?? []).map((c) => ({ ...c, active: c.providerId === pin.owner, shadowed: c.providerId !== pin.owner && !c.disabled }))
-        this.busConflicts = this.busConflicts.filter((c) => c.point !== pin.point)
-      } else if (unpin?.point) {
-        affected = this.busMounts.find((mt) => mt.point === unpin.point)
-        if (!affected) return errorResponse(404, "not_found", `mount not found: ${unpin.point}`)
-        affected.pinnedOwner = ""
-        const top = (affected.candidates ?? []).find((c) => !c.disabled)
-        if (top) {
-          affected.activeOwner = top.providerId
-          affected.candidates = (affected.candidates ?? []).map((c) => ({ ...c, active: c.providerId === top.providerId, shadowed: c.providerId !== top.providerId && !c.disabled }))
-        }
-      }
-      return jsonResponse({ applied: true, configPath: body?.project ? `${this.directory}/.hya/config.toml` : "/config/config.toml", generation: this.busGeneration, ...(affected ? { mount: affected } : {}), conflicts: this.busConflicts })
+      return jsonResponse({ conflicts: this.busConflicts, sharedTools: this.busMounts.filter(isBusToolShared), diagnostics: this.busDiagnostics, generation: this.busGeneration })
     }
     if (method === "POST" && path === "/v2/bundles:refresh") return jsonResponse({ bundles: this.bundles, errors: [] })
     if (method === "POST" && path === "/v2/bundles:install") {

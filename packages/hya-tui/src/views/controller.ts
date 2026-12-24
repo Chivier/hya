@@ -11,7 +11,7 @@ import { createDebounce } from "../app/debounce"
 import { errorText } from "../state/errors"
 import { defaultModelRef } from "../state/modelSelection"
 import { type ViewKind, type ViewBusy, type ViewNotice, type FormField, type FormState, type DiffFile, type ActiveView, plural, offlineProviderId, localModelId, shownProviders, shownModels, shownServers, skillLinesGrouped, wrapBody, bundleRows, shownBundles, agentRef, agentLinesGrouped, ruleRowId, shownRules, agentSec } from "./model"
-import { busCandidateRows, busMountLinesGrouped, busPinTarget } from "./busView"
+import { busCandidateRows, busMountLinesGrouped } from "./busView"
 
 const isPrintable = (k: KeyLike) => !k.ctrl && !k.meta && k.sequence.length === 1 && k.sequence >= " " && k.sequence !== "\x7f"
 const isEnter = (k: KeyLike) => !k.meta && (k.name === "return" || k.name === "enter" || k.name === "kpenter")
@@ -64,7 +64,6 @@ export function createViewsController({ store, client, directory, ui, refresh, o
     store.set("busMounts", mountsResp.mounts ?? [])
     store.set("busConflicts", conflictsResp.conflicts ?? [])
     store.set("busDiagnostics", conflictsResp.diagnostics ?? mountsResp.diagnostics ?? [])
-    store.set("busRoutes", mountsResp.routes ?? [])
     store.set("busGeneration", mountsResp.generation || conflictsResp.generation || "")
   }
   const loadDiff = () => void r.run("Loading the diff", () => client.getVcsDiff()).then((o) => o.ok ? r.patch((c) => settle({ ...c, files: parseDiff(o.value, client.directory) })) : !o.cancelled ? r.notify({ tone: "error", text: errorText(o.error) }) : undefined)
@@ -92,7 +91,7 @@ export function createViewsController({ store, client, directory, ui, refresh, o
   const close = () => { reloadGrants.cancel(); grantRead++; secret.clear(); r.close() }
   function open(kind: ViewKind, filter = "") {
     close()
-    r.set(settle({ kind, screen: "list", filter, filtering: false, ...(kind === "mcp" ? { toolIndex: 0 } : kind === "skills" ? { scroll: 0 } : kind === "bundles" ? { projectTarget: client.directory !== "" } : kind === "bus" ? { busConflictsOnly: false, busProject: false } : kind === "rules" ? { grantSession: store.state.selected?.id } : kind === "diff" ? { files: [] } : kind === "agents" ? { selected: store.state.selected?.agent ?? store.state.pendingAgent } : {}) }))
+    r.set(settle({ kind, screen: "list", filter, filtering: false, ...(kind === "mcp" ? { toolIndex: 0 } : kind === "skills" ? { scroll: 0 } : kind === "bundles" ? { projectTarget: client.directory !== "" } : kind === "bus" ? { busConflictsOnly: false } : kind === "rules" ? { grantSession: store.state.selected?.id } : kind === "diff" ? { files: [] } : kind === "agents" ? { selected: store.state.selected?.agent ?? store.state.pendingAgent } : {}) }))
     if (kind === "providers") void client.listProviderProtocols().then((p) => { protocols = p }, (e) => r.notify({ tone: "error", text: `Reading the provider protocols failed: ${errorText(e)}` }))
     if (kind === "diff") loadDiff(); else void reload(kind)
   }
@@ -201,21 +200,8 @@ export function createViewsController({ store, client, directory, ui, refresh, o
       else if (ch === "t") openPicker({ title: `Thinking effort · ${row.agentId}'s default`, rows: effortRows(store.state.models.find((m) => m.id === agentRef(row)), row.effortSource === "AGENT_EFFORT_SOURCE_PREFERENCE" ? row.effort : undefined, row.effort || "default"), hint: "Enter picks · Esc cancels", onSelect: (s) => { const e = s.id === "default" ? "" : s.id; write(`Saving ${row.agentId}'s effort`, async (sig) => { await client.setAgentEffort(row.agentId, e, sig); return e ? `${row.agentId} effort → ${e}` : `Cleared ${row.agentId}'s effort` }) } })
       else if (ch === "c") { if (row.configured) info(`${row.agentId}'s model is pinned in ${row.configurationPath || "its configuration"}; m changes it`); else if (!row.preference?.providerId) info(`${row.agentId} has no remembered preference`); else saveModel(undefined) }
     } else if (v.kind === "bus") {
-      const mount = store.state.busMounts.find((m) => m.point === v.selected)
       if (ch === "r") { act("Refreshing bus mounts", (s) => loadBus(s), () => { r.patch((c) => ({ ...settle(c), notice: { tone: "ok", text: `Refreshed · ${plural(store.state.busMounts.length, "mount")}` } })) }, { errPfx: "Bus refresh failed: " }); return }
-      if (ch === "c" && v.screen === "list") { const next = !v.busConflictsOnly; r.set(settle({ ...v, busConflictsOnly: next, notice: { tone: "info", text: next ? "Showing conflicted mounts only" : "Showing all mounts" } })); return }
-      if (ch === "s") { if (!client.directory) { info("No project directory in scope · saving to user config.toml"); return }; const next = !v.busProject; r.set({ ...v, busProject: next, notice: { tone: "info", text: next ? "Policy save target → project (.hya/config.toml)" : "Policy save target → user (config.toml)" } }); return }
-      if (ch === "p" || (v.screen === "detail" && isEnter(k))) {
-        const target = busPinTarget(mount, v.screen === "detail" ? v.busCandidate : undefined)
-        if (!target) { info(mount ? `${mount.point} is not an ExclusiveStack mount with an active candidate to pin` : "No mount selected"); return }
-        act(`Pinning ${target.point} → ${target.owner}`, (s) => client.updateBusMountPolicy({ project: Boolean(v.busProject), pinOwner: target }, s), async (res) => { await loadBus(); r.patch((c) => ({ ...settle(c), notice: { tone: "ok", text: `Pinned ${target.point} → ${target.owner}${res.configPath ? ` (${res.configPath})` : ""}` } })) }, { errPfx: "Pin failed: ", cancelText: "Pin cancelled" })
-        return
-      }
-      if (ch === "u") {
-        if (!mount) { info("No mount selected"); return }
-        act(`Unpinning ${mount.point}`, (s) => client.updateBusMountPolicy({ project: Boolean(v.busProject), unpinOwner: { point: mount.point } }, s), async (res) => { await loadBus(); r.patch((c) => ({ ...settle(c), notice: { tone: "ok", text: `Unpinned ${mount.point}${res.configPath ? ` (${res.configPath})` : ""}` } })) }, { errPfx: "Unpin failed: ", cancelText: "Unpin cancelled" })
-        return
-      }
+      if (ch === "c" && v.screen === "list") { const next = !v.busConflictsOnly; r.set(settle({ ...v, busConflictsOnly: next, notice: { tone: "info", text: next ? "Showing conflicts and tools with several providers" : "Showing all mounts" } })); return }
     } else if (v.kind === "rules") {
       if (ch === "r") { act("Refreshing", () => reload("rules"), () => r.notify({ tone: "ok", text: "Refreshed" }), { clear: false, errPfx: "Refresh failed: " }); return }
       if (ch === "d") { const row = shownRules(v, store.state.savedRules).find((x) => ruleRowId(x) === v.selected); if (!row) { info("No rule selected"); return }; if ("session" in row) act("Revoking grant", (s) => client.revokeSessionGrant(row.session, row.id, s), (val) => { grantRead++; r.patch((c) => settle({ ...c, grants: c.grants?.filter((x) => x.id !== row.id), notice: { tone: "ok", text: val.revoked ? "Revoked grant" : "Grant already inactive" } })); grantsChanged(row.session) }, { clear: false, errPfx: "Revoke failed: ", onCancel: () => grantsChanged(row.session) }); else r.set({ ...v, notice: undefined, confirm: row.id }) }

@@ -9,7 +9,7 @@ export const viewKeyHelp = [
   { group: "Mcp" as const, keys: "↑↓ / Enter / c / x / a / r / / / Esc", description: "Navigate servers/tools, connect, disconnect, OAuth login, refresh, filter, back/close" },
   { group: "Skills" as const, keys: "↑↓ / PgUp/Dn / Enter / u / y / r / / / Esc", description: "Browse skills, view body, use /skill:<name>, copy path, refresh, filter, back/close" },
   { group: "Bundles" as const, keys: "↑↓ / Enter / i / x / e / t / r / / / Esc", description: "Browse bundles, details, install, uninstall, enable/disable, trust/untrust TUI, refresh, filter" },
-  { group: "Bus" as const, keys: "↑↓ / Enter / p / u / c / s / r / / / Esc", description: "Browse bus mount tree, inspect stack/pipeline, pin/unpin owner, toggle conflicts/scope, refresh, filter" },
+  { group: "Bus" as const, keys: "↑↓ / Enter / c / r / / / Esc", description: "Browse bus mount tree, inspect provider order/pipeline, toggle conflicts and shared tools, refresh, filter" },
   { group: "Agents" as const, keys: "↑↓ / Enter / m / t / c / r / / / Esc", description: "Select primary agent, pick model/effort, clear remembered model, refresh, filter" },
   { group: "Rules" as const, keys: "↑↓ / d / Enter / r / / / Esc", description: "Browse saved rules & grants, revoke/delete (Enter confirms), refresh, filter" },
   { group: "Diff" as const, keys: "↑↓ / PgUp/Dn / Home/End / n/p / r / Esc", description: "Scroll diff, next/previous file, reload, close" },

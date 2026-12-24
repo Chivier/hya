@@ -127,25 +127,25 @@ export function ActiveViewOverlay() {
           }
         }
         if (k === "bus") {
-          const mounts = store.state.busMounts, conflicts = store.state.busConflicts, diagnostics = store.state.busDiagnostics, routes = store.state.busRoutes
-          const mount = mounts.find((m) => m.point === cur.selected), banner = busConflictBanner(conflicts), targetLabel = cur.busProject ? "project" : "user"
+          const mounts = store.state.busMounts, conflicts = store.state.busConflicts, diagnostics = store.state.busDiagnostics
+          const mount = mounts.find((m) => m.point === cur.selected), banner = busConflictBanner(conflicts)
           const mw = Math.max(16, Math.min(30, Math.floor(lw() * 0.3)))
-          const detailLines = det() && mount ? busDetailHeaderLines(mount, conflicts, diagnostics, routes) : []
+          const detailLines = det() && mount ? busDetailHeaderLines(mount, conflicts, diagnostics) : []
           const candidates = det() && mount ? busCandidateRows(mount) : []
           return {
             ...common, title: det() ? `Bus › ${mount?.point ?? cur.selected ?? ""}` : "Bus Mounts", highlighted: det() ? cur.busCandidate : cur.selected,
-            header: det() ? (detailLines[0] ?? cur.selected ?? "") : `${plural(mounts.length, "mount")} · ${plural(conflicts.length, "conflict")}${store.state.busGeneration ? ` · gen ${store.state.busGeneration}` : ""} · save: ${targetLabel}${cur.busConflictsOnly ? " · conflicts only" : ""}`,
+            header: det() ? (detailLines[0] ?? cur.selected ?? "") : `${plural(mounts.length, "mount")} · ${plural(conflicts.length, "conflict")}${store.state.busGeneration ? ` · gen ${store.state.busGeneration}` : ""}${cur.busConflictsOnly ? " · conflicts and shared tools" : ""}`,
             headerExtra: det()
               ? (detailLines.length > 1 ? <For each={detailLines.slice(1)}>{(l) => <text height={1} flexShrink={0} wrapMode="none" fg={l.startsWith("⚠") ? colors.error : l.startsWith("!") ? colors.warning : colors.muted}>{truncate(l, cw())}</text>}</For> : undefined)
               : (banner ? <text height={1} flexShrink={0} wrapMode="none" fg={colors.error}>{truncate(banner, cw())}</text> : undefined),
             subHeader: det()
-              ? `  ${truncate(`${viewCell("#", 3)}   ${viewCell("PROVIDER", Math.max(18, Math.min(28, Math.floor(lw() * 0.28))))} ${viewCell("ROLE", 11)} DETAILS`, lw())}`
-              : `  ${truncate(`${viewCell("MOUNT", mw)} ${viewCell("TOPOLOGY", 10)} ${viewCell("STATUS", 9)} ACTIVE OWNER / PIPELINE / SHADOWED`, lw())}`,
+              ? `  ${truncate(`${viewCell("#", 3)}   ${viewCell("PROVIDER", Math.max(18, Math.min(28, Math.floor(lw() * 0.28))))} ${viewCell("ROLE", 13)} DETAILS`, lw())}`
+              : `  ${truncate(`${viewCell("MOUNT", mw)} ${viewCell("TOPOLOGY", 10)} ${viewCell("STATUS", 9)} PROVIDER ORDER / PIPELINE`, lw())}`,
             rows: det()
-              ? (mount ? candidates.map((row) => ({ id: row.id, text: truncate(busCandidateRowText(row, mount, lw()), lw()), muted: row.role === "DISABLED" || row.role === "SHADOWED" })) : [])
+              ? (mount ? candidates.map((row) => ({ id: row.id, text: truncate(busCandidateRowText(row, lw()), lw()), muted: row.role === "ISOLATED" || row.role === "SHADOWED" })) : [])
               : busMountLinesGrouped(mounts, cur.filter, cur.busConflictsOnly).map((l, i) => l.kind === "divider" ? { id: `div:${i}`, text: groupRule(l.title, cw()), divider: true } : { id: l.mount.point, text: truncate(busMountRowText(l.mount, lw()), lw()), muted: !isBusMountConflicted(l.mount) && l.mount.status === "BUS_MOUNT_STATUS_EMPTY" }),
-            empty: det() ? "No candidates attached to this mount point" : (cur.busConflictsOnly ? "No conflicted mounts" : cur.filter ? "No mount matches the filter" : "No bus mounts reported"),
-            hint: baseHint("↑↓ move · Enter inspect · p pin · u unpin · c conflicts · s user/project · r refresh · / filter · Esc close", "↑↓ select candidate · Enter/p pin selected · u unpin · s user/project · r refresh · Esc back"),
+            empty: det() ? "No candidates attached to this mount point" : (cur.busConflictsOnly ? "No conflicts and no tool with several providers" : cur.filter ? "No mount matches the filter" : "No bus mounts reported"),
+            hint: baseHint("↑↓ move · Enter inspect · c conflicts · r refresh · / filter · Esc close", "↑↓ select candidate · r refresh · Esc back"),
           }
         }
         const conf = store.state.savedRules.find((x) => x.id === cur.confirm)
