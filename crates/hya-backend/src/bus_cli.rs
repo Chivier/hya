@@ -744,9 +744,11 @@ pub(crate) async fn cmd_bus(
                 providers,
                 auto,
                 project,
-                directory: project
-                    .then(|| dir.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
+                directory: if project {
+                    dir.to_string_lossy().into_owned()
+                } else {
+                    String::new()
+                },
             };
             let entry = cmd_priority(request, &dir, db, rt).await?;
             if changes && !project && entry.set_by() == pb::BusOrderSetBy::Project {
