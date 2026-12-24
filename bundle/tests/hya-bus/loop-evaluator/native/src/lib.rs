@@ -113,6 +113,7 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Evaluator {
         Ok(Packet::new(ExecuteCapabilityResponse {
             exact: msg.exact,
             payload,
+            prepared_event_offers: Vec::new(),
         }))
     }
 }
