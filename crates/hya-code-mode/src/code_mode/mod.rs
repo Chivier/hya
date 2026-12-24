@@ -57,6 +57,7 @@ const AGENT_KEYS: &[&str] = &[
 ];
 const AGENT_REQ: &[&str] = &["agent", "prompt"];
 const JUDGE_KEYS: &[&str] = &["state", "questions"];
+const SCRIPT_TOOL_METHODS: &[&str] = &["search", "call", "call_async", "get_result"];
 const UNAVAIL: &[&str] = &[
     "require",
     "import",
@@ -84,7 +85,6 @@ pub struct JudgeConfig {
 #[derive(Clone)]
 pub struct CodeModeConfig {
     pub config_dir: PathBuf,
-    pub agent_run: bool,
     pub judge: JudgeSource,
     pub memory_limit_bytes: usize,
     pub max_stack_bytes: usize,
@@ -99,6 +99,7 @@ pub struct CodeModeTool {
 struct Options {
     timeout_ms: u64,
     max_output_chars: usize,
+    max_concurrency: usize,
 }
 #[derive(Deserialize, Serialize)]
 struct Metadata {
@@ -126,6 +127,7 @@ struct Entry {
     started: Instant,
     json: Map<String, Value>,
     rendered: String,
+    begun: bool,
     done: bool,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -167,7 +169,6 @@ impl Default for CodeModeConfig {
     fn default() -> Self {
         Self {
             config_dir: ".".into(),
-            agent_run: false,
             judge: None,
             memory_limit_bytes: 128 << 20,
             max_stack_bytes: 1 << 20,
@@ -179,6 +180,7 @@ impl Default for Options {
         Self {
             timeout_ms: 1_800_000,
             max_output_chars: 3000,
+            max_concurrency: 32,
         }
     }
 }
@@ -194,6 +196,7 @@ enum Kind {
     Classify,
 }
 enum Upd {
+    Started(usize),
     State(usize, &'static str, Option<String>),
     Done(usize, Value, Result<Value, ToolError>),
 }
@@ -284,6 +287,7 @@ impl CodeModeTool {
             Instant::now(),
         );
         let sdir = dir.join("scripts");
+        let agent_run = ctx.nested.can_run_agent();
         let lock = || {
             self.scripts
                 .lock()
@@ -316,11 +320,11 @@ impl CodeModeTool {
             Input::Inline(s, args, save) => (s, args, None, save),
         };
         let (opt, fail, log) = match Options::parse(&script) {
-            Ok(opt) => match check_script(&script, || ctx.nested.list(), self.config.agent_run) {
+            Ok(opt) => match check_script(&script, || ctx.nested.list(), agent_run) {
                 Ok(c) => {
                     let log = Rc::new(RefCell::new(RunLog::default()));
                     let dl = Deadline::new(cancel.clone(), opt.timeout_ms);
-                    let r = run_vm(&c, &args, self, &ctx.nested, run, &dl, &log);
+                    let r = run_vm(&c, &args, self, &ctx.nested, run, &dl, &log, &opt);
                     (opt, r.err(), std::mem::take(&mut *log.borrow_mut()))
                 }
                 Err(ds) => (opt, Some(render_diags(&script, &ds)), RunLog::default()),
@@ -376,7 +380,7 @@ impl Tool for CodeModeTool {
     }
 
     fn schema(&self) -> ToolSchema {
-        contract::schema(self.config.agent_run)
+        contract::schema()
     }
 
     fn execute<'a>(
@@ -420,6 +424,7 @@ impl Options {
                 match k.as_str() {
                     "timeout_ms" => opt.timeout_ms = bint(v, 3_000_000, k)?,
                     "max_output_chars" => opt.max_output_chars = bint(v, 3600, k)? as usize,
+                    "max_concurrency" => opt.max_concurrency = bint(v, 256, k)? as usize,
                     _ => return Err(format!("unknown @options key: {k}")),
                 }
             }
@@ -559,6 +564,10 @@ fn apply_upd(log: &Rc<RefCell<RunLog>>, u: Upd) -> Option<(usize, Result<Value, 
             None
         }
         Upd::State(..) => None,
+        Upd::Started(idx) => {
+            l.entries[idx].begun = true;
+            None
+        }
         Upd::Done(idx, inp, res) => {
             let ov = matches!(&res, Err(ToolError::Overloaded(_)));
             let res = res.map_err(|e| e.failure().value(&l.entries[idx].name));
@@ -568,6 +577,7 @@ fn apply_upd(log: &Rc<RefCell<RunLog>>, u: Upd) -> Option<(usize, Result<Value, 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_vm(
     checked: &Checked,
     args: &Value,
@@ -576,6 +586,7 @@ fn run_vm(
     run: RunContext,
     dl: &Deadline,
     log: &Rc<RefCell<RunLog>>,
+    opt: &Options,
 ) -> Result<(), String> {
     if dl.hit() {
         return Err(dl.err());
@@ -590,8 +601,9 @@ fn run_vm(
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
+    // The bridge bounds the calls a script can leave unfinished.
     let (fin, (req_tx, req_rx), (upd_tx, mut upd_rx), mut seen) = (
-        Arc::new(AtomicBool::new(false)),
+        CancellationToken::new(),
         mpsc::unbounded_channel(),
         mpsc::unbounded_channel(),
         HashSet::new(),
@@ -600,9 +612,10 @@ fn run_vm(
         tool.clone(),
         nested.clone(),
         dl.clone(),
-        Arc::clone(&fin),
+        fin.clone(),
         req_rx,
         upd_tx,
+        opt.max_concurrency,
     )));
     let Checked {
         javascript: script,
@@ -636,7 +649,7 @@ fn run_vm(
                     if is_log { l.logs.push(v); } else { l.items.push(v); }
                 })?;
                 let (a, c, ns) = (ctx.json_parse(args.to_string())?, ctx.json_parse(json!(cat).to_string())?, ctx.json_parse(ns_json)?);
-                ctx.eval::<JsFn, _>(include_str!("bridge.js"))?.call((enq, emit, a, c, names, ns, tool.config.agent_run))
+                ctx.eval::<JsFn, _>(include_str!("bridge.js"))?.call((enq, emit, a, c, names, ns, nested.can_run_agent()))
             };
             let (settle, mut opt, mut ovs) = (setup().catch(&ctx).map_err(located)?, EvalOptions::default(), Vec::new());
             (opt.filename, opt.strict) = (Some(FILE.into()), false);
@@ -670,7 +683,7 @@ fn run_vm(
         })
     });
     let hit = dl.hit();
-    fin.store(true, Ordering::Release);
+    fin.cancel();
     drop((ctx_wrap, rt));
     local_rt
         .block_on(driver)
@@ -713,23 +726,27 @@ async fn drive_host(
     tool: CodeModeTool,
     nested: NestedToolPlane,
     dl: Deadline,
-    fin: Arc<AtomicBool>,
+    fin: CancellationToken,
     mut reqs: mpsc::UnboundedReceiver<Req>,
     upds: mpsc::UnboundedSender<Upd>,
+    max_concurrency: usize,
 ) {
     let send = |u: Upd| {
-        if !fin.load(Ordering::Acquire) && !dl.hit() {
+        if !fin.is_cancelled() && !dl.hit() {
             let _ = upds.send(u);
         }
     };
     let mut pend = FuturesUnordered::new();
     loop {
+        // A script's end drops its running calls and leaves its queued ones unstarted.
         tokio::select! {
             biased;
             _ = dl.wait() => return,
+            () = fin.cancelled() => return,
             Some(()) = pend.next() => {}
-            req = reqs.recv() => {
+            req = reqs.recv(), if pend.len() < max_concurrency => {
                 let Some((idx, kind, name, raw)) = req else { return };
+                let _ = upds.send(Upd::Started(idx));
                 let (tool, nested, dl, send) = (&tool, &nested, &dl, &send);
                 let mut fut = Box::pin(async move {
                     let (inp, res) = match serde_json::from_slice::<Value>(raw.as_bytes()) {
@@ -774,6 +791,7 @@ impl Entry {
             started: Instant::now(),
             json,
             rendered: String::new(),
+            begun: false,
             done: false,
         }
     }
@@ -1143,12 +1161,21 @@ fn write_report(
     for e in &mut log.entries {
         if !e.done {
             let (el, cn) = (e.started.elapsed(), e.call_name());
+            let (key, error, sum) = if e.begun {
+                ("abandoned", "Abandoned when the script ended", "abandoned")
+            } else {
+                (
+                    "not_started",
+                    "Never started: the script ended first",
+                    "not started",
+                )
+            };
             e.json.extend([
-                ("abandoned".into(), json!(true)),
-                ("error".into(), json!("Abandoned when the script ended")),
+                (key.into(), json!(true)),
+                ("error".into(), json!(error)),
                 ("ms".into(), json!(el.as_millis() as u64)),
             ]);
-            e.render(&cn, "abandoned", el.as_secs_f64());
+            e.render(&cn, sum, el.as_secs_f64());
         }
     }
     let st_name = stored.map_or_else(String::new, |n| format!(" {n}"));
@@ -1385,7 +1412,14 @@ pub(crate) fn check_script(
     let schemas = load();
     let tools = schemas
         .iter()
-        .map(|s| (tool_id(s.name.as_str()), &s.input_schema))
+        .flat_map(|s| {
+            let id = tool_id(s.name.as_str());
+            let mut entries = vec![(id.clone(), &s.input_schema)];
+            if id != s.name.as_str() {
+                entries.push((s.name.as_str().to_owned(), &s.input_schema));
+            }
+            entries
+        })
         .collect();
     let mut v = Checker {
         starts: &starts,
@@ -1622,6 +1656,64 @@ impl Checker<'_> {
             }
         }
     }
+
+    /// Check the statically knowable portion of `tools.call(name, args)` and
+    /// `tools.call_async(name, args)`. A name or arguments known only at
+    /// runtime are left to the call itself.
+    fn check_dynamic_tool_call(&mut self, c: &CallExpression<'_>, method: &str, sp: Span) {
+        if c.arguments.iter().take(2).any(Argument::is_spread) {
+            return;
+        }
+        if c.arguments.len() < 2 {
+            self.diag(
+                sp,
+                format!("tools.{method} expects a tool name and an argument object"),
+            );
+            return;
+        }
+        let name = c
+            .arguments
+            .first()
+            .and_then(Argument::as_expression)
+            .map(Expression::without_parentheses)
+            .and_then(|e| match e {
+                Expression::StringLiteral(s) => Some(s.value.as_str()),
+                _ => None,
+            });
+        let Some(name) = name else {
+            return;
+        };
+        let Some((_, schema)) = self.tools.iter().find(|(id, _)| id == name) else {
+            self.diag(sp, format!("tools.{method}: unknown tool `{name}`"));
+            return;
+        };
+        let keys: Vec<_> = schema["properties"]
+            .as_object()
+            .into_iter()
+            .flat_map(|p| p.keys().cloned())
+            .collect();
+        let required: Vec<_> = schema["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        if let Some(Expression::ObjectExpression(lit)) = c
+            .arguments
+            .get(1)
+            .and_then(Argument::as_expression)
+            .map(Expression::without_parentheses)
+        {
+            self.check_args(
+                &format!("tools.{method}"),
+                sp,
+                lit,
+                &keys,
+                &required,
+                schema["additionalProperties"] == false,
+            );
+        }
+    }
 }
 
 impl<'a> Visit<'a> for Checker<'_> {
@@ -1655,7 +1747,10 @@ impl<'a> Visit<'a> for Checker<'_> {
     }
     fn visit_static_member_expression(&mut self, m: &StaticMemberExpression<'a>) {
         let name = m.property.name.as_str();
-        if self.global(&m.object, "tools") && !self.tools.iter().any(|(c, _)| c == name) {
+        if self.global(&m.object, "tools")
+            && !SCRIPT_TOOL_METHODS.contains(&name)
+            && !self.tools.iter().any(|(c, _)| c == name)
+        {
             let mut sp: Vec<_> = self
                 .tools
                 .iter()
@@ -1677,6 +1772,16 @@ impl<'a> Visit<'a> for Checker<'_> {
         walk::walk_static_member_expression(self, m);
     }
     fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
+        if let Expression::StaticMemberExpression(m) = c.callee.without_parentheses()
+            && self.global(&m.object, "tools")
+            && matches!(m.property.name.as_str(), "call" | "call_async")
+            && !self
+                .tools
+                .iter()
+                .any(|(k, _)| k == m.property.name.as_str())
+        {
+            self.check_dynamic_tool_call(c, m.property.name.as_str(), m.property.span);
+        }
         if let Some(Expression::ObjectExpression(lit)) = c
             .arguments
             .first()

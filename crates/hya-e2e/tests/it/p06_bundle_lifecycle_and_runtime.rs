@@ -1146,6 +1146,8 @@ async fn example_mini_agents_task_and_code_mode() {
         ],
         "bare+with_tools offers the standard tools, code-mode__run, and the example's `task`"
     );
+    // A turn with `task` is told that its scripts can run child agents.
+    assert!(requests[0].to_string().contains("agents.run"));
     // requests[1] is the child's turn: its last message is the task prompt.
     let child_messages = requests[1]["messages"].as_array().unwrap();
     let child_prompt = child_messages.last().unwrap();

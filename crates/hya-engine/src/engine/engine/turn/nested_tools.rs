@@ -997,6 +997,10 @@ impl NestedTools for TurnNestedTools {
             .collect()
     }
 
+    fn can_run_agent(&self) -> bool {
+        self.resources.has_tool_permission(ToolPermission::Task)
+    }
+
     fn namespaces(&self) -> Vec<ToolNamespace> {
         let mut ns = BTreeMap::new();
         for s in self.list() {

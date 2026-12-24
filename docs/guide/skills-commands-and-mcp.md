@@ -89,6 +89,6 @@ Run **`/mcp`** inside Hya to see every configured server and its connection heal
 
 ### Keeping big MCP catalogs lean with Code Mode
 
-Connecting several large MCP servers can easily add dozens of tool schemas to every model turn. If you enable **Code Mode** (`tools.code.mode = "with_tools"` in `config.toml`), Hya keeps `exposure = "code"` MCP tools out of the raw prompt header and instead lets the agent search and call them in parallel from sandboxed TypeScript scripts—saving context tokens and round-trips.
+Connecting several large MCP servers can easily add dozens of tool schemas to every model turn. If you enable **Code Mode** (`tools.code.mode = "with_tools"` in `config.toml`), Hya keeps `exposure = "code"` MCP tools out of the raw prompt header and instead lists each server's namespace and `description`, so the agent can search and call its tools in parallel from sandboxed TypeScript [scripts](../reference/tools-and-bundles.md#code-mode-scripts)—saving context tokens and round-trips.
 
 See [Profiles, Bundles & Code Mode](../advanced/profiles-and-bundles.md) for Code Mode setup, [Authoring Skills, Commands & Workflows](../developers/authoring-skills-and-workflows.md) to write your own `SKILL.md` packages, and the [Configuration Reference](../reference/configuration.md) for all `[mcp.<name>]` options.

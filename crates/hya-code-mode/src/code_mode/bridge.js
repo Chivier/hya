@@ -3,6 +3,7 @@
   const ScriptError = Error;
   const HostPromise = Promise;
   const pending = new Map();
+  const asyncCalls = new Map();
   const insert = pending.set.bind(pending);
   const remove = pending.delete.bind(pending);
   const get = pending.get.bind(pending);
@@ -53,16 +54,40 @@
 
   const display = (value) =>
     typeof value === "string" ? value : stringify(value) ?? "undefined";
-  const invoke = (kind, name) => (input) => {
+  const schedule = (kind, name, input) => {
+    // Queued arguments and results live outside the sandbox memory limit.
+    if (pending.size >= 10000) throw new ScriptError("too many unfinished calls (10000); is an `await` missing?");
     const site = locate(new ScriptError().stack);
     if (!site) throw new ScriptError("could not locate the script call site");
     const raw = stringify(input);
     if (raw === undefined) parse("undefined");
     const seq = enqueue(kind, name, +site[1], raw);
-    return new HostPromise((resolve, reject) => insert(seq, [resolve, reject, +site[1]]));
+    const promise = new HostPromise((resolve, reject) => insert(seq, [resolve, reject, +site[1]]));
+    return { seq, promise };
   };
-  const tools = Object.create(null);
-  for (let i = 0; i < schemas.length; i++) tools[names[i]] = invoke("tool", schemas[i].name);
+  const invoke = (kind, name) => (input) => schedule(kind, name, input).promise;
+  const canonical = new Map(schemas.flatMap(({ name }, i) => [[names[i], name], [name, name]]));
+  const resolve = (method, name) => {
+    const tool = canonical.get(name);
+    if (tool === undefined) throw new TypeError(`tools.${method}: unknown tool \`${String(name)}\``);
+    return tool;
+  };
+  // Not async: a full queue must stop a loop that never awaits. An unknown name still rejects.
+  const callTool = (name, input) => canonical.has(name)
+    ? schedule("tool", canonical.get(name), input).promise
+    : (async () => resolve("call", name))();
+  const callAsync = (name, input) => {
+    const { seq, promise } = schedule("tool", resolve("call_async", name), input);
+    const handle = `code-mode-call:${seq}`;
+    asyncCalls.set(handle, promise);
+    return handle;
+  };
+  const getResult = async (handle) => {
+    if (!asyncCalls.has(handle)) {
+      throw new TypeError("tools.get_result needs a handle returned by tools.call_async");
+    }
+    return asyncCalls.get(handle);
+  };
   const catalog = new Map(schemas.map(({ name, description, declaration }) => [name, { name, description, declaration }]));
   const describeTool = catalog.get.bind(catalog);
   const searchTools = (query, options) => {
@@ -104,6 +129,14 @@
     const meta = namespaces.find((n) => n.name === prefix);
     return { ...(meta ?? { name: prefix }), tools: ms.map((i) => docs[i].hit) };
   };
+  // A real tool that has a helper's name keeps it.
+  const tools = Object.assign(Object.create(null), {
+    search: searchTools,
+    call: callTool,
+    call_async: callAsync,
+    get_result: getResult,
+  });
+  for (const [id, name] of canonical) tools[id] = invoke("tool", name);
   Object.assign(globalThis, {
     args,
     tools,

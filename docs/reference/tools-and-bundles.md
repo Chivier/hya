@@ -19,7 +19,49 @@ These tools live in the core runtime and are available even under `hya --bare` (
 | `todo` | Allow | Update the session's ordered checklist (`pending`, `in_progress`, `completed`, `blocked`). Kernel-exclusive; cannot be overridden. |
 | `rewrite` | Allow | Fold earlier steps of the current turn behind a clean summary marker while keeping user messages and todos. Kernel-exclusive; cannot be overridden. |
 | `skill` | Allow | Load the full Markdown instructions of a discovered or bundled `SKILL.md` by name. |
-| `code-mode__run` | Ask *(opt-in)* | Run a traced async TypeScript program calling `tools.*` (`searchTools()`, `describeTool()`, and `agent()` / `agents.run` when `task` is available). Enable via `[tools.code]` in [Configuration Reference](configuration.md#toolscode-and-toolscodejudge). |
+| `code-mode__run` | Ask *(opt-in)* | Run a traced async TypeScript program that finds and calls other tools (see [Code Mode scripts](#code-mode-scripts)). Enable via `[tools.code]` in [Configuration Reference](configuration.md#toolscode-and-toolscodejudge). |
+
+### Code Mode scripts
+
+A `code-mode__run` script is the body of an async TypeScript function. The tool
+description names the MCP namespaces behind Code Mode and, with
+`tools.code.mode = "only"`, the tools that only scripts can call. Scripts look up
+everything else at run time:
+
+| Script API | What it does |
+| --- | --- |
+| `tools.search(query, {limit?, namespace?})` | Return matching tools as `[{name, description}]`, 8 unless `limit` is set. Same as the global `searchTools`. |
+| `await tools.call(name, args)` | Call a tool and resolve to its result. |
+| `tools.call_async(name, args)` | Start a call and return a handle at once. |
+| `await tools.get_result(handle)` | Wait for that call's result. A handle can be read more than once. |
+| `await tools.<name>(args)` | Short form of `tools.call`. Characters that are not valid in a JavaScript identifier become `_`. |
+| `describeTool(name)`, `describeNamespace(name)`, `ALL_TOOLS` | A tool's TypeScript declaration, a namespace's details and tools, and every callable tool. |
+| `await agent({agent, prompt, ...})` or `agents.run(...)` | Run a child agent. Available when the agent has the `task` tool. |
+| `await models.classify({state, questions})` | Ask the [configured classifier](configuration.md#toolscode-and-toolscodejudge). |
+| `args`, `text(value)`, `console.log(...)`, `return value` | The call's `args` and the script's output. |
+
+A tool that is itself named `search`, `call`, `call_async` or `get_result` keeps its
+name and hides that helper. `searchTools` and `tools.<name>` still work.
+
+File and shell tools resolve to `{title, output, metadata}`, where `output` is the text
+of a direct call. Before a script runs, Hya checks tool names and literal arguments for
+unknown or missing keys. Each tool validates its other input itself, after
+`tool.execute.before` hooks. When a script ends, fails or times out, its running calls are
+dropped and calls still waiting for a slot never start. The trace marks the first kind
+`abandoned` and the second `not started`.
+
+A first line such as `// @options: {"timeout_ms": 60000}` changes the limits of one run:
+
+| Option | Default | Maximum | Limit |
+| --- | --- | --- | --- |
+| `timeout_ms` | `1800000` | `3000000` | Run time of the script. |
+| `max_output_chars` | `3000` | `3600` | Output returned to the model. Longer output keeps its start and end. |
+| `max_concurrency` | `32` | `256` | Calls running at once. Further calls wait for a free slot. |
+
+A script can have up to 10,000 unfinished calls. One more throws an error, because it
+usually means that a loop is missing an `await`.
+
+### Files, ordering and undo
 
 The `read` tool pages UTF-8 regular files under `local://` and `artifact://` using
 `offset` and `limit`. URI query projections such as `?head=10` require a source file

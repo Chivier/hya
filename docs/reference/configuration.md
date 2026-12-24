@@ -147,7 +147,7 @@ Stdio replies and Streamable HTTP POST response bodies (JSON or SSE) are capped 
 | `env` | `map<string, string>` | `{}` | Environment variables for stdio servers (supports `{env:VAR}` and `{file:path}`). |
 | `enabled` | `bool` | `true` | Enable or disable this server. |
 | `timeout_ms` | `u64` | `30000` | Per-request timeout in milliseconds (up to 64 concurrent requests per connection). |
-| `description` | `string` | — | Summary shown in the Code Mode namespace index. |
+| `description` | `string` | — | Shown to the model next to the server's namespace in the `code-mode__run` description, where Code Mode is offered. |
 | `exposure` | `"code" \| "direct" \| "hidden"` | `"code"` | `"code"` exposes tools through `code-mode__run` when Code Mode is active (or directly when Code Mode is `"normal"`). `"direct"` always advertises tools directly to the model. `"hidden"` suppresses registration. |
 | `tool_exposure` | `map<pattern, exposure>` | `{}` | Per-tool or `*` glob override on top of `exposure` (exact names beat globs; longer globs beat shorter ones). |
 
@@ -191,6 +191,8 @@ mode = "with_tools"
 api_key = "{env:JEV_API_KEY}"
 timeout_ms = 20000
 ```
+
+Limits on a single run are set by the script itself, see [Code Mode scripts](tools-and-bundles.md#code-mode-scripts).
 
 ### `plugins.<id>`
 

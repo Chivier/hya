@@ -27,10 +27,6 @@ pub fn signature(s: &ToolSchema) -> String {
     )
 }
 
-pub fn declaration(s: &ToolSchema) -> String {
-    format!("{}{}", doc(&s.description, ""), signature(s))
-}
-
 fn doc(text: &str, indent: &str) -> String {
     let t = text.trim().replace("*/", "*\\/");
     if t.is_empty() {
