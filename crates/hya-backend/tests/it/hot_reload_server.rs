@@ -2015,7 +2015,8 @@ fn bundle(scratch: &Scratch, args: &[&str]) -> TestResult {
 fn tool_priority_file_is_maintained_and_edited_live() -> TestResult {
     let scratch = Scratch::new("hya-hr-priority")?;
     let mut daemons = Daemons(Vec::new());
-    let db = scratch.db();
+    // The default database, where `hya bundle` finds the daemon.
+    let db = scratch.0.join("state/hya/sessions.db");
     // What the model is told about `grep`, by prompt.
     let offered = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
     let seen = Arc::clone(&offered);
@@ -2152,14 +2153,20 @@ fn tool_priority_file_is_maintained_and_edited_live() -> TestResult {
     assert_eq!(serving(&url)?, "from acme/b");
     assert_success("server stop", &run(&scratch, &db, &["stop"])?);
 
-    // Reduced runs leave the file alone.
+    // Reduced runs leave the file alone. A full one brings it up to date.
     bundle(&scratch, &["remove", "-y", "acme/b"])?;
     let before = read();
-    for reduced in [&["--bare"][..], &["--bundles", "minimal"]] {
+    let exec = |args: &[&str]| -> TestResult {
         let mut command = scratch.hya();
-        command.args(reduced).args(["exec", "reduced run"]);
-        run_bounded(&mut command, Duration::from_secs(60))?;
+        command.args(args).args(["exec", "a run"]);
+        let out = run_bounded(&mut command, Duration::from_secs(60))?;
+        assert_success("hya exec", &out);
+        Ok(())
+    };
+    for reduced in [&["--bare"][..], &["--bundles", "core"]] {
+        exec(reduced)?;
         assert_eq!(read(), before, "{reduced:?}");
     }
-    Ok(())
+    exec(&[])?;
+    expect(r#""acme/a", "builtin""#, "auto")
 }
