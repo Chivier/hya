@@ -7,10 +7,12 @@ use std::{
 use futures::future::BoxFuture;
 pub use hya_domain::domain::SESSION_FENCE_CLAIMS;
 use hya_domain::domain::{
-    ActorClaim, AgentName, Envelope, Event, EventSeq, FinishCause, FinishReason, Message,
-    MessageId, ModelRef, OwnerRunId, PartId, ProjectChanges, ProjectId, Projection, SessionId,
-    TokenUsage, ToolCallId, ToolName, ToolSchema, TurnId, UsagePurpose,
+    ActorClaim, AgentName, CallChainId, EffectCeiling, Envelope, Event, EventSeq, ExecutionMode,
+    FinishCause, FinishReason, MAX_BUS_HOPS, Message, MessageId, ModelRef, MountPoint, OwnerRunId,
+    PartId, ProjectChanges, ProjectId, Projection, SessionId, TokenUsage, ToolCallId, ToolName,
+    ToolSchema, TurnId, UsagePurpose,
     bundle::{ApiMethod, Bundle, PreparedAgent},
+    effects::EffectClass,
     tool_error::ToolError,
 };
 use serde::{Deserialize, Serialize};
@@ -576,6 +578,194 @@ pub trait HostRuntime: Send + Sync {
 pub struct NoHost;
 impl HostRuntime for NoHost {}
 
+/// One visited node along a bus invocation chain used for per-chain cycle detection.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CallChainHop {
+    pub instance_id: u64,
+    pub bundle_id: String,
+    pub mount_point: MountPoint,
+    pub stack_cursor: u32,
+}
+
+/// Cross-adapter invocation envelope carried across Native, ProcessBus, Builtin, and Static mounts.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BusCallEnvelope {
+    pub call_chain_id: CallChainId,
+    pub hops: Vec<CallChainHop>,
+    pub session: Option<SessionId>,
+    pub mount_point: MountPoint,
+    pub stack_cursor: u32,
+    pub mode: ExecutionMode,
+    pub deadline_mono_ns: u64,
+    pub effect_ceiling: Option<EffectCeiling>,
+    pub write_fence: Vec<PathBuf>,
+}
+
+impl BusCallEnvelope {
+    #[must_use]
+    pub fn new_root(
+        mount_point: MountPoint,
+        mode: ExecutionMode,
+        session: Option<SessionId>,
+        deadline_mono_ns: u64,
+    ) -> Self {
+        Self {
+            call_chain_id: CallChainId::new(),
+            hops: Vec::new(),
+            session,
+            mount_point,
+            stack_cursor: 0,
+            mode,
+            deadline_mono_ns,
+            effect_ceiling: None,
+            write_fence: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn hop_count(&self) -> usize {
+        self.hops.len()
+    }
+
+    #[must_use]
+    pub fn contains_cycle(&self, instance_id: u64, mount_point: &MountPoint) -> bool {
+        self.hops
+            .iter()
+            .any(|hop| hop.instance_id == instance_id && hop.mount_point == *mount_point)
+    }
+
+    /// Advance this call chain into a new hop, enforcing cycle detection and [`MAX_BUS_HOPS`].
+    pub fn advance_hop(
+        &self,
+        instance_id: u64,
+        bundle_id: impl Into<String>,
+        mount_point: MountPoint,
+        mode: ExecutionMode,
+        stack_cursor: u32,
+    ) -> Result<Self, HostError> {
+        if self.hops.len() >= usize::from(MAX_BUS_HOPS) {
+            return Err(HostError::Unavailable(format!(
+                "bus call chain {} exceeded max hop limit ({MAX_BUS_HOPS})",
+                self.call_chain_id
+            )));
+        }
+        if self.contains_cycle(instance_id, &mount_point) {
+            return Err(HostError::Unavailable(format!(
+                "bus call chain {} detected cycle at `{mount_point}` (instance {instance_id})",
+                self.call_chain_id
+            )));
+        }
+        let mut next = self.clone();
+        next.hops.push(CallChainHop {
+            instance_id,
+            bundle_id: bundle_id.into(),
+            mount_point: mount_point.clone(),
+            stack_cursor,
+        });
+        next.mount_point = mount_point;
+        next.mode = mode;
+        next.stack_cursor = stack_cursor;
+        Ok(next)
+    }
+
+    /// Advance one slot down an `ExclusiveStack` for `bus::invoke_next`, inheriting
+    /// `call_chain_id`, `session`, `deadline_mono_ns`, `effect_ceiling`, and `write_fence`.
+    pub fn advance_next(
+        &self,
+        next_instance_id: u64,
+        next_bundle_id: impl Into<String>,
+    ) -> Result<Self, HostError> {
+        let next_cursor = self
+            .stack_cursor
+            .checked_add(1)
+            .ok_or_else(|| HostError::Unavailable("exclusive stack cursor overflow".into()))?;
+        self.advance_hop(
+            next_instance_id,
+            next_bundle_id,
+            self.mount_point.clone(),
+            self.mode,
+            next_cursor,
+        )
+    }
+
+    #[must_use]
+    pub fn allows_effect(&self, class: EffectClass) -> bool {
+        self.effect_ceiling
+            .is_none_or(|ceiling| ceiling.allows(class))
+    }
+
+    #[must_use]
+    pub fn allows_write_path(&self, path: &Path) -> bool {
+        self.write_fence.is_empty()
+            || self
+                .write_fence
+                .iter()
+                .any(|allowed| path.starts_with(allowed))
+    }
+}
+
+/// One framed payload sent across a bidirectional bus stream bridge.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BusStreamFrame {
+    pub seq: u64,
+    pub flags: u32,
+    pub payload: Vec<u8>,
+}
+
+/// Negotiated backpressure and capacity bounds for opening a bridged bus stream.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BusStreamOpenConfig {
+    pub delivery_class: u32,
+    pub initial_credit: u32,
+    pub session_byte_cap: u64,
+    pub global_byte_cap: u64,
+    pub metadata: Vec<u8>,
+}
+
+/// One end of a bridged bidirectional bus stream (Native Slab Conduit or ProcessBus JSON-RPC).
+pub trait BusStreamEndpoint: Send + Sync {
+    fn stream_id(&self) -> u64;
+    fn send(&self, frame: BusStreamFrame) -> BoxFuture<'_, Result<(), HostError>>;
+    fn recv(&self) -> BoxFuture<'_, Result<Option<BusStreamFrame>, HostError>>;
+    fn grant_credit(&self, credit: u32) -> BoxFuture<'_, Result<(), HostError>>;
+    fn close(&self, code: u32, reason: Option<String>) -> BoxFuture<'_, Result<(), HostError>>;
+}
+
+/// Adapter-agnostic bridge for opening bidirectional streams across Native and ProcessBus runtimes.
+pub trait BusStreamBridge: Send + Sync {
+    fn open_stream(
+        &self,
+        envelope: BusCallEnvelope,
+        config: BusStreamOpenConfig,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Arc<dyn BusStreamEndpoint>, HostError>>;
+}
+
+/// Result of a unary bus mount invocation, including host-minted prepared extension events.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BusInvokeOutcome {
+    pub provider: String,
+    pub payload: Vec<u8>,
+    pub prepared_events: Vec<(SessionId, Event)>,
+}
+
+/// Adapter-agnostic dispatcher for unified mount invocation and `invoke_next` stack delegation.
+pub trait BusMountDispatcher: Send + Sync {
+    fn invoke_mount(
+        &self,
+        envelope: BusCallEnvelope,
+        payload: Vec<u8>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<BusInvokeOutcome, HostError>>;
+
+    fn invoke_next(
+        &self,
+        envelope: BusCallEnvelope,
+        payload: Vec<u8>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<BusInvokeOutcome, HostError>>;
+}
+
 pub trait NativeHook: Send + Sync {
     /// Consult the ask hook with the active agent and a possible deferred expiry.
     fn permission_ask_with_expiry<'a>(
@@ -628,6 +818,7 @@ pub trait NativeHook: Send + Sync {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use hya_domain::domain::tool_error::{FailureKind as K, ToolFailure};
@@ -651,5 +842,63 @@ mod tests {
             let error = ToolError::from(ToolFailure::new(kind, "TEST", "detail"));
             assert_eq!(HostError::from(error), expected, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn bus_call_envelope_enforces_cycles_hop_cap_and_write_fence() {
+        let point = MountPoint::parse("hya.tool/read").unwrap();
+        let mut env = BusCallEnvelope::new_root(point.clone(), ExecutionMode::Scoped, None, 1234);
+        env.effect_ceiling = Some(EffectCeiling::read_only());
+        env.write_fence = vec![PathBuf::from("/workspace/a")];
+
+        assert!(env.allows_effect(EffectClass::ReadOnly));
+        assert!(!env.allows_effect(EffectClass::WorkspaceWrite));
+        assert!(env.allows_write_path(Path::new("/workspace/a/file.rs")));
+        assert!(!env.allows_write_path(Path::new("/workspace/b/file.rs")));
+
+        let hop1 = env
+            .advance_hop(
+                10,
+                "acme/decorator",
+                point.clone(),
+                ExecutionMode::Scoped,
+                0,
+            )
+            .unwrap();
+        assert_eq!(hop1.hop_count(), 1);
+        assert!(matches!(
+            hop1.advance_hop(
+                10,
+                "acme/decorator",
+                point.clone(),
+                ExecutionMode::Scoped,
+                0
+            ),
+            Err(HostError::Unavailable(_))
+        ));
+
+        let next = hop1.advance_next(11, "builtin").unwrap();
+        assert_eq!(next.stack_cursor, 1);
+        assert_eq!(next.call_chain_id, env.call_chain_id);
+        assert_eq!(next.deadline_mono_ns, 1234);
+        assert_eq!(next.effect_ceiling, env.effect_ceiling);
+        assert_eq!(next.write_fence, env.write_fence);
+
+        let mut deep = BusCallEnvelope::new_root(point.clone(), ExecutionMode::Pure, None, 0);
+        for i in 0..u64::from(MAX_BUS_HOPS) {
+            deep = deep
+                .advance_hop(
+                    i + 1,
+                    format!("acme/b{i}"),
+                    point.clone(),
+                    ExecutionMode::Pure,
+                    0,
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            deep.advance_hop(99, "acme/overflow", point, ExecutionMode::Pure, 0),
+            Err(HostError::Unavailable(_))
+        ));
     }
 }

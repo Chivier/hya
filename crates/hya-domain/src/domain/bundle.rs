@@ -6,6 +6,7 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::domain::AgentName;
+use crate::domain::bus_mount::PreparedBundleMounts;
 
 /// `can_spawn` entry that grants every non-private agent of the catalog.
 pub const SPAWN_ANY_AGENT: &str = "*";
@@ -320,6 +321,7 @@ pub_struct! {
         #[serde(default, skip_serializing_if = "BundleToolPlane::is_internal_public")] tool_plane: BundleToolPlane,
         #[serde(default, skip_serializing_if = "Option::is_none")] profile: Option<PreparedBundleProfile>,
         #[serde(default, skip_serializing_if = "Option::is_none")] services: Option<PreparedServices>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] mounts: Option<PreparedBundleMounts>,
         digest: String, agents: Vec<PreparedAgent>, tools: Vec<PreparedResource>, skills: Vec<PreparedResource>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")] commands: Vec<PreparedResource>,
         mcp: Vec<PreparedResource>, hooks: Vec<PreparedResource>, extensions: Vec<PreparedResource>,
@@ -354,6 +356,7 @@ bundle_getters! {
     check -> Option<&PreparedCheck> : |s| s.check.as_ref();
     profile -> Option<&PreparedBundleProfile> : |s| s.profile.as_ref();
     service_run_in -> PreparedServiceRunIn : |s| s.services.as_ref().map_or(PreparedServiceRunIn::All, |v| v.run_in);
+    mounts -> Option<&PreparedBundleMounts> : |s| s.mounts.as_ref();
     agents -> &[PreparedAgent] : |s| &s.agents;
     tui -> Option<&PreparedTuiExtension> : |s| s.tui.as_ref();
     tools -> &[PreparedResource] : |s| &s.tools;

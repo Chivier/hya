@@ -103,6 +103,7 @@ fn evaluate(
     Ok(Packet::new(ExecuteCapabilityResponse {
         exact: msg.exact,
         payload,
+        prepared_event_offers: Vec::new(),
     }))
 }
 

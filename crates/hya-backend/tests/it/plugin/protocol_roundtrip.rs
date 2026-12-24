@@ -144,6 +144,7 @@ fn initialize_result_roundtrip() {
                 description: "Token usage".into(),
             }],
             providers: Vec::new(),
+            mounts: Vec::new(),
         },
     };
     assert_eq!(init, reparse(&init));
@@ -172,6 +173,7 @@ fn initialize_result_roundtrips_skill_contribution() {
             }],
             apis: Vec::new(),
             providers: Vec::new(),
+            mounts: Vec::new(),
         },
     };
 

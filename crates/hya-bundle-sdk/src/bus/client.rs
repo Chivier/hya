@@ -1,16 +1,21 @@
+use crate::conversion::decode_event;
 use crate::dispatch::bundle::capability_provider as provider;
 use crate::dispatch::host::capability_directory as directory;
 use crate::status::STATUS_DATA_LOSS;
 use crate::wire::handshake::{CapabilityOffer, DescribeResponse, Export, InterfaceRequirement};
-use crate::wire::host::{CapabilityMatch, DiscoverCapabilitiesRequest, InvokeCapabilityRequest};
-use crate::{CallContext, INVALID, Packet, Res, UNIMPL, ok};
+use crate::wire::host::{
+    CapabilityMatch, DiscoverCapabilitiesRequest, InvokeCapabilityRequest,
+    InvokeCapabilityResponse, InvokeNextRequest,
+};
+use crate::{AttachmentData, CallContext, INVALID, Packet, Res, SessionId, UNIMPL, ok};
 
 use crate::wire::CapabilitySpec as Spec;
 use hya_native_v3_wire::rpc::bus as transport;
+
 /// Maximum business payload per request or response, independent of encoding.
 pub const MAX_PAYLOAD: usize = crate::ffi::BUS_MAX_PAYLOAD;
 
-/// The reverse RPC requirement for the initial version of hya-bus.
+/// The reverse RPC requirement for `CapabilityDirectory` revision 1 (contract discover/invoke).
 #[must_use]
 pub fn requirement() -> InterfaceRequirement {
     InterfaceRequirement {
@@ -20,10 +25,28 @@ pub fn requirement() -> InterfaceRequirement {
     }
 }
 
-/// Check the grant of this particular instance. Execution is authorized per call.
+/// The reverse RPC requirement for `CapabilityDirectory` revision 2
+/// (unified mount points, `invoke_next`, `open_stream`, and `prepared_events`).
+#[must_use]
+pub fn requirement_v2() -> InterfaceRequirement {
+    InterfaceRequirement {
+        interface: "hya.native.v3.host.CapabilityDirectory".into(),
+        min_revision: directory::REVISION,
+        ..Default::default()
+    }
+}
+
+/// Check whether revision 1 of `CapabilityDirectory` was granted to this instance.
 #[must_use]
 pub fn available(ctx: &CallContext<'_>) -> bool {
     ctx.has_interface(directory::ID, directory::INVOKE.id.since)
+}
+
+/// Check whether revision 2 of `CapabilityDirectory` (`invoke_next`, `open_stream`,
+/// mount-point routing) was granted to this instance.
+#[must_use]
+pub fn available_v2(ctx: &CallContext<'_>) -> bool {
+    ctx.has_interface(directory::ID, directory::REVISION)
 }
 
 /// Export one endpoint and its supported exact revisions. Use a unique nonzero
@@ -58,7 +81,7 @@ pub fn offer(
 pub struct Match {
     /// Logical bundle ID.
     pub provider: String,
-    /// Revision and schema the provider advertised.
+    /// Revision and schema the provider advertised (empty for system mount points).
     pub spec: Spec,
 }
 
@@ -76,6 +99,17 @@ fn checked(row: CapabilityMatch, preferred: Option<&str>, accepted: &[Spec]) -> 
     })
 }
 
+fn checked_mount(row: CapabilityMatch, preferred: Option<&str>) -> Res<Match> {
+    ok(
+        !row.provider.is_empty() && preferred.is_none_or(|id| id == row.provider),
+        STATUS_DATA_LOSS,
+    )?;
+    Ok(Match {
+        provider: row.provider,
+        spec: row.spec.unwrap_or_default(),
+    })
+}
+
 /// Visible matches for this caller and session. A tie requires an explicit choice.
 #[derive(Debug, PartialEq)]
 pub struct Discovery {
@@ -90,7 +124,7 @@ impl Discovery {
         &self.matches
     }
 
-    /// The unique highest revision, or `None` if multiple providers tie.
+    /// The unique highest revision or active owner, or `None` on a tie.
     #[must_use]
     pub fn selected(&self) -> Option<&Match> {
         self.selected.map(|i| &self.matches[i])
@@ -113,6 +147,7 @@ pub async fn discover(
             Packet::new(DiscoverCapabilitiesRequest {
                 accept: accept.to_vec(),
                 preferred_provider: preferred.map(str::to_owned),
+                mount_point: None,
             }),
         )
         .await?;
@@ -144,6 +179,54 @@ pub async fn discover(
     Ok(Discovery { matches, selected })
 }
 
+/// Discover active candidates mounted at a unified mount point (`hya.<kind>/<target>` or `<ns>/<op>`).
+pub async fn discover_point(
+    ctx: &CallContext<'_>,
+    point: &str,
+    preferred: Option<&str>,
+) -> Res<Discovery> {
+    ok(available_v2(ctx), UNIMPL)?;
+    ok(!point.is_empty(), INVALID)?;
+    let response = ctx
+        .host()
+        .call(
+            directory::DISCOVER,
+            Packet::new(DiscoverCapabilitiesRequest {
+                accept: Vec::new(),
+                preferred_provider: preferred.map(str::to_owned),
+                mount_point: Some(point.to_owned()),
+            }),
+        )
+        .await?;
+    ok(
+        response.attachments.is_empty() && (1..=32).contains(&response.message.matches.len()),
+        STATUS_DATA_LOSS,
+    )?;
+    let matches: Vec<_> = response
+        .message
+        .matches
+        .into_iter()
+        .map(|row| checked_mount(row, preferred))
+        .collect::<Res<_>>()?;
+    let selected = response.message.selected_index.map(|i| i as usize);
+    ok(
+        selected.is_none_or(|idx| idx < matches.len()),
+        STATUS_DATA_LOSS,
+    )?;
+    Ok(Discovery { matches, selected })
+}
+
+/// One host-minted prepared extension event returned by a scoped bus invocation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedEventGrant {
+    /// Target session identifier.
+    pub session: String,
+    /// Decoded domain event ready to pass to `SessionStore.AppendBatch`.
+    pub event: crate::Event,
+    /// Single-use host capability token authorizing the write.
+    pub capability: crate::wire::PreparedEventCapability,
+}
+
 /// One validated routing envelope. The caller must still decode its own payload.
 #[derive(Debug)]
 pub struct Reply {
@@ -151,6 +234,41 @@ pub struct Reply {
     pub served_by: Match,
     /// Bytes in the selected business contract's encoding.
     pub payload: Vec<u8>,
+    /// Host-minted single-use prepared event grants returned by a scoped provider.
+    pub prepared_events: Vec<PreparedEventGrant>,
+}
+
+fn decode_prepared_events(
+    packet: &Packet<InvokeCapabilityResponse, AttachmentData>,
+) -> Res<Vec<PreparedEventGrant>> {
+    let mut out = Vec::with_capacity(packet.message.prepared_events.len());
+    for entry in &packet.message.prepared_events {
+        let session_id = entry
+            .session
+            .parse::<SessionId>()
+            .map_err(|_| STATUS_DATA_LOSS)?;
+        let raw_event = entry.event.clone().ok_or(STATUS_DATA_LOSS)?;
+        let capability = entry.capability.ok_or(STATUS_DATA_LOSS)?;
+        let event = decode_event(packet, session_id, raw_event).map_err(|_| STATUS_DATA_LOSS)?;
+        out.push(PreparedEventGrant {
+            session: entry.session.clone(),
+            event,
+            capability,
+        });
+    }
+    Ok(out)
+}
+
+fn finish_reply(
+    packet: Packet<InvokeCapabilityResponse, AttachmentData>,
+    served_by: Match,
+) -> Res<Reply> {
+    let prepared_events = decode_prepared_events(&packet)?;
+    Ok(Reply {
+        served_by,
+        payload: packet.message.payload,
+        prepared_events,
+    })
 }
 
 /// Invoke one exact contract once. An explicit provider never falls back to a peer.
@@ -170,17 +288,71 @@ pub async fn invoke(
                 exact: Some(exact.clone()),
                 preferred_provider: preferred.map(str::to_owned),
                 payload,
+                mount_point: None,
             })?,
         )
         .await?;
-    let reply = transport::unpack(reply).map_err(|_| STATUS_DATA_LOSS)?;
+    let packet = transport::unpack_packet(reply).map_err(|_| STATUS_DATA_LOSS)?;
     let served_by = checked(
-        reply.served_by.ok_or(STATUS_DATA_LOSS)?,
+        packet.message.served_by.clone().ok_or(STATUS_DATA_LOSS)?,
         preferred,
         std::slice::from_ref(exact),
     )?;
-    Ok(Reply {
-        served_by,
-        payload: reply.payload,
-    })
+    finish_reply(packet, served_by)
+}
+
+/// Invoke the active owner mounted at `point` (`hya.<kind>/<target>` or `<ns>/<op>`).
+pub async fn invoke_point(ctx: &CallContext<'_>, point: &str, payload: Vec<u8>) -> Res<Reply> {
+    invoke_point_on(ctx, point, None, payload).await
+}
+
+/// Invoke `point`, optionally pinning an explicit provider bundle ID.
+pub async fn invoke_point_on(
+    ctx: &CallContext<'_>,
+    point: &str,
+    preferred: Option<&str>,
+    payload: Vec<u8>,
+) -> Res<Reply> {
+    ok(available_v2(ctx), UNIMPL)?;
+    ok(!point.is_empty(), INVALID)?;
+    let reply = ctx
+        .host()
+        .call(
+            directory::INVOKE,
+            transport::pack(InvokeCapabilityRequest {
+                exact: None,
+                preferred_provider: preferred.map(str::to_owned),
+                payload,
+                mount_point: Some(point.to_owned()),
+            })?,
+        )
+        .await?;
+    let packet = transport::unpack_packet(reply).map_err(|_| STATUS_DATA_LOSS)?;
+    let served_by = checked_mount(
+        packet.message.served_by.clone().ok_or(STATUS_DATA_LOSS)?,
+        preferred,
+    )?;
+    finish_reply(packet, served_by)
+}
+
+/// Delegate down the active `ExclusiveStack` from the current call's cursor.
+/// Inherits the caller's session, remaining deadline, cancellation token, and write fence.
+pub async fn invoke_next(ctx: &CallContext<'_>, payload: Vec<u8>) -> Res<Reply> {
+    ok(available_v2(ctx), UNIMPL)?;
+    let reply = ctx
+        .host()
+        .call(
+            directory::INVOKE_NEXT,
+            transport::pack(InvokeNextRequest {
+                payload,
+                mount_point: None,
+            })?,
+        )
+        .await?;
+    let packet = transport::unpack_packet(reply).map_err(|_| STATUS_DATA_LOSS)?;
+    let served_by = checked_mount(
+        packet.message.served_by.clone().ok_or(STATUS_DATA_LOSS)?,
+        None,
+    )?;
+    finish_reply(packet, served_by)
 }

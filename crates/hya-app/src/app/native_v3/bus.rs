@@ -147,6 +147,7 @@ impl BusHost for Directory {
             Ok(h::InvokeCapabilityResponse {
                 served_by: Some(public(who)),
                 payload,
+                prepared_events: Vec::new(),
             })
         }))
     }

@@ -34,6 +34,8 @@ macro_rules! event_enum {
 
 /// Prepared bundle data exchanged between host and native bundles.
 pub mod bundle;
+/// Unified dynamic mount points, topologies, call chains, and effect ceilings.
+pub mod bus_mount;
 /// Reasoning replay and compacted-context markers.
 pub mod context;
 /// Token accounting and local token estimator.
@@ -75,6 +77,11 @@ pub mod tool_error;
 /// Session-level billed-usage fold.
 pub mod usage;
 
+pub use bus_mount::{
+    CallChainId, CapabilitySpecDecl, EffectCeiling, ExecutionMode, MAX_BUS_HOPS,
+    MAX_MOUNT_POINT_BYTES, MountExportDecl, MountPoint, MountPointError, MountTopology,
+    PreparedBundleMounts, ScopeTier, SystemMountKind,
+};
 pub use event::{CompactionStrategy, Envelope, Event, SessionKind, StepCut};
 pub use file_state::{FileChange, FileChangeRecord, FileRestore, FileState};
 pub use ids::{

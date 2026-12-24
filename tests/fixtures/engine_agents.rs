@@ -36,6 +36,7 @@ pub(crate) fn agent_bundle(
     Bundle {
         profile: None,
         services: None,
+        mounts: None,
         check: None,
         format_version: 5,
         identity: BundleIdentity {

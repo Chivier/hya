@@ -36,6 +36,7 @@ fn respond(host: &TestHost, route: Contract, payload: Vec<u8>) -> Result<(), Cal
         Ok(Packet::new(h::InvokeCapabilityResponse {
             served_by: Some(provider(route, "test/a")),
             payload,
+            prepared_events: Vec::new(),
         })),
     )
 }

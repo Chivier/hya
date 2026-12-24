@@ -41,7 +41,7 @@ fn owned_protobuf_decoding_views_the_original_record_and_keeps_attachments() {
 #[test]
 fn owned_protobuf_matches_borrowed_decoding_for_duplicates_and_malformed_frames() {
     let mut bytes = vec![0x1a, 1, 7]; // payload
-    bytes.extend([0x20, 1]); // unknown varint
+    bytes.extend([0x78, 1]); // unknown varint (field 15)
     bytes.extend([0x1a, 2, 8, 9]); // replacement payload
     let owned =
         |data| Packet::<_, ()>::new(data).decode::<InvokeCapabilityRequest>(ENCODING_PROTOBUF);

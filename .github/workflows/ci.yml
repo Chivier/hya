@@ -566,8 +566,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          # A full clone: cargo-semver-checks clones the local baseline and cannot fetch missing blobs.
           fetch-depth: 0
-          filter: blob:none
       - if: needs.changes.outputs.sdk_change != 'unchanged'
         uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-bun

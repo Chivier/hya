@@ -230,15 +230,17 @@ macro_rules! service {
             h: &impl Handler<C, A>, c: &C, rev: u32, m: u32, enc: u32, req: Encoded<A>,
         ) -> Result<Encoded<A>, CallError> {
             use crate::rpc::bus;
-            if m != EXECUTE.id.method || rev < EXECUTE.id.since {
-                return Err(STATUS_UNIMPLEMENTED.into());
+            match m {
+                1 if rev >= EXECUTE.id.since => {
+                    let request = bus::unpack(req.decode(enc)?)?;
+                    let reply = h.execute(c, Packet::new(request)).await?;
+                    bus::pack_packet::<_, A>(reply)?.encode(enc)
+                }
+                2 if rev >= OPEN_STREAM.id.since => {
+                    h.open_stream(c, req.decode(enc)?).await?.encode(enc)
+                }
+                _ => Err(STATUS_UNIMPLEMENTED.into()),
             }
-            let request = bus::unpack(req.decode(enc)?)?;
-            let reply = h.execute(c, Packet::new(request)).await?;
-            if !reply.attachments.is_empty() {
-                return Err(crate::ffi::STATUS_RESOURCE_EXHAUSTED.into());
-            }
-            bus::pack::<_, A>(reply.message)?.encode(enc)
         }
     };
     (@dispatch $m:ident; $($f:ident = ($id:literal, $since:literal);)*) => {
