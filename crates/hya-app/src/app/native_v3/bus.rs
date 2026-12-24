@@ -406,6 +406,19 @@ impl Directory {
         self.host.bus.policy.snapshot().permits(target, spec)
     }
 
+    /// Resolution hides providers that the caller may not call. Say so when
+    /// the caller may still discover them.
+    fn refusal(&self, caller: &str, exact: &bus::Spec, error: CallError) -> CallError {
+        let point = format!("{}/{}", exact.namespace, exact.operation);
+        let policy = self.host.bus.policy.snapshot();
+        if error.code == STATUS_NOT_FOUND
+            && policy.route_decision(caller, &point, false) == RouteDecision::DiscoverOnly
+        {
+            return status(Error::Denied);
+        }
+        error
+    }
+
     /// Call the active or preferred layer of a stack by its mount point.
     async fn invoke_point(
         &self,
@@ -756,20 +769,21 @@ impl BusHost for Directory {
                 ));
             }
             let engine = self.host.engine().map_err(|_| status(Error::Unavailable))?;
-            let policy = self.host.bus.policy.snapshot();
-            if policy.discover_only {
+            if self.host.bus.policy.snapshot().discover_only {
                 return Err(status(Error::Denied));
             }
             let call = Self::call_context(&ctx, &caller, session, Access::Contract);
-            let cancel = call.cancel.clone();
+            let (cancel, authority) = (call.cancel.clone(), call.clone());
             let invocation = engine.invoke_bus(
                 call,
                 &exact,
                 req.preferred_provider.as_deref(),
                 req.payload,
-                |provider, spec| policy.allows(id, provider, spec, session),
+                |provider, spec| self.permits(&authority, "", provider, Some(spec)),
             );
-            let (who, payload) = Self::until_retired(&caller, &cancel, invocation).await?;
+            let (who, payload) = Self::until_retired(&caller, &cancel, invocation)
+                .await
+                .map_err(|error| self.refusal(id, &exact, error))?;
             ctx.check()?;
             Ok(h::InvokeCapabilityResponse {
                 served_by: Some(public(who)),
@@ -970,7 +984,14 @@ impl BusHost for Directory {
                     self.permits(&authority, point, provider, spec)
                 },
             );
-            let opened = Self::until_retired(&caller, &cancel, open).await?;
+            let opened = Self::until_retired(&caller, &cancel, open)
+                .await
+                .map_err(|error| match target {
+                    StreamTarget::Contract(exact) => {
+                        self.refusal(&caller.description.bundle_id, exact, error)
+                    }
+                    StreamTarget::Point(_) => error,
+                })?;
             ctx.check()?;
             let provider = opened
                 .peer

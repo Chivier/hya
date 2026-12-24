@@ -79,6 +79,10 @@ impl Streams {
     }
 
     fn allow(&self, points: &[&str]) {
+        self.route(points, BusRouteAction::Allow);
+    }
+
+    fn route(&self, points: &[&str], action: BusRouteAction) {
         self.f.host.bus.policy.apply_config(BusConfigFile {
             mounts: BTreeMap::new(),
             routes: points
@@ -86,7 +90,7 @@ impl Streams {
                 .map(|point| BusRouteRuleFile {
                     caller: "test/bus-client".into(),
                     target: (*point).into(),
-                    action: BusRouteAction::Allow,
+                    action,
                 })
                 .collect(),
         });
@@ -262,6 +266,53 @@ async fn hya_bus_streams_open_only_with_an_accepting_provider() {
     s.allow(&[POINT]);
     // Refused and abandoned streams have closed their conduits too.
     assert_eq!(s.settled().await["opened"], 5);
+    s.f.engine.runtime_registry().shutdown_sources().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hya_bus_discover_only_route_blocks_calls_and_streams() {
+    let s = Streams::new(vec![
+        prepare("stream", "apis, services"),
+        prepare("a", "apis, hooks"),
+    ])
+    .await;
+    let targets = [
+        json!({ "own_contract": true, "preferred": PROVIDER, "metadata": { "mode": "echo" } }),
+        json!({ "text": "x", "provider": "test/bus-a", "exact_v1": true }),
+        // This one discovers the provider first.
+        json!({ "text": "x", "provider": "test/bus-a" }),
+    ];
+    s.route(&["test/text/*"], BusRouteAction::DiscoverOnly);
+    for args in &targets {
+        let reply = s.run(args.clone()).await;
+        assert_eq!(reply["error"], STATUS_PERMISSION_DENIED, "{args}: {reply}");
+    }
+    s.route(&["test/text/*"], BusRouteAction::Deny);
+    for args in &targets {
+        let reply = s.run(args.clone()).await;
+        assert_eq!(reply["error"], STATUS_NOT_FOUND, "{args}: {reply}");
+    }
+    s.route(&["test/text/*"], BusRouteAction::Allow);
+    for args in &targets {
+        let reply = s.run(args.clone()).await;
+        assert_eq!(reply["error"], Value::Null, "{args}: {reply}");
+    }
+    // By mount point, which only one bundle may serve here.
+    s.registry.uninstall("test/bus-a").await.unwrap();
+    let runtime = s.f.engine.runtime_registry();
+    assert!(s.refresh.refresh_explicit(&runtime).await.unwrap());
+    s.f.engine.refresh_session_bundles(s.f.root).await.unwrap();
+    let point = json!({ "stream": CONTRACT, "metadata": { "mode": "echo" } });
+    for (action, code) in [
+        (BusRouteAction::Allow, Value::Null),
+        (
+            BusRouteAction::DiscoverOnly,
+            json!(STATUS_PERMISSION_DENIED),
+        ),
+    ] {
+        s.route(&["test/text/*"], action);
+        assert_eq!(s.run(point.clone()).await["error"], code, "{action:?}");
+    }
     s.f.engine.runtime_registry().shutdown_sources().await;
 }
 
