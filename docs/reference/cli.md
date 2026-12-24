@@ -502,8 +502,8 @@ Inspect and control the unified [hya-bus](../developers/hya-bus.md) mount table,
 | `hya bus inspect <MOUNT_POINT> [--session <ID>] [--directory <DIR>] [--json]` | Show detailed candidates (tier, runtime kind, execution mode, `EffectClass`, lazy/instance state, `replaces`/`before`/`after`), conflicts, and matching routes for one mount point. |
 | `hya bus conflicts [--session <ID>] [--directory <DIR>] [--json]` | List unresolved same-tier mount conflicts (fallback or frozen) and pipeline diagnostics (`UnlockedPipelineOrder`, cycles). |
 | `hya bus pin <MOUNT_POINT> <BUNDLE_ID> [--project]` | Pin `<BUNDLE_ID>` (or `builtin`) as the active owner of `<MOUNT_POINT>` in user `config.toml` and hot-reload. `--project` writes `<directory>/.hya/config.toml` instead, which the daemon does [not apply](configuration.md#bus). |
-| `hya bus unpin <MOUNT_POINT> [--project]` | Remove the explicit owner pin for `<MOUNT_POINT>` and hot-reload. |
-| `hya bus order <MOUNT_POINT> <BUNDLE_ID>... [--project]` | Lock the explicit execution order of an `OrderedPipeline` mount point in `[bus.mounts."<MOUNT_POINT>"].order` and hot-reload. |
+| `hya bus unpin <MOUNT_POINT> [--project]` | Remove the explicit owner pin for `<MOUNT_POINT>` and hot-reload. `--project` has the same limit as for `pin`. |
+| `hya bus order <MOUNT_POINT> <BUNDLE_ID>... [--project]` | Set the order of an `OrderedPipeline` mount point in `[bus.mounts."<MOUNT_POINT>"].order` and hot-reload. The host does [not yet run hooks in this order](configuration.md#bus). `--project` has the same limit as for `pin`. |
 | `hya bus routes [--session <ID>] [--directory <DIR>] [--json]` | List the enforced cross-bundle [route rules](configuration.md#bus-route-rules) in precedence order (`caller`, `target`, `action`, and source). |
 
 ### `hya doctor`, `hya abi info`, `hya completions` & `hya update`

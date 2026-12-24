@@ -492,6 +492,8 @@ export class ProcessBus {
     }
   }
 
+  // The host does not implement the next four calls yet. They reject with -32601.
+
   /** Discover available bus providers matching a mount point or typed contract. */
   async discover(params: BusDiscoverParams): Promise<BusDiscoverResult> {
     return (await this.callHost("bus/discover", params)) as BusDiscoverResult;
