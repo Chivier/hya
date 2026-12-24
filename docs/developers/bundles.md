@@ -124,6 +124,7 @@ An agent's `resource_view` decides which tools, skills and MCP servers it is off
 - With no `allow` list the agent gets everything in its tool plane, including the tools of every bundle installed later. `deny` then removes entries.
 - With an `allow` list the agent gets only what the list names. Skills and MCP servers are left out unless listed. `harness:skill/*` selects every skill when the agent keeps `harness:tool/skill`; without that tool, or when its `deny` removes it, the wildcard selects only the skills of the agent's own bundle.
 - `harness:tool/<name>` names the tool that answers to `<name>` in the agent's plane, also a plugin tool that takes over a builtin's name or has it as an alias.
+- `deny` works by name. For a tool that serves several names, `deny: [harness:tool/edit]` removes `edit` and leaves the others. The whole tool goes when `deny` names the tool itself (`harness:tool/acme__edit`) or every shared name it has. A built-in tool and its aliases count as one name: a view that denies `shell` has neither `shell` nor `bash`, whichever bundles are installed.
 - An `allow` entry `harness:tool/<name>` for a tool that is not installed selects nothing, so an agent can list tools from optional bundles. A `deny` entry is skipped only when a known bundle declares the tool; a name that no known bundle declares is an error, because a mistyped `deny` would remove nothing.
 - Each name in a view means one tool. A view whose aliases, tools or MCP servers give one name to two of them does not compile, also when the name is one a bundle's MCP server expands to (`<server>__<tool>`).
 - A view left without the file `read`, by its own lists or by the refusals below, gets a `read` that serves only the registered URI schemes (such as `channel://`), when any are registered.
@@ -132,7 +133,7 @@ An agent's `resource_view` decides which tools, skills and MCP servers it is off
 A spawned session is also limited by the sessions above it, through every generation. Each session above counts as its own agent, because every turn of a session, fenced or not, runs as that agent. A child is refused:
 
 - every tool the session that spawned it was refused;
-- every tool the spawning agent's `deny` names, and every tool the child knows by a name of a denied tool, such as a plugin tool that replaces a denied builtin. An MCP server is refused as a whole and only by its id, whatever names the child gives its tools;
+- every name and tool the spawning agent's `deny` removes, by the same rule, also from a plugin tool that replaces a denied builtin. A bundle's MCP server is refused as a whole and only by its id, whatever names the child gives its tools;
 - every other tool the spawning agent's view leaves out, unless the spawning agent names the child's agent in `can_spawn`. Naming an agent there hands it the view its own `resource_view` grants. `can_spawn: ["*"]` names no agent.
 
 `hya-plan` names only `hya-scout`, so a `hya-task` started from it cannot write, and neither can anything that `hya-task` starts. An orchestrator that names its workers gives each one the tools its own `allow` list grants. Two things are outside the last rule: the coordination tools above, and tools the spawning agent could never have been offered, such as a tool private to the child's own bundle. Name in `can_spawn` only agents you trust with their full view.

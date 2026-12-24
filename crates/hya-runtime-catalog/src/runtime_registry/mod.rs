@@ -561,6 +561,8 @@ struct Cand {
     qual: String,
     aliases: Vec<String>,
     local: bool,
+    /// Another tool serves this tool's own name.
+    masked: bool,
     kind: CandKind,
 }
 #[derive(Clone)]
@@ -2984,43 +2986,93 @@ impl TurnBinding {
             ));
         }
         // 2. Take away what the sessions above refused, which cannot fail: a
-        // tool matched by every key a spawner may have refused it under and
-        // every name it answers to here, with all its public spellings; an
-        // MCP server by its id, with the tools it expands to. The advertise
-        // list stays: a name not in the view filters nothing.
+        // tool matched by every key a spawner may have refused it under, with
+        // all its public spellings; one shared name of a tool that has
+        // others; an MCP server by its id, with the tools it expands to. The
+        // advertise list stays: a name not in the view filters nothing.
         if let Some(denied) = policy.inherited_denials.as_deref() {
-            let refused: BTreeSet<String> = pm0
-                .iter()
-                .filter(|(name, id)| {
-                    let c = &by_kind[0][id.as_str()];
-                    !c.view().undeniable
-                        && (denied.contains(*name)
-                            || self
-                                .refusal_keys(id, c, true)
-                                .iter()
-                                .any(|k| denied.contains(k)))
-                })
-                .map(|(_, id)| id.clone())
-                .collect();
-            pm0.retain(|name, id| {
-                let keep = !refused.contains(id);
-                if !keep {
-                    tools.remove(name);
-                    mtools.remove(name);
+            // What is left of each candidate, if anything.
+            let rest = |k: usize, id: &String, renamed: bool| {
+                let c = &by_kind[k][id];
+                if c.view().undeniable {
+                    return Some(c.clone());
                 }
-                keep
-            });
-            pm2.retain(|name, id| {
-                let keep = !denied.contains(id);
-                if !keep {
-                    let exp = mcp_exp.remove(name).unwrap_or_default();
-                    for n in exp.iter().chain([name]) {
-                        tools.remove(n);
-                        mmcps.remove(n);
+                let shared = harness_name(id).map(|n| self.shared_names(n));
+                let shared = shared.unwrap_or_default();
+                let keys = match k {
+                    0 => self.refusal_keys(id, c, true),
+                    _ => vec![id.clone()],
+                };
+                let whole = |key: &String| denied.contains(key) && !shared.contains(key);
+                if k == 0 && renamed || keys.iter().any(whole) {
+                    return None;
+                }
+                if c.local {
+                    return Some(c.clone());
+                }
+                self.without_names(&policy.resource_view, denied, id, c)
+            };
+            let mut refused = BTreeSet::new();
+            for (k, pm, listed) in [(0, &mut pm0, &mut mtools), (2, &mut pm2, &mut mmcps)] {
+                // The agent's own name for a tool also refuses it.
+                let renamed: BTreeSet<_> = pm
+                    .iter()
+                    .filter(|(name, id)| {
+                        denied.contains(*name)
+                            && (by_kind[k][id.as_str()].local || valias[k].contains_key(*name))
+                    })
+                    .map(|(_, id)| id.clone())
+                    .collect();
+                let ids: BTreeSet<_> = pm.values().cloned().collect();
+                for id in ids {
+                    let Some(c) = rest(k, &id, renamed.contains(&id)) else {
+                        pm.retain(|name, of| {
+                            if *of != id {
+                                return true;
+                            }
+                            for n in mcp_exp.remove(name).iter().flatten().chain([name]) {
+                                tools.remove(n);
+                                listed.remove(n);
+                            }
+                            false
+                        });
+                        refused.insert(id);
+                        continue;
+                    };
+                    let (CandKind::Tool(res, _) | CandKind::Mcp(res)) = &c.kind else {
+                        continue;
+                    };
+                    let had = &by_kind[k][&id];
+                    let kept = c.names().chain(&c.aliases).count();
+                    if kept == had.names().chain(&had.aliases).count() && c.short == had.short {
+                        continue;
+                    }
+                    pm.retain(|name, of| {
+                        let slot = slot(k, name);
+                        if *of != id {
+                            return true;
+                        }
+                        if denied.contains(&slot) {
+                            tools.remove(name);
+                            listed.remove(name);
+                            return false;
+                        }
+                        tools.insert(name.clone(), c.named(res, &slot));
+                        true
+                    });
+                    // Its own name replaces the last one.
+                    let unlisted = !pm.iter().any(|(n, of)| *of == id && listed.contains(n));
+                    if unlisted
+                        && c.names().next().is_some()
+                        && is_model_name(&c.short)
+                        && !tools.contains_key(&c.short)
+                    {
+                        tools.insert(c.short.clone(), c.named(res, &c.short));
+                        listed.insert(c.short.clone());
+                        pm.insert(c.short.clone(), id);
                     }
                 }
-                keep
-            });
+            }
             if refused.contains("harness:tool/skill") {
                 skill_facade = false;
                 skills.retain(|e| by_kind[1][&pm1[&e.name]].local);
@@ -3060,7 +3112,7 @@ impl TurnBinding {
                 let cid = pm0.get(&name).or_else(|| pm2.get(&name));
                 match selection
                     .selected
-                    .filter(|(_, node)| cid.is_none_or(|c| may_serve(policy, c, &name, node)))
+                    .filter(|(_, node)| cid.is_none_or(|c| self.may_serve(policy, c, &name, node)))
                     .and_then(|(cursor, node)| Some((cursor, self.mount_layer_tool(&name, node)?)))
                 {
                     Some((cursor, fallback)) => {
@@ -3162,7 +3214,7 @@ impl TurnBinding {
         let below = stack
             .below(cursor)
             .map(|(_, node)| node)
-            .filter(|node| may_serve(policy, cid, slot, node))
+            .filter(|node| self.may_serve(policy, cid, slot, node))
             .filter(|node| {
                 let effect = node.effect_class.unwrap_or(EffectClass::ProcessExec);
                 ceiling.is_none_or(|ceiling| effect_allowed(effect, ceiling))
@@ -3199,9 +3251,9 @@ impl TurnBinding {
     /// child's own bundle, never counts.
     ///
     /// The set holds keys that do not depend on this agent's plane: each
-    /// tool's id and the harness id of the tool it runs, and, for a tool
-    /// `deny` names, the names it goes by. The child's compile refuses
-    /// every tool of its own that matches a key.
+    /// tool's id and the harness id of the tool it runs, and the names that
+    /// `deny` refuses. The child's compile refuses every tool of its own
+    /// that matches a key, and every refused name of its other tools.
     pub fn withheld_tools(
         &self,
         policy: &AgentResourcePolicy,
@@ -3227,16 +3279,36 @@ impl TurnBinding {
         // The selection accepted every `deny` entry, so one that does not
         // resolve names a bundle-declared harness tool outside this agent's
         // plane: withhold its name.
+        let mut names = BTreeSet::new();
         for r in &policy.resource_view.deny {
             match resolve_ref(policy, r, by_kind) {
-                Ok((0, id)) => withheld.extend(self.refusal_keys(&id, &by_kind[0][&id], true)),
-                Ok((2, id)) => {
+                Ok((1, _)) => {}
+                Ok((0, id)) if by_kind[0][&id].local => {
+                    withheld.extend(self.refusal_keys(&id, &by_kind[0][&id], true));
+                }
+                // An MCP server or tool that is named itself, by its id only.
+                Ok((2, id)) if harness_name(&id).is_none_or(|n| n == ref_slot(r)) => {
+                    let c = &by_kind[2][&id];
+                    if !c.local {
+                        let lost = c.names().chain(&c.aliases);
+                        withheld.extend(lost.map(|n| format!("harness:tool/{n}")));
+                    }
                     withheld.insert(id);
                 }
-                Ok(_) => {}
-                Err(_) => withheld.extend(r.strip_prefix("harness:tool/").map(str::to_owned)),
+                _ => names.extend(self.refused_names(r)),
             }
         }
+        for (id, c) in [0, 2].into_iter().flat_map(|k| &by_kind[k]) {
+            if self.refuses_tool(&names, id) {
+                let itself = harness_name(id).is_some_and(|n| names.contains(n));
+                let own = |k: &String| !c.names().chain(&c.aliases).any(|n| n == k);
+                withheld.extend(self.refusal_keys(id, c, itself).into_iter().filter(own));
+                // This agent has lost its names, whoever serves them below.
+                let lost = c.names().chain(&c.aliases);
+                withheld.extend(lost.map(|n| format!("harness:tool/{n}")));
+            }
+        }
+        withheld.extend(names);
         if self
             .snapshot
             .catalog
@@ -3280,6 +3352,106 @@ impl TurnBinding {
                 .cloned(),
         );
         Ok(withheld)
+    }
+    /// The shared names that refusing `r` refuses. A builtin and its aliases
+    /// are one tool, so that an install which takes over one of these names
+    /// gives none of them back.
+    fn refused_names(&self, r: &str) -> BTreeSet<String> {
+        let (name, builtins) = (ref_slot(r), &self.snapshot.source_tools);
+        let mut names = BTreeSet::from([name.to_owned()]);
+        if let Some(builtin) = builtins.resolve(name) {
+            names.extend(builtins.aliases_for_canonical(builtin.tool.name()));
+            names.insert(builtin.tool.name().to_owned());
+        }
+        names
+    }
+    /// The names other than its own that a tool may serve, also those that
+    /// another provider serves now.
+    fn shared_names(&self, canonical: &str) -> BTreeSet<String> {
+        let mounts = self.snapshot.mount_table.entries().iter();
+        let mut names: BTreeSet<String> = mounts
+            .filter_map(|(point, mount)| {
+                let name = point.strip_prefix("hya.tool/")?;
+                let mut layers = mount.exclusive()?.stack.iter();
+                layers
+                    .any(|n| n.canonical_name.as_deref() == Some(canonical))
+                    .then(|| name.to_owned())
+            })
+            .collect();
+        names.extend(self.snapshot.tools.aliases_for_canonical(canonical));
+        names.remove(canonical);
+        names
+    }
+    /// Whether refusing `names` refuses all of the shared tool `id`: its own
+    /// name, or every other name it has.
+    fn refuses_tool(&self, names: &BTreeSet<String>, id: &str) -> bool {
+        harness_name(id).is_some_and(|canonical| {
+            let shared = || self.shared_names(canonical);
+            names.contains(canonical)
+                || !names.is_empty() && !shared().is_empty() && shared().is_subset(names)
+        })
+    }
+    /// The shared tool `c` without the names in `refused`, if the agent has it
+    /// under another one. It goes by its own name if no shared name is left.
+    fn without_names(
+        &self,
+        view: &ResourceView,
+        refused: &BTreeSet<String>,
+        id: &str,
+        c: &Cand,
+    ) -> Option<Cand> {
+        let own = harness_name(id).filter(|_| !self.refuses_tool(refused, id))?;
+        let mut c = c.clone();
+        if !c.names().chain(&c.aliases).any(|n| refused.contains(n)) {
+            return Some(c);
+        }
+        let shared = self.shared_names(own);
+        let left = |r: &String| {
+            let name = ref_slot(r);
+            !refused.contains(name) && (name == own || shared.contains(name))
+        };
+        if !view.allow.is_empty() && !view.allow.iter().any(left) {
+            return None;
+        }
+        let mut names: Vec<_> = c.names().cloned().collect();
+        names.retain(|n| !refused.contains(n));
+        c.short = names.pop().unwrap_or_else(|| own.to_owned());
+        c.more = names;
+        c.aliases.retain(|n| !refused.contains(n));
+        Some(c)
+    }
+    /// Whether the layer `node` of `hya.tool/<slot>` may serve an agent that
+    /// selected `cid`. Another provider may only if the agent chose the name and
+    /// not a provider, and was not refused that provider.
+    fn may_serve(
+        &self,
+        policy: &AgentResourcePolicy,
+        cid: &str,
+        slot: &str,
+        node: &MountNode,
+    ) -> bool {
+        let (Some(own), Some(name)) = (harness_name(cid), node.canonical_name.as_deref()) else {
+            return true;
+        };
+        if name == own {
+            return true;
+        }
+        let view = &policy.resource_view;
+        let by_name = own == slot || view.allow.is_empty();
+        if !by_name && !view.allow.iter().any(|r| ref_slot(r) == slot) {
+            return false;
+        }
+        // Only the full plane has tools that other sources export.
+        let exported = node.provider_id != "builtin" && name != slot;
+        if exported && policy.plane == AgentToolPlane::InternalPublic {
+            return false;
+        }
+        let mut inherited = policy.inherited_denials.iter().flat_map(|keys| keys.iter());
+        !view
+            .deny
+            .iter()
+            .any(|r| self.refused_names(r).contains(name))
+            && !inherited.any(|r| ref_slot(r) == name)
     }
     /// The keys a tool candidate is refused under: its id and the harness id
     /// of the tool it runs, which a bundle-local id shares with the harness
@@ -3440,13 +3612,11 @@ impl TurnBinding {
         let ents = snap.canonical_tools();
         let pool: BTreeSet<_> = ents.iter().map(|(n, _)| n.clone()).collect();
         for (name, res) in ents {
-            if excl.contains(name.as_str())
-                || masks
-                    .get(name.as_str())
-                    .is_some_and(|w| w != &name && pool.contains(w))
-            {
+            if excl.contains(name.as_str()) {
                 continue;
             }
+            let server = masks.get(name.as_str());
+            let masked = server.is_some_and(|w| w != &name && pool.contains(w));
             let (short, more) = names(&name);
             let mut aliases = snap.aliases_for_canonical(&name);
             aliases.extend(self.snapshot.source_tools.aliases_for_canonical(&name));
@@ -3456,10 +3626,16 @@ impl TurnBinding {
             });
             aliases.sort_unstable();
             aliases.dedup();
+            // It has nothing left to serve.
+            if masked && short == name && aliases.is_empty() {
+                continue;
+            }
             let kind = CandKind::Tool(res, snap.view_flags(&name));
             let id = format!("harness:tool/{name}");
             Cand::insert(&mut by_kind[0], short, id.clone(), aliases, false, kind);
-            by_kind[0].entry(id).and_modify(|c| c.more = more);
+            by_kind[0]
+                .entry(id)
+                .and_modify(|c| (c.more, c.masked) = (more, masked));
         }
         if policy.plane == AgentToolPlane::Full {
             for e in self.skills() {
@@ -3575,9 +3751,19 @@ impl TurnBinding {
             }
         }
         sel[0].extend(inj);
+        // A denied name refuses that name of every tool that has it, and a
+        // tool whose own name, or last name, it is.
+        let mut refused = BTreeSet::new();
         for r in &view.deny {
-            let (k, c) = match resolve_ref(policy, r, &by_kind) {
-                Ok(h) => h,
+            match resolve_ref(policy, r, &by_kind) {
+                Ok((k, c)) if k == 1 || by_kind[k][&c].local => {
+                    sel[k].remove(&c);
+                    continue;
+                }
+                Ok((k, c)) if by_kind[k][&c].view().undeniable => {
+                    return Err(undeniable(bid, r, &by_kind[k][&c]));
+                }
+                Ok(_) => {}
                 Err(BE::UnknownResourceReference { .. })
                     if r.strip_prefix("harness:tool/").is_some_and(|n| {
                         self.place.known_bundle_tools.contains(n)
@@ -3585,24 +3771,37 @@ impl TurnBinding {
                                 .bundles()
                                 .iter()
                                 .any(|b| b.tools().iter().any(|t| t.local_id == n))
-                    }) =>
-                {
+                            || [0, 2]
+                                .into_iter()
+                                .flat_map(|k| by_kind[k].keys())
+                                .any(|id| {
+                                    harness_name(id)
+                                        .is_some_and(|c| self.shared_names(c).contains(n))
+                                })
+                    }) => {}
+                Err(e) => return Err(e),
+            }
+            let names = self.refused_names(r);
+            let kept = |(id, c): &(&String, &Cand)| {
+                c.view().undeniable && harness_name(id).is_some_and(|n| names.contains(n))
+            };
+            if let Some((_, c)) = by_kind[0].iter().find(kept) {
+                return Err(undeniable(bid, r, c));
+            }
+            refused.extend(names);
+        }
+        for k in [0, 2] {
+            for (id, c) in &mut by_kind[k] {
+                if c.view().undeniable || harness_name(id).is_none() {
                     continue;
                 }
-                Err(e) => return Err(e),
-            };
-            if k == 0
-                && let Some(cand) = by_kind[0].get(&c).filter(|x| x.view().undeniable)
-            {
-                return Err(invalid(
-                    bid,
-                    format!(
-                        "resource_view.deny `{r}` removes `{}`, which is `view.undeniable`",
-                        cand.short
-                    ),
-                ));
+                match self.without_names(view, &refused, id, c) {
+                    Some(rest) => *c = rest,
+                    None => {
+                        sel[k].remove(id);
+                    }
+                }
             }
-            sel[k].remove(&c);
         }
         // Harness skills are served by the skill tool. Without it the
         // wildcard selects only the agent's own skills.
@@ -3760,7 +3959,8 @@ impl CompiledResourceView {
 impl Cand {
     /// Every name the agent sees this under.
     fn names(&self) -> impl Iterator<Item = &String> {
-        std::iter::once(&self.short).chain(&self.more)
+        let names = std::iter::once(&self.short).chain(&self.more);
+        names.filter(|n| !self.masked || ref_slot(&self.qual) != n.as_str())
     }
     /// The tool `res` of this candidate under the name it has at `slot`.
     fn named(&self, res: &ResolvedTool, slot: &str) -> ResolvedTool {
@@ -3793,6 +3993,7 @@ impl Cand {
                 qual,
                 aliases,
                 local,
+                masked: false,
                 kind,
             },
         );
@@ -4362,29 +4563,14 @@ fn harness_name(r: &str) -> Option<&str> {
 fn ref_slot(r: &str) -> &str {
     harness_name(r).unwrap_or(r)
 }
-/// Whether the layer `node` of `hya.tool/<slot>` may serve an agent that
-/// selected `cid`. Another provider may only if the agent chose the name and
-/// not a provider, and was not refused that provider.
-fn may_serve(policy: &AgentResourcePolicy, cid: &str, slot: &str, node: &MountNode) -> bool {
-    let (Some(own), Some(name)) = (harness_name(cid), node.canonical_name.as_deref()) else {
-        return true;
-    };
-    if name == own {
-        return true;
-    }
-    let view = &policy.resource_view;
-    let by_name = own == slot || view.allow.is_empty();
-    if !by_name && !view.allow.iter().any(|r| ref_slot(r) == slot) {
-        return false;
-    }
-    // Only the full plane has tools that other sources export.
-    let exported = node.provider_id != "builtin" && name != slot;
-    if exported && policy.plane == AgentToolPlane::InternalPublic {
-        return false;
-    }
-    let inherited = policy.inherited_denials.as_deref();
-    let mut denied = view.deny.iter().chain(inherited.into_iter().flatten());
-    !denied.any(|r| ref_slot(r) == name)
+fn undeniable(bid: &str, r: &str, c: &Cand) -> BE {
+    invalid(
+        bid,
+        format!(
+            "resource_view.deny `{r}` removes `{}`, which is `view.undeniable`",
+            c.short
+        ),
+    )
 }
 fn ref_kind(r: &str) -> Option<usize> {
     let k = if let Some(rest) = r.strip_prefix("harness:") {
@@ -4419,7 +4605,7 @@ fn resolve_ref(
                 plane: policy.plane.as_str().into(),
             });
         }
-        if by_kind[k].contains_key(r) {
+        if by_kind[k].get(r).is_some_and(|c| !c.masked) {
             return Ok((k, r.into()));
         }
         // `harness:tool/<name>` also means the tool that answers to the name
@@ -4611,6 +4797,10 @@ fn assign_kind(
         } else {
             c.qual.clone()
         };
+        // Its own name means the tool that serves it.
+        if c.masked {
+            continue;
+        }
         if public
             .insert(qp.clone(), id.clone())
             .is_some_and(|e| e != *id)
@@ -4687,7 +4877,10 @@ fn assign_kind(
         names.insert(pn.clone());
         covered.insert(cid.as_str());
     }
-    if let Some(cid) = public.values().find(|id| !covered.contains(id.as_str())) {
+    if let Some(cid) = public.values().find(|id| {
+        // A masked tool may have only aliases, which are not in the list.
+        !covered.contains(id.as_str()) && cands[id.as_str()].names().next().is_some()
+    }) {
         return Err(invalid(
             bid,
             format!(
@@ -4967,16 +5160,31 @@ mod tests {
 
     /// The view of a full-plane agent with this `allow` list and these aliases.
     fn view(reg: &RuntimeRegistry, allow: &[&str], aliases: &[(&str, &str)]) -> Views {
-        let binding = reg.bind_turn(Path::new(".")).unwrap();
-        let mut policy = binding.agent_resource_policy(crate::BARE_AGENT_ID).unwrap();
-        policy.resource_view = Arc::new(ResourceView {
+        let resources = ResourceView {
             allow: allow.iter().map(|r| (*r).to_owned()).collect(),
             aliases: aliases
                 .iter()
                 .map(|(a, r)| ((*a).to_owned(), (*r).to_owned()))
                 .collect(),
             ..ResourceView::default()
-        });
+        };
+        view_of(reg, resources)
+    }
+    /// The view of a full-plane agent that refuses `deny`.
+    fn denying(reg: &RuntimeRegistry, deny: &[&str]) -> Views {
+        let deny = deny.iter().map(|r| (*r).to_owned()).collect();
+        view_of(
+            reg,
+            ResourceView {
+                deny,
+                ..ResourceView::default()
+            },
+        )
+    }
+    fn view_of(reg: &RuntimeRegistry, resources: ResourceView) -> Views {
+        let binding = reg.bind_turn(Path::new(".")).unwrap();
+        let mut policy = binding.agent_resource_policy(crate::BARE_AGENT_ID).unwrap();
+        policy.resource_view = Arc::new(resources);
         Views {
             compiled: binding.compile_agent_resources(&policy).unwrap(),
             binding,
@@ -4997,6 +5205,20 @@ mod tests {
         fn layers(&self, name: &str) -> Vec<&str> {
             let layers = self.compiled.tool_layers(name).iter();
             layers.map(|layer| layer.provider.as_str()).collect()
+        }
+        /// The view of an unrestricted agent that this one spawns.
+        fn child(&self) -> Views {
+            let withheld = self.binding.withheld_tools(&self.policy, "child").unwrap();
+            let policy = self
+                .binding
+                .agent_resource_policy(crate::BARE_AGENT_ID)
+                .unwrap()
+                .with_inherited_denials(withheld);
+            Views {
+                compiled: self.binding.compile_agent_resources(&policy).unwrap(),
+                binding: self.binding.clone(),
+                policy,
+            }
         }
         fn runs(&self, name: &str) -> Option<String> {
             Some(self.compiled.resolve_tool(name)?.tool.name().to_owned())
@@ -5072,6 +5294,105 @@ mod tests {
         let policy = v.policy.with_effect_ceiling(EffectClass::WorkspaceWrite);
         let limited = v.binding.compile_agent_resources(&policy).unwrap();
         assert!(limited.resolve_tool("edit").is_none());
+    }
+
+    #[test]
+    fn a_denied_name_leaves_the_other_names_of_its_tool() {
+        let reg = registry();
+        let alpha = plugin("alpha", "alpha__x", &["edit", "write", "shell"]);
+        reg.refresh(|c| c.upsert_sources(vec![alpha])).unwrap();
+        for v in [
+            denying(&reg, &["harness:tool/edit"]),
+            denying(&reg, &["edit"]),
+            denying(&reg, &["harness:tool/edit"]).child(),
+        ] {
+            assert!(v.runs("edit").is_none());
+            assert!(v.listed("write") && v.listed("shell"));
+            assert_eq!(v.layers("write"), ["plugin:alpha", "builtin"]);
+        }
+        // The names one by one, and the tool itself.
+        for deny in [
+            &["harness:tool/edit", "harness:tool/write", "shell"][..],
+            &["harness:tool/alpha__x"],
+        ] {
+            let v = denying(&reg, deny);
+            for v in [v.child(), v] {
+                for name in ["edit", "write", "shell", "harness:tool/alpha__x"] {
+                    assert!(v.runs(name).is_none(), "{deny:?} {name}");
+                }
+            }
+        }
+        // A name that the agent did not allow can still be denied.
+        let v = view_of(
+            &reg,
+            ResourceView {
+                allow: vec!["harness:tool/write".into()],
+                deny: vec!["harness:tool/edit".into()],
+                ..ResourceView::default()
+            },
+        );
+        assert!(v.listed("write") && v.runs("edit").is_none());
+    }
+
+    #[test]
+    fn an_install_gives_a_restricted_agent_nothing_back() {
+        let shells = ["harness:tool/shell", "harness:tool/bash"];
+        for aliases in [&[][..], &["shell"], &["bash"], &["bash", "shell"]] {
+            for deny in shells {
+                let reg = registry();
+                let alpha = plugin("alpha", "alpha__x", aliases);
+                reg.refresh(|c| c.upsert_sources(vec![alpha])).unwrap();
+                let v = denying(&reg, &[deny]);
+                for v in [v.child(), v] {
+                    for name in ["bash", "shell", shells[0], shells[1]] {
+                        assert!(v.runs(name).is_none(), "{aliases:?} {deny} {name}");
+                    }
+                }
+            }
+        }
+        // A denied name takes the tool that had only this name, whoever
+        // serves the name now.
+        let reg = registry();
+        let beta = plugin("beta", "beta__x", &["look"]).with_installed_at(1);
+        reg.refresh(|c| c.upsert_sources(vec![beta])).unwrap();
+        let deny = ["harness:tool/look"];
+        assert!(denying(&reg, &deny).runs("beta__x").is_none());
+        let alpha = plugin("alpha", "alpha__x", &["look", "peek"]).with_installed_at(2);
+        reg.refresh(|c| c.upsert_sources(vec![alpha])).unwrap();
+        let v = denying(&reg, &deny);
+        for v in [v.child(), v] {
+            assert!(v.runs("beta__x").is_none() && v.runs("look").is_none());
+            assert_eq!(v.runs("peek").as_deref(), Some("alpha__x"));
+            assert!(v.listed("alpha__x"));
+        }
+    }
+
+    #[test]
+    fn a_builtin_serves_its_alias_without_its_own_name() {
+        let reg = registry();
+        let alpha = plugin("alpha", "alpha__x", &["bash"]);
+        reg.refresh(|c| c.upsert_sources(vec![alpha])).unwrap();
+        for v in [view(&reg, &[], &[]), view(&reg, &[], &[]).child()] {
+            assert_eq!(v.layers("bash"), ["plugin:alpha", "builtin"]);
+            assert_eq!(v.runs("bash").as_deref(), Some("bash"));
+            // The builtin itself, which is not in the tool list twice.
+            assert_eq!(v.runs("shell").as_deref(), Some("bash"));
+            assert!(v.listed("bash") && !v.listed("shell"));
+            assert!(v.layers("shell").is_empty());
+        }
+        // The name means the tool that serves it.
+        let v = view(&reg, &["harness:tool/bash"], &[]);
+        assert_eq!(v.layers("bash"), ["plugin:alpha", "builtin"]);
+        let v = view(&reg, &["harness:tool/shell"], &[]);
+        assert_eq!(v.runs("shell").as_deref(), Some("bash"));
+        assert!(v.runs("bash").is_none());
+        let v = view(&reg, &[], &[("run", "harness:tool/shell")]);
+        assert!(v.listed("run") && v.listed("bash"));
+        // The bundle still has the name when it cannot be called.
+        reg.mark_provider_unavailable(&v.binding, "plugin:alpha");
+        let v = view(&reg, &[], &[]);
+        assert_eq!(v.runs("shell").as_deref(), Some("bash"));
+        assert!(v.listed("bash") && !v.listed("shell"));
     }
 
     #[test]

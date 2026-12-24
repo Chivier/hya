@@ -8,7 +8,7 @@ Authoritative reference for Hya's TOML configuration files, profile inheritance,
 
 ### Live server reload
 
-The daemon watches `config.toml`, `tool-priority.toml` and the selected models and permissions files. To reload explicitly, run `hya server reload` or POST `{}` to `/v2/server:reload`. An invalid file rejects the request with HTTP 400 (`invalid_argument`); automatic reload keeps the last valid settings. Successful changes advance the server generation and publish `CatalogUpdated`. `GET /v2/config` returns redacted effective settings under `values`. Changes to `default_agent` affect new sessions; running turns keep their pinned runtime settings.
+The daemon watches `config.toml`, `tool-priority.toml` and the selected models and permissions files. To reload explicitly, run `hya server reload` or POST `{}` to `/v2/server:reload`. An invalid file rejects the request with HTTP 400 (`invalid_argument`); automatic reload keeps the last valid settings. An invalid `tool-priority.toml` is the exception: the request returns HTTP 200 with the reason in `errors`, the other files still apply, and the last valid order of the providers stays. Successful changes advance the server generation and publish `CatalogUpdated`. `GET /v2/config` returns redacted effective settings under `values`. Changes to `default_agent` affect new sessions; running turns keep their pinned runtime settings.
 
 ### Configuration files
 
@@ -508,11 +508,11 @@ set_by = "user"
 | `<tool>.set_by` | `"auto"` or `"user"` | Who decides the order. An entry without this key is yours. |
 
 - **To change an order**, move the names in `providers`. `hya` then sets `set_by = "user"` and keeps your order. You can also add an entry yourself.
-- **To return a tool to `hya`**, set `set_by` to `"auto"` or delete the entry.
+- **To return a tool to `hya`**, set `set_by` to `"auto"` or delete the entry. To return every tool, delete or empty the file. `hya` waits a second before it writes a new one, because some editors empty a file before they save it.
 - **`auto` entries** follow the default order, so a newly installed bundle goes first. The entry disappears when only one provider is left.
 - **`user` entries** never change their order. New providers go to the end. Absent ones keep their place, and the entry stays when only one provider is left.
 
-An edit applies to the running daemon without a restart. Active turns keep the order they started with. Your comments stay. If the file is invalid, `hya` reports the path and the key and does not write to it. A running daemon keeps the last valid order, and a new one starts with the default order. `hya config validate` checks the file, and `hya config paths` prints its location.
+An edit applies to the running daemon without a restart. Active turns keep the order they started with. Your comments stay. If the file is a symbolic link, `hya` writes the file it points to. If the file is invalid, `hya` reports the path and the key and does not write to it. A running daemon keeps the last valid order, and a new one starts with the default order. `hya config validate` checks the file, and `hya config paths` prints its location.
 
 The file covers everything that is installed, so it stays the same when you disable a bundle or switch profiles. Runs with `--bare`, `--pure` or `--bundles` never write it, and `--pure` does not read it. If the directory is read-only, `hya` logs a warning and still applies your order. `hya` keeps its own record of the last written order in `.tool-priority.json`; do not edit that one.
 

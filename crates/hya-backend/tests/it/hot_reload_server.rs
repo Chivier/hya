@@ -2143,6 +2143,29 @@ fn tool_priority_file_is_maintained_and_edited_live() -> TestResult {
     assert_eq!(serving(&url)?, "from acme/a");
     expect(mine, "user")?;
 
+    // An editor that empties the file before it writes loses nothing.
+    let text = read();
+    let mut editor = std::fs::File::create(&file)?;
+    std::thread::sleep(Duration::from_millis(400));
+    std::io::Write::write_all(&mut editor, text.as_bytes())?;
+    drop(editor);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(read(), text);
+    // Deleting it returns every tool, without any other request.
+    std::fs::remove_file(&file)?;
+    expect(r#""acme/a", "builtin""#, "auto")?;
+    // Hya knows the entry again once its record names only that version.
+    let record = dir.join(".tool-priority.json");
+    let recorded = |set_by: &str, not: &str| {
+        wait_until("the record settles", Duration::from_secs(10), || {
+            let has = |r: &String, v: &str| r.contains(&format!("\"{v}\""));
+            std::fs::read_to_string(&record).is_ok_and(|r| has(&r, set_by) && !has(&r, not))
+        })
+    };
+    recorded("auto", "user")?;
+    std::fs::write(&file, &text)?;
+    recorded("user", "auto")?;
+
     // Back to hya, which puts the bundle that was installed last first.
     edit("\"user\"\n", "\"auto\"\n")?;
     expect(r#""acme/a", "builtin""#, "auto")?;
