@@ -263,7 +263,7 @@ hya --bundles loop,provider-anthropic loop \
 
 Normally, if an agent needs to read ten files, grep three symbols, and query two MCP endpoints, it has to spend multiple model round-trips emitting individual tool calls—and if you connect large MCP servers, dozens of tool schemas bloat every prompt window.
 
-**Code Mode** solves both problems by giving the agent a single in-process TypeScript sandbox (`code-mode__run`, powered by QuickJS-NG with static AST validation—no external runtime needed). Inside one script, the agent can call `await Promise.all([tools.read(...), tools.grep(...)])`, filter large outputs in TypeScript, discover MCP tools on demand with `searchTools(...)` and `describeTool(...)`, and return only the distilled result to the model context.
+**Code Mode** solves both problems by giving the agent a single in-process TypeScript sandbox (`code-mode__run`, powered by QuickJS-NG with static AST validation—no external runtime needed). Inside one script, the agent can call `await Promise.all([tools.read(...), tools.grep(...)])`, filter large outputs in TypeScript, discover MCP tools on demand with `tools.search(...)` and `describeTool(...)`, and return only the distilled result to the model context.
 
 Enable Code Mode in `~/.config/hya/config.toml` and run `hya server restart`:
 
@@ -284,7 +284,7 @@ exposure = "code"
 | `tools.code.mode` | Behavior |
 | --- | --- |
 | `"normal"` *(default)* | Code Mode is off; standard tool calls only. |
-| `"with_tools"` | Offers `code-mode__run` alongside the agent's regular tools, while keeping `exposure = "code"` MCP servers tucked behind `searchTools()` / `tools.*` so their schemas don't crowd every prompt. |
+| `"with_tools"` | Offers `code-mode__run` alongside the agent's regular tools, while keeping the tools of `exposure = "code"` MCP servers out of the prompt. The `code-mode__run` description lists only each server's namespace and `description`. |
 | `"only"` | Offers `code-mode__run` as the agent's sole tool; all file, shell, and MCP calls execute through TypeScript scripts, while preserving every Project boundary and permission check on each nested call. |
 
-See [Skills, Commands & MCP](../guide/skills-commands-and-mcp.md) for the full sandbox API (`tools.*`, `searchTools`, `describeTool`, `agents.run`, and `models.classify`), and [Developing & Publishing Bundles](../developers/bundles.md) to author your own `.hyabundle` packages.
+See [Code Mode scripts](../reference/tools-and-bundles.md#code-mode-scripts) for the full script API and its limits, and [Developing & Publishing Bundles](../developers/bundles.md) to author your own `.hyabundle` packages.

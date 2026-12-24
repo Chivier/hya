@@ -1,4 +1,6 @@
 //! Build visible tools, messages and prompt data from the recorded turn.
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 
 use hya_domain::domain::{ModelRef, Projection, Role, ToolSchema};
@@ -11,7 +13,7 @@ use crate::engine::engine::{AgentSpec, CodeTool};
 use crate::engine::hooks::{ToolVisibilityInput, ToolVisibilityOutcome};
 use crate::engine::runtime_registry::CompiledResourceView;
 use crate::provider::ReasoningEffort;
-use crate::tool::ToolRegistrySnapshot;
+use crate::tool::{NAMESPACE_SEPARATOR, ToolPermission, ToolRegistrySnapshot};
 use hya_domain::domain::{AgentName, ConfigGeneration, Event, MessageId, SessionId};
 
 pub(super) fn delivery_tool<'a>(
@@ -124,6 +126,10 @@ fn collect_text(parts: &[PartProjection]) -> String {
         })
         .collect()
 }
+
+/// Added to the Code Mode description when the turn can run child agents.
+const SCRIPT_AGENTS: &str = "\n\nScripts can also run child agents: `await agent({agent, prompt, description?, result?, model?, effort?, timeout_secs?})` (or `agents.run(...)`) waits for one agent's report and resolves to `{handle, session, status, report, result}`. `result` maps field names to descriptions; the child ends its report with those fields as JSON, which comes back parsed (or `null`). A child gets 600 seconds unless you pass `timeout_secs` (at most 1800).";
+
 pub(super) fn attachment_blobs(proj: &Projection) -> impl Iterator<Item = (String, String)> + '_ {
     compacted_messages(proj)
         .iter()
@@ -232,16 +238,47 @@ pub(super) fn filtered_tool_schemas(
     let Some(code) = code.filter(|c| offered.iter().any(|s| s.name.as_str() == &*c.name)) else {
         return offered;
     };
-    let mut shown = Vec::new();
+    let (mut shown, mut names, mut namespaces) = (Vec::new(), Vec::new(), BTreeMap::new());
     for s in offered {
         let n = s.name.as_str();
         match res.resolve_tool(n) {
             Some(r) if n != &*code.name && !r.tool.ends_turn() => {
-                if !r.is_code_only() && !code.exclusive {
+                if r.is_code_only() {
+                    let ns = n.rsplit_once(NAMESPACE_SEPARATOR).map_or(n, |(ns, _)| ns);
+                    let desc = r.namespace().and_then(|ns| ns.description.clone());
+                    namespaces.insert(ns.to_owned(), desc);
+                } else if code.exclusive {
+                    names.push(s.name);
+                } else {
                     shown.push(s);
                 }
             }
             _ => shown.push(s),
+        }
+    }
+    if let Some(tool) = shown.iter_mut().find(|s| s.name.as_str() == &*code.name) {
+        let text = &mut tool.description;
+        if res.has_tool_permission(ToolPermission::Task) {
+            text.push_str(SCRIPT_AGENTS);
+        }
+        if !names.is_empty() {
+            let names: Vec<_> = names.iter().map(|n| n.as_str()).collect();
+            let _ = write!(
+                text,
+                "\n\nThese tools are not offered to you directly; only scripts can call them: {}.",
+                names.join(", ")
+            );
+        }
+        if !namespaces.is_empty() {
+            text.push_str(
+                "\n\nScripts can also call the tools of these namespaces; find them with `tools.search(query, {namespace})`:",
+            );
+            for (name, desc) in &namespaces {
+                let _ = write!(text, "\n- `{name}`");
+                if let Some(d) = desc {
+                    let _ = write!(text, ": {d}");
+                }
+            }
         }
     }
     shown

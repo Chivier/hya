@@ -486,7 +486,13 @@ async fn code_mode_only_with_tools_and_default() {
     let (names, desc) = offered(&reqs[before]);
     assert_eq!(names, [TOOL, "rewrite", "todo"]);
     let desc = desc.unwrap();
-    assert!(desc.contains("\n  read(args: {") && desc.contains("\n  bash(args: {"));
+    // The hidden tools are named, not declared; no `task` here, so no agents.
+    assert!(
+        desc.contains("only scripts can call them: bash, edit, grep, job, read, skill, write."),
+        "{desc}"
+    );
+    assert!(desc.contains("`{title, output, metadata}`"), "{desc}");
+    assert!(!desc.contains("read(args:") && !desc.contains("agents.run"));
     let f1 = fake_requests_from(&reqs, before + 1);
     assert!(
         f1.contains("Script completed")
