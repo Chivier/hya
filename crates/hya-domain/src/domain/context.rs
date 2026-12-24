@@ -96,7 +96,8 @@ pub enum ReasoningReplayPolicy {
     None,
     /// Send only provider-native reasoning payloads.
     ProviderData,
-    /// Send signed reasoning text and metadata across all turns.
+    /// Send signed current-turn reasoning text and metadata. Models that also
+    /// keep earlier turns report it in their usage, which raises the estimate.
     SignedCurrentTurn,
     /// Send `reasoning_content` text on every turn.
     ReasoningContent,
@@ -176,12 +177,12 @@ impl ReasoningReplayPolicy {
             Self::None => false,
             Self::ProviderData => true,
             Self::SignedCurrentTurn => {
-                let _ = (turn_start, idx);
-                match pdata_ty(d) {
-                    Some("thinking") => non_empty_str(d, "signature"),
-                    Some("redacted_thinking") => non_empty_str(d, "data"),
-                    _ => false,
-                }
+                turn_start.is_some_and(|s| idx > s)
+                    && match pdata_ty(d) {
+                        Some("thinking") => non_empty_str(d, "signature"),
+                        Some("redacted_thinking") => non_empty_str(d, "data"),
+                        _ => false,
+                    }
             }
             Self::ReasoningContent => pdata_ty(d) == Some(REASONING_CONTENT_TYPE),
             Self::GoogleThought => match pdata_ty(d) {
