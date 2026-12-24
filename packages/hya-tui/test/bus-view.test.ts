@@ -157,6 +157,15 @@ describe("busView pure helpers", () => {
     expect(header.some((l) => l.includes("acme/inspector → allow"))).toBe(true)
   })
 
+  test("shows a diagnostic once when the server lists it twice", () => {
+    const point = "hya.hook/turn.admit"
+    const message = "multiple mutable interceptors at global tier without explicit order: hya/agent-channels, hya/multi-agent"
+    const line = `unlocked_pipeline_order: ${message}`
+    const mount: BusMountEntry = { point, topology: "BUS_MOUNT_TOPOLOGY_ORDERED_PIPELINE", diagnostics: [line, "only here"] }
+    const lines = busDetailHeaderLines(mount, [], [{ point, code: "unlocked_pipeline_order", message }], [])
+    expect(lines.filter((l) => l.startsWith("!"))).toEqual([`! ${line}`, "! only here"])
+  })
+
   test("matches route targets like the host and keeps its order", () => {
     // The same cases as `matches_route_targets_like_the_host` in hya-server.
     for (const [target, point, covers] of [

@@ -217,12 +217,9 @@ export function busDetailHeaderLines(
       lines.push(`⚠ Conflict (${busTierLabel(c.tier)}): ${(c.candidates ?? []).join(" vs ")}${c.fallbackOwner ? ` · fallback ${c.fallbackOwner}` : " · frozen"}${c.reason ? ` · ${c.reason}` : ""}`)
     }
   }
-  for (const d of diagnostics.filter((x) => x.point === mount.point)) {
-    lines.push(`! ${d.code || "diagnostic"}: ${d.message || ""}`)
-  }
-  for (const note of mount.diagnostics ?? []) {
-    lines.push(`! ${note}`)
-  }
+  // The server repeats a mount's own diagnostics in the list for the whole scope.
+  const notes = diagnostics.filter((x) => x.point === mount.point).map((d) => `${d.code || "diagnostic"}: ${d.message || ""}`)
+  for (const note of new Set([...notes, ...(mount.diagnostics ?? [])])) lines.push(`! ${note}`)
   const matchedRoutes = routes.filter((r) => busRouteCovers(r, mount.point))
   if (matchedRoutes.length) {
     lines.push(`Routes: ${matchedRoutes.map((r) => `${r.caller} → ${busRouteActionLabel(r.action)} (${r.source || "config"})`).join(" · ")}`)
