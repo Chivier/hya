@@ -1,6 +1,6 @@
 //! `hya acp` over stdio and MCP startup errors.
 
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -179,7 +179,50 @@ fn acp_session_new_reports_mcp_startup_failures() -> crate::common::TestResult {
 
     let healthy = acp.new_session(cwd, json!([peer]))?;
     assert!(healthy["result"]["sessionId"].is_string(), "{healthy}");
+
+    // A server the user has not signed in to must not block the session, alone
+    // or beside a healthy one, when it is created or loaded.
+    for status in ["401 Unauthorized", "403 Forbidden"] {
+        let url = refuse_every_request(status)?;
+        let locked = json!({"type": "http", "name": "locked", "url": url, "headers": []});
+        for servers in [json!([locked]), json!([locked, peer])] {
+            let opened = acp.new_session(cwd, servers.clone())?;
+            let session = &opened["result"]["sessionId"];
+            assert!(session.is_string(), "{status}: {opened}");
+            let loaded = acp.call(
+                "session/load",
+                json!({"sessionId": session, "cwd": cwd, "mcpServers": servers}),
+            )?;
+            assert!(loaded.get("error").is_none(), "{status}: {loaded}");
+        }
+    }
     Ok(())
+}
+
+/// An HTTP MCP endpoint that answers every request with `status`.
+fn refuse_every_request(status: &'static str) -> std::io::Result<String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/mcp", listener.local_addr()?);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().map_while(Result::ok) {
+            let mut reader = BufReader::new(&stream);
+            let (mut line, mut length) = (String::new(), 0);
+            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+                line.clear();
+            }
+            let _ = std::io::copy(&mut reader.take(length), &mut std::io::sink());
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        }
+    });
+    Ok(url)
 }
 
 /// An OpenAI-compatible mock whose reply depends on the last message: a
