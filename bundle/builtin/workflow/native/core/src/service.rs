@@ -184,7 +184,7 @@ impl WorkflowService {
             return Ok(true);
         }
         if let Some(raw_state) = read_state(runtime, session).await? {
-            let proj = decode_workflow_projection(Some(raw_state))?;
+            let proj = decode_workflow_projection(Some(raw_state));
             if proj.selection.is_some() || proj.run.is_some() {
                 return Ok(true);
             }
@@ -209,7 +209,10 @@ impl WorkflowService {
             }
             if scope.bundles.iter().any(|bundle| {
                 bundle.identity().id != crate::catalog::FIRST_PARTY_BUNDLE_ID
-                    && bundle.assets().iter().any(crate::catalog::is_workflow_asset)
+                    && bundle
+                        .extensions()
+                        .iter()
+                        .any(crate::catalog::is_workflow_asset)
             }) {
                 return Ok(true);
             }
