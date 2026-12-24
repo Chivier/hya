@@ -179,7 +179,10 @@ impl hook_api::Handler<CallContext<'_>, AttachmentData> for Goal {
     ) -> Result<Packet<b::InterceptResponse, AttachmentData>, CallError> {
         let mut reply = Packet::<b::InterceptResponse, AttachmentData>::default();
         if let Some(b::intercept_request::Input::Visibility(input)) = &request.message.input
-            && input.candidate_tools.iter().any(|tool| tool == review::TOOL)
+            && input
+                .candidate_tools
+                .iter()
+                .any(|tool| tool == review::TOOL)
         {
             let active = request
                 .message

@@ -314,7 +314,12 @@ impl hook_api::Handler<CallContext<'_>, AttachmentData> for AgentChannels {
             let mut reply = Packet::<b::InterceptResponse, _>::default();
             let tools: Vec<String> = ["send", "list_channel"]
                 .into_iter()
-                .filter(|name| input.candidate_tools.iter().any(|candidate| candidate == name))
+                .filter(|name| {
+                    input
+                        .candidate_tools
+                        .iter()
+                        .any(|candidate| candidate == name)
+                })
                 .map(str::to_owned)
                 .collect();
             if tools.is_empty() {

@@ -145,8 +145,9 @@ struct Function<'a> {
 }
 
 pub(super) fn is_openai_proprietary_chat_model(model: &str) -> bool {
-    let bare = hya_domain::domain::context::bare_model_id(&hya_domain::domain::ModelRef::new(model))
-        .to_ascii_lowercase();
+    let bare =
+        hya_domain::domain::context::bare_model_id(&hya_domain::domain::ModelRef::new(model))
+            .to_ascii_lowercase();
     if (bare.starts_with("gpt-") && !bare.starts_with("gpt-oss")) || bare.starts_with("chatgpt-") {
         return true;
     }
@@ -157,8 +158,9 @@ pub(super) fn is_openai_proprietary_chat_model(model: &str) -> bool {
 }
 
 fn is_known_chat_reasoning_model(model: &str) -> bool {
-    let bare = hya_domain::domain::context::bare_model_id(&hya_domain::domain::ModelRef::new(model))
-        .to_ascii_lowercase();
+    let bare =
+        hya_domain::domain::context::bare_model_id(&hya_domain::domain::ModelRef::new(model))
+            .to_ascii_lowercase();
     [
         "deepseek-",
         "glm-5",
@@ -208,10 +210,9 @@ fn chat_body<'a>(
     let thinking = !replay_disabled
         && (compat.require_reasoning_replay.unwrap_or(false)
             || active_non_openai_reasoning
-            || req
-                .messages
-                .iter()
-                .any(|m| matches!(m, Message::Assistant { parts, .. } if parts.iter().any(replays))));
+            || req.messages.iter().any(
+                |m| matches!(m, Message::Assistant { parts, .. } if parts.iter().any(replays)),
+            ));
     let r_field = if thinking {
         compat
             .reasoning_field

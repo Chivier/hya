@@ -117,7 +117,10 @@ fn catalog_snapshot_provider_and_core_unit_contracts() {
         "deepseek/deepseek-v4.1-flash-1017@preset/dpsk-pin#max",
         "deepseek-v4.1-flash",
     ] {
-        let m = emb.get("openai-compatible", preset_id).or_else(|| emb.get_by_model_id(preset_id)).unwrap();
+        let m = emb
+            .get("openai-compatible", preset_id)
+            .or_else(|| emb.get_by_model_id(preset_id))
+            .unwrap();
         assert_eq!(m.limit.context, Some(1_048_576), "{preset_id}");
         assert_eq!(m.compat.require_reasoning_replay, Some(true), "{preset_id}");
     }

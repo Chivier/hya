@@ -5761,8 +5761,7 @@ async fn ranked_bash_avoids_unnecessary_context_rewrite() {
         .with_max_context(6_000),
     )
     .await;
-    let body = "HEAD: build started\n"
-        .to_owned()
+    let body = "HEAD: build started\n".to_owned()
         + &"progress 1\n".repeat(3000)
         + &"progress 2\n".repeat(3000)
         + "TAIL: ERROR: payment timeout\n";

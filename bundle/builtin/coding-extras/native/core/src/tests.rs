@@ -143,7 +143,10 @@ async fn visibility_hook_hides_ask_user_only_without_interaction() -> Result<(),
             if outcome.tools == ["ask_user", "lsp", "project_activity"]
     ));
 
-    for (project, expected) in [(None, vec!["lsp", "project_activity"]), (Some("p1".into()), vec!["lsp"])] {
+    for (project, expected) in [
+        (None, vec!["lsp", "project_activity"]),
+        (Some("p1".into()), vec!["lsp"]),
+    ] {
         host.script(
             session_store::SESSION_METADATA,
             Ok(Packet::new(h::SessionMetadataResponse {

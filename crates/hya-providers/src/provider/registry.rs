@@ -218,7 +218,15 @@ impl ModelRegistry {
             return Some(m);
         }
         let bare = clean.rsplit_once('/').map_or(clean, |(_, tail)| tail);
-        for preferred in ["deepseek", "openai", "anthropic", "google", "xai", "ollama", "lmstudio"] {
+        for preferred in [
+            "deepseek",
+            "openai",
+            "anthropic",
+            "google",
+            "xai",
+            "ollama",
+            "lmstudio",
+        ] {
             if let Some(m) = self.0.get(preferred).and_then(|f| f.models.get(bare)) {
                 return Some(m);
             }
