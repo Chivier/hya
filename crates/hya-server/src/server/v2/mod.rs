@@ -1,6 +1,7 @@
 //! `hya.v2` HTTP/SSE/WS and gRPC bindings.
 
 mod access;
+pub(crate) mod bus;
 pub(crate) mod catalog;
 pub(crate) mod convert;
 pub(crate) mod core;

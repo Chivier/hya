@@ -216,7 +216,6 @@ impl BundleAuthor for AgentChannels {
                 "SessionStore",
                 "CatalogReader",
                 "TurnRunner",
-                "ExtensionRegistry",
                 "BundleStorage",
                 "EventBus",
             ]
@@ -225,7 +224,9 @@ impl BundleAuthor for AgentChannels {
                 min_revision: 1,
                 min_host_release: None,
             })
-            .into(),
+            .into_iter()
+            .chain([hya_bus::bus::requirement_v2()])
+            .collect(),
             exports: vec![
                 Export {
                     interface: "hya.native.v3.bundle.Service".into(),

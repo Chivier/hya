@@ -29,11 +29,12 @@ Choose the interface that corresponds to the bundle manifest.
   manifest. These have no backend entry to register or extra process to start.
 
 The [Goal](tests/hya-bus/README.md) and [Loop](tests/hya-bus/loop-evaluator/README.md)
-drivers optionally discover a provider through interface 16. Authorize the
-caller, provider, operation, revision and schema digest explicitly. Only grant
-a provider access to transcripts it is allowed to read. Missing routes keep
-the existing hook or model behavior. After selecting a provider, a failed
-invocation cannot trigger a second delivery through a fallback. Loop keeps
+drivers optionally discover a provider through interface 16. All bundles in a
+session's catalog can call each other, so any single installed provider with
+the matching schema digest is used and receives the transcript. Installing a
+bundle is the trust decision: install only providers that may read it.
+Without a provider, the existing hook or model behavior remains. After
+selecting a provider, a failed invocation cannot trigger a second delivery through a fallback. Loop keeps
 its existing fail-open stop check. Both evaluator fixtures live outside the
 official inventory.
 

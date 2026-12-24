@@ -11,6 +11,7 @@ import { createDebounce } from "../app/debounce"
 import { errorText } from "../state/errors"
 import { defaultModelRef } from "../state/modelSelection"
 import { type ViewKind, type ViewBusy, type ViewNotice, type FormField, type FormState, type DiffFile, type ActiveView, plural, offlineProviderId, localModelId, shownProviders, shownModels, shownServers, skillLinesGrouped, wrapBody, bundleRows, shownBundles, agentRef, agentLinesGrouped, ruleRowId, shownRules, agentSec } from "./model"
+import { busCandidateRows, busMountLinesGrouped, busMovedOrder, busTargetOf, isBusToolShared } from "./busView"
 
 const isPrintable = (k: KeyLike) => !k.ctrl && !k.meta && k.sequence.length === 1 && k.sequence >= " " && k.sequence !== "\x7f"
 const isEnter = (k: KeyLike) => !k.meta && (k.name === "return" || k.name === "enter" || k.name === "kpenter")
@@ -51,11 +52,22 @@ export function createViewsController({ store, client, directory, ui, refresh, o
   let protocols: readonly ProviderProtocol[] = [], grantRead = 0
   const reloadGrants = createDebounce(() => { void loadGrants().catch((e) => r.notify({ tone: "error", text: `Grant refresh failed: ${errorText(e)}` })) }, { wait: 40, maxWait: 120 })
   const bRows = () => bundleRows(store.state.bundles, extensionManager.list())
-  const viewIds = (v: ActiveView) => v.kind === "providers" ? (v.screen === "list" ? shownProviders(store.state.providers, v.filter).map((x) => x.id) : shownModels(store.state.models, v.selected, v.filter).map((x) => x.id)) : v.kind === "mcp" ? shownServers(store.state.mcpServers, v.filter).map((x) => x.name) : v.kind === "skills" ? skillLinesGrouped(store.state.skills, v.filter).flatMap((l) => l.kind === "skill" ? [l.skill.name] : []) : v.kind === "bundles" ? shownBundles(bRows(), v.filter).map((x) => x.key) : v.kind === "agents" ? agentLinesGrouped(store.state.agentModelRows, v.filter).flatMap((l) => l.kind === "agent" ? [l.row.agentId] : []) : v.kind === "rules" ? shownRules(v, store.state.savedRules).map(ruleRowId) : (v.files ?? []).map((f) => f.path)
-  const settle = (v: ActiveView): ActiveView => { const ids = viewIds(v); if (v.kind === "providers" && v.screen === "detail") return { ...v, model: settleId(ids, v.model) }; if (v.kind === "mcp") { const sel = settleId(ids, v.selected), n = store.state.mcpServers.find((x) => x.name === sel)?.tools?.length ?? 0; return { ...v, selected: sel, toolIndex: Math.min(v.toolIndex ?? 0, Math.max(0, n - 1)) } }; return v.kind === "skills" ? (ids.includes(v.selected ?? "") ? v : { ...v, screen: "list", scroll: 0, selected: ids[0] }) : { ...v, selected: settleId(ids, v.selected) } }
+  const viewIds = (v: ActiveView) => v.kind === "providers" ? (v.screen === "list" ? shownProviders(store.state.providers, v.filter).map((x) => x.id) : shownModels(store.state.models, v.selected, v.filter).map((x) => x.id)) : v.kind === "mcp" ? shownServers(store.state.mcpServers, v.filter).map((x) => x.name) : v.kind === "skills" ? skillLinesGrouped(store.state.skills, v.filter).flatMap((l) => l.kind === "skill" ? [l.skill.name] : []) : v.kind === "bundles" ? shownBundles(bRows(), v.filter).map((x) => x.key) : v.kind === "agents" ? agentLinesGrouped(store.state.agentModelRows, v.filter).flatMap((l) => l.kind === "agent" ? [l.row.agentId] : []) : v.kind === "rules" ? shownRules(v, store.state.savedRules).map(ruleRowId) : v.kind === "bus" ? (v.screen === "list" ? busMountLinesGrouped(store.state.busMounts, v.filter, v.busConflictsOnly).flatMap((l) => l.kind === "mount" ? [l.mount.point] : []) : busCandidateRows(store.state.busMounts.find((m) => m.point === v.selected)).map((x) => x.id)) : (v.files ?? []).map((f) => f.path)
+  const settle = (v: ActiveView): ActiveView => { const ids = viewIds(v); if (v.kind === "providers" && v.screen === "detail") return { ...v, model: settleId(ids, v.model) }; if (v.kind === "bus" && v.screen === "detail") return { ...v, busCandidate: settleId(ids, v.busCandidate) }; if (v.kind === "mcp") { const sel = settleId(ids, v.selected), n = store.state.mcpServers.find((x) => x.name === sel)?.tools?.length ?? 0; return { ...v, selected: sel, toolIndex: Math.min(v.toolIndex ?? 0, Math.max(0, n - 1)) } }; return v.kind === "skills" ? (ids.includes(v.selected ?? "") ? v : { ...v, screen: "list", scroll: 0, selected: ids[0] }) : { ...v, selected: settleId(ids, v.selected) } }
   async function loadGrants() { const s = r.get()?.grantSession; if (!s) return; const id = ++grantRead, gs = await client.listSessionGrants(s); if (id === grantRead && r.get()?.grantSession === s) r.patch((c) => settle({ ...c, grants: gs })) }
+  async function loadBus(sig?: AbortSignal) {
+    const sid = store.state.selected?.id
+    const [mountsResp, conflictsResp] = await Promise.all([
+      client.listBusMounts({ ...(sid ? { session: sid } : {}) }, sig),
+      client.listBusConflicts(sid, sig),
+    ])
+    store.set("busMounts", mountsResp.mounts ?? [])
+    store.set("busConflicts", conflictsResp.conflicts ?? [])
+    store.set("busDiagnostics", conflictsResp.diagnostics ?? mountsResp.diagnostics ?? [])
+    store.set("busGeneration", mountsResp.generation || conflictsResp.generation || "")
+  }
   const loadDiff = () => void r.run("Loading the diff", () => client.getVcsDiff()).then((o) => o.ok ? r.patch((c) => settle({ ...c, files: parseDiff(o.value, client.directory) })) : !o.cancelled ? r.notify({ tone: "error", text: errorText(o.error) }) : undefined)
-  const reload = async (kind: ViewKind) => { try { if (kind === "providers") await refresh(); else if (kind === "mcp") store.set("mcpServers", await client.getMcpStatus()); else if (kind === "bundles") store.set("bundles", await client.listBundles()); else if (kind === "agents") store.set("agentModelRows", await client.listAgentModels(store.state.selected?.id)); else if (kind === "rules") { store.set("savedRules", await client.listSavedRules()); await loadGrants() } else if (kind === "skills") await readSkills(); r.patch(settle) } catch (e) { r.notify({ tone: "error", text: `${kind === "bundles" ? "Reload" : "Refresh"} failed: ${errorText(e)}` }) } }
+  const reload = async (kind: ViewKind) => { try { if (kind === "providers") await refresh(); else if (kind === "mcp") store.set("mcpServers", await client.getMcpStatus()); else if (kind === "bundles") store.set("bundles", await client.listBundles()); else if (kind === "bus") await loadBus(); else if (kind === "agents") store.set("agentModelRows", await client.listAgentModels(store.state.selected?.id)); else if (kind === "rules") { store.set("savedRules", await client.listSavedRules()); await loadGrants() } else if (kind === "skills") await readSkills(); r.patch(settle) } catch (e) { r.notify({ tone: "error", text: `${kind === "bundles" ? "Reload" : "Refresh"} failed: ${errorText(e)}` }) } }
   const act = <T,>(label: string, fn: (s: AbortSignal) => Promise<T>, onOk: (val: T) => void | Promise<void>, opts: { clear?: boolean; errPfx?: string; cancelText?: string; onCancel?: () => void } = {}) => void r.run(label, fn, opts.clear).then(async (o) => { if (o.ok) await onOk(o.value); else if (o.cancelled) { opts.onCancel?.(); if (opts.cancelText) r.notify({ tone: "info", text: opts.cancelText }) } else r.notify({ tone: "error", text: `${opts.errPfx ?? ""}${errorText(o.error)}` }) })
 
   async function submitProviderForm(form: FormState) {
@@ -79,7 +91,7 @@ export function createViewsController({ store, client, directory, ui, refresh, o
   const close = () => { reloadGrants.cancel(); grantRead++; secret.clear(); r.close() }
   function open(kind: ViewKind, filter = "") {
     close()
-    r.set(settle({ kind, screen: "list", filter, filtering: false, ...(kind === "mcp" ? { toolIndex: 0 } : kind === "skills" ? { scroll: 0 } : kind === "bundles" ? { projectTarget: client.directory !== "" } : kind === "rules" ? { grantSession: store.state.selected?.id } : kind === "diff" ? { files: [] } : kind === "agents" ? { selected: store.state.selected?.agent ?? store.state.pendingAgent } : {}) }))
+    r.set(settle({ kind, screen: "list", filter, filtering: false, ...(kind === "mcp" ? { toolIndex: 0 } : kind === "skills" ? { scroll: 0 } : kind === "bundles" ? { projectTarget: client.directory !== "" } : kind === "bus" ? { busConflictsOnly: false } : kind === "rules" ? { grantSession: store.state.selected?.id } : kind === "diff" ? { files: [] } : kind === "agents" ? { selected: store.state.selected?.agent ?? store.state.pendingAgent } : {}) }))
     if (kind === "providers") void client.listProviderProtocols().then((p) => { protocols = p }, (e) => r.notify({ tone: "error", text: `Reading the provider protocols failed: ${errorText(e)}` }))
     if (kind === "diff") loadDiff(); else void reload(kind)
   }
@@ -138,9 +150,10 @@ export function createViewsController({ store, client, directory, ui, refresh, o
     }
     const ids = viewIds(v)
     if (v.kind === "providers" && v.screen === "detail" && !v.busy && (k.name === "up" || k.name === "down")) { r.set({ ...v, model: stepId(ids, v.model, k.name === "up" ? -1 : 1) }); return }
-    const nav = commonListKey(v, k, ids, { hasDetail: ["providers", "mcp", "skills", "bundles"].includes(v.kind), filterInDetail: v.kind === "providers", page: v.kind === "skills" ? Math.max(1, (process.stdout.rows || 24) - 8) : undefined })
+    if (v.kind === "bus" && v.screen === "detail" && !v.busy && !v.filtering && (k.name === "up" || k.name === "down")) { r.set({ ...v, busCandidate: stepId(ids, v.busCandidate, k.name === "up" ? -1 : 1) }); return }
+    const nav = commonListKey(v, k, ids, { hasDetail: ["providers", "mcp", "skills", "bundles", "bus"].includes(v.kind), filterInDetail: v.kind === "providers", page: v.kind === "skills" ? Math.max(1, (process.stdout.rows || 24) - 8) : undefined })
     if (nav.type === "cancelBusy") { r.cancel(); return }; if (nav.type === "close") { close(); return }
-    if (nav.type === "update") { const n = nav.view; r.set(v.kind === "providers" && v.screen !== n.screen ? settle({ ...n, ...(n.screen === "detail" ? { filter: "", filtering: false, model: undefined } : { model: undefined, test: undefined }) }) : v.kind === "mcp" && v.screen === "list" && n.screen === "detail" ? { ...n, toolIndex: 0 } : v.kind === "skills" && v.screen !== n.screen ? { ...n, scroll: 0 } : settle(n)); return }
+    if (nav.type === "update") { const n = nav.view; r.set(v.kind === "providers" && v.screen !== n.screen ? settle({ ...n, ...(n.screen === "detail" ? { filter: "", filtering: false, model: undefined } : { model: undefined, test: undefined }) }) : v.kind === "bus" && v.screen !== n.screen ? settle({ ...n, busCandidate: undefined }) : v.kind === "mcp" && v.screen === "list" && n.screen === "detail" ? { ...n, toolIndex: 0 } : v.kind === "skills" && v.screen !== n.screen ? { ...n, scroll: 0 } : settle(n)); return }
     if (k.ctrl || k.meta || v.busy) { if (v.busy && k.sequence.length === 1) info(`Busy: ${v.busy.label} · Esc cancels`); return }
     const ch = k.sequence
     if (v.kind === "providers") {
@@ -186,6 +199,23 @@ export function createViewsController({ store, client, directory, ui, refresh, o
       else if (ch === "m") openPicker({ title: `Model · ${row.agentId}'s default`, rows: modelRows(store.state.models, agentRef(row)), hint: "Enter picks · Esc cancels", onSelect: (s) => { const [pid, mid] = s.id.split(/\/(.+)/, 2); if (pid && mid) saveModel({ providerId: pid, modelId: mid }) } })
       else if (ch === "t") openPicker({ title: `Thinking effort · ${row.agentId}'s default`, rows: effortRows(store.state.models.find((m) => m.id === agentRef(row)), row.effortSource === "AGENT_EFFORT_SOURCE_PREFERENCE" ? row.effort : undefined, row.effort || "default"), hint: "Enter picks · Esc cancels", onSelect: (s) => { const e = s.id === "default" ? "" : s.id; write(`Saving ${row.agentId}'s effort`, async (sig) => { await client.setAgentEffort(row.agentId, e, sig); return e ? `${row.agentId} effort → ${e}` : `Cleared ${row.agentId}'s effort` }) } })
       else if (ch === "c") { if (row.configured) info(`${row.agentId}'s model is pinned in ${row.configurationPath || "its configuration"}; m changes it`); else if (!row.preference?.providerId) info(`${row.agentId} has no remembered preference`); else saveModel(undefined) }
+    } else if (v.kind === "bus") {
+      if (ch === "r") { act("Refreshing bus mounts", (s) => loadBus(s), () => { r.patch((c) => ({ ...settle(c), notice: { tone: "ok", text: `Refreshed · ${plural(store.state.busMounts.length, "mount")}` } })) }, { errPfx: "Bus refresh failed: " }); return }
+      if (v.screen === "detail" && ["u", "d", "a"].includes(ch)) {
+        const mount = store.state.busMounts.find((m) => m.point === v.selected), id = v.busCandidate
+        if (!mount || !isBusToolShared(mount)) { info("Only a tool with several providers has an order to change"); return }
+        const tool = busTargetOf(mount)
+        if (ch !== "a" && !id) { info("No provider selected"); return }
+        const order = ch === "a" ? undefined : busMovedOrder(mount, id!, ch === "u" ? -1 : 1)
+        if (ch !== "a" && !order) { info(`${id} is already ${ch === "u" ? "first" : "last"}`); return }
+        act(`Changing the order of ${tool}`, (s) => client.setToolPriority(tool, order, s), async () => {
+          try { await loadBus() } catch (e) { r.notify({ tone: "error", text: `Order saved, but the refresh failed: ${errorText(e)}` }); return }
+          const shown = store.state.busMounts.find((m) => m.point === mount.point)
+          r.patch((c) => ({ ...settle(c), notice: { tone: "ok", text: `${shown?.activeOwner || "No provider"} serves ${tool}${ch === "a" ? " · default order" : ""}` } }))
+        }, { errPfx: "Order not changed: ", onCancel: () => void reload("bus") })
+        return
+      }
+      if (ch === "c" && v.screen === "list") { const next = !v.busConflictsOnly; r.set(settle({ ...v, busConflictsOnly: next, notice: { tone: "info", text: next ? "Showing conflicts and tools with several providers" : "Showing all mounts" } })); return }
     } else if (v.kind === "rules") {
       if (ch === "r") { act("Refreshing", () => reload("rules"), () => r.notify({ tone: "ok", text: "Refreshed" }), { clear: false, errPfx: "Refresh failed: " }); return }
       if (ch === "d") { const row = shownRules(v, store.state.savedRules).find((x) => ruleRowId(x) === v.selected); if (!row) { info("No rule selected"); return }; if ("session" in row) act("Revoking grant", (s) => client.revokeSessionGrant(row.session, row.id, s), (val) => { grantRead++; r.patch((c) => settle({ ...c, grants: c.grants?.filter((x) => x.id !== row.id), notice: { tone: "ok", text: val.revoked ? "Revoked grant" : "Grant already inactive" } })); grantsChanged(row.session) }, { clear: false, errPfx: "Revoke failed: ", onCancel: () => grantsChanged(row.session) }); else r.set({ ...v, notice: undefined, confirm: row.id }) }

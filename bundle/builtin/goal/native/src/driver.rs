@@ -15,12 +15,9 @@ pub use hya_bundle_iteration_driver::{
 };
 use hya_bundle_native_v3::{bundle_config, session::get_bundle};
 use hya_bus::conversion::{decode_body, model, model_ref};
-use hya_bus::dispatch::{
-    bundle::driver,
-    host::{extension_registry, turn_runner},
-};
+use hya_bus::dispatch::{bundle::driver, host::turn_runner};
 use hya_bus::wire::{bundle as b, host as h};
-use hya_bus::{AgentName, ModelRef, SessionId};
+use hya_bus::{AgentName, ModelRef, SessionId, bus};
 use hya_bus::{AttachmentData, CallContext, CallError, Packet};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -398,17 +395,11 @@ async fn prepare<'a>(
     let fallback: Arc<dyn GoalEvaluator + 'a> = Arc::new(
         ModelGoalEvaluator::new(runtime, evaluator_model).with_system_prompt(system_prompt),
     );
-    let has_hook = runtime
-        .host()
-        .call(
-            extension_registry::HAS_HOOK,
-            Packet::new(h::HasHookRequest {
-                session: Some(request.session.to_string()),
-                point: crate::evaluator::EVALUATE_HOOK.into(),
-            }),
-        )
-        .await
-        .is_ok_and(|reply| reply.message.present);
+    let hook_point = format!("hya.hook/{}", crate::evaluator::EVALUATE_HOOK);
+    let has_hook = bus::available_v2(runtime)
+        && bus::discover_point(runtime, &hook_point, None)
+            .await
+            .is_ok_and(|reply| !reply.matches().is_empty());
     // A bus evaluator can be present even when no legacy hook is installed.
     let evaluator = Arc::new(
         PluginGoalEvaluator::new(runtime, Some(request.session))

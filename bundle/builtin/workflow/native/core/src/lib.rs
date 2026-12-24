@@ -119,7 +119,6 @@ impl BundleAuthor for Workflow {
                 "SessionStore",
                 "CatalogReader",
                 "ModelCaller",
-                "ExtensionRegistry",
                 "BusyLeases",
                 "ToolHost",
             ]
@@ -128,7 +127,9 @@ impl BundleAuthor for Workflow {
                 min_revision: 1,
                 min_host_release: None,
             })
-            .into(),
+            .into_iter()
+            .chain([hya_bus::bus::requirement_v2()])
+            .collect(),
             exports: vec![Export {
                 interface: "hya.native.v3.bundle.Service".into(),
                 interface_id: service_api::ID,

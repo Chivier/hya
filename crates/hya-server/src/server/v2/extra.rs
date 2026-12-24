@@ -561,13 +561,18 @@ async fn serve_bundle_http(
     let Some(method) = ApiMethod::parse(method.as_str()) else {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     };
-    let query = match Query::<QMap>::try_from_uri(uri) {
+    let mut query = match Query::<QMap>::try_from_uri(uri) {
         Ok(Query(q)) => q,
         Err(e) => {
             return bundle_err_resp(BundleApiError::BadRequest(format!(
                 "invalid query string: {e}"
             )));
         }
+    };
+    let bundle = match super::bus::resolve_bundle_api_target(st, &bundle, session, &mut query).await
+    {
+        Ok(b) => b,
+        Err(e) => return e.into_response(),
     };
     let Ok(bytes) = axum::body::to_bytes(body, MAX_BUNDLE_API_BODY_BYTES).await else {
         return bundle_err_resp(BundleApiError::BadRequest(format!(

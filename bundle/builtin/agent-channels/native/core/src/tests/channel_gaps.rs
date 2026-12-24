@@ -3,7 +3,6 @@ use crate::mail::{ChannelKind, ChannelPolicySnapshot, MAIL_PREVIEW_CHARS, MailEn
 use crate::model::{ExtensionEvent, RosterStatus, SubagentMode, TeamProjection};
 use crate::send::{self, SendRequest};
 use crate::team_reducer::ChannelsTeamReducer;
-use hya_bus::test_host::PeerReply;
 use hya_bus::{AgentName, Envelope, EventSeq};
 
 const ROOT: &str = "main";
@@ -226,16 +225,12 @@ async fn send_enforces_policy_user_stop_claim_and_revival() -> Result<(), CallEr
         handle: CHILD.into(),
         child: team.child,
     });
-    team.host.peer(
+    script_bus_api(
+        &team.host,
         contract::MULTI_AGENT_BUNDLE_ID,
-        w::HttpMethod::Post,
-        contract::REVIVE_PATH,
-        PeerReply {
-            status: 409,
-            body: json!({"error":{"message":"member capacity exceeded"}}),
-            offers: Vec::new(),
-        },
-    );
+        409,
+        json!({"error":{"message":"member capacity exceeded"}}),
+    )?;
     let err = team
         .send(team.root, &format!("#{DM}"), "full")
         .await
@@ -244,16 +239,12 @@ async fn send_enforces_policy_user_stop_claim_and_revival() -> Result<(), CallEr
     assert_eq!(err.message, "member capacity exceeded");
 
     let sent = json!({"from": ROOT, "to":{"kind":"channel","id":DM}, "recipients":2});
-    team.host.peer(
+    script_bus_api(
+        &team.host,
         contract::MULTI_AGENT_BUNDLE_ID,
-        w::HttpMethod::Post,
-        contract::REVIVE_PATH,
-        PeerReply {
-            status: 200,
-            body: json!({"revived":true,"sent":sent}),
-            offers: Vec::new(),
-        },
-    );
+        200,
+        json!({"revived":true,"sent":sent}),
+    )?;
     assert_eq!(
         team.send(team.root, &format!("#{DM}"), "revive now")
             .await?,
@@ -956,16 +947,12 @@ async fn a_send_racing_an_archive_decides_again_and_revives_the_member() -> Resu
     });
     team.snapshot()?;
     let sent = json!({"from":ROOT, "to":{"kind":"channel","id":DM}, "recipients":2});
-    team.host.peer(
+    script_bus_api(
+        &team.host,
         contract::MULTI_AGENT_BUNDLE_ID,
-        w::HttpMethod::Post,
-        contract::REVIVE_PATH,
-        PeerReply {
-            status: 200,
-            body: json!({"revived":true,"sent":sent}),
-            offers: vec![],
-        },
-    );
+        200,
+        json!({"revived":true,"sent":sent}),
+    )?;
     assert_eq!(
         send::send(
             &team.host.context(),
@@ -977,6 +964,29 @@ async fn a_send_racing_an_archive_decides_again_and_revives_the_member() -> Resu
     );
     assert!(team.state().mail.is_empty());
     Ok(())
+}
+
+fn script_bus_api(
+    host: &TestHost,
+    provider: &str,
+    status: u16,
+    body: Value,
+) -> Result<(), CallError> {
+    let payload =
+        serde_json::to_vec(&json!({ "status": status, "body": body })).map_err(|err| {
+            hya_bundle_native_v3::error(hya_bus::status::STATUS_INTERNAL, err.to_string())
+        })?;
+    host.script(
+        hya_bus::dispatch::host::capability_directory::INVOKE,
+        Ok(Packet::new(h::InvokeCapabilityResponse {
+            served_by: Some(h::CapabilityMatch {
+                provider: provider.into(),
+                spec: None,
+            }),
+            payload,
+            prepared_events: Vec::new(),
+        })),
+    )
 }
 
 #[tokio::test]

@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/plan
-  version: "0.2.7"
+  version: "0.2.8"
   publisher: hya
 tool_plane: full
 namespace: plan
@@ -43,3 +43,17 @@ tui:
     - tui.bundle_api
     - tui.session.read
     - tui.transcript.read
+mounts:
+  exports:
+    - point: hya.tool/plan_exit
+      topology: exclusive
+      mode: scoped
+    - point: hya.api/plan
+      topology: exclusive
+      mode: scoped
+    - point: hya.hook/tool.visibility
+      topology: pipeline
+      mode: scoped
+    - point: hya.agent/hya-plan
+      topology: exclusive
+      mode: pure

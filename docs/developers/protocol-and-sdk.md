@@ -346,9 +346,22 @@ curl -sS -X POST "$base/v2/bundles:install-from-registry" -H 'content-type: appl
 
 ---
 
+## Bus Inspection & Logical API Routing (`Bus`)
+
+The **`hya.v2.Bus`** service exposes the unified `hya-bus` mount table, conflict inspection, and logical API dispatch over both HTTP/JSON and gRPC (`Sdk::list_bus_mounts`, `Sdk::inspect_bus_mount`, `Sdk::list_bus_conflicts`):
+
+| Route | gRPC Method | Purpose |
+| --- | --- | --- |
+| `GET /v2/bus/mounts` | `Bus.ListMounts` | List mounts in the `session`, `directory`, or global scope (filter with `?kind=...` and `?conflictsOnly=true`), including active owners, provider and pipeline order, and diagnostics. The `candidates` of a tool are its full provider order. `active` marks the one that serves and `unavailable` those that cannot be called. |
+| `GET /v2/bus/mounts/{point}` | `Bus.InspectMount` | Inspect one percent-encoded mount point (for example `GET /v2/bus/mounts/hya.tool%2Fread`). |
+| `GET /v2/bus/conflicts` | `Bus.ListConflicts` | List unresolved mount conflicts in `conflicts`, tools with more than one provider in `sharedTools`, and pipeline diagnostics. Shared tools have an order and are no conflicts. |
+| `PUT /v2/bus/priority` | `Bus.SetToolPriority` | Set the order of a tool's providers (`{"tool":"grep","providers":["acme/search"]}`) or return the tool to hya (`{"tool":"grep","auto":true}`). Providers left out follow in the default order. The daemon answers with the new entry once new turns use it. `setBy` and `providerOrder` of a mount entry show the order. |
+| `ANY /v2/bus/apis/{service}/{path}` | `Bus.InvokeGlobalLogicalApi` | Invoke the active `hya.api/<service>` mount owner globally, or in the catalog of `?directory=<path>`, which the provider also receives. Pass `?provider=<bundle_id>` to address a shadowed or tied candidate explicitly. |
+| `ANY /v2/sessions/{session}/bus/apis/{service}/{path}` | `Bus.InvokeSessionLogicalApi` | Invoke the active `hya.api/<service>` mount owner in a session snapshot; pass `?provider=<bundle_id>` to address a shadowed candidate explicitly. |
+
 ## Bundle Endpoints (`BundleApi`) & `ExtensionEvent`s
 
-Core `hya.v2` services stay free of bundle-specific RPCs. Instead, [native](native-abi.md) and [JS/plugin](bundles.md) bundles expose HTTP/gRPC endpoints through **`hya.v2.BundleApi`** (percent-encoding `/` as `%2F` in `{bundle}`):
+Core `hya.v2` services stay free of bundle-specific RPCs. Instead, [native](native-abi.md) and [JS/plugin](bundles.md) bundles expose HTTP/gRPC endpoints through **`hya.v2.BundleApi`** (percent-encoding `/` as `%2F` in `{bundle}`), which reaches the named bundle. If another bundle replaces it or ranks above it on the `hya.api/<service>` mount, that owner answers instead. An optional `?provider=<bundle_id>` selects another candidate of the same mount:
 
 | Route | gRPC Method | Purpose |
 | --- | --- | --- |

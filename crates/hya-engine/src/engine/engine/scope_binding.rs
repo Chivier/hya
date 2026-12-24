@@ -233,6 +233,24 @@ impl SessionEngine {
         self.refresh_catalog_for_bundle_api().await;
         self.runtime.published_bundle_apis()
     }
+    pub fn bus_mount_table(&self) -> Arc<crate::engine::mount_table::BusMountTable> {
+        self.runtime.mount_table()
+    }
+    /// The global mount table that the next global bundle API call uses.
+    pub async fn refreshed_bus_mount_table(
+        &self,
+    ) -> Arc<crate::engine::mount_table::BusMountTable> {
+        self.refresh_catalog_for_bundle_api().await;
+        self.runtime.mount_table()
+    }
+    pub async fn session_bus_mount_table(
+        &self,
+        s: Sid,
+    ) -> R<Arc<crate::engine::mount_table::BusMountTable>> {
+        Ok(Arc::new(
+            self.acquire_session_catalog(s).await?.mount_table().clone(),
+        ))
+    }
     pub async fn session_bundle_apis(&self, s: Sid) -> R<Vec<PublishedBundleApis>> {
         Ok(self
             .acquire_session_catalog(s)

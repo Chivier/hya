@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/coding-extras
-  version: "0.2.8"
+  version: "0.2.9"
   publisher: hya
 namespace: coding-extras
 runtime:
@@ -33,3 +33,35 @@ resources:
       path: tools/lsp.json
     - id: project_activity
       path: tools/project_activity.json
+mounts:
+  exports:
+    - point: hya.tool/ls
+      topology: exclusive
+      mode: scoped
+    - point: hya.tool/glob
+      topology: exclusive
+      mode: scoped
+    - point: hya.tool/find
+      topology: exclusive
+      mode: scoped
+    - point: hya.tool/ask_user
+      topology: exclusive
+      mode: scoped
+    - point: hya.tool/lsp
+      topology: exclusive
+      mode: scoped
+    - point: hya.tool/project_activity
+      topology: exclusive
+      mode: scoped
+    - point: hya.api/coding-extras
+      topology: exclusive
+      mode: scoped
+    - point: hya.hook/tool.execute.after
+      topology: pipeline
+      mode: scoped
+    - point: hya.hook/tool.visibility
+      topology: pipeline
+      mode: scoped
+    - point: hya.post_write/formatter
+      topology: pipeline
+      mode: scoped

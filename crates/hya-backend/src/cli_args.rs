@@ -271,6 +271,36 @@ cli_enums! {
     PermissionsCommand [Subcommand] { Show { #[arg(long)] dir: Option<PathBuf>, #[arg(long)] json: bool, #[arg(long, value_name = "ID")] session: Option<SessionId>, #[arg(long, requires = "session", value_name = "URL")] backend: Option<String> }, List(JsonFlag), Add { bucket: Bucket, rule: String, #[arg(long)] project: Option<PathBuf> }, Revoke { id_or_rule: String, #[arg(long)] project: Option<PathBuf> } }
     ProfileCommand [Subcommand] { List, Show { name: String }, Create { name: String } }
     AbiCommand [Debug, Subcommand] { Info(JsonFlag) }
+    BusCommand [Subcommand, Clone, Debug, PartialEq, Eq] {
+        #[command(about = "Show the unified mount tree grouped by domain")]
+        Tree {
+            #[arg(long, value_name = "ID")] session: Option<String>,
+            #[arg(long, value_name = "DIR")] directory: Option<PathBuf>,
+            #[arg(long, value_name = "KIND")] kind: Option<String>,
+            #[arg(long)] conflicts: bool,
+            #[arg(long)] json: bool,
+        },
+        #[command(about = "Inspect one mount point in full detail")]
+        Inspect {
+            point: String,
+            #[arg(long, value_name = "ID")] session: Option<String>,
+            #[arg(long, value_name = "DIR")] directory: Option<PathBuf>,
+            #[arg(long)] json: bool,
+        },
+        #[command(about = "Show or change the order of the providers of a tool", after_help = "Providers are bundle ids, plugin:<id> or builtin. Those you leave out follow in the default order.")]
+        Priority {
+            #[arg(help = "Tool name, such as grep")] tool: String,
+            #[arg(value_name = "PROVIDER", help = "New order, highest first")] providers: Vec<String>,
+            #[arg(long, conflicts_with = "providers", help = "Return the tool to hya, which uses the default order")] auto: bool,
+            #[arg(long)] json: bool,
+        },
+        #[command(about = "List unresolved mount conflicts, tools with several providers, and diagnostics")]
+        Conflicts {
+            #[arg(long, value_name = "ID")] session: Option<String>,
+            #[arg(long, value_name = "DIR")] directory: Option<PathBuf>,
+            #[arg(long)] json: bool,
+        },
+    }
     MigrateSource [ValueEnum, Clone, Copy, Debug, PartialEq, Eq] { Pi, Codex, Claude }
     MigrateScope [ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq] { #[default] All, User, Project }
     CompletionShell [ValueEnum, Clone, Copy, Debug, PartialEq, Eq] { Bash, Zsh, Fish, Powershell }
@@ -347,6 +377,8 @@ root_commands! {
         Auth { command: AuthCommand }, Provider { command: ProviderCommand },
         Model { command: ModelCommand }, Session { command: SessionCommand },
         Agent { command: AgentCommand }, Bundle { command: BundleCommand },
+        #[command(about = "Inspect the unified hya-bus mount table")]
+        Bus { command: BusCommand },
         Abi { command: AbiCommand },
         Migrate(MigrateArgs),
         Attach(AttachArgs), Exec(ExecArgs), Acp(AcpArgs), Doctor(JsonFlag),
@@ -401,6 +433,7 @@ pub(crate) fn command_caps(cmd: &Command) -> Option<(&'static str, FlagCaps)> {
         Command::Provider { command: P::Remove { .. } } => "hya provider remove": DB_ONLY,
         Command::Model { command: M::Default { .. } } => "hya model default": NONE, Command::Model { command: M::List { .. } } => "hya model list": BUNDLES_AND_DB,
         Command::Session { .. } => "hya session": DB_ONLY, Command::Agent { .. } => "hya agent list": BUNDLES_ONLY,
+        Command::Bus { .. } => "hya bus": BUNDLES_AND_DB,
         Command::Bundle { command: B::List { .. } } => "hya bundle list": BUNDLES_ONLY, Command::Bundle { command: B::Search { .. } } => "hya bundle search": BUNDLES_ONLY,
         Command::Bundle { command: B::Install { .. } } => "hya bundle install": DB_ONLY, Command::Bundle { command: B::Upgrade { .. } } => "hya bundle upgrade": DB_ONLY,
         Command::Bundle { command: B::Remove { .. } } => "hya bundle remove": DB_ONLY, Command::Bundle { command: B::Enable { .. } } => "hya bundle enable": DB_ONLY,

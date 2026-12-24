@@ -126,7 +126,7 @@ impl bundle_api::Handler<CallContext<'_>, AttachmentData> for Example {
     }
 }
 
-hya_bus::export_native_bundle_v3!(Example, id = "hya/cli-driver-example", version = "0.2.7");
+hya_bus::export_native_bundle_v3!(Example, id = "hya/cli-driver-example", version = "0.2.8");
 
 #[cfg(test)]
 mod tests {

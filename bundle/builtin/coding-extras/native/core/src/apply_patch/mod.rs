@@ -36,6 +36,7 @@ struct ApplyPatchInput {
 }
 
 impl ApplyPatchTool {
+    #[allow(dead_code)]
     pub(crate) fn schema(&self) -> ToolSchema {
         obj_schema(
             "apply_patch",

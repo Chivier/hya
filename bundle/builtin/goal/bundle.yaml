@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/goal
-  version: "0.2.7"
+  version: "0.2.8"
   publisher: hya
 namespace: goal
 runtime:
@@ -13,9 +13,8 @@ runtime:
     - { interface_id: 6, min_revision: 1 }
     - { interface_id: 3, min_revision: 1 }
     - { interface_id: 4, min_revision: 1 }
-    - { interface_id: 7, min_revision: 1 }
   optional_interfaces:
-    - { interface_id: 16, min_revision: 1 }
+    - { interface_id: 16, min_revision: 2 }
   crate_dir: native
   capabilities:
     - services
@@ -71,3 +70,26 @@ tui:
     - tui.action
     - tui.session.read
     - tui.bundle_api
+mounts:
+  exports:
+    - point: hya.driver/goal
+      topology: exclusive
+      mode: scoped
+    - point: hya.api/goal
+      topology: exclusive
+      mode: scoped
+    - point: hya.tool/goal_complete
+      topology: exclusive
+      mode: scoped
+    - point: hya.skill/goal-contract
+      topology: exclusive
+      mode: pure
+    - point: hya.skill/guided-goal
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/hya-goal-guide
+      topology: exclusive
+      mode: pure
+    - point: hya.agent/hya-goal-verifier
+      topology: exclusive
+      mode: pure

@@ -9,7 +9,7 @@ import type { ChildProcess, Spawn } from "../src/extensions/hostChannel"
 import { enabledKey, extensionCacheDir, locateSdk, materialize, parseCatalogEntry, sdkCompatible, type CatalogExtension } from "../src/extensions/install"
 import { ExtensionManager, type ManagerOptions } from "../src/extensions/manager"
 import { confineScript, planSandbox, SandboxUnavailableError } from "../src/extensions/sandbox"
-import { scopeContext, validateContributions, validateRenderNode } from "../src/extensions/wire"
+import { resolveBundleApiRequest, scopeContext, validateContributions, validateRenderNode } from "../src/extensions/wire"
 import { defaultPaneLayout, parsePaneLayout, setPaneKind, splitPane } from "../src/state/panes"
 import { createAppStore } from "../src/state/store"
 
@@ -562,6 +562,12 @@ export default defineTuiExtension({ activate(api) {
     expect(await until(() => extensions.paneView("hya/no-embed#viewer", 48, 20, { instance: "hysec_child_9" }).error, "embed err")).toContain("tui.transcript.embed")
     await extensions.stopAll()
   }, 20_000)
+
+  test("bundle.api refuses a query that would select another provider", () => {
+    const own = { method: "GET", path: "/state" }
+    expect(resolveBundleApiRequest("acme/x", { ...own, query: { provider: "hya/workflow" } })).toContain("must not name a provider")
+    expect(resolveBundleApiRequest("acme/x", { ...own, query: { id: "1" } })).toMatchObject({ bundleId: "acme/x", urlPath: "/v2/bundles/acme%2Fx/api/state?id=1" })
+  })
 
   test.concurrent("v2 bundle.api & extension_state enforce permissions, traversal blocking, and sibling bundle-ID confinement", async () => {
     const apiCalls: { extension: string; bundleId: string; method: string; urlPath: string }[] = []

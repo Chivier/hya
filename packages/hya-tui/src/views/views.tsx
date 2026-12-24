@@ -8,6 +8,7 @@ import { pageStep, type Tone, pickerWindow, relativeTime, skillGroup, truncate }
 import { colors, diffColors } from "../theme"
 import { useApp } from "../app/context"
 import { type ViewBusy, type ViewNotice, type ListDetailRow, type FormState, type ProviderTestResult, type ActiveView, plural, offlineProviderId, serverStateText, localModelId, shownProviders, shownModels, shownServers, skillLinesGrouped, wrapBody, type BundleRow, bundleRows, shownBundles, agentRef, agentLinesGrouped, ruleRowId, shownRules, viewCell, bundleContents, grantLine, ruleProj, ruleText, ruleBucket } from "./model"
+import { busCandidateRows, busCandidateRowText, busConflictBanner, busDetailHeaderLines, busMountLinesGrouped, busMountRowText, isBusMountConflicted, isBusToolShared } from "./busView"
 
 export { defaultModelRef, invalidEffortSuffix } from "../state/modelSelection"
 export { errorText } from "../state/errors"
@@ -123,6 +124,28 @@ export function ActiveViewOverlay() {
             subHeader: `   ${truncate(`${viewCell("AGENT", 28)} ${viewCell("EFFECTIVE MODEL", mw)} ${viewCell("SOURCE", 11)} EFFORT`, lw())}`,
             rows: agentLinesGrouped(store.state.agentModelRows, cur.filter).map((l, i) => l.kind === "divider" ? { id: `div:${i}`, text: groupRule(l.title, lw() + 3), divider: true } : { id: l.row.agentId, badge: l.row.agentId === ag ? "● " : "  ", text: truncate(`${viewCell(l.row.agentId, 28)} ${viewCell(agentRef(l.row), mw)} ${viewCell(({ SESSION: "session", CONFIGURED: "configured", REMEMBERED: "remembered", DEFAULT: "default" }[(l.row.source ?? "").replace(/^AGENT_MODEL_SOURCE_/, "")] ?? "—"), 11)} ${l.row.effort || "default"}`.trimEnd(), lw()) }),
             hint: baseHint("↑↓ move · Enter select · m model · t effort · c clear · r refresh · / filter · Esc close"),
+          }
+        }
+        if (k === "bus") {
+          const mounts = store.state.busMounts, conflicts = store.state.busConflicts, diagnostics = store.state.busDiagnostics
+          const mount = mounts.find((m) => m.point === cur.selected), banner = busConflictBanner(conflicts)
+          const mw = Math.max(16, Math.min(30, Math.floor(lw() * 0.3)))
+          const detailLines = det() && mount ? busDetailHeaderLines(mount, conflicts, diagnostics) : []
+          const candidates = det() && mount ? busCandidateRows(mount) : []
+          return {
+            ...common, title: det() ? `Bus › ${mount?.point ?? cur.selected ?? ""}` : "Bus Mounts", highlighted: det() ? cur.busCandidate : cur.selected,
+            header: det() ? (detailLines[0] ?? cur.selected ?? "") : `${plural(mounts.length, "mount")} · ${plural(conflicts.length, "conflict")}${store.state.busGeneration ? ` · gen ${store.state.busGeneration}` : ""}${cur.busConflictsOnly ? " · conflicts and shared tools" : ""}`,
+            headerExtra: det()
+              ? (detailLines.length > 1 ? <For each={detailLines.slice(1)}>{(l) => <text height={1} flexShrink={0} wrapMode="none" fg={l.startsWith("⚠") ? colors.error : l.startsWith("!") ? colors.warning : colors.muted}>{truncate(l, cw())}</text>}</For> : undefined)
+              : (banner ? <text height={1} flexShrink={0} wrapMode="none" fg={colors.error}>{truncate(banner, cw())}</text> : undefined),
+            subHeader: det()
+              ? `  ${truncate(`${viewCell("#", 3)}   ${viewCell("PROVIDER", Math.max(18, Math.min(28, Math.floor(lw() * 0.28))))} ${viewCell("ROLE", 13)} DETAILS`, lw())}`
+              : `  ${truncate(`${viewCell("MOUNT", mw)} ${viewCell("TOPOLOGY", 10)} ${viewCell("STATUS", 9)} PROVIDER ORDER / PIPELINE`, lw())}`,
+            rows: det()
+              ? (mount ? candidates.map((row) => ({ id: row.id, text: truncate(busCandidateRowText(row, lw()), lw()), muted: row.role === "ISOLATED" || row.role === "SHADOWED" })) : [])
+              : busMountLinesGrouped(mounts, cur.filter, cur.busConflictsOnly).map((l, i) => l.kind === "divider" ? { id: `div:${i}`, text: groupRule(l.title, cw()), divider: true } : { id: l.mount.point, text: truncate(busMountRowText(l.mount, lw()), lw()), muted: !isBusMountConflicted(l.mount) && l.mount.status === "BUS_MOUNT_STATUS_EMPTY" }),
+            empty: det() ? "No candidates attached to this mount point" : (cur.busConflictsOnly ? "No conflicts and no tool with several providers" : cur.filter ? "No mount matches the filter" : "No bus mounts reported"),
+            hint: baseHint("↑↓ move · Enter inspect · c conflicts · r refresh · / filter · Esc close", mount && isBusToolShared(mount) ? "↑↓ select provider · u/d move up/down · a default order · r refresh · Esc back" : "↑↓ select candidate · r refresh · Esc back"),
           }
         }
         const conf = store.state.savedRules.find((x) => x.id === cur.confirm)

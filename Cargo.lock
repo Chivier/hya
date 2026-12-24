@@ -1839,7 +1839,7 @@ dependencies = [
 
 [[package]]
 name = "hya-bundle-sdk"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "hya-native-v3-wire",
  "serde_json",
@@ -1870,7 +1870,7 @@ dependencies = [
 
 [[package]]
 name = "hya-bus"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "hya-bundle-sdk",
 ]

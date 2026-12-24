@@ -16,6 +16,7 @@ path segment.
 - [AgentModels service](#service-agentmodels)
 - [Auth service](#service-auth)
 - [BundleApi service](#service-bundleapi)
+- [Bus service](#service-bus)
 - [Catalog service](#service-catalog)
 - [Events service](#service-events)
 - [Interactions service](#service-interactions)
@@ -184,6 +185,64 @@ gRPC call); only host-side failures are gRPC errors.
 
 Invoke one global bundle endpoint (not tied to a session); otherwise
 identical to `InvokeSessionBundleApi`.
+
+
+## Service `Bus`
+
+Inspection and invocation surface for the unified hya-bus mount table.
+Every bundle runtime (native ABI v3, JS ProcessBus v2, static resources,
+MCP servers, and host builtins) projects into one mount table addressed
+by system mount points (`hya.<kind>/<target>`) or extension contracts
+(`<namespace>/<operation>`).
+
+| RPC | HTTP | gRPC | Request | Response |
+|---|---|---|---|---|
+| `ListMounts` | `GET /v2/bus/mounts` | `hya.v2.Bus.ListMounts` | `ListMountsRequest` | `ListMountsResponse` |
+| `InspectMount` | `GET /v2/bus/mounts/{point}` | `hya.v2.Bus.InspectMount` | `InspectMountRequest` | `InspectMountResponse` |
+| `ListConflicts` | `GET /v2/bus/conflicts` | `hya.v2.Bus.ListConflicts` | `ListConflictsRequest` | `ListConflictsResponse` |
+| `SetToolPriority` | `PUT /v2/bus/priority` | `hya.v2.Bus.SetToolPriority` | `SetToolPriorityRequest` | `SetToolPriorityResponse` |
+| `InvokeGlobalLogicalApi` | `ANY /v2/bus/apis/{service}/{path}` | `hya.v2.Bus.InvokeGlobalLogicalApi` | `InvokeGlobalLogicalApiRequest` | `BundleApiResponse` |
+| `InvokeSessionLogicalApi` | `ANY /v2/sessions/{session}/bus/apis/{service}/{path}` | `hya.v2.Bus.InvokeSessionLogicalApi` | `InvokeSessionLogicalApiRequest` | `BundleApiResponse` |
+
+### `Bus.ListMounts`
+
+List mounted points in the requested catalog scope (session scope, else
+directory scope, else global view), including active owners, shadowed
+stacks, pipeline order, and diagnostics.
+
+
+### `Bus.InspectMount`
+
+Inspect one mount point in detail. Over HTTP `{point}` is percent-encoded
+as one path segment (for example `hya.tool%2Fread`).
+
+
+### `Bus.ListConflicts`
+
+List unresolved mount conflicts, tools with more than one provider, and
+pipeline diagnostics in the requested scope.
+
+
+### `Bus.SetToolPriority`
+
+Set the order of the providers of one tool, or return the tool to hya.
+The daemon saves it in the user's `tool-priority.toml` and answers once new
+turns use it. It fails with `invalid_argument` for an unknown tool, a
+malformed provider id or an invalid file, and then writes nothing.
+
+
+### `Bus.InvokeGlobalLogicalApi`
+
+Invoke one global logical API mounted at `hya.api/<service>`. Routes to
+the active stack owner unless `?provider=<bundle_id>` explicitly selects
+a candidate in the stack.
+
+
+### `Bus.InvokeSessionLogicalApi`
+
+Invoke one session-scoped logical API mounted at `hya.api/<service>`.
+Routes to the session snapshot's active stack owner unless
+`?provider=<bundle_id>` explicitly selects a candidate in the stack.
 
 
 ## Service `Catalog`
@@ -1516,6 +1575,177 @@ with `status` as the HTTP status).
 | `content_type` (4) | `string` | Media type of `body`: `application/json`, or empty when there is no body. |
 | `body` (5) | `google.protobuf.Value` | Legacy JSON answer; numbers in this field are doubles. |
 | `body_json` (6) | `optional bytes` | UTF-8 JSON answer preserving exact integer values; absent for an empty body. |
+
+### `BusMountCandidate`
+
+One provider candidate attached to a mount point.
+
+| Field | Type | Description |
+|---|---|---|
+| `provider_id` (1) | `string` | Bundle identity id (for example `acme/semantic-read`) or `builtin`. |
+| `runtime_kind` (2) | `string` | Runtime backing this candidate: `builtin`, `native`, `process`, `static`, or `mcp`. |
+| `tier` (3) | `BusScopeTier` | Effective precedence tier. |
+| `mode` (4) | `BusExecutionMode` | Execution mode declared by this candidate. |
+| `effect_class` (5) | `string` | Maximum static effect class (for example `read_only`, `workspace_write`). |
+| `active` (6) | `bool` | Whether this candidate currently serves calls (stack owner or active member). |
+| `shadowed` (7) | `bool` | Whether this candidate is shadowed beneath an active stack owner. |
+| `isolated` (8) | `bool` | Whether a `before`/`after` cycle keeps this candidate out of its pipeline. |
+| `lazy` (9) | `bool` | Whether the provider runtime is still lazily unloaded. |
+| `instance_id` (10) | `string` | Physical runtime instance id when started; empty when lazy or virtual. |
+| `replaces` (11) | `repeated string` | Explicit `replaces` targets declared by this candidate. |
+| `before` (12) | `repeated string` | Explicit `before` pipeline peers declared by this candidate. |
+| `after` (13) | `repeated string` | Explicit `after` pipeline peers declared by this candidate. |
+| `supports_stream` (14) | `bool` | Whether this candidate supports streaming conduits. |
+| `contract_major` (15) | `uint32` | Custom contract major version (0 for system mounts). |
+| `contract_revision` (16) | `uint32` | Custom contract revision (0 for system mounts). |
+| `schema_sha256` (17) | `string` | Custom contract schema SHA-256 hex digest (empty for system mounts). |
+| `unavailable` (18) | `bool` | Whether this tool provider could not be called. It keeps its place in the order while the next available provider serves. |
+
+### `BusMountEntry`
+
+Resolved mount state for one mount point.
+
+| Field | Type | Description |
+|---|---|---|
+| `point` (1) | `string` | Canonical mount point (for example `hya.tool/read` or `loop.eval/verify`). |
+| `domain` (2) | `string` | Domain prefix (for example `hya.tool`, `hya.api`, or custom namespace). |
+| `kind` (3) | `string` | System kind (`tool`, `hook`, `api`, `provider`, `oauth`, `uri`, `driver`, `reducer`, `rewriter`, `post_write`, `skill`, `agent`, `command`, `events`) or `contract`. |
+| `topology` (4) | `BusMountTopology` | Topology governing resolution for this mount point. |
+| `status` (5) | `BusMountStatus` | Current resolution status. |
+| `active_owner` (6) | `string` | Active owner provider id for `ExclusiveStack`; empty when frozen or non-exclusive. |
+| `candidates` (7) | `repeated BusMountCandidate` | Candidates in resolved stack or pipeline order. For a tool, this is the full provider order, highest first. |
+| `pipeline_order` (8) | `repeated string` | Resolved execution order for `OrderedPipeline` mounts. |
+| `conflicting_providers` (9) | `repeated string` | Providers participating in an unresolved conflict, if any. |
+| `conflict_reason` (10) | `string` | Human-readable conflict explanation when `status` is `FALLBACK` or `CONFLICT`. |
+| `diagnostics` (11) | `repeated string` | Non-fatal diagnostic notes attached to this mount point. |
+| `set_by` (12) | `BusOrderSetBy` | Who decides the order of a tool's providers. |
+| `provider_order` (13) | `repeated string` | For a tool, the ids of `candidates` together with the providers in `tool-priority.toml` that this catalog does not have, such as a disabled bundle. Highest first. |
+
+### `BusMountConflict`
+
+Structured unresolved mount conflict.
+
+| Field | Type | Description |
+|---|---|---|
+| `point` (1) | `string` | Conflicting mount point. |
+| `topology` (2) | `BusMountTopology` | Topology of the conflicting mount point. |
+| `status` (3) | `BusMountStatus` | Effective status (`FALLBACK` when a lower layer serves, else `CONFLICT`). |
+| `tier` (4) | `BusScopeTier` | Scope tier where the undeclared tie occurred. |
+| `candidates` (5) | `repeated string` | Provider ids tied at the conflicting tier. |
+| `fallback_owner` (6) | `string` | Active lower-tier fallback owner if `status` is `FALLBACK`; empty when frozen. |
+| `reason` (7) | `string` | Human-readable explanation and how to resolve it. |
+
+### `BusDiagnostic`
+
+Non-blocking diagnostic emitted by the mount table (such as `unlocked_pipeline_order`).
+
+| Field | Type | Description |
+|---|---|---|
+| `point` (1) | `string` | Affected mount point. |
+| `code` (2) | `string` | Stable diagnostic code (for example `unlocked_pipeline_order`, `pipeline_cycle`, `replaces_cycle`, `effect_ceiling_downgrade`). |
+| `message` (3) | `string` | Human-readable diagnostic message. |
+| `providers` (4) | `repeated string` | Involved provider ids. |
+
+### `ListMountsRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `directory` (1) | `string` | Directory scope (absolute). Ignored when `session` is set. |
+| `session` (2) | `string` | Inspect the snapshot bound to this session. Wins over `directory`. |
+| `kind` (3) | `string` | Optional filter by mount kind (for example `tool`, `api`, `hook`, `contract`). |
+| `conflicts_only` (4) | `bool` | When true, return only mount points with conflicts or fallback conflicts. |
+
+### `ListMountsResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `mounts` (1) | `repeated BusMountEntry` | Resolved mount entries sorted by mount point. |
+| `conflict_count` (2) | `uint32` | Total number of unresolved conflicts in the scope. |
+| `generation` (3) | `string` | Catalog generation identifier for this view. |
+| `diagnostics` (4) | `repeated BusDiagnostic` | Non-fatal diagnostics across the scope. |
+
+### `InspectMountRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `point` (1) | `string` | Canonical mount point (HTTP: one percent-encoded path segment). |
+| `directory` (2) | `string` | Directory scope (absolute). Ignored when `session` is set. |
+| `session` (3) | `string` | Inspect the snapshot bound to this session. Wins over `directory`. |
+
+### `InspectMountResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `mount` (1) | `BusMountEntry` | Detailed mount entry for the requested point. |
+| `conflicts` (2) | `repeated BusMountConflict` | Conflicts associated with this mount point. |
+| `diagnostics` (3) | `repeated BusDiagnostic` | Diagnostics associated with this mount point. |
+
+### `ListConflictsRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `directory` (1) | `string` | Directory scope (absolute). Ignored when `session` is set. |
+| `session` (2) | `string` | Inspect conflicts in this session's snapshot. Wins over `directory`. |
+
+### `ListConflictsResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `conflicts` (1) | `repeated BusMountConflict` | Unresolved mount conflicts sorted by mount point. |
+| `shared_tools` (2) | `repeated BusMountEntry` | Tools with more than one provider, sorted by mount point. These are no conflicts: `candidates` lists the order, and the active provider serves. |
+| `diagnostics` (3) | `repeated BusDiagnostic` | Pipeline and guard diagnostics sorted by mount point. |
+| `generation` (4) | `string` | Catalog generation identifier for this view. |
+
+### `SetToolPriorityRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `tool` (1) | `string` | Tool name (for example `grep`). |
+| `providers` (2) | `repeated string` | The new order, highest first: bundle ids, `plugin:<id>` or `builtin`. The providers that are left out follow in the default order. |
+| `auto` (3) | `bool` | Return the tool to hya, which uses the default order. Set either this or `providers`. |
+
+### `SetToolPriorityResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `mount` (1) | `BusMountEntry` | The tool in the global catalog with its new order. |
+| `generation` (2) | `string` | Catalog generation identifier for this view. |
+
+### `InvokeGlobalLogicalApiRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `service` (1) | `string` | Logical API service name corresponding to `hya.api/<service>`. |
+| `method` (2) | `string` | HTTP method: `GET`, `POST`, `PUT`, `PATCH`, or `DELETE`. |
+| `path` (3) | `string` | Request path below the service mount with a leading `/`. |
+| `query` (4) | `map<string, string>` | Query parameters forwarded verbatim (excluding host `provider` override). |
+| `body` (5) | `google.protobuf.Value` | JSON request body; absent for none (at most 512 KiB). |
+| `body_json` (6) | `optional bytes` | Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field. |
+| `provider` (7) | `string` | Optional explicit provider bundle id (`?provider=<bundle_id>`) bypassing the stack top to address a shadowed candidate directly. |
+| `directory` (8) | `string` | Optional directory scope (absolute). It selects the catalog and is also forwarded as the `directory` query parameter unless `query` already has one. |
+
+### `InvokeSessionLogicalApiRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `session` (1) | `string` | Session id the logical API is invoked for (must exist). |
+| `service` (2) | `string` | Logical API service name corresponding to `hya.api/<service>`. |
+| `method` (3) | `string` | HTTP method: `GET`, `POST`, `PUT`, `PATCH`, or `DELETE`. |
+| `path` (4) | `string` | Request path below the service mount with a leading `/`. |
+| `query` (5) | `map<string, string>` | Query parameters forwarded verbatim (excluding host `provider` override). |
+| `body` (6) | `google.protobuf.Value` | JSON request body; absent for none (at most 512 KiB). |
+| `body_json` (7) | `optional bytes` | Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field. |
+| `provider` (8) | `string` | Optional explicit provider bundle id (`?provider=<bundle_id>`) bypassing the stack top to address a shadowed candidate directly. |
 
 ### `ModelRef`
 
@@ -4566,6 +4796,62 @@ How the flow waits once the person has the page.
 | `PROVIDER_LOGIN_WAIT_CALLBACK` | 1 | The browser returns to hya's loopback listener by itself. |
 | `PROVIDER_LOGIN_WAIT_POLL` | 2 | hya polls the provider until the person approves (device code). |
 | `PROVIDER_LOGIN_WAIT_ANSWER` | 3 | The person answers `fields` with `AnswerProviderLogin`. |
+
+### `BusMountTopology`
+
+Multi-mount topology of a mount point.
+
+| Value | Number | Description |
+|---|---|---|
+| `BUS_MOUNT_TOPOLOGY_UNSPECIFIED` | 0 | Unspecified topology. |
+| `BUS_MOUNT_TOPOLOGY_EXCLUSIVE_STACK` | 1 | Single active owner at the top of an active fallback stack (`invoke_next`). |
+| `BUS_MOUNT_TOPOLOGY_ORDERED_PIPELINE` | 2 | Deterministic topologically ordered interception chain. |
+| `BUS_MOUNT_TOPOLOGY_FAN_OUT` | 3 | Parallel one-to-many broadcast to all active subscribers. |
+
+### `BusExecutionMode`
+
+Execution mode for calls dispatched through a mount point.
+
+| Value | Number | Description |
+|---|---|---|
+| `BUS_EXECUTION_MODE_UNSPECIFIED` | 0 | Unspecified execution mode. |
+| `BUS_EXECUTION_MODE_PURE` | 1 | Pure execution (`EXECUTE_ONLY`, synchronous fast path where supported). |
+| `BUS_EXECUTION_MODE_SCOPED` | 2 | Session-scoped execution with host callbacks and write-set fences. |
+
+### `BusMountStatus`
+
+Resolution state of a mount point.
+
+| Value | Number | Description |
+|---|---|---|
+| `BUS_MOUNT_STATUS_UNSPECIFIED` | 0 | Unspecified status. |
+| `BUS_MOUNT_STATUS_ACTIVE` | 1 | Resolved cleanly with no top-tier conflict. |
+| `BUS_MOUNT_STATUS_FALLBACK` | 2 | Undeclared same-tier conflict fell back deterministically to a lower tier. |
+| `BUS_MOUNT_STATUS_CONFLICT` | 3 | Undeclared conflict with no conflict-free lower tier; calls fail with `failed_precondition` unless they name a provider. |
+| `BUS_MOUNT_STATUS_EMPTY` | 4 | No active candidate remains. |
+
+### `BusOrderSetBy`
+
+Who decides the order of the providers of a tool.
+
+| Value | Number | Description |
+|---|---|---|
+| `BUS_ORDER_SET_BY_UNSPECIFIED` | 0 | Not a tool. |
+| `BUS_ORDER_SET_BY_AUTO` | 1 | Hya: the default order. |
+| `BUS_ORDER_SET_BY_USER` | 2 | The user, in `tool-priority.toml`. |
+
+### `BusScopeTier`
+
+Precedence tier of a mount candidate.
+
+| Value | Number | Description |
+|---|---|---|
+| `BUS_SCOPE_TIER_UNSPECIFIED` | 0 | Unspecified tier. |
+| `BUS_SCOPE_TIER_BUILTIN` | 1 | Host builtin fallback node. |
+| `BUS_SCOPE_TIER_GLOBAL` | 2 | User global installed bundle. |
+| `BUS_SCOPE_TIER_PROFILE` | 3 | Active configuration profile override. |
+| `BUS_SCOPE_TIER_PROJECT` | 4 | Trusted project bundle (`.hya/bundles`). |
+| `BUS_SCOPE_TIER_SESSION` | 5 | Session-level override. |
 
 ### `AuthStatus`
 

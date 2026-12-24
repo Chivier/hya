@@ -19,7 +19,6 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::runtime_types::*;
 
-type Reply<M> = Result<Packet<M, AttachmentData>, CallError>;
 type JobFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 type Job = Box<dyn for<'a> FnOnce(&'a CallContext<'a>) -> JobFuture<'a> + Send>;
 
@@ -271,17 +270,30 @@ impl Runtime {
         method: Method<I, O>,
         packet: Packet<I, AttachmentData>,
     ) -> Result<Packet<O, AttachmentData>, HostError> {
-        let (mut reply, answer) = oneshot::channel::<Reply<O>>();
+        self.with_host(move |host| Box::pin(async move { host.host().call(method, packet).await }))
+            .await
+    }
+
+    async fn with_host<T, F>(&self, run: F) -> Result<T, HostError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(
+                &'a CallContext<'a>,
+            )
+                -> Pin<Box<dyn Future<Output = Result<T, CallError>> + Send + 'a>>
+            + Send
+            + 'static,
+    {
+        let (mut reply, answer) = oneshot::channel::<Result<T, CallError>>();
         let job: Job = Box::new(move |host| {
             Box::pin(async move {
                 if reply.is_closed() {
                     return;
                 }
-                let client = host.host();
                 let result = tokio::select! {
                     biased;
                     () = reply.closed() => return,
-                    result = client.call(method, packet) => result,
+                    result = run(host) => result,
                 };
                 let _ = reply.send(result);
             })
@@ -804,10 +816,8 @@ use std::sync::Mutex;
 use hya_bus::conversion::{
     decode_agent, decode_cause, decode_finish, decode_usage, encode_message, model,
 };
-use hya_bus::dispatch::host::{
-    catalog_reader, event_bus, extension_registry, model_caller, turn_runner,
-};
-use hya_bus::{ActorEpoch, AgentName, MessageId, ModelRef};
+use hya_bus::dispatch::host::{catalog_reader, event_bus, model_caller, turn_runner};
+use hya_bus::{ActorEpoch, AgentName, MessageId, ModelRef, bus};
 use hya_bus_transport::decode_message;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -1221,67 +1231,107 @@ pub(crate) fn http_method(method: hya_bus::bundle::ApiMethod) -> i32 {
     method as i32
 }
 
+fn logical_api_point(target: &str) -> String {
+    if target.starts_with("hya.api/") {
+        target.to_owned()
+    } else {
+        let service = target.rsplit_once('/').map_or(target, |(_, name)| name);
+        format!("hya.api/{service}")
+    }
+}
+
+fn logical_hook_point(point: &str) -> String {
+    if point.starts_with("hya.hook/") {
+        point.to_owned()
+    } else {
+        format!("hya.hook/{point}")
+    }
+}
+
+fn http_method_name(method: hya_bus::bundle::ApiMethod) -> &'static str {
+    use hya_bus::bundle::ApiMethod as M;
+    match method {
+        M::Get => "GET",
+        M::Post => "POST",
+        M::Put => "PUT",
+        M::Patch => "PATCH",
+        M::Delete => "DELETE",
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct BusApiPayload {
+    status: u16,
+    #[serde(default)]
+    body: Value,
+}
+
+#[derive(serde::Deserialize)]
+struct BusHookPayload {
+    #[serde(default)]
+    output: Option<Value>,
+}
+
 #[async_trait]
 impl HostExtensionRegistry for Runtime {
     async fn has_bundle(&self, bundle: &str) -> Result<bool, HostError> {
-        let reply = self
-            .call(
-                extension_registry::HAS_BUNDLE,
-                Packet::new(h::HasBundleRequest {
-                    bundle: bundle.into(),
-                }),
-            )
-            .await?;
-        Ok(reply.message.present)
+        let point = logical_api_point(bundle);
+        self.with_host(move |host| {
+            Box::pin(async move {
+                match bus::discover_point(host, &point, None).await {
+                    Ok(discovery) => Ok(!discovery.matches().is_empty()),
+                    Err(err) if err.code == STATUS_NOT_FOUND => Ok(false),
+                    Err(err) => Err(err),
+                }
+            })
+        })
+        .await
     }
 
     async fn invoke_bundle_api(
         &self,
         request: BundleApiInvocation,
     ) -> Result<BundleApiResult, HostError> {
-        let mut packet = Packet::new(w::BundleApiCall {
-            bundle: request.bundle,
-            method: http_method(request.method),
-            session: request.session.map(|id| id.to_string()),
-            path: request.path,
-            query: request.query.into_iter().collect(),
-            body: None,
-        });
-        packet.message.body = Some(json(&mut packet, &request.body)?);
+        let point = logical_api_point(&request.bundle);
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "method": http_method_name(request.method),
+            "path": request.path,
+            "session": request.session.map(|id| id.to_string()),
+            "query": request.query,
+            "body": request.body,
+        }))
+        .map_err(|err| HostError::Internal(err.to_string()))?;
         let reply = self
-            .call(extension_registry::INVOKE_BUNDLE_API, packet)
+            .with_host(move |host| {
+                Box::pin(async move { bus::invoke_point(host, &point, payload).await })
+            })
             .await?;
-        let result = required(reply.message.result.as_ref(), "bundle API result")?;
-        let mut prepared = Vec::new();
-        for row in &reply.message.prepared_events {
-            let session = parse(&row.session)?;
-            let event = hya_bus::conversion::decode_event(
-                &reply,
-                session,
-                required(row.event.clone(), "prepared event")?,
-            )?;
-            let grant = required(row.capability, "prepared event capability")?;
-            prepared.push((session, event, grant));
+        let parsed: BusApiPayload = serde_json::from_slice(&reply.payload)
+            .map_err(|err| HostError::Internal(err.to_string()))?;
+        let mut prepared = Vec::with_capacity(reply.prepared_events.len());
+        for grant in reply.prepared_events {
+            let session = parse(&grant.session)?;
+            prepared.push((session, grant.event, grant.capability));
         }
         Ok(BundleApiResult {
-            status: u16::try_from(result.status)
-                .map_err(|err| HostError::Internal(err.to_string()))?,
-            body: decode_body(&reply, &result.body)?.unwrap_or(Value::Null),
+            status: parsed.status,
+            body: parsed.body,
             prepared,
         })
     }
 
-    async fn has_hook(&self, session: Option<SessionId>, point: &str) -> Result<bool, HostError> {
-        let reply = self
-            .call(
-                extension_registry::HAS_HOOK,
-                Packet::new(h::HasHookRequest {
-                    session: session.map(|id| id.to_string()),
-                    point: point.into(),
-                }),
-            )
-            .await?;
-        Ok(reply.message.present)
+    async fn has_hook(&self, _session: Option<SessionId>, point: &str) -> Result<bool, HostError> {
+        let mount_point = logical_hook_point(point);
+        self.with_host(move |host| {
+            Box::pin(async move {
+                match bus::discover_point(host, &mount_point, None).await {
+                    Ok(discovery) => Ok(!discovery.matches().is_empty()),
+                    Err(err) if err.code == STATUS_NOT_FOUND => Ok(false),
+                    Err(err) => Err(err),
+                }
+            })
+        })
+        .await
     }
 
     async fn invoke_hook(
@@ -1290,14 +1340,32 @@ impl HostExtensionRegistry for Runtime {
         point: &str,
         input: Value,
     ) -> Result<Option<Value>, HostError> {
-        let mut packet = Packet::new(h::InvokeHookRequest {
-            session: session.map(|id| id.to_string()),
-            point: point.into(),
-            input: None,
-        });
-        packet.message.input = Some(json(&mut packet, &input)?);
-        let reply = self.call(extension_registry::INVOKE_HOOK, packet).await?;
-        Ok(decode_body(&reply, &reply.message.output)?)
+        let mount_point = logical_hook_point(point);
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "session": session.map(|id| id.to_string()),
+            "input": input,
+        }))
+        .map_err(|err| HostError::Internal(err.to_string()))?;
+        let reply = self
+            .with_host(move |host| {
+                Box::pin(async move {
+                    match bus::invoke_point(host, &mount_point, payload).await {
+                        Ok(reply) => Ok(Some(reply)),
+                        Err(err) if err.code == STATUS_NOT_FOUND => Ok(None),
+                        Err(err) => Err(err),
+                    }
+                })
+            })
+            .await?;
+        let Some(reply) = reply else {
+            return Ok(None);
+        };
+        if reply.payload.is_empty() {
+            return Ok(None);
+        }
+        let parsed: BusHookPayload = serde_json::from_slice(&reply.payload)
+            .map_err(|err| HostError::Internal(err.to_string()))?;
+        Ok(parsed.output)
     }
 }
 

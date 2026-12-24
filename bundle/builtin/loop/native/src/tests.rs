@@ -1,10 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use super::*;
-use crate::types::{PLANNER_HOOK, SHOULD_STOP_HOOK, VERIFIER_HOOK};
 use async_trait::async_trait;
 use hya_bundle_iteration_driver::DriverRunOutcome;
-use hya_bus::dispatch::host::model_caller;
+use hya_bus::dispatch::host::{capability_directory, model_caller};
 use hya_bus::test_host::TestHost;
 use hya_bus::wire::host::CompleteResponse;
 use hya_bus::{CallError, ModelRef, Packet};
@@ -630,9 +629,11 @@ use hya_bus::SessionId;
 use hya_bus::conversion::{decode_body, json as attach_json};
 use hya_bus::dispatch::{
     bundle::{driver::Handler as _, service::Handler as _},
-    host::{extension_registry, session_store, turn_runner},
+    host::{session_store, turn_runner},
 };
-use hya_bus::status::{STATUS_CANCELLED, STATUS_INVALID_ARGUMENT, STATUS_UNAVAILABLE};
+use hya_bus::status::{
+    STATUS_CANCELLED, STATUS_INVALID_ARGUMENT, STATUS_NOT_FOUND, STATUS_UNAVAILABLE,
+};
 use hya_bus::wire::{self as w, bundle as b, host as h};
 use serde_json::{Value, json};
 
@@ -679,22 +680,38 @@ fn loop_args(
     Ok(request)
 }
 
+fn script_bus_hook(host: &TestHost, output: Value) -> Result<(), CallError> {
+    host.script(capability_directory::DISCOVER, Err(STATUS_NOT_FOUND.into()))?;
+    let payload = serde_json::to_vec(&json!({ "output": output })).unwrap();
+    host.script(
+        capability_directory::INVOKE,
+        Ok(Packet::new(h::InvokeCapabilityResponse {
+            served_by: Some(h::CapabilityMatch {
+                provider: "test/hook".into(),
+                spec: None,
+            }),
+            payload,
+            prepared_events: Vec::new(),
+        })),
+    )
+}
+
 #[tokio::test]
 async fn hook_evaluators_take_priority_and_failures_use_fallback() -> Result<(), CallError> {
-    let host = legacy_host();
+    let host = TestHost::new(LOOP_BUNDLE_ID);
     let session = SessionId::new();
     let fallback = ScriptedLoop::constant(true);
-    host.hook(
-        VERIFIER_HOOK,
+    script_bus_hook(
+        &host,
         json!({
             "score":91, "satisfied":true, "evidence_quality":"verified",
             "critical_gaps":[], "iteration_summary":"hook", "reason":"hook verdict"
         }),
-    );
-    host.hook(
-        PLANNER_HOOK,
+    )?;
+    script_bus_hook(
+        &host,
         json!({"directive":"hook next step","continuity_brief":"hook"}),
-    );
+    )?;
     let context = host.context();
     let verifier = HookLoopVerifier::new(&context, session, fallback.clone());
     let planner = HookLoopPlanner::new(&context, session, fallback.clone());
@@ -711,10 +728,8 @@ async fn hook_evaluators_take_priority_and_failures_use_fallback() -> Result<(),
     );
     assert_eq!(fallback.p_calls.load(Ordering::SeqCst), 0);
 
-    host.script(
-        extension_registry::INVOKE_HOOK,
-        Err(STATUS_UNAVAILABLE.into()),
-    )?;
+    host.script(capability_directory::DISCOVER, Err(STATUS_NOT_FOUND.into()))?;
+    host.script(capability_directory::INVOKE, Err(STATUS_UNAVAILABLE.into()))?;
     assert!(
         verifier
             .grade("target", "transcript", &cancel)
@@ -722,7 +737,7 @@ async fn hook_evaluators_take_priority_and_failures_use_fallback() -> Result<(),
             .satisfied
     );
     assert_eq!(fallback.v_calls.load(Ordering::SeqCst), 1);
-    host.hook(PLANNER_HOOK, json!({"directive":false}));
+    script_bus_hook(&host, json!({"directive":false}))?;
     assert_eq!(
         planner
             .plan_next("target", &[], &verdict, "", &cancel)
@@ -831,7 +846,7 @@ async fn native_loop_driver_runs_a_child_and_reports_service_health() -> Result<
 #[tokio::test]
 async fn native_loop_driver_honors_stop_hook_and_rejects_conflicting_flags() -> Result<(), CallError>
 {
-    let host = legacy_host();
+    let host = TestHost::new(LOOP_BUNDLE_ID);
     let context = host.context();
     let service = Arc::new(LoopService::new());
     let driver = NativeLoopDriver::new(service.clone());
@@ -845,7 +860,7 @@ async fn native_loop_driver_honors_stop_hook_and_rejects_conflicting_flags() -> 
         .unwrap_err();
     assert_eq!(error.code, STATUS_INVALID_ARGUMENT);
     assert_eq!(service.completed_runs(), 0);
-    host.hook(SHOULD_STOP_HOOK, json!({"stop":true,"reason":"stop point"}));
+    script_bus_hook(&host, json!({"stop":true,"reason":"stop point"}))?;
     script_worker(&host, SessionId::new())?;
     let result = driver
         .run(&context, loop_args(sid, json!({"target":"demo"}))?)
@@ -881,17 +896,15 @@ async fn broken_cli_predicate_is_reported_as_a_nonzero_exit() -> Result<(), Call
 #[tokio::test]
 async fn should_stop_hook_failures_and_invalid_replies_do_not_end_the_loop() -> Result<(), CallError>
 {
-    let host = legacy_host();
+    let host = TestHost::new(LOOP_BUNDLE_ID);
     let context = host.context();
     let hook = RuntimeShouldStopHook::new(&context, SessionId::new());
-    host.hook(SHOULD_STOP_HOOK, json!({"stop":"not a boolean"}));
+    script_bus_hook(&host, json!({"stop":"not a boolean"}))?;
     assert_eq!(hook.should_stop("target", "transcript").await, None);
-    host.script(
-        extension_registry::INVOKE_HOOK,
-        Err(STATUS_UNAVAILABLE.into()),
-    )?;
+    host.script(capability_directory::DISCOVER, Err(STATUS_NOT_FOUND.into()))?;
+    host.script(capability_directory::INVOKE, Err(STATUS_UNAVAILABLE.into()))?;
     assert_eq!(hook.should_stop("target", "transcript").await, None);
-    host.hook(SHOULD_STOP_HOOK, json!({"stop":true}));
+    script_bus_hook(&host, json!({"stop":true}))?;
     assert_eq!(
         hook.should_stop("target", "transcript").await,
         Some("no reason given".into())

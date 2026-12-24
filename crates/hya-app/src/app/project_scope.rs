@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use anyhow::Context as _;
+
 use crate::app::bundle_config::BundleConfigResolver;
 use crate::app::bundle_runtime::CachedBundleSource;
 use crate::app::config::permissions_file::{path_for_config, runtime_roots_trust};
@@ -20,7 +22,7 @@ use crate::app::project_bundles::{
     prepare_project_bundle_dir, project_roots_digest, root_bundles_dir,
 };
 use crate::app::project_plugins::{ProjectPluginSettings, ProjectPlugins};
-use crate::app::tool_priority::{CONFIRM_EMPTY_AFTER, ToolPriorityFile};
+use crate::app::tool_priority::{CONFIRM_EMPTY_AFTER, ToolOrder, ToolPriorityFile};
 use crate::app::{runtime_reconcile::RuntimeReconciler, runtime_source::ReconcileError};
 use crate::bundle::installed::BundleProfileOverrides;
 use crate::bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
@@ -293,6 +295,40 @@ impl ProjectScopeRefresh {
     /// Why the order in use is not the one in `tool-priority.toml`, if it is not.
     pub fn tool_priority_error(&self) -> Option<String> {
         self.tool_priority.error()
+    }
+    /// The entries of `tool-priority.toml` in use.
+    pub fn tool_orders(&self) -> BTreeMap<String, ToolOrder> {
+        self.tool_priority.orders_in_use()
+    }
+    /// Set the order of a tool, or return the tool to hya if there are no
+    /// `providers`. Succeeds once the order is in use.
+    pub fn edit_tool_order(
+        &self,
+        runtime: &RuntimeRegistry,
+        tool: &str,
+        providers: Option<&[String]>,
+    ) -> anyhow::Result<()> {
+        let base = self.installed.base_catalogs();
+        let installed = base.registry.as_deref().context(
+            "this hya runs without the installed bundles, so it cannot change the order of tool providers",
+        )?;
+        let file = &self.tool_priority;
+        match providers {
+            Some(providers) => file.set_order(runtime, installed, tool, providers)?,
+            None => file.reset_order(runtime, installed, tool)?,
+        }
+        self.sync_tool_priority(runtime, true);
+        if let Some(error) = file.error() {
+            anyhow::bail!("the order is saved but not in use: {error}");
+        }
+        let orders = file.orders_in_use();
+        let order = orders.get(tool).filter(|o| o.by_user);
+        let snapshot = runtime.active_snapshot();
+        anyhow::ensure!(
+            snapshot.tool_priority().get(tool) == order.map(|o| &o.providers),
+            "the order of {tool} is saved but could not be put to use"
+        );
+        Ok(())
     }
     fn sync_tool_priority(&self, runtime: &RuntimeRegistry, force: bool) -> bool {
         let base = self.installed.base_catalogs();

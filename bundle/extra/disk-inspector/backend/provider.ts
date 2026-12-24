@@ -1,4 +1,5 @@
 import { hostname } from "node:os";
+import { declareMounts, mountOffer } from "../hya-bus";
 import { CONTRACT_VERSION, PLUGIN_ID, type InspectorInfo } from "../shared/contracts";
 
 const record = (value: unknown): value is Record<string, unknown> =>
@@ -14,10 +15,13 @@ export function inspectorInfo(): InspectorInfo {
 
 export const initialization = {
   protocol_version: 1,
-  plugin: { id: PLUGIN_ID, version: "0.1.1", kind: "bun" },
+  plugin: { id: PLUGIN_ID, version: "0.1.2", kind: "bun" },
   tools: [],
   hooks: [],
   apis: [{ name: "info", description: "Provider identity and implemented capabilities" }],
+  mounts: declareMounts([
+    mountOffer("hya.api/disk-inspector", { topology: "exclusive", mode: "scoped" }),
+  ]),
 };
 
 /** Pure dispatch makes the stdio provider testable without booting a backend. */

@@ -339,6 +339,10 @@ impl Client {
         list_interactions_request(r: &pb::ListInteractionsRequest) -> pb::ListInteractionsResponse : GET "/v2/interactions", q = jq([(!r.session.is_empty()).then(|| format!("session={}", enc(&r.session))), (r.r#type != 0).then(|| format!("type={}", r.r#type().as_str_name())), r.page.as_ref().map(pq)]);
         list_interactions(k: Option<pb::InteractionType>) -> Vec<pb::Interaction> : GET "/v2/interactions", q = k.filter(|k| *k != pb::InteractionType::Unspecified).map(|k| format!("type={}", k.as_str_name())) => pb::ListInteractionsResponse, field.interactions;
         list_bundle_apis(sess: Option<&str>, dir: Option<&str>) -> pb::ListBundleApisResponse : GET "/v2/bundle-apis", q = jq([sess.map(|v| format!("session={}", enc(v))), dir.map(|v| format!("directory={}", enc(v)))]);
+        list_bus_mounts(sess: Option<&str>, dir: Option<&str>, kind: Option<&str>, conflicts_only: bool) -> pb::ListMountsResponse : GET "/v2/bus/mounts", q = jq([sess.map(|v| format!("session={}", enc(v))), dir.map(|v| format!("directory={}", enc(v))), kind.map(|v| format!("kind={}", enc(v))), conflicts_only.then(|| "conflictsOnly=true".into())]);
+        inspect_bus_mount(point: &str, sess: Option<&str>, dir: Option<&str>) -> pb::InspectMountResponse : GET format!("/v2/bus/mounts/{}", enc(point)), q = jq([sess.map(|v| format!("session={}", enc(v))), dir.map(|v| format!("directory={}", enc(v)))]);
+        set_tool_priority(r: &pb::SetToolPriorityRequest) -> pb::SetToolPriorityResponse : PUT "/v2/bus/priority", b = r;
+        list_bus_conflicts(sess: Option<&str>, dir: Option<&str>) -> pb::ListConflictsResponse : GET "/v2/bus/conflicts", q = jq([sess.map(|v| format!("session={}", enc(v))), dir.map(|v| format!("directory={}", enc(v)))]);
         reload_server(r: &pb::ReloadServerRequest) -> pb::ReloadServerResponse : POST "/v2/server:reload", b = r;
         reload_session(r: &pb::ReloadSessionRequest) -> pb::ReloadSessionResponse : POST format!("/v2/sessions/{}/reload", enc(&r.session)), b = r;
         check_update(r: &pb::CheckUpdateRequest) -> pb::CheckUpdateResponse : GET "/v2/system/update/check", q = jq([(!r.version.is_empty()).then(|| format!("version={}", enc(&r.version))), (!r.bundles_mode.is_empty()).then(|| format!("bundlesMode={}", enc(&r.bundles_mode)))]);
@@ -489,6 +493,36 @@ impl Sdk {
         Ok(self.1.get("/v2/bundle-apis", q.as_deref()).await?)
     }
 
+    pub async fn list_bus_mounts(
+        &self,
+        sess: Option<&str>,
+        kind: Option<&str>,
+        conflicts_only: bool,
+    ) -> SRes<pb::ListMountsResponse> {
+        let q = jq([
+            sess.map(|v| format!("session={}", enc(v))),
+            self.dq(),
+            kind.map(|v| format!("kind={}", enc(v))),
+            conflicts_only.then(|| "conflictsOnly=true".into()),
+        ]);
+        Ok(self.1.get("/v2/bus/mounts", q.as_deref()).await?)
+    }
+
+    pub async fn inspect_bus_mount(
+        &self,
+        point: &str,
+        sess: Option<&str>,
+    ) -> SRes<pb::InspectMountResponse> {
+        let q = jq([sess.map(|v| format!("session={}", enc(v))), self.dq()]);
+        let path = format!("/v2/bus/mounts/{}", enc(point));
+        Ok(self.1.get(&path, q.as_deref()).await?)
+    }
+
+    pub async fn list_bus_conflicts(&self, sess: Option<&str>) -> SRes<pb::ListConflictsResponse> {
+        let q = jq([sess.map(|v| format!("session={}", enc(v))), self.dq()]);
+        Ok(self.1.get("/v2/bus/conflicts", q.as_deref()).await?)
+    }
+
     bundle_api! { session 1, SdkError; invoke_session_bundle_api => false; invoke_session_bundle_api_unbounded => true; }
     bundle_api! { global 1, SdkError, true; invoke_global_bundle_api => false; invoke_global_bundle_api_unbounded => true; }
 
@@ -591,6 +625,7 @@ impl Sdk {
         list_interaction_members(id: &str, p: &pb::PageRequest) -> pb::ListInteractionMembersResponse : GET format!("/v2/interactions/{}/members", enc(id)), q = Some(pq(p));
         list_session_grants(id: &str, p: &pb::PageRequest) -> pb::ListSessionGrantsResponse : GET "/v2/permissions/grants", q = Some(format!("session={}&{}", enc(id), pq(p)));
         revoke_session_grant(id: &str, g: &str) -> bool : DELETE format!("/v2/permissions/grants/{}", enc(g)), q = Some(format!("session={}", enc(id))) => pb::RevokeSessionGrantResponse, field.revoked;
+        set_tool_priority(r: &pb::SetToolPriorityRequest) -> pb::SetToolPriorityResponse : PUT "/v2/bus/priority", b = r;
         get_settings() -> pb::SettingsState : GET "/v2/settings";
         update_settings(r: pb::UpdateSettingsRequest) -> pb::SettingsState : PATCH "/v2/settings", b = &r;
         list_providers() -> pb::ListProvidersResponse : GET "/v2/providers";

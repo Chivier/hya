@@ -13,3 +13,12 @@ runtime:
   entry: dist/main.mjs
   command: [bun, run, '${BUNDLE_ROOT}/dist/main.mjs']
   capabilities: [providers]
+mounts:
+  exports:
+    - point: hya.provider/anthropic
+      topology: exclusive
+      mode: scoped
+      streams: true
+    - point: hya.oauth/claude-plan
+      topology: exclusive
+      mode: scoped

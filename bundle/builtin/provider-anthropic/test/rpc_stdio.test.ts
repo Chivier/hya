@@ -189,6 +189,19 @@ async function runStdioRoundTrip(entrypoint: string): Promise<void> {
           },
         },
       ],
+      mounts: [
+        {
+          point: "hya.provider/anthropic",
+          topology: "exclusive",
+          mode: "scoped",
+          supports_stream: true,
+        },
+        {
+          point: "hya.oauth/claude-plan",
+          topology: "exclusive",
+          mode: "scoped",
+        },
+      ],
     });
 
     // 2. provider/models

@@ -74,7 +74,6 @@ impl BundleAuthor for Loop {
                 "CatalogReader",
                 "TurnRunner",
                 "ModelCaller",
-                "ExtensionRegistry",
                 "EventBus",
             ]
             .map(|name| hya_bus::wire::handshake::InterfaceRequirement {
@@ -83,12 +82,7 @@ impl BundleAuthor for Loop {
                 min_host_release: None,
             })
             .into(),
-            // Keep the installed manifest and Describe identical on pre-directory SDKs.
-            optional: vec![hya_bus::wire::handshake::InterfaceRequirement {
-                interface: "hya.native.v3.host.CapabilityDirectory".into(),
-                min_revision: 1,
-                min_host_release: None,
-            }],
+            optional: vec![hya_bus::bus::requirement_v2()],
             exports: vec![
                 Export {
                     interface: "hya.native.v3.bundle.Driver".into(),
@@ -157,7 +151,7 @@ impl BundleAuthor for Loop {
     }
 }
 
-hya_bus::export_native_bundle_v3!(Loop, id = "hya/loop", version = "0.2.7");
+hya_bus::export_native_bundle_v3!(Loop, id = "hya/loop", version = "0.2.8");
 
 #[cfg(test)]
 mod tests;

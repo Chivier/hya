@@ -1,6 +1,6 @@
 # Loop evaluator integration
 
-The built-in `hya/loop` requests the optional directory 16@1. Each worker
+The built-in `hya/loop` requests the optional directory 16@2. Each worker
 iteration consults the three operations separately under `loop/evaluation`,
 major 1, revision 1. Each direction allows 24 KiB of encoded bytes. The
 [shared Rust codec](../../../shared/loop-contract/src/lib.rs)
@@ -13,9 +13,8 @@ checks field lengths, UTF-8, score and evidence ranges, booleans and trailing by
 | [should_stop](../../../shared/loop-contract/should_stop.json) | Target, full transcript | Stop flag and reason |
 
 Only install a provider trusted to read those inputs. Without a directory
-interface or when discovery returns NotFound
-or Unavailable (a retired caller generation), the existing Hook and model
-path remains available. A selected operation never replays through a
+interface or when discovery returns NotFound or Unavailable (a retired caller
+generation), the existing Hook and model path remains available. A selected operation never replays through a
 fallback, including when its provider disappears. The verifier and planner
 propagate errors. A stop consult still fails open and the
 iteration continues to verification. The driver owns the decision to stop.

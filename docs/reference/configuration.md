@@ -102,6 +102,10 @@ disable = ["hya/network", "hya/session-title"]
 
 `bundles.session_idle_secs` (`u64`, default `3600`) sets how many seconds a session tree must remain idle before its next root turn automatically activates newly published stateless bundles (`0` activates after any idle pause; `/reload` activates immediately when idle).
 
+### Calls between bundles
+
+There is nothing to configure. All bundles in a session's catalog can call each other over [hya-bus](../developers/hya-bus.md#who-can-call-whom), so installing a bundle is the trust decision. `HYA_BUS_POLICY` and `HYA_BUS_DRIVER_POLICY` have no effect any more.
+
 ### Roles & `agents.<id>`
 
 Define `@role` aliases with ordered failover candidates and pin specific agents to models or roles:
@@ -507,8 +511,8 @@ set_by = "user"
 | `<tool>.providers` | `string[]` | The providers of the tool, highest first: a bundle ID, `plugin:<id>`, or `builtin`. |
 | `<tool>.set_by` | `"auto"` or `"user"` | Who decides the order. An entry without this key is yours. |
 
-- **To change an order**, move the names in `providers`. `hya` then sets `set_by = "user"` and keeps your order. You can also add an entry yourself.
-- **To return a tool to `hya`**, set `set_by` to `"auto"` or delete the entry. To return every tool, delete or empty the file. `hya` waits a second before it writes a new one, because some editors empty a file before they save it.
+- **To change an order**, run [`hya bus priority <tool> <provider>...`](cli.md#hya-bus), press `u` or `d` on a provider in `/bus`, or move the names in `providers` yourself. `hya` then sets `set_by = "user"` and keeps your order. You can also add an entry yourself.
+- **To return a tool to `hya`**, run `hya bus priority <tool> --auto`, press `a` in `/bus`, set `set_by` to `"auto"`, or delete the entry. To return every tool, delete or empty the file. `hya` waits a second before it writes a new one, because some editors empty a file before they save it.
 - **`auto` entries** follow the default order, so a newly installed bundle goes first. The entry disappears when only one provider is left.
 - **`user` entries** never change their order. New providers go to the end. Absent ones keep their place, and the entry stays when only one provider is left.
 
