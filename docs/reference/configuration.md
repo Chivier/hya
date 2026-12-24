@@ -511,8 +511,8 @@ set_by = "user"
 | `<tool>.providers` | `string[]` | The providers of the tool, highest first: a bundle ID, `plugin:<id>`, or `builtin`. |
 | `<tool>.set_by` | `"auto"` or `"user"` | Who decides the order. An entry without this key is yours. |
 
-- **To change an order**, move the names in `providers`. `hya` then sets `set_by = "user"` and keeps your order. You can also add an entry yourself.
-- **To return a tool to `hya`**, set `set_by` to `"auto"` or delete the entry.
+- **To change an order**, run [`hya bus priority <tool> <provider>...`](cli.md#hya-bus), press `u` or `d` on a provider in `/bus`, or move the names in `providers` yourself. `hya` then sets `set_by = "user"` and keeps your order. You can also add an entry yourself.
+- **To return a tool to `hya`**, run `hya bus priority <tool> --auto`, press `a` in `/bus`, set `set_by` to `"auto"`, or delete the entry.
 - **`auto` entries** follow the default order, so a newly installed bundle goes first. The entry disappears when only one provider is left.
 - **`user` entries** never change their order. New providers go to the end. Absent ones keep their place, and the entry stays when only one provider is left.
 

@@ -18,7 +18,7 @@
 | **Auth, providers & models** | `hya auth login\|logout\|use\|list`, `hya provider add\|list\|remove`, `hya model list\|default` |
 | **Sessions & agents** | `hya session list\|archive\|unarchive\|events`, `hya agent list` |
 | **Bundles** | `hya bundle install\|upgrade\|remove\|enable\|disable\|refresh\|registry\|mirror\|pack\|verify\|list\|info\|search\|schema` |
-| **Bus mounts** | `hya bus tree\|inspect\|conflicts` |
+| **Bus mounts** | `hya bus tree\|inspect\|conflicts\|priority` |
 | **Diagnostics & updates** | `hya doctor`, `hya abi info`, `hya completions <SHELL>`, `hya update` |
 
 ---
@@ -501,6 +501,17 @@ Inspect the unified [hya-bus](../developers/hya-bus.md) mount table. The command
 | `hya bus tree [--session <ID>] [--directory <DIR>] [--kind <KIND>] [--conflicts] [--json]` | Print the mounts by domain, each with its topology, status, active owner, and provider or pipeline order. `--conflicts` keeps only mounts with an unresolved conflict. |
 | `hya bus inspect <MOUNT_POINT> [--session <ID>] [--directory <DIR>] [--json]` | Show one mount point: its active owner, order, conflicts and candidates (tier, runtime kind, execution mode, lazy state). For a tool such as `hya.tool/read`, this is the full provider order, with unavailable providers marked. |
 | `hya bus conflicts [--session <ID>] [--directory <DIR>] [--json]` | List unresolved mount conflicts (fallback or frozen), then every tool with more than one provider, and pipeline diagnostics. A tool with several providers is no conflict: the list shows their order and the active one. |
+| `hya bus priority <TOOL> [--json]` | Show the order of the tool's providers, who set it (`auto` or `user`), the active one, and those that are unavailable or not loaded, such as a disabled bundle. |
+| `hya bus priority <TOOL> <PROVIDER>... [--json]` | Set the order, highest first. A provider is a bundle ID, `plugin:<id>`, or `builtin`. Those you leave out follow in the default order. |
+| `hya bus priority <TOOL> --auto [--json]` | Return the tool to the default order. |
+
+`hya bus priority` edits [`tool-priority.toml`](configuration.md#tool-provider-order-tool-prioritytoml) next to the active `config.toml` (`--config`, then `$HYA_CONFIG`). If the daemon of `--db` uses the same `config.toml`, the daemon makes the change, and the command succeeds once new turns use the order. Otherwise the command edits the file itself. An unknown tool, a malformed provider ID or an invalid file is an error, and nothing is written.
+
+```bash
+hya bus priority grep                     # show the order
+hya bus priority grep builtin acme/search # your order
+hya bus priority grep --auto              # back to the default
+```
 
 ### `hya doctor`, `hya abi info`, `hya completions` & `hya update`
 

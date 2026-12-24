@@ -1,9 +1,10 @@
 # 3.1.0 (minor)
 
-Adds bus inspection and logical API calls to the `hya.v2` protocol and the Rust
-client. Native ABI v3, `hya-bus`, `hya-bundle-sdk` and the TUI SDK are unchanged
-from 3.0.0, and no migration is needed. The new calls need a daemon that serves
-`hya.v2.Bus`; an older one answers them with 404 or `UNIMPLEMENTED`.
+Adds bus inspection, the order of tool providers and logical API calls to the
+`hya.v2` protocol and the Rust client. Native ABI v3, `hya-bus`,
+`hya-bundle-sdk` and the TUI SDK are unchanged from 3.0.0, and no migration is
+needed. The new calls need a daemon that serves `hya.v2.Bus`; an older one
+answers them with 404 or `UNIMPLEMENTED`.
 
 New in this release:
 
@@ -13,6 +14,9 @@ New in this release:
   Tools with several providers are listed apart from unresolved conflicts. The
   Rust client adds `Sdk::list_bus_mounts`, `inspect_bus_mount` and
   `list_bus_conflicts`, with matching `Client` methods.
+- `Bus.SetToolPriority` (`PUT /v2/bus/priority`, `set_tool_priority`) sets the
+  order of a tool's providers or returns the tool to the default order. Mount
+  entries show the order in `provider_order` and who set it in `set_by`.
 - `Bus.InvokeGlobalLogicalApi` and `InvokeSessionLogicalApi`
   (`/v2/bus/apis/{service}/{path}`, `/v2/sessions/{session}/bus/apis/...`) call
   the active owner of `hya.api/<service>` without naming its bundle.
