@@ -8,6 +8,48 @@ use anyhow::{Context as _, bail, ensure};
 use hya_domain::domain::bus_mount::MountPoint;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
 
+use super::{BusConfigFile, BusRouteAction};
+use crate::engine::mount_table::MountPolicyOverride;
+
+/// One bus route as the host enforces it. A list of them is in precedence
+/// order: the first match decides, and a `config_limit` match can narrow it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnforcedRoute {
+    pub caller: String,
+    pub target: String,
+    pub action: BusRouteAction,
+    /// - `admin_env`: a route in `$HYA_BUS_POLICY`, or the final `* -> *` deny
+    ///   that stands for everything the file does not allow.
+    /// - `admin_rule`: an exact `$HYA_BUS_POLICY` rule. It covers one provider,
+    ///   revision and schema, and maybe one session.
+    /// - `config`: a `[bus.routes]` rule.
+    /// - `config_limit`: a `[bus.routes]` rule under an active
+    ///   `$HYA_BUS_POLICY`. It can only narrow what an administrator allows.
+    pub source: &'static str,
+}
+
+/// The `[bus.mounts]` policies of `config`, without administrator locks.
+pub(in crate::app) fn mount_overrides(
+    config: &BusConfigFile,
+) -> BTreeMap<String, MountPolicyOverride> {
+    config
+        .mounts
+        .iter()
+        .map(|(point, file)| {
+            (
+                point.clone(),
+                MountPolicyOverride {
+                    admin_owner: None,
+                    owner: file.owner.clone(),
+                    priority: file.priority.clone(),
+                    order: file.order.clone(),
+                    disable: file.disable.iter().cloned().collect(),
+                },
+            )
+        })
+        .collect()
+}
+
 /// Mutation targeting `[bus]` in a `config.toml` file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BusPolicyEdit {

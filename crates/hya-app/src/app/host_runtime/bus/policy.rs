@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use arc_swap::ArcSwap;
 use serde::Deserialize;
 
+use crate::app::config::bus_policy::EnforcedRoute;
 use crate::app::config::{BusConfigFile, BusRouteAction, BusRouteRuleFile};
 use crate::engine::hya_bus::{Access, Spec};
 use crate::engine::mount_table::MountPolicyOverride;
@@ -187,6 +188,60 @@ impl Rules {
         [&self.admin_routes, &self.config_routes]
             .into_iter()
             .any(|rules| Self::route_match(rules, caller, target) == Some(BusRouteAction::Deny))
+    }
+
+    /// The rules as [`Self::permits`] and [`Self::route_decision`] apply them:
+    /// the first match decides, and a `config_limit` match can only narrow it.
+    /// Declared `mounts.consumes` apply after these and are not listed.
+    pub(in crate::app) fn routes(&self) -> Vec<EnforcedRoute> {
+        use BusRouteAction::{Allow, Deny, DiscoverOnly};
+        let route = |caller: &str, target: &str, action, source| EnforcedRoute {
+            caller: caller.to_owned(),
+            target: target.to_owned(),
+            action: match action {
+                Allow if self.discover_only => DiscoverOnly,
+                action => action,
+            },
+            source,
+        };
+        if self.admin_failed_closed {
+            return vec![route("*", "*", Deny, "admin_env")];
+        }
+        let config = if self.admin_active {
+            "config_limit"
+        } else {
+            "config"
+        };
+        // The last match wins within a layer, and any deny wins over all.
+        let pick = |rules: &[BusRouteRuleFile], source, deny| -> Vec<_> {
+            rules
+                .iter()
+                .rev()
+                .filter(|r| (r.action == Deny) == deny)
+                .map(|r| route(&r.caller, &r.target, r.action, source))
+                .collect()
+        };
+        let exact: BTreeSet<_> = self
+            .grants
+            .iter()
+            .flat_map(|(caller, providers)| {
+                let specs = providers.values().flat_map(HashMap::keys);
+                specs.map(move |s| (caller, format!("{}/{}", s.namespace, s.operation)))
+            })
+            .collect();
+        let mut out = pick(&self.admin_routes, "admin_env", true);
+        out.extend(pick(&self.config_routes, config, true));
+        out.extend(
+            exact
+                .iter()
+                .map(|(caller, target)| route(caller, target, Allow, "admin_rule")),
+        );
+        out.extend(pick(&self.admin_routes, "admin_env", false));
+        if self.admin_active {
+            out.push(route("*", "*", Deny, "admin_env"));
+        }
+        out.extend(pick(&self.config_routes, config, false));
+        out
     }
 
     /// Whether an administrator rule names exactly this call.
@@ -662,6 +717,75 @@ mod tests {
                 assert_eq!(executes(&rules, access), config == Allow, "{access:?}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn listed_routes_follow_the_enforced_precedence() -> anyhow::Result<()> {
+        use BusRouteAction::{Allow, Deny, DiscoverOnly};
+        let listed = |policy: &Policy| {
+            let rows = policy.snapshot().routes();
+            rows.into_iter()
+                .map(|r| (r.caller, r.target, r.action, r.source))
+                .collect::<Vec<_>>()
+        };
+        let row = |caller: &str, target: &str, action, source| {
+            (caller.to_owned(), target.to_owned(), action, source)
+        };
+        let config = routes(&[
+            ("demo/*", "demo/*", DiscoverOnly),
+            ("*", "hya.api/*", Deny),
+            ("demo/client", POINT, Allow),
+        ]);
+        let policy = Policy::from_path(None);
+        policy.apply_config(config.clone());
+        assert_eq!(
+            listed(&policy),
+            [
+                row("*", "hya.api/*", Deny, "config"),
+                row("demo/client", POINT, Allow, "config"),
+                row("demo/*", "demo/*", DiscoverOnly, "config"),
+            ]
+        );
+
+        // An administrator policy ends in a deny, so config rows grant nothing.
+        let file = tempfile::NamedTempFile::new()?;
+        let load = |admin: &str| -> anyhow::Result<_> {
+            std::fs::write(file.path(), admin)?;
+            let policy = Policy::from_path(Some(file.path().to_owned()));
+            policy.apply_config(config.clone());
+            Ok(listed(&policy))
+        };
+        assert_eq!(
+            load("{}")?,
+            [
+                row("*", "hya.api/*", Deny, "config_limit"),
+                row("*", "*", Deny, "admin_env"),
+                row("demo/client", POINT, Allow, "config_limit"),
+                row("demo/*", "demo/*", DiscoverOnly, "config_limit"),
+            ]
+        );
+        let admin = json!({
+            "discover_only": true,
+            "rules": [{
+                "caller": "demo/client", "provider": "demo/server", "namespace": "demo/text",
+                "operation": "normalize", "major": 1, "revision": 2,
+                "schema_sha256": hex::encode([1; 32]),
+            }],
+            "routes": [{"caller": "acme/*", "target": "*", "action": "allow"}],
+        });
+        assert_eq!(
+            load(&admin.to_string())?,
+            [
+                row("*", "hya.api/*", Deny, "config_limit"),
+                row("demo/client", POINT, DiscoverOnly, "admin_rule"),
+                row("acme/*", "*", DiscoverOnly, "admin_env"),
+                row("*", "*", Deny, "admin_env"),
+                row("demo/client", POINT, DiscoverOnly, "config_limit"),
+                row("demo/*", "demo/*", DiscoverOnly, "config_limit"),
+            ]
+        );
+        assert_eq!(load("invalid")?, [row("*", "*", Deny, "admin_env")]);
         Ok(())
     }
 

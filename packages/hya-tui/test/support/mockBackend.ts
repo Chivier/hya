@@ -10,6 +10,7 @@ import type {
   StreamFrame, TodoItem, TurnInfo, VcsStatus,
 } from "../../src/client"
 import type { PermissionModeInfo } from "../../src/state/modes"
+import { busRouteCovers } from "../../src/views/busView"
 
 export interface WorkflowSummary { name: string; description?: string }
 export interface RecordedCall { method: string; path: string; body?: unknown }
@@ -621,7 +622,7 @@ export class FakeBackend {
     if (method === "GET" && (m = /^\/v2\/bus\/mounts\/([^/]+)$/.exec(path))) {
       const point = decodeURIComponent(m[1]!), mount = this.busMounts.find((mt) => mt.point === point)
       if (!mount) return errorResponse(404, "not_found", `mount not found: ${point}`)
-      return jsonResponse({ mount, routes: this.busRoutes.filter((r) => r.target === point || r.target === "*"), conflicts: this.busConflicts.filter((c) => c.point === point), diagnostics: this.busDiagnostics.filter((d) => d.point === point) })
+      return jsonResponse({ mount, routes: this.busRoutes.filter((r) => busRouteCovers(r, point)), conflicts: this.busConflicts.filter((c) => c.point === point), diagnostics: this.busDiagnostics.filter((d) => d.point === point) })
     }
     if (method === "GET" && path === "/v2/bus/conflicts") {
       return jsonResponse({ conflicts: this.busConflicts, diagnostics: this.busDiagnostics, generation: this.busGeneration })

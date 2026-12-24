@@ -1,7 +1,6 @@
 //! `/v2/bus/*` mount table inspection, live policy control, and logical API dispatch.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -13,12 +12,14 @@ use hya_api::v2 as pb;
 use hya_domain::domain::SessionId;
 use hya_domain::domain::bus_mount::{ExecutionMode, MountPoint, MountTopology, ScopeTier};
 use hya_domain::domain::effects::EffectClass;
+use hya_domain::domain::hook_matcher::glob_match;
 use serde_json::Value;
 
-use crate::app::config::bus_policy::{BusPolicyEdit, apply_bus_policy_edit};
+use crate::app::config::bus_policy::{BusPolicyEdit, EnforcedRoute, apply_bus_policy_edit};
 use crate::app::config::{
     BusConfigFile, BusRouteAction as CfgRouteAction, active_config_path, load_effective_config,
 };
+use crate::app::enforced_bus::enforced_routes;
 use crate::engine::mount_table::{
     BusMountTable, ConflictReason, MountDiagnostic, MountNode, MountPolicyOverride, MountStatus,
     ResolvedMount,
@@ -435,61 +436,58 @@ pub fn entry_to_pb(
     }
 }
 
-fn load_effective_bus_config(st: &ServerState, directory: Option<&Path>) -> BusConfigFile {
+/// The base and profile layers. The host has one bus policy for all projects,
+/// so a project's `[bus]` table never applies.
+fn load_effective_bus_config(st: &ServerState) -> BusConfigFile {
     let base = st
         .user_settings
         .get()
         .map(|ctx| ctx.config_path().to_path_buf())
         .unwrap_or_else(active_config_path);
-    let roots: Vec<PathBuf> = directory.map(|d| vec![d.to_path_buf()]).unwrap_or_default();
-    load_effective_config(&base, &roots)
+    load_effective_config(&base, &[])
         .map(|r| r.settings.bus_config().clone())
         .unwrap_or_default()
 }
 
-pub fn routes_to_pb(cfg: &BusConfigFile) -> Vec<pb::BusRouteRule> {
-    cfg.routes
+/// The routes the running host enforces. A state without an application has no
+/// live policy, so it reports what `cfg` would enforce.
+fn live_routes(st: &ServerState, cfg: &BusConfigFile) -> Vec<pb::BusRouteRule> {
+    let live = st.installed.get().and_then(|i| i.bus_routes());
+    routes_to_pb(&live.unwrap_or_else(|| enforced_routes(cfg)))
+}
+
+pub fn routes_to_pb(routes: &[EnforcedRoute]) -> Vec<pb::BusRouteRule> {
+    routes
         .iter()
         .map(|r| pb::BusRouteRule {
             caller: r.caller.clone(),
             target: r.target.clone(),
             action: pb_route_action(r.action),
-            source: "config".into(),
+            source: r.source.into(),
         })
         .collect()
 }
 
+/// Match a rule's target as the host does. `busRouteCovers` in the TUI mirrors it.
 pub fn route_matches_point(rule: &pb::BusRouteRule, point: &str) -> bool {
-    rule.target == point
-        || rule.target == "*"
-        || rule
-            .target
-            .strip_suffix("/*")
-            .is_some_and(|prefix| point.starts_with(prefix))
+    glob_match(&rule.target, point)
 }
 
 async fn scoped_mount_table(
     st: &ServerState,
     session: &str,
     directory: &str,
-) -> Result<(Arc<BusMountTable>, Option<PathBuf>), V2Error> {
+) -> Result<Arc<BusMountTable>, V2Error> {
     if let Some(sid) = scope_session(st, session).await? {
-        let table = st.engine.session_bus_mount_table(sid).await?;
-        let dir = st
-            .store()
-            .read_projection_core(sid)
-            .await
-            .ok()
-            .and_then(|p| p.session.workdir.as_ref().map(PathBuf::from));
-        return Ok((table, dir));
+        return Ok(st.engine.session_bus_mount_table(sid).await?);
     }
-    let dir = request_scope(directory)?;
+    request_scope(directory)?;
     let place = catalog_scope(st, directory).await?;
     if matches!(place.scope(), CatalogScope::Global) {
-        return Ok((st.engine.bus_mount_table(), dir));
+        return Ok(st.engine.bus_mount_table());
     }
     let binding = place.bind(st.command_catalog()).await?;
-    Ok((Arc::new(binding.mount_table().clone()), dir))
+    Ok(Arc::new(binding.mount_table().clone()))
 }
 
 fn mount_overrides(
@@ -527,10 +525,10 @@ fn mount_overrides(
 // --- Control RPCs ---
 
 ep!(list_mounts(st, query req: pb::ListMountsRequest) -> pb::ListMountsResponse {
-    let (table, dir) = scoped_mount_table(&st, &req.session, &req.directory).await?;
-    let bus_cfg = load_effective_bus_config(&st, dir.as_deref());
+    let table = scoped_mount_table(&st, &req.session, &req.directory).await?;
+    let bus_cfg = load_effective_bus_config(&st);
     let (conflicts, diagnostics) = diagnostics_to_pb(table.diagnostics(), &table);
-    let routes = routes_to_pb(&bus_cfg);
+    let routes = live_routes(&st, &bus_cfg);
     let kind_filter = req.kind.trim().to_ascii_lowercase();
     let mounts: Vec<pb::BusMountEntry> = table
         .entries()
@@ -561,14 +559,14 @@ ep!(list_mounts(st, query req: pb::ListMountsRequest) -> pb::ListMountsResponse 
 
 ep!(inspect_mount(st, path point as "point", query req: pb::InspectMountRequest) -> pb::InspectMountResponse {
     let point = req.point.trim_start_matches('/');
-    let (table, dir) = scoped_mount_table(&st, &req.session, &req.directory).await?;
+    let table = scoped_mount_table(&st, &req.session, &req.directory).await?;
     let resolved = table
         .get(point)
         .ok_or_else(|| V2Error::not_found(format!("mount point not found: {point}")))?;
-    let bus_cfg = load_effective_bus_config(&st, dir.as_deref());
+    let bus_cfg = load_effective_bus_config(&st);
     let (all_conflicts, all_diags) = diagnostics_to_pb(table.diagnostics(), &table);
     let mount = entry_to_pb(resolved, &bus_cfg, &all_conflicts, &all_diags);
-    let routes = routes_to_pb(&bus_cfg)
+    let routes = live_routes(&st, &bus_cfg)
         .into_iter()
         .filter(|r| route_matches_point(r, point))
         .collect();
@@ -589,7 +587,7 @@ ep!(inspect_mount(st, path point as "point", query req: pb::InspectMountRequest)
 });
 
 ep!(list_conflicts(st, query req: pb::ListConflictsRequest) -> pb::ListConflictsResponse {
-    let (table, _dir) = scoped_mount_table(&st, &req.session, &req.directory).await?;
+    let table = scoped_mount_table(&st, &req.session, &req.directory).await?;
     let (conflicts, diagnostics) = diagnostics_to_pb(table.diagnostics(), &table);
     pb::ListConflictsResponse {
         conflicts,
@@ -680,7 +678,7 @@ ep!(update_mount_policy(st, json req: pb::UpdateMountPolicyRequest) -> pb::Updat
     .map_err(|e| V2Error::internal(format!("bus policy task failed: {e}")))?
     .map_err(|e| V2Error::invalid_argument(format!("{e:#}")))?;
 
-    let reloaded_cfg = load_effective_bus_config(&st, dir.as_deref());
+    let reloaded_cfg = load_effective_bus_config(&st);
     let current_table = st.engine.bus_mount_table();
     let overrides = mount_overrides(&reloaded_cfg, &current_table);
     st.engine
@@ -1041,6 +1039,32 @@ pub(super) async fn invoke_logical_api_grpc(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_route_targets_like_the_host() {
+        // `busRouteCovers` in the TUI has the same cases.
+        for (target, point, covers) in [
+            ("hya.api/files", "hya.api/files", true),
+            ("*", "hya.api/files", true),
+            ("hya.api/*", "hya.api/files", true),
+            ("*/files", "hya.api/files", true),
+            ("demo/*/normalize", "demo/text/v2/normalize", true),
+            ("hya.api/*", "hya.apix/files", false),
+            ("hya.api/file?", "hya.api/files", false),
+            ("hya-api/files", "hya.api/files", false),
+            ("hya.api", "hya.api/files", false),
+        ] {
+            let rule = pb::BusRouteRule {
+                target: target.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                route_matches_point(&rule, point),
+                covers,
+                "{target} {point}"
+            );
+        }
+    }
 
     #[test]
     fn converts_exclusive_conflict_and_pipeline_entries_to_proto() {

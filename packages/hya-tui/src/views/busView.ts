@@ -193,6 +193,10 @@ export function busCandidateRowText(row: BusCandidateRow, mount: BusMountEntry, 
   return `${viewCell(rank, 3)} ${pin} ${viewCell(c.providerId, providerWidth)} ${viewCell(roleTag, 11)} ${meta}`.trimEnd()
 }
 
+/** Mirrors `route_matches_point` in the server: `*` matches any characters, also `/`. */
+export const busRouteCovers = (route: BusRouteRule, point: string): boolean =>
+  new RegExp(`^${route.target.split(/\*+/).map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`, "s").test(point)
+
 export function busDetailHeaderLines(
   mount: BusMountEntry,
   conflicts: readonly BusMountConflict[],
@@ -219,7 +223,7 @@ export function busDetailHeaderLines(
   for (const note of mount.diagnostics ?? []) {
     lines.push(`! ${note}`)
   }
-  const matchedRoutes = routes.filter((r) => r.target === mount.point || r.target === "*" || (r.target.endsWith("/*") && mount.point.startsWith(r.target.slice(0, -1))))
+  const matchedRoutes = routes.filter((r) => busRouteCovers(r, mount.point))
   if (matchedRoutes.length) {
     lines.push(`Routes: ${matchedRoutes.map((r) => `${r.caller} → ${busRouteActionLabel(r.action)} (${r.source || "config"})`).join(" · ")}`)
   }

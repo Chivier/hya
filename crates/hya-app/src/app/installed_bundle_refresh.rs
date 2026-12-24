@@ -12,6 +12,8 @@ use crate::app::bundle_config::{BundleConfigLocation, BundleConfigResolver};
 #[cfg(all(unix, feature = "native-v3"))]
 use crate::app::bundle_runtime::NativeGeneration;
 use crate::app::bundle_runtime::{BundleRuntimeConfig, BundleRuntimeParts, CachedBundleSource};
+use crate::app::config::BusConfigFile;
+use crate::app::config::bus_policy::{EnforcedRoute, mount_overrides};
 use crate::app::provider_registry::ProviderKinds;
 use crate::app::provider_sources::{BundleKinds, StartupProviders};
 use crate::app::{ProviderManager, lock_unpoison};
@@ -770,6 +772,30 @@ impl InstalledBundleRefresh {
         pub(crate) fn host_runtime(&self) -> Option<&Arc<crate::app::host_runtime::AppHostRuntime>> => self.host_runtime.as_ref();
         pub(crate) fn host_reads(&self) -> Option<&Arc<dyn crate::engine::HostSessionReads>> => self.host_reads.as_ref();
         pub(crate) fn base_catalogs(&self) -> Arc<BaseCatalogs> => Arc::clone(&lock_unpoison(&self.base));
+    }
+    /// Enforce a reloaded `[bus]` table and re-read `$HYA_BUS_POLICY`. Routes
+    /// apply from the next dispatch. Returns the mount policies to publish,
+    /// including administrator locks.
+    #[must_use]
+    pub fn apply_bus_config(
+        &self,
+        config: &BusConfigFile,
+    ) -> BTreeMap<String, crate::engine::mount_table::MountPolicyOverride> {
+        #[cfg(all(unix, feature = "native-v3"))]
+        if let Some(host) = self.host_runtime() {
+            host.bus.policy.apply_config(config.clone());
+            return host.bus.policy.snapshot().mount_policies();
+        }
+        mount_overrides(config)
+    }
+    /// The routes this application enforces now, or `None` without a bus host.
+    #[must_use]
+    pub fn bus_routes(&self) -> Option<Vec<EnforcedRoute>> {
+        #[cfg(all(unix, feature = "native-v3"))]
+        if let Some(host) = self.host_runtime() {
+            return Some(host.bus.policy.snapshot().routes());
+        }
+        None
     }
     pub(crate) fn with_startup_providers(self, providers: Option<Arc<StartupProviders>>) -> Self {
         self.sources.lock().startup_providers = providers;

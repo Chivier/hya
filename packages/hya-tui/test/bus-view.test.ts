@@ -7,6 +7,7 @@ import {
   busMountLinesGrouped,
   busMountSummary,
   busPinTarget,
+  busRouteCovers,
 } from "../src/views/busView"
 import { renderApp } from "./support/appHarness"
 
@@ -154,6 +155,30 @@ describe("busView pure helpers", () => {
 
     const header = busDetailHeaderLines(sampleMounts[2]!, sampleConflicts, [], sampleRoutes)
     expect(header.some((l) => l.includes("acme/inspector → allow"))).toBe(true)
+  })
+
+  test("matches route targets like the host and keeps its order", () => {
+    // The same cases as `matches_route_targets_like_the_host` in hya-server.
+    for (const [target, point, covers] of [
+      ["hya.api/files", "hya.api/files", true],
+      ["*", "hya.api/files", true],
+      ["hya.api/*", "hya.api/files", true],
+      ["*/files", "hya.api/files", true],
+      ["demo/*/normalize", "demo/text/v2/normalize", true],
+      ["hya.api/*", "hya.apix/files", false],
+      ["hya.api/file?", "hya.api/files", false],
+      ["hya-api/files", "hya.api/files", false],
+      ["hya.api", "hya.api/files", false],
+    ] as const) {
+      expect([target, point, busRouteCovers({ caller: "*", target }, point)]).toEqual([target, point, covers])
+    }
+    const read = sampleMounts[0]!
+    const routes: BusRouteRule[] = [
+      { caller: "*", target: "hya.too/*", action: "BUS_ROUTE_ACTION_DENY", source: "config_limit" },
+      { caller: "acme/*", target: "*/read", action: "BUS_ROUTE_ACTION_ALLOW", source: "admin_env" },
+      { caller: "*", target: "*", action: "BUS_ROUTE_ACTION_DENY", source: "admin_env" },
+    ]
+    expect(busDetailHeaderLines(read, [], [], routes)).toContain("Routes: acme/* → allow (admin_env) · * → deny (admin_env)")
   })
 })
 
