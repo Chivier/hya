@@ -18,7 +18,7 @@
 | **Auth, providers & models** | `hya auth login\|logout\|use\|list`, `hya provider add\|list\|remove`, `hya model list\|default` |
 | **Sessions & agents** | `hya session list\|archive\|unarchive\|events`, `hya agent list` |
 | **Bundles** | `hya bundle install\|upgrade\|remove\|enable\|disable\|refresh\|registry\|mirror\|pack\|verify\|list\|info\|search\|schema` |
-| **Bus mounts** | `hya bus tree\|inspect\|conflicts\|pin\|unpin\|order\|routes` |
+| **Bus mounts** | `hya bus tree\|inspect\|conflicts` |
 | **Diagnostics & updates** | `hya doctor`, `hya abi info`, `hya completions <SHELL>`, `hya update` |
 
 ---
@@ -494,17 +494,13 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 
 ### `hya bus`
 
-Inspect and control the unified [hya-bus](../developers/hya-bus.md) mount table, resolve same-tier conflicts, and view effective cross-bundle routes (routes through the running daemon on `--db` when active, or inspects the local catalog):
+Inspect the unified [hya-bus](../developers/hya-bus.md) mount table. The commands ask the running daemon on `--db`. Without one, they show the globally installed bundles, and `--session` fails:
 
 | Command | Description |
 | --- | --- |
-| `hya bus tree [--session <ID>] [--directory <DIR>] [--kind <KIND>] [--json]` | Print the domain-grouped mount tree showing each mount point's topology, status, active owner, shadowed stack, and pipeline order. |
-| `hya bus inspect <MOUNT_POINT> [--session <ID>] [--directory <DIR>] [--json]` | Show detailed candidates (tier, runtime kind, execution mode, `EffectClass`, lazy/instance state, `replaces`/`before`/`after`), conflicts, and matching routes for one mount point. |
-| `hya bus conflicts [--session <ID>] [--directory <DIR>] [--json]` | List unresolved same-tier mount conflicts (fallback or frozen) and pipeline diagnostics (`UnlockedPipelineOrder`, cycles). |
-| `hya bus pin <MOUNT_POINT> <BUNDLE_ID> [--project]` | Pin `<BUNDLE_ID>` (or `builtin`) as the active owner of `<MOUNT_POINT>` in user `config.toml` and hot-reload. `--project` writes `<directory>/.hya/config.toml` instead, which the daemon does [not apply](configuration.md#bus). |
-| `hya bus unpin <MOUNT_POINT> [--project]` | Remove the explicit owner pin for `<MOUNT_POINT>` and hot-reload. `--project` has the same limit as for `pin`. |
-| `hya bus order <MOUNT_POINT> <BUNDLE_ID>... [--project]` | Set the order of an `OrderedPipeline` mount point in `[bus.mounts."<MOUNT_POINT>"].order` and hot-reload. The host does [not yet run hooks in this order](configuration.md#bus). `--project` has the same limit as for `pin`. |
-| `hya bus routes [--session <ID>] [--directory <DIR>] [--json]` | List the enforced cross-bundle [route rules](configuration.md#bus-route-rules) in precedence order (`caller`, `target`, `action`, and source). |
+| `hya bus tree [--session <ID>] [--directory <DIR>] [--kind <KIND>] [--conflicts] [--json]` | Print the mounts by domain, each with its topology, status, active owner, and provider or pipeline order. `--conflicts` keeps only mounts with an unresolved conflict. |
+| `hya bus inspect <MOUNT_POINT> [--session <ID>] [--directory <DIR>] [--json]` | Show one mount point: its active owner, order, conflicts and candidates (tier, runtime kind, execution mode, lazy state). For a tool such as `hya.tool/read`, this is the full provider order, with unavailable providers marked. |
+| `hya bus conflicts [--session <ID>] [--directory <DIR>] [--json]` | List unresolved mount conflicts (fallback or frozen), then every tool with more than one provider, and pipeline diagnostics. A tool with several providers is no conflict: the list shows their order and the active one. |
 
 ### `hya doctor`, `hya abi info`, `hya completions` & `hya update`
 

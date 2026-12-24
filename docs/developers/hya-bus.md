@@ -24,9 +24,27 @@ Every mounted capability is addressed by a canonical **mount point**:
 
 | Topology | Mount kinds | Resolution rule |
 | --- | --- | --- |
-| **`ExclusiveStack`** | `hya.tool/*`, `hya.api/*`, `hya.provider/*`, `hya.oauth/*`, `hya.uri/*`, `hya.driver/*`, `hya.reducer/*`, `<ns>/<op>` | Ordered active stack from highest precedence to lowest: `AdminEnvLock ($HYA_BUS_POLICY) > User [bus.mounts] owner/priority > ScopeTier (Session > Project > Profile > Global > Builtin) > same-tier replaces DAG`. Undeclared same-tier ties **never** guess by alphabetical order or install time: the host emits a `MountConflict` and deterministically falls back to the highest conflict-free lower tier (or freezes as `Conflict` returning `FAILED_PRECONDITION` when no lower tier exists). |
-| **`OrderedPipeline`** | `hya.hook/<intercept>`, `hya.rewriter/*`, `hya.post_write/*` | Explicit `[bus.mounts."<point>"].order` wins; otherwise partitioned by `ScopeTier` and ordered via Kahn topological sort over `before` / `after`. Cycles are isolated with diagnostics; unconstrained mutable peers emit `UnlockedPipelineOrder`. The host does [not yet run hooks in this order](../reference/configuration.md#bus). |
-| **`FanOut`** | `hya.hook/<observe>`, `hya.events/*` | All active, trust-eligible subscribers receive events in parallel over independent conduits without shadowing. |
+| **`ExclusiveStack`** | `hya.tool/*`, `hya.api/*`, `hya.provider/*`, `hya.oauth/*`, `hya.uri/*`, `hya.driver/*`, `hya.reducer/*`, `<ns>/<op>` | One ordered stack with one active owner. [Tools always have an order](#tools-with-several-providers). Every other mount ranks by `ScopeTier` (`Session > Project > Profile > Global > Builtin`), then by `replaces` within a tier. Undeclared ties in the top tier **never** pick a winner by name or install time: the host reports a `MountConflict` and falls back to the highest conflict-free layer below. Without one, the mount freezes as `Conflict` and calls that name no provider return `FAILED_PRECONDITION`. To resolve a conflict, declare `replaces`, or disable or remove all but one of the bundles. |
+| **`OrderedPipeline`** | `hya.hook/<intercept>`, `hya.rewriter/*`, `hya.post_write/*` | Grouped by `ScopeTier`, then ordered by a topological sort over `before` / `after`. Cycles are isolated with diagnostics, and unconstrained mutable peers emit `UnlockedPipelineOrder`. This order is only shown so far. The host still runs hooks in its own order, as it does rewriters and post-write normalizers other than `hya.rewriter/default` and `hya.post_write/default`. |
+| **`FanOut`** | `hya.hook/<observe>`, `hya.events/*` | All active subscribers receive events in parallel over independent conduits without shadowing. |
+
+### Tools with several providers
+
+Bundles can provide a tool with the same name without a conflict. Their order is the user's own order, then project bundles over global ones, any bundle over the built-in tool, and the later installed bundle over the earlier one. An update keeps the place of a bundle. Removing it and installing it again makes it the newest. `replaces` has no effect on tools.
+
+The first provider that can be called serves the name. An unavailable one, for example a process that does not start, keeps its place in the order while the next one serves. Once a provider has received a call, its result stands. `hya bus inspect hya.tool/<name>` and `/bus` show the order, the active provider and the unavailable ones, and `hya bus conflicts` lists every tool with several providers.
+
+---
+
+## Who can call whom
+
+Every bundle in a session's catalog can discover, call, stream to and delegate to every other one, in the server as well as in the drivers that a command such as `hya goal` launches. Nothing has to be declared or configured.
+
+**Installing a bundle is the trust decision.** An installed bundle can send any payload to its peers and receives what they send to its mounts, which can include transcripts. Install only bundles that may do both. To take one off the bus, disable or remove it.
+
+The bus changes no other check. Tool permissions, project trust, agent effect ceilings, cancellation, deadlines and payload limits apply as before. A project bundle is reachable only from sessions that work in its project.
+
+`HYA_BUS_POLICY` and `HYA_BUS_DRIVER_POLICY` have no effect any more.
 
 ---
 
@@ -53,16 +71,16 @@ Every mounted capability is addressed by a canonical **mount point**:
 | Any other exclusive system mount | `UNIMPLEMENTED`. |
 | `hya.rewriter/*`, `hya.post_write/*`, `hya.events/*` | `NOT_FOUND`, because they have no exclusive stack. |
 
-- **Authority:** The caller needs a `mounts.consumes` entry for the point or an `allow` route. While `$HYA_BUS_POLICY` is set, only its routes and exact rules grant access. See [route rules](../reference/configuration.md#bus-route-rules). A bundle cannot call its own layer by mount point, except over the JSON bundle API path.
+- **Own layer:** A bundle cannot call its own layer by mount point, except over the JSON bundle API path.
 - **Session:** Only hooks and the JSON bundle API path work without a session. A sessionless call to an `hya.api` mount with its own handler returns `FAILED_PRECONDITION`.
-- **Exact calls:** `bus::invoke` still selects a provider by exact contract, not by its place in the stack. Without a preferred provider, exactly one must offer that contract. If several do, the call returns `FAILED_PRECONDITION`, and the caller must name one. A provider that `[bus.mounts."<ns>/<op>"].disable` lists is hidden from discovery, calls and streams for that contract, even if it does not declare the mount. If a raw request also names a mount point, it must be that contract's `<ns>/<op>`, otherwise the call returns `INVALID_ARGUMENT`.
-- **Refusals:** A refused call by mount point returns `PERMISSION_DENIED`. A refused exact call or contract stream returns `NOT_FOUND`, or `PERMISSION_DENIED` under a `discover_only` route.
+- **Exact calls:** `bus::invoke` still selects a provider by exact contract, not by its place in the stack. Without a preferred provider, exactly one must offer that contract. If several do, the call returns `FAILED_PRECONDITION`, and the caller must name one. If a raw request also names a mount point, it must be that contract's `<ns>/<op>`, otherwise the call returns `INVALID_ARGUMENT`.
+- **Refusals:** A call by mount point returns `PERMISSION_DENIED` if the caller itself serves it, or a project bundle that the session cannot reach. An exact call or contract stream leaves those providers out, so it returns `NOT_FOUND`.
 - **Provider status:** A `CapabilityProvider`'s own status code (1 to 16) reaches the caller unchanged, without its message. Any other code becomes `DATA_LOSS`.
 
 ### Delegate to the next layer (`invoke_next`)
 
-- **Position:** The host records which layer is running, so the caller does not choose one. `invoke_next` runs exactly one layer, directly below it on the same point. It never skips a layer and never retries. A layer reached by exact contract or `invoke_point_on` delegates from its real position, even when it is not the active owner.
-- **Authority:** Owning the running layer is enough, without a `mounts.consumes` entry. A `deny` or `discover_only` route for the caller and point blocks it. With `$HYA_BUS_POLICY` set, delegation needs an `allow` route or, for a contract, an exact rule.
+- **Position:** The host records which layer is running, so the caller does not choose one. `invoke_next` runs the layer directly below it on the same point. A layer reached by exact contract or `invoke_point_on` delegates from its real position, even when it is not the active owner. Tool layers that cannot be called are passed over. Once a layer has received the call, its result stands.
+- **Authority:** Owning the running layer is enough.
 - **Inherited:** The session, remaining deadline, cancellation and call chain. A `pure` mount gets no session context, so only `scoped` mounts can delegate. The JSON payload for a bundle API layer may omit `session` or repeat the caller's. Any other session is `PERMISSION_DENIED`.
 - **Contracts:** The next layer must offer the exact contract of the current call, including revision and schema digest. The host does not look for a compatible revision.
 - **System mounts:** The next layer's `CapabilityProvider` handler runs. An `hya.api` layer without one answers through its bundle API.
@@ -73,7 +91,7 @@ Every mounted capability is addressed by a canonical **mount point**:
 | `NOT_FOUND` | The caller is the bottom layer. |
 | `UNIMPLEMENTED` | The next layer has no handler or tool for this point. |
 | `FAILED_PRECONDITION` | The caller is not serving a mount point, for example a bundle API reached directly over HTTP, or the next layer lacks the exact contract. |
-| `PERMISSION_DENIED` | There is no session, the request names another mount point, policy denies the call, or the next tool exceeds the effect ceiling. |
+| `PERMISSION_DENIED` | There is no session, the request names another mount point, the next layer is a project bundle that the session cannot reach, or the next tool exceeds the effect ceiling. |
 | `INVALID_ARGUMENT` | The payload for a tool or a bundle API is not valid JSON. |
 | `UNAVAILABLE` | The chain has a cycle or too many hops, or a generation has retired. |
 
@@ -89,14 +107,14 @@ A provider mounted as `scoped` can return prepared events from any of these call
 
 ---
 
-## Execution Modes, Routes & Cycle Protection
+## Execution Modes & Cycle Protection
 
-- **Always-on Bus:** `CapabilityDirectory` (`16@2`) is offered to every runtime bundle by default. Within a trusted scope, targets pre-declared in a caller's `bundle.yaml` `mounts.consumes` are allowed automatically; undeclared dynamic probing is denied unless explicitly allowed by `[[bus.routes]]` in `config.toml`. `$HYA_BUS_POLICY` replaces both defaults, and `[[bus.routes]]` can then only narrow it. A `discover_only` route lets the caller discover a target but blocks every call and stream to it. Only an exact `$HYA_BUS_POLICY` rule outranks it.
+- **Always-on Bus:** `CapabilityDirectory` (`16@2`) is offered to every runtime bundle by default.
 - **Dual execution modes (`pure` vs `scoped`):**
   - `pure`: Executes with `EXECUTE_ONLY` and supports synchronous C fast paths (`Router::binary_driver` and `Router::json_driver`) for single-operation drivers.
   - `scoped`: Grants a session-scoped `context_token` bounded by the callee's negotiated `grants` and parent write-set fence.
 - **Per-call-chain cycle guard:** One chain follows bus calls through contracts, system mounts, bundle APIs and hooks, with or without a session. A provider instance can appear once per mount point, and a chain has at most 16 hops (`MAX_BUS_HOPS`). A repeated layer or a 17th hop fails with `UNAVAILABLE`. The original caller is not a hop, delegation between tool layers adds none, and a new turn starts a new chain. Unrelated sessions that call two bundles in opposite directions do not block each other.
-- **Turn-idle snapshot swap:** Global mount policy and bundle updates hot-reload live into the daemon catalog. Active sessions switch snapshots atomically at turn-idle boundaries (or `/reload`), while `action = "deny"` route revocations take effect immediately before every dispatch.
+- **Turn-idle snapshot swap:** Bundle updates hot-reload live into the daemon catalog. Active sessions switch snapshots atomically at turn-idle boundaries (or `/reload`).
 - **Reducer state takeover:** `Event::Extension` replay stays isolated by `owner_bundle` unless a replacement explicitly mounts `hya.reducer/<namespace>` with matching `(schema_version, schema_sha256)`.
 
 ---
@@ -136,16 +154,12 @@ mounts:
     - point: hya.tool/read
       topology: exclusive
       mode: scoped
-      replaces: ["builtin"]
     - point: hya.api/semantic-read
       topology: exclusive
       mode: scoped
-  consumes:
-    - point: hya.api/workspace-files
-      optional: true
 ```
 
-`replaces` only orders the stack. A native bundle that exports a tool name the host already has must also set `overrides` to that tool's current owner: `hya/bare` for a core tool, or the bundle that replaced it. Without it the bundle refresh fails. The tool runs through its `ToolRegistration`, so list its mount in `bundle.yaml` and do not `mount` it in `describe`.
+`mounts` declares only what the bundle provides. Calling a peer needs no declaration. The core tool `read` is protected: a native bundle that provides it must also set `overrides: hya/bare` on the tool, or the host ignores its version. The tool runs through its `ToolRegistration`, so list its mount in `bundle.yaml` and do not `mount` it in `describe`.
 
 ### Publish, invoke, delegate & stream in Rust
 
@@ -257,10 +271,8 @@ Each side grants the other its credit in frames. The adapter lets the host send 
 
 ---
 
-## Policy, CLI, HTTP/gRPC & TUI Control Surfaces
+## Inspecting the bus
 
-Configure target-level pinning, priorities, pipeline ordering, and cross-bundle route overrides in `[bus]` in `config.toml` (base, then profile, with an optional `$HYA_BUS_POLICY` administrator policy on top; see [Configuration Reference](../reference/configuration.md#bus)). `hya bus inspect`, `hya bus routes`, `hya.v2.Bus` and `/bus` list the routes that the daemon enforces, in precedence order.
-
-- **CLI (`hya bus`):** Inspect and edit mounts from any terminal (`hya bus tree`, `hya bus inspect <mount-point>`, `hya bus conflicts`, `hya bus pin <mount-point> <bundle-id> [--project]`, `hya bus unpin <mount-point> [--project]`, `hya bus order <mount-point> <bundle-id...> [--project]`, `hya bus routes`; see [CLI Reference](../reference/cli.md#hya-bus)).
-- **HTTP/gRPC (`hya.v2.Bus`):** `GET /v2/bus/mounts`, `GET /v2/bus/mounts/{point}`, `GET /v2/bus/conflicts`, `POST /v2/bus/policy`, and logical API invocation `ANY /v2/bus/apis/{service}/{path}` + `ANY /v2/sessions/{session}/bus/apis/{service}/{path}` (supporting `?provider=<bundle_id>`). `provider` must be an enabled candidate of that mount. Legacy `/v2/.../bundles/{bundle}/...` routes reach the named bundle, or the owner that replaces it on its `hya.api/<service>` mount (see [Protocol & SDK](protocol-and-sdk.md#bus-control--logical-api-routing-bus)).
-- **Interactive TUI (`/bus`):** Opens the domain-grouped mount tree showing Active Owner, Shadowed stack, Pipeline order, Conflict banner, and one-key `p` (`pin`) / `u` (`unpin`) + live reload.
+- **CLI (`hya bus`):** `hya bus tree`, `hya bus inspect <mount-point>` and `hya bus conflicts` show the mount table (see the [CLI Reference](../reference/cli.md#hya-bus)).
+- **HTTP/gRPC (`hya.v2.Bus`):** `GET /v2/bus/mounts`, `GET /v2/bus/mounts/{point}` and `GET /v2/bus/conflicts` return it. `ANY /v2/bus/apis/{service}/{path}` and `ANY /v2/sessions/{session}/bus/apis/{service}/{path}` call a logical API, optionally with `?provider=<bundle_id>`, which must be a candidate of that mount and never falls back. Legacy `/v2/.../bundles/{bundle}/...` routes reach the named bundle, or the one that replaces it or ranks above it on its `hya.api/<service>` mount (see [Protocol & SDK](protocol-and-sdk.md#bus-inspection--logical-api-routing-bus)).
+- **Interactive TUI (`/bus`):** Shows the mounts by domain with their provider or pipeline order, and a banner for conflicts.

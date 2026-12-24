@@ -115,7 +115,7 @@ my-bundle/
 | `apis` / `schemas` | Custom `hya.v2` HTTP/gRPC routes (`scope: global \| session`, `method`, `path`, optional JSON schemas) and custom URI schemes (`scheme`, `tool`, `writable?`). |
 | `permission_modes` | Custom `/permissions` modes (`[{ id, title, description? }]`) backed by `hook/permission.approve`. |
 | `cli` | Custom `hya` CLI subcommands (`name`, optional `parent: [...]`, `driver:` or `api:`, `database: false \| true \| read`, `args`). Displayed in `--help` with `[from: <publisher/name>]`. |
-| `mounts` | Optional `{ exports: [...], consumes: [...] }` declaring unified [hya-bus](hya-bus.md) mount points (`point`, `topology`: `exclusive \| pipeline \| fan_out`, `mode`: `pure \| scoped`, `replaces`, `before`, `after`, `contract`, `streams`) and consumed dependencies (`point` or `contract`, `optional`). Legacy `schema_version: 2` manifests without `mounts` are auto-projected deterministically on load (`todo` and `rewrite` remain reserved and cannot be replaced). |
+| `mounts` | Optional `{ exports: [...] }` declaring unified [hya-bus](hya-bus.md) mount points (`point`, `topology`: `exclusive \| pipeline \| fan_out`, `mode`: `pure \| scoped`, `replaces`, `before`, `after`, `contract`, `streams`). Calling another bundle needs no declaration. Legacy `schema_version: 2` manifests without `mounts` are auto-projected deterministically on load (`todo` and `rewrite` remain reserved and cannot be replaced). |
 | `tui` | `{ api_version: 2, entry: "tui/main.ts", sdk: "2.1.0", permissions: [...] }` ([guide](tui-extensions.md)). |
 
 ### Agent tool views
@@ -253,7 +253,7 @@ Installing, upgrading, or removing a `.hyabundle` publishes a new immutable runt
 
 Two bundles can provide a tool with the same name. This never blocks an install. The user's [`tools.priority`](../reference/configuration.md#toolspriority) comes first, then project bundles over global ones, any bundle over the built-in tool, and the later installed bundle over the earlier one. `replaces` has no effect on tools. The next provider serves only while a higher one cannot be called.
 
-For native plugin-to-plugin calls, use [hya-bus](hya-bus.md). Every bundle in a session's catalog can discover and call every other one, without any declaration or configuration. The directory follows the same session reload boundary.
+For native plugin-to-plugin calls, use [hya-bus](hya-bus.md). Every bundle in a session's catalog can discover and call every other one, without any declaration or configuration, so installing a bundle is the trust decision. `HYA_BUS_POLICY` and `HYA_BUS_DRIVER_POLICY` have no effect any more. The directory follows the same session reload boundary.
 
 ## Publishing to a Static Registry v2 Catalog
 

@@ -99,7 +99,7 @@ A command's result or error (for example `Error: Unknown command /x`) appears as
 | `/skill:<name> [<request>]` | Load and invoke `<name>` for this turn. |
 | `/mcp` | Open **MCP Servers** (`Enter` inspect tools, `c` connect, `x` disconnect, `a` OAuth login, `r` refresh). |
 | `/bundles` | Open **Bundles** (`i` install, `x` uninstall, `e` enable/disable, `t` trust TUI extension, `r` refresh). |
-| `/bus [<filter>]` | Open **Bus Mounts** (domain mount tree, active owners, shadowed stacks, pipeline order, conflict banner, `Enter` inspect stack, `p` pin owner, `u` unpin, `c` conflicts only, `s` user/project target, `r` refresh). The daemon does [not apply](configuration.md#bus) a pin saved to the project target. |
+| `/bus [<filter>]` | Open **Bus Mounts** (mounts by domain, active owner, provider and pipeline order, unavailable providers, conflict banner, `Enter` inspect, `c` only conflicts and tools with several providers, `r` refresh). |
 | `/extensions ...` | Manage TUI extensions (`enable`, `disable`, `reload`, `trust`, `untrust`, `sandbox`). |
 | `/init` / `/review` | Built-in slash templates from `hya/core-commands`: generate `AGENTS.md` or review uncommitted Git changes. |
 
