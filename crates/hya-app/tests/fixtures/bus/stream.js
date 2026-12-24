@@ -11,7 +11,7 @@ const note = (method, params) => send({ method, params });
 /** Tell the test how a stream ended. */
 function ended(s, params) {
   if (!s?.meta.marker) return;
-  writeFileSync(s.meta.marker + ".tmp", JSON.stringify({ ...params, seen: s.seen, granted: s.granted }));
+  writeFileSync(s.meta.marker + ".tmp", JSON.stringify({ ...params, seen: s.seen, granted: s.granted, end: s.end }));
   renameSync(s.meta.marker + ".tmp", s.meta.marker);
 }
 
@@ -98,6 +98,7 @@ createInterface({ input: process.stdin, terminal: false }).on("line", (line) => 
     case "bus/stream_frame":
       if (!s) return;
       if (params.end) {
+        s.end = params.seq;
         if (s.meta.mode === "sink" || s.meta.mode === "half") return;
         const finish = () => {
           s.queue.push(...s.held);

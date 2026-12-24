@@ -162,7 +162,8 @@ async fn send_frames(caller: &NativeSide, sender: &BusStreamSender) {
             break caller.from_bundle.is_finished();
         };
         let header = item.header;
-        last = header.seq;
+        // Sessions take turns, so the last record may not have the highest one.
+        last = last.max(header.seq);
         let sent = if header.kind == CONDUIT_RECORD_DATA {
             let frame = BusStreamFrame {
                 seq: header.seq,

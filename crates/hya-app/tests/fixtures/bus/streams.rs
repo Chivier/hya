@@ -577,15 +577,20 @@ async fn hya_bus_streams_drain_after_the_callers_call_has_ended() {
         let mut args = args;
         args["stream"] = json!(JS_POINT);
         args["metadata"]["marker"] = json!(marker);
-        let reply = s.run(args).await;
+        let reply = s.run(args.clone()).await;
         appears(&marker).await;
         let closed: Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
         assert_eq!(closed["code"], 0, "{closed}");
+        assert_eq!(closed["end"], args["count"].as_u64().unwrap() + 1);
         (reply, closed["seen"].clone())
     };
     let upload = json!({ "then": "upload", "count": 200, "metadata": {} });
     let (reply, seen) = marker("uploaded", upload).await;
     assert_eq!((&reply["pushed"], seen), (&Value::Null, json!(200)));
+    // The record with the highest number overtakes those of the other session.
+    let upload = json!({ "then": "upload", "count": 6, "last_session": 2, "metadata": {} });
+    let (reply, seen) = marker("sessions", upload).await;
+    assert_eq!((&reply["pushed"], seen), (&Value::Null, json!(6)));
 
     // The child ends its own direction first, and still gets every record.
     let answer = json!({

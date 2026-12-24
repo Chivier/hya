@@ -228,6 +228,9 @@ async fn stream(ctx: &CallContext<'_>, args: &Value) -> Result<Value, CallError>
         args["read"].as_u64().unwrap_or(0),
     );
     let mut sent: ConduitBatch = (1..=count).map(|seq| record(id, seq, args)).collect();
+    if let (Some(session), Some(last)) = (args["last_session"].as_u64(), sent.back_mut()) {
+        last.session_id = session;
+    }
     let mut out = json!({
         "provider": stream.served_by().provider,
         "revision": stream.served_by().spec.revision,
