@@ -359,7 +359,7 @@ mod tests {
         };
         let rendered = row(&info);
         assert!(
-            rendered.contains("exited 137 (killed: out of memory)"),
+            rendered.contains("exited 137 (likely out of memory)"),
             "{rendered}"
         );
         assert!(rendered.contains("residual processes:"), "{rendered}");

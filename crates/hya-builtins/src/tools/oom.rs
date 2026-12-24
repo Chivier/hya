@@ -10,7 +10,9 @@
 //!   leaf lacks one, e.g. container namespaces or undelegated `+memory`, while
 //!   stopping at the first readable file so sibling-cgroup OOMs do not cause
 //!   false positives). On exit, if any snapshotted counter increased, the kill
-//!   is classified as OOM. When cgroup counters do not confirm OOM (or cgroupfs
+//!   is classified as OOM. Jobs share hya's cgroup and the counter names no
+//!   process, so this is a likely cause, not a proven one, and is worded that
+//!   way to the model. When cgroup counters do not confirm OOM (or cgroupfs
 //!   is unavailable), performs a non-blocking, permission-safe best-effort
 //!   `/dev/kmsg` check.
 //! - **macOS**: Uses `kqueue` `EVFILT_PROC` with `NOTE_EXIT_DETAIL` to observe
@@ -105,7 +107,7 @@ impl OomSnapshot {
         }
     }
 
-    /// Determine whether the job was killed due to memory exhaustion.
+    /// Determine whether the job was likely killed due to memory exhaustion.
     ///
     /// Returns `false` immediately for normal exits (zero extra I/O).
     pub(super) fn detect_oom(

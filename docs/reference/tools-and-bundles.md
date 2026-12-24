@@ -202,14 +202,16 @@ The environment variable `HYA_JOB_ID` holds the job id.
   typed input, goes to the job's output file. Without `tty`, a job's stdin is empty.
 - **Completion notice.** When a job ends on its own, the model gets one notice with the
   job id, the exit code, the runtime, the output file, and the last 20 lines of output.
-  When the OS out-of-memory (OOM) killer terminated the job or a child process belonging
-  to it, the notice includes `Cause: terminated by OS out-of-memory (OOM) killer` and
-  marks the status `(killed: out of memory)` while keeping the shell's exit code (for
+  When the OS out-of-memory (OOM) killer likely terminated the job or a child process
+  belonging to it, the notice includes `Cause: likely the OS out-of-memory (OOM) killer`
+  and marks the status `(likely out of memory)` while keeping the shell's exit code (for
   example `137`). On Linux, Hya snapshots the job's deepest readable cgroup v2
   (`memory.events` `oom_kill`) or cgroup v1 (`memory.oom_control` `oom_kill`) counter at
   spawn (walking upward only when no deeper counter file is readable, avoiding
   sibling-cgroup false positives) and re-checks it only when the shell exits with
-  `SIGKILL` (9) or code `137`, with a non-blocking `/dev/kmsg` fallback when readable; on
+  `SIGKILL` (9) or code `137`, with a non-blocking `/dev/kmsg` fallback when readable.
+  Jobs share Hya's cgroup, so the counter also rises when the kernel kills another process
+  there: a job that was killed for a different reason in the same period is marked too. On
   macOS, Hya checks `kqueue` `NOTE_EXIT_MEMORY` exit detail and preserves raw terminating
   signals without misclassifying plain `kill -9` or `exit 137` as OOM. When live
   processes belonging to the job remain after the main shell exits, the notice lists

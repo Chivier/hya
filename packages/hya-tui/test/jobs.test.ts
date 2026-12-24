@@ -74,9 +74,9 @@ describe("background jobs", () => {
       // Subsequent JobNotified emits proto3 defaults (false / []); they must not wipe OOM or residual metadata.
       app.backend.emitSession("s1", { jobUpdated: { job: { id: "j-oom", notified: true, oomKilled: false, residualProcesses: [] } } })
       await app.controller.submit("/jobs")
-      await app.waitForText("killed: out of memory")
+      await app.waitForText("likely out of memory")
       const frame = app.frame()
-      expect(frame).toContain("j-oom  exited 137 (killed: out of memory)")
+      expect(frame).toContain("j-oom  exited 137 (likely out of memory)")
       expect(frame).toContain("residual:")
       expect(frame).toContain("pid 4242: sleep 30")
       expect(app.store.state.jobs[0]).toMatchObject({
@@ -96,9 +96,9 @@ describe("background jobs", () => {
       { id: "j2", command: "heavy", status: "exited", oomKilled: true, outputPath: "/w/j2.log" },
       { id: "j3", command: "exit 137", status: "exited", exitCode: 137, outputPath: "/w/j3.log" },
     ])
-    expect(text).toContain("○ j1  exited 137 (killed: out of memory)")
-    expect(text).toContain("○ j2  killed: out of memory")
+    expect(text).toContain("○ j1  exited 137 (likely out of memory)")
+    expect(text).toContain("○ j2  killed: likely out of memory")
     expect(text).toContain("○ j3  exited 137  ")
-    expect(text).not.toContain("j3  exited 137 (killed: out of memory)")
+    expect(text).not.toContain("j3  exited 137 (likely out of memory)")
   })
 })

@@ -103,11 +103,11 @@ impl JobInfo {
         match (self.reason, self.exit_code, self.oom_killed) {
             (None, _, _) => "running".into(),
             (Some(JobEndReason::Exited), Some(c), true) => {
-                format!("exited {c} (killed: out of memory)")
+                format!("exited {c} (likely out of memory)")
             }
-            (Some(JobEndReason::Exited), None, true) => "killed: out of memory".into(),
+            (Some(JobEndReason::Exited), None, true) => "killed: likely out of memory".into(),
             (Some(JobEndReason::Exited), Some(c), false) => format!("exited {c}"),
-            (Some(r), _, true) => format!("{} (killed: out of memory)", r.as_str()),
+            (Some(r), _, true) => format!("{} (likely out of memory)", r.as_str()),
             (Some(r), _, false) => r.as_str().into(),
         }
     }
@@ -234,8 +234,8 @@ pub struct JobHub {
 
 /// How a job ended: the shell's exit code (`128 + signal` for a signal), if
 /// known, the end reason, raw signal if terminated by signal, whether the OS
-/// killed it for memory exhaustion (OOM), and any live residual processes still
-/// running after the main shell exited.
+/// likely killed it for memory exhaustion (OOM), and any live residual
+/// processes still running after the main shell exited.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JobEnd {
     pub exit_code: Option<i32>,
@@ -1098,7 +1098,7 @@ pub fn finished_notice(i: &JobInfo) -> String {
         out.push_str(" (no output)");
     }
     if i.oom_killed {
-        out.push_str("\nCause: terminated by OS out-of-memory (OOM) killer");
+        out.push_str("\nCause: likely the OS out-of-memory (OOM) killer");
     }
     if let Some(t) = tail
         && !t.trim().is_empty()
@@ -1412,14 +1412,14 @@ mod tests {
             service: false,
             notify: None,
         };
-        assert_eq!(info.status(), "exited 137 (killed: out of memory)");
+        assert_eq!(info.status(), "exited 137 (likely out of memory)");
         let notice = finished_notice(&info);
         assert!(
-            notice.contains("[BACKGROUND JOB j000001 FINISHED · exited 137 (killed: out of memory) · after 12s · `python heavy.py`]"),
+            notice.contains("[BACKGROUND JOB j000001 FINISHED · exited 137 (likely out of memory) · after 12s · `python heavy.py`]"),
             "{notice}"
         );
         assert!(
-            notice.contains("Cause: terminated by OS out-of-memory (OOM) killer"),
+            notice.contains("Cause: likely the OS out-of-memory (OOM) killer"),
             "{notice}"
         );
         let last_idx = notice
@@ -1439,7 +1439,7 @@ mod tests {
         let empty_notice = finished_notice(&empty_info);
         assert!(
             empty_notice.contains(&format!(
-                "Full output: {} (no output)\nCause: terminated by OS out-of-memory (OOM) killer",
+                "Full output: {} (no output)\nCause: likely the OS out-of-memory (OOM) killer",
                 empty.display()
             )),
             "{empty_notice}"

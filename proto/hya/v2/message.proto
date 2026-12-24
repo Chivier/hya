@@ -384,8 +384,9 @@ message BackgroundJob {
   optional string notify = 12;
   // Whether the job was started with `service: true`.
   bool service = 13;
-  // Whether the OS out-of-memory (OOM) killer terminated the job or a child
-  // process belonging to it.
+  // Whether the OS out-of-memory (OOM) killer likely terminated the job or a
+  // child process belonging to it. On Linux, an unrelated OOM kill in the same
+  // cgroup can also set this for a job that was killed while it ran.
   bool oom_killed = 14;
   // Raw terminating signal number of the shell (for example 9 for SIGKILL);
   // unset while running, on normal exit, or when unknown.

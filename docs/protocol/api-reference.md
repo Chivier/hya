@@ -3522,7 +3522,7 @@ headless execution.
 | `tty` (11) | `bool` | The job runs in a pseudo-terminal and accepts `job` op `input`. |
 | `notify` (12) | `optional string` | Regex whose matching output lines reach the model as notices; unset when the job has none. |
 | `service` (13) | `bool` | Whether the job was started with `service: true`. |
-| `oom_killed` (14) | `bool` | Whether the OS out-of-memory (OOM) killer terminated the job or a child process belonging to it. |
+| `oom_killed` (14) | `bool` | Whether the OS out-of-memory (OOM) killer likely terminated the job or a child process belonging to it. On Linux, an unrelated OOM kill in the same cgroup can also set this for a job that was killed while it ran. |
 | `signal` (15) | `optional int32` | Raw terminating signal number of the shell (for example 9 for SIGKILL); unset while running, on normal exit, or when unknown. |
 | `residual_processes` (16) | `repeated ResidualProcess` | Live processes still belonging to this job when its main shell exited, sorted by pid. |
 
