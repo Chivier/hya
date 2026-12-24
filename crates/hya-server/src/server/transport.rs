@@ -5,7 +5,6 @@ use super::{
     Origin,
     relay_host::{StreamService, TunnelIo, remote::Principal},
 };
-use crate::app::tasks::cancel_and_join;
 use axum::{
     Router,
     body::Body,
@@ -17,18 +16,22 @@ use axum::{
 use futures::future::BoxFuture;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use std::{convert::Infallible, future::Future, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::ServiceExt as _;
+use tower_http::timeout::TimeoutBody;
+
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Active connection set returned when [`Server::serve_with_handoff`] yields its listener FD
 /// without closing active client connections.
 pub struct ActiveServerConns {
     graceful: CancellationToken,
+    stop: CancellationToken,
     conns: TaskTracker,
 }
 
@@ -38,7 +41,17 @@ impl ActiveServerConns {
         self.graceful.cancel();
     }
     pub async fn shutdown(self) {
-        cancel_and_join(&self.graceful, &self.conns).await;
+        // Handoff can keep serving pinned sessions after begin_shutdown. Only
+        // bound the final drain, when an unfinished request could retain the DB.
+        self.begin_shutdown();
+        self.conns.close();
+        if tokio::time::timeout(Duration::from_secs(2), self.conns.wait())
+            .await
+            .is_err()
+        {
+            self.stop.cancel();
+            self.conns.wait().await;
+        }
     }
 }
 
@@ -85,6 +98,13 @@ impl Server {
             return r.map(Body::new);
         }
         let close = self.is_local_pinned_poll(&req);
+        // Limit gaps between incoming frames, leaving handler execution,
+        // streaming responses and bidirectional gRPC streams unrestricted.
+        let req = if req.extensions().get::<ConnectInfo<SocketAddr>>().is_some() {
+            req.map(|body| Body::new(TimeoutBody::new(REQUEST_READ_TIMEOUT, body)))
+        } else {
+            req.map(Body::new)
+        };
         let Ok(mut r) = self.0.router.clone().oneshot(req).await;
         if close {
             r.headers_mut()
@@ -132,38 +152,44 @@ impl Server {
         io: I,
         ext: Extensions,
         graceful: CancellationToken,
-        kill: Option<(CancellationToken, Duration)>,
+        stop: CancellationToken,
+        relay_grace: Option<Duration>,
     ) {
         let srv = self.clone();
+        // Protocol detection runs before Hyper starts its HTTP/1 header timer.
+        // Include silent clients and partial HTTP/2 prefaces in the first read.
+        let first = CancellationToken::new();
+        let received = first.clone();
         let svc = service_fn(move |mut req: hyper::Request<Incoming>| {
+            received.cancel();
             req.extensions_mut().extend(ext.clone());
             let srv = srv.clone();
             async move { Ok::<_, Infallible>(srv.handle(req).await) }
         });
-        let builder = auto::Builder::new(TokioExecutor::new());
+        let mut builder = auto::Builder::new(TokioExecutor::new());
+        if relay_grace.is_none() {
+            builder
+                .http1()
+                .timer(TokioTimer::new())
+                .header_read_timeout(REQUEST_READ_TIMEOUT);
+        }
         let conn = builder.serve_connection_with_upgrades(TokioIo::new(io), svc);
         tokio::pin!(conn);
-        let killed = async {
-            match &kill {
-                Some((k, _)) => k.cancelled().await,
-                None => std::future::pending().await,
-            }
-        };
         tokio::select! {
             biased;
-            () = killed => return,
+            () = stop.cancelled() => return,
             _ = conn.as_mut() => return,
+            Err(_) = tokio::time::timeout(REQUEST_READ_TIMEOUT, first.cancelled()), if relay_grace.is_none() => return,
             () = graceful.cancelled() => {}
         }
         conn.as_mut().graceful_shutdown();
-        match kill {
-            Some((k, grace)) => {
-                tokio::select! { _ = conn => {}, () = k.cancelled() => {}, () = tokio::time::sleep(grace) => {} }
+        let deadline = async {
+            match relay_grace {
+                Some(grace) => tokio::time::sleep(grace).await,
+                None => std::future::pending().await,
             }
-            None => {
-                let _ = conn.await;
-            }
-        }
+        };
+        tokio::select! { _ = conn => {}, () = stop.cancelled() => {}, () = deadline => {} }
     }
     pub async fn serve(
         &self,
@@ -185,7 +211,11 @@ impl Server {
         shutdown: impl Future<Output = ()> + Send + 'static,
         handoff_pause: impl Future<Output = ()> + Send,
     ) -> ServeOutcome {
-        let (graceful, conns) = (CancellationToken::new(), TaskTracker::new());
+        let active = ActiveServerConns {
+            graceful: CancellationToken::new(),
+            stop: CancellationToken::new(),
+            conns: TaskTracker::new(),
+        };
         tokio::pin!(shutdown);
         tokio::pin!(handoff_pause);
         let handed_off = loop {
@@ -196,11 +226,12 @@ impl Server {
                 res = listener.accept() => match res {
                     Ok((tcp, remote)) => {
                         let _ = tcp.set_nodelay(true);
-                        let (srv, g) = (self.clone(), graceful.clone());
-                        conns.spawn(async move {
+                        let srv = self.clone();
+                        let (graceful, stop) = (active.graceful.clone(), active.stop.clone());
+                        active.conns.spawn(async move {
                             let mut ext = Extensions::new();
                             ext.insert(ConnectInfo(remote));
-                            srv.serve_io(tcp, ext, g, None).await;
+                            srv.serve_io(tcp, ext, graceful, stop, None).await;
                         });
                     }
                     Err(error) => {
@@ -213,11 +244,11 @@ impl Server {
         if handed_off {
             return ServeOutcome::HandedOff {
                 listener,
-                conns: ActiveServerConns { graceful, conns },
+                conns: active,
             };
         }
         drop(listener);
-        cancel_and_join(&graceful, &conns).await;
+        active.shutdown().await;
         ServeOutcome::Stopped
     }
 }
@@ -244,6 +275,10 @@ impl StreamService for Routes {
         if let Some(peer) = principal {
             ext.insert(peer);
         }
-        Box::pin(async move { Server(self).serve_io(io, ext, graceful, Some(kill)).await })
+        Box::pin(async move {
+            Server(self)
+                .serve_io(io, ext, graceful, kill.0, Some(kill.1))
+                .await
+        })
     }
 }

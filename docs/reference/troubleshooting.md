@@ -109,6 +109,19 @@ Loaded only for registered Project roots whose checkout trust is set to `all` (s
 | **`Bun is required` or `the TUI is not installed`** | You copied `~/.local/bin/hya` without `~/.local/lib/hya`, or ran `./target/debug/hya` without frontend dependencies. Re-run `hya update --force` (or `bun install --frozen-lockfile` inside `packages/hya-tui` and `packages/hya-tui-web` for source builds). |
 | **Need daemon or TUI crash logs** | Run `hya doctor`, inspect the daemon log with `hya server logs -n 50` (`-f` to follow), or check `~/.local/state/hya/hya.log` (`~/.local/state/hya/profiles/<name>/hya.log` under `--profile <name>`) for TUI/WebUI launcher errors. |
 
+#### Daemon holds the database but does not answer
+
+Use the same `--db` path as the ACP client. Before restarting, record the time, the last successful probe and the output of these commands.
+
+```sh
+hya server status --db "$DB"
+hya server logs -n 100 --db "$DB"
+```
+
+If HTTP health fails for a discovered daemon, `status` also asks its Unix control socket for status with a one-second timeout. A reply from the holder PID shows that the control socket still works. HTTP is required for ACP, so the command still exits with code 1. On macOS, set `PID` to the holder PID and run `sample "$PID" 5 -file threads.txt` to capture thread stacks. Check logs and samples for private data before sharing them.
+
+The daemon allows 30 seconds for the first request headers, gaps between HTTP request body frames and the opening control message. Stalled clients can temporarily exhaust file descriptors. Retry `status` after 30 seconds. If it still fails, try `hya server restart --timeout 12 --db "$DB"`. During final shutdown, the server gives outstanding TCP connections two seconds to drain. If restart still times out, `hya server stop --force --db "$DB"` followed by `hya server start --db "$DB"` can recover the server but may interrupt running work.
+
 ### Model, auth & permission issues
 
 | Symptom | Cause & fix |

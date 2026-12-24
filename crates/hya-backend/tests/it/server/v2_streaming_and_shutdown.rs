@@ -1815,6 +1815,44 @@ fn assert_stopping_last(frames: &[Value], reason: &str, label: &str) {
     );
 }
 
+#[tokio::test]
+async fn stalled_request_reads_expire_while_the_server_is_running() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpStream;
+
+    let state = base_state().await.build();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (addr, server) = serve_server(&build(state), async move { stopped.await.unwrap() }).await;
+    let mut preface = TcpStream::connect(addr).await.unwrap();
+    preface.write_all(b"PRI *").await.unwrap();
+    let mut upload = TcpStream::connect(addr).await.unwrap();
+    upload
+        .write_all(
+            b"POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+                     Content-Length: 100\r\nExpect: 100-continue\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut ack = [0; 25];
+    upload.read_exact(&mut ack).await.unwrap();
+    assert_eq!(&ack, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut response = String::new();
+        preface.read_to_string(&mut response).await.unwrap();
+        assert!(response.is_empty());
+        upload.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 4"), "{response}");
+    })
+    .await
+    .expect("stalled clients retained their sockets");
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
 async fn shutdown_closes_http_and_grpc_streams_with_reason_and_marks_health_unavailable() {
     let state = base_state().await.build();
     let shutdown = state.streams();

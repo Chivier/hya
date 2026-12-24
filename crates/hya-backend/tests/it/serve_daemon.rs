@@ -210,6 +210,86 @@ fn start_runs_a_detached_daemon_that_status_reports_restart_replaces_and_stop_en
     Ok(())
 }
 
+#[test]
+fn control_status_does_not_mask_an_unresponsive_http_listener() -> TestResult {
+    let scratch = Scratch::new("hya-daemon-control-status")?;
+    let db = scratch.db();
+    let started = run(&scratch, &db, &["start", "--json"])?;
+    assert_success("start", &started);
+    let pid = pid_of(&json(&started)?)?;
+    let _daemons = Daemons(vec![pid]);
+    // Keep the real lock and control socket, but point HTTP discovery at a
+    // listener that accepts TCP connections without sending a response.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let path = db.with_added_extension("server.json");
+    let mut discovery: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    discovery["url"] = Value::String(format!("http://{}", listener.local_addr()?));
+    std::fs::write(path, serde_json::to_vec(&discovery)?)?;
+    let out = run_bounded(
+        &mut serve(&scratch, &db, &["status", "--json"]),
+        Duration::from_secs(8),
+    )?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("does not answer HTTP health checks"), "{err}");
+    assert!(
+        err.contains(&format!("control socket answered for pid {pid}")),
+        "{err}"
+    );
+    assert_success("stop", &run(&scratch, &db, &["stop"])?);
+    Ok(())
+}
+
+#[test]
+fn restart_releases_the_database_with_an_incomplete_http_body() -> TestResult {
+    let scratch = Scratch::new("hya-daemon-half-written")?;
+    let db = scratch.db();
+    let started = run(&scratch, &db, &["start", "--json"])?;
+    assert_success("start", &started);
+    let info = json(&started)?;
+    let pid = pid_of(&info)?;
+    let mut daemons = Daemons(vec![pid]);
+    let url = info["url"].as_str().ok_or("no url")?;
+    let mut stuck = TcpStream::connect(authority(url)?)?;
+    stuck.set_read_timeout(Some(Duration::from_secs(5)))?;
+    // Wait until the JSON extractor is reading the body before requesting restart.
+    write!(
+        stuck,
+        "POST /v2/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+         Content-Length: 100\r\nExpect: 100-continue\r\n\r\n"
+    )?;
+    let mut ack = [0; 25];
+    stuck.read_exact(&mut ack)?;
+    assert_eq!(&ack, b"HTTP/1.1 100 Continue\r\n\r\n");
+    stuck.write_all(b"{")?;
+
+    let restarted = run_bounded(
+        &mut serve(&scratch, &db, &["restart", "--timeout", "5", "--json"]),
+        Duration::from_secs(15),
+    )?;
+    assert_success("restart", &restarted);
+    let next = pid_of(&json(&restarted)?)?;
+    daemons.0.push(next);
+    assert_ne!(pid, next);
+    let mut acp = crate::acp_cli::Acp::start(&scratch, &db)?;
+    assert!(acp.initialize_result().is_object());
+    let created = acp.call(
+        "session/new",
+        serde_json::json!({"cwd": scratch.0, "mcpServers": []}),
+    )?;
+    let id = created["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing session ID")?;
+    let deleted = acp.call("session/delete", serde_json::json!({"sessionId": id}))?;
+    assert!(deleted.get("result").is_some(), "{deleted}");
+    drop(acp);
+    let status = run(&scratch, &db, &["status", "--json"])?;
+    assert_eq!(pid_of(&json(&status)?)?, next);
+    assert_success("stop", &run(&scratch, &db, &["stop"])?);
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn server_status_accepts_a_foreign_owned_state_dir() -> TestResult {
