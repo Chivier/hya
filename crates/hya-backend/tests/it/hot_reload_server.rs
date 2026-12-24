@@ -2143,6 +2143,20 @@ fn tool_priority_file_is_maintained_and_edited_live() -> TestResult {
     assert_eq!(serving(&url)?, "from acme/a");
     expect(mine, "user")?;
 
+    // An editor that empties the file before it writes loses nothing.
+    let text = read();
+    let mut editor = std::fs::File::create(&file)?;
+    std::thread::sleep(Duration::from_millis(400));
+    std::io::Write::write_all(&mut editor, text.as_bytes())?;
+    drop(editor);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(read(), text);
+    // Deleting it returns every tool, without any other request.
+    std::fs::remove_file(&file)?;
+    expect(r#""acme/a", "builtin""#, "auto")?;
+    std::fs::write(&file, &text)?;
+    expect(mine, "user")?;
+
     // Back to hya, which puts the bundle that was installed last first.
     edit("\"user\"\n", "\"auto\"\n")?;
     expect(r#""acme/a", "builtin""#, "auto")?;

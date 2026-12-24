@@ -508,7 +508,7 @@ set_by = "user"
 | `<tool>.set_by` | `"auto"` or `"user"` | Who decides the order. An entry without this key is yours. |
 
 - **To change an order**, move the names in `providers`. `hya` then sets `set_by = "user"` and keeps your order. You can also add an entry yourself.
-- **To return a tool to `hya`**, set `set_by` to `"auto"` or delete the entry.
+- **To return a tool to `hya`**, set `set_by` to `"auto"` or delete the entry. To return every tool, delete or empty the file. `hya` waits a second before it writes a new one, because some editors empty a file before they save it.
 - **`auto` entries** follow the default order, so a newly installed bundle goes first. The entry disappears when only one provider is left.
 - **`user` entries** never change their order. New providers go to the end. Absent ones keep their place, and the entry stays when only one provider is left.
 

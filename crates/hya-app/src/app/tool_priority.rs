@@ -7,7 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,9 @@ const HEADER: &str = "\
 # To return a tool to hya, set set_by to \"auto\" or delete its entry.
 ";
 const PLUGIN: &str = "plugin:";
+/// An editor may empty the file before it writes the new text. Only a file
+/// that is still empty after this time was emptied by the user.
+pub(crate) const CONFIRM_EMPTY_AFTER: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -357,6 +361,9 @@ struct State {
     seen: Option<(u64, ConfigGeneration, Option<String>)>,
     /// The default order that the file was last brought up to date with.
     order: Option<ToolPriority>,
+    /// When the file was first seen empty or missing although hya wrote
+    /// entries to it, until a later look confirms it.
+    emptied: Option<Instant>,
     error: Option<String>,
 }
 
@@ -367,7 +374,7 @@ pub(crate) struct ToolPriorityFile {
     /// Whether this process runs with everything that is installed. Others
     /// only read the file.
     maintain: bool,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
 }
 
 impl ToolPriorityFile {
@@ -376,7 +383,7 @@ impl ToolPriorityFile {
             path: tool_priority_path(config_file),
             config_file: config_file.to_owned(),
             maintain: false,
-            state: Mutex::default(),
+            state: Arc::default(),
         }
     }
     pub(crate) fn maintained(mut self, maintain: bool) -> Self {
@@ -389,6 +396,21 @@ impl ToolPriorityFile {
     /// Why the order in use is not the one in the file, if it is not.
     pub(crate) fn error(&self) -> Option<String> {
         lock_unpoison(&self.state).error.clone()
+    }
+
+    /// Tells whether an empty file waits for another look, which `refresh`
+    /// leaves to the caller.
+    pub(crate) fn unconfirmed(&self) -> impl Fn() -> bool + Send + use<> {
+        let state = Arc::downgrade(&self.state);
+        move || {
+            let state = state.upgrade();
+            state.is_some_and(|state| lock_unpoison(&state).emptied.is_some())
+        }
+    }
+    /// Whether `raw` lacks every entry that hya wrote last.
+    fn is_emptied(&self, raw: Option<&str>) -> bool {
+        raw.is_none_or(|raw| raw.trim().is_empty())
+            && self.record().is_some_and(|record| !record.is_empty())
     }
 
     /// Bring the file and the order in use up to date. `installed` belongs to
@@ -414,9 +436,16 @@ impl ToolPriorityFile {
         if !force && state.seen.as_ref() == Some(&seen) {
             return false;
         }
+        let installed = installed.filter(|_| self.maintain);
+        if installed.is_some() && self.is_emptied(seen.2.as_deref()) {
+            let first = *state.emptied.get_or_insert_with(Instant::now);
+            if first.elapsed() < CONFIRM_EMPTY_AFTER {
+                return false;
+            }
+        }
+        state.emptied = None;
         let raw = seen.2.clone();
         state.seen = Some(seen);
-        let installed = installed.filter(|_| self.maintain);
         let (raw, entries) = match self.update(&mut state, runtime, installed, raw) {
             Ok(done) => done,
             Err(e) => {
@@ -475,7 +504,7 @@ impl ToolPriorityFile {
             state.order = Some(order);
             return Ok((raw, entries));
         }
-        match self.write(runtime, installed) {
+        match self.write(runtime, installed, raw.as_deref()) {
             Ok((text, entries, order)) => {
                 state.order = Some(order);
                 Ok((Some(text), entries))
@@ -491,10 +520,15 @@ impl ToolPriorityFile {
         &self,
         runtime: &RuntimeRegistry,
         installed: &VerifiedRegistrySnapshot,
+        first: Option<&str>,
     ) -> anyhow::Result<(String, Entries, ToolPriority)> {
         let _lock = lock_for(&self.path)?;
         // Another process may have written since the first look.
         let raw = read_opt(&self.path)?;
+        ensure!(
+            self.is_emptied(first) || !self.is_emptied(raw.as_deref()),
+            "it was just emptied"
+        );
         let edited = parse(&self.path, raw.as_deref().unwrap_or(""))?;
         let order = self.default_order(runtime, installed, &edited);
         let record = self.record();
