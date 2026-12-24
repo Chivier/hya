@@ -12,7 +12,7 @@ use toml_edit::{Array, DocumentMut, Item, Value};
 use super::config::permissions_file::path_for_config;
 use super::config::{read_opt, save_doc};
 use super::files::lock_for;
-use super::tool_priority::{check_providers, edit_providers, parse, remove_entry};
+use super::tool_priority::{check_providers, edit_providers, link_target, parse, remove_entry};
 use crate::engine::catalog_scope::canonical_project_path;
 use crate::engine::mount_table::ToolPriority;
 
@@ -30,39 +30,39 @@ pub fn project_tool_priority_path(root: &Path) -> PathBuf {
     root.join(".hya").join(FILE)
 }
 
-/// The physical `.hya` directory of a project, if there is one.
-fn directory(root: &Path) -> anyhow::Result<Option<PathBuf>> {
-    let dir = root.join(".hya");
-    let real = match dir.canonicalize() {
-        Ok(real) => real,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("open {}", dir.display())),
-    };
+/// The physical file, which need not exist. None without a `.hya` directory.
+/// Links are followed inside the project only, so that a repository can neither
+/// show nor change a file outside it.
+fn physical(root: &Path) -> anyhow::Result<Option<PathBuf>> {
+    let path = project_tool_priority_path(root);
+    let hya = root.join(".hya");
+    if let Err(e) = hya.canonicalize() {
+        return match e.kind() {
+            ErrorKind::NotFound => Ok(None),
+            _ => Err(e).with_context(|| format!("open {}", hya.display())),
+        };
+    }
+    let target = link_target(&path);
+    let dir = target.parent().context("no directory")?;
+    let dir = dir
+        .canonicalize()
+        .with_context(|| format!("open {}", path.display()))?;
     ensure!(
-        real.starts_with(root.canonicalize()?),
-        "{} is outside the project",
-        dir.display()
+        dir.starts_with(root.canonicalize()?),
+        "{} leads outside the project",
+        path.display()
     );
-    Ok(Some(real))
+    let file = dir.join(target.file_name().context("no file name")?);
+    match std::fs::symlink_metadata(&file) {
+        Ok(meta) => ensure!(meta.is_file(), "{} must be a regular file", path.display()),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
+    }
+    Ok(Some(file))
 }
 
-/// The text of the file. A link is refused, so that a repository can neither
-/// show nor change a file outside the project.
 fn read(root: &Path) -> anyhow::Result<Option<String>> {
-    let Some(dir) = directory(root)? else {
-        return Ok(None);
-    };
-    let file = dir.join(FILE);
-    match std::fs::symlink_metadata(&file) {
-        Ok(meta) => ensure!(
-            meta.is_file(),
-            "{} must be a regular file",
-            project_tool_priority_path(root).display()
-        ),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("open {}", file.display())),
-    }
-    read_opt(&file)
+    physical(root)?.map_or(Ok(None), |file| read_opt(&file))
 }
 
 fn parse_project(root: &Path, raw: &str) -> anyhow::Result<ToolPriority> {
@@ -170,30 +170,25 @@ impl ProjectPriorityEdit<'_> {
                 );
             }
         }
-        let Some(text) = edited(raw.as_deref().unwrap_or(""), tool, self.providers)? else {
-            if raw.is_some()
-                && let Some(dir) = directory(root)?
-            {
-                std::fs::remove_file(dir.join(FILE)).with_context(|| {
-                    format!("remove {}", project_tool_priority_path(root).display())
-                })?;
-            }
-            return Ok(());
-        };
-        if raw.as_ref() == Some(&text) {
+        let text = edited(raw.as_deref().unwrap_or(""), tool, self.providers)?;
+        if raw == text {
             return Ok(());
         }
-        let dir = match directory(root)? {
-            Some(dir) => dir,
-            None => {
-                std::fs::create_dir(root.join(".hya"))
-                    .with_context(|| format!("create {}", root.join(".hya").display()))?;
-                directory(root)?.context("the .hya directory is gone")?
-            }
-        };
-        // The rename replaces the name itself and never follows a link.
-        save_doc(&dir.join(FILE), &text)
-            .with_context(|| format!("write {}", project_tool_priority_path(root).display()))
+        let path = project_tool_priority_path(root);
+        let mut file = physical(root)?;
+        if file.is_none() {
+            let hya = root.join(".hya");
+            std::fs::create_dir(&hya).with_context(|| format!("create {}", hya.display()))?;
+            file = physical(root)?;
+        }
+        let file = file.context("the .hya directory is gone")?;
+        if text.is_none() && !path.is_symlink() {
+            return std::fs::remove_file(file)
+                .with_context(|| format!("remove {}", path.display()));
+        }
+        // The rename replaces the file that a link leads to, not the link.
+        save_doc(&file, &text.unwrap_or_default())
+            .with_context(|| format!("write {}", path.display()))
     }
 }
 

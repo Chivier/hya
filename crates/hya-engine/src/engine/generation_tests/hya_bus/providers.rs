@@ -103,7 +103,7 @@ impl Tool for Peek {
     }
 }
 
-/// Calls `peek` from inside another tool.
+/// Calls `peek`, or the tool in its input, from inside another tool.
 struct Outer;
 
 impl Tool for Outer {
@@ -116,9 +116,12 @@ impl Tool for Outer {
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
-        _: Value,
+        input: Value,
     ) -> BoxFuture<'a, Result<Value, ToolError>> {
-        Box::pin(async move { ctx.nested.call("peek", json!({ "path": "x" })).await })
+        Box::pin(async move {
+            let name = input["tool"].as_str().unwrap_or("peek");
+            ctx.nested.call(name, json!({ "path": "x" })).await
+        })
     }
 }
 
@@ -440,6 +443,26 @@ async fn a_nested_call_falls_back_like_a_call_of_the_turn() {
         bundle(&b, false, ToolPermission::ReadOnly),
         vec![
             FakeStep::tool_round("outer", json!({})),
+            FakeStep::text_round("done"),
+        ],
+    )
+    .await;
+    assert!(t.turn().await[0].is_err());
+    assert_eq!((a.runs(), b.runs(), t.builtin.runs()), (1, 0, 0));
+}
+
+#[tokio::test]
+async fn a_nested_call_that_names_its_provider_never_falls_back() {
+    // It cannot start, so a call fails.
+    let a = Peek::new(A, Run::Fail, 0);
+    let b = Peek::new(B, Run::Answer, usize::MAX);
+    let tool = format!("harness:tool/{}__peek", A.split_once('/').unwrap().1);
+    let mut t = Turns::new(
+        "main",
+        bundle(&a, false, ToolPermission::ReadOnly),
+        bundle(&b, false, ToolPermission::ReadOnly),
+        vec![
+            FakeStep::tool_round("outer", json!({ "tool": tool })),
             FakeStep::text_round("done"),
         ],
     )

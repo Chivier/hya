@@ -18,7 +18,7 @@ use crate::app::project_bundles::{contained_bundle_root, install_times};
 use crate::app::project_tool_priority::{
     ProjectPriorityEdit, containing_root, merge_project_priorities, read_project_priority,
 };
-use crate::app::tool_priority::{ToolOrder, ToolPriorityFile};
+use crate::app::tool_priority::{ToolOrder, ToolPriorityFile, bundle_offers};
 use crate::bundle::Bundle;
 use crate::bundle::installed::{BundleProfileOverrides, VerifiedRegistrySnapshot};
 use crate::bundle_tooling::project_install::project_bundles;
@@ -54,7 +54,7 @@ struct Offline {
     table: BusMountTable,
     /// The entries of the user's `tool-priority.toml`.
     orders: BTreeMap<String, ToolOrder>,
-    /// The mount points of all bundles, including disabled ones.
+    /// The tools of hya and all bundles, including disabled ones.
     known: BTreeSet<String>,
 }
 
@@ -64,33 +64,44 @@ impl Offline {
     }
 }
 
+/// hya with its own tools and agents only.
+fn builtin_runtime() -> Result<RuntimeRegistry> {
+    let agents = crate::app::builtin_agent_catalog()?;
+    Ok(RuntimeRegistry::new(
+        crate::app::bare_tool_registry(),
+        agents,
+    ))
+}
+
+/// The user's entries in `tool-priority.toml`, and those of the project with
+/// these fully trusted `roots`. As in the daemon, `--pure` ignores both.
+fn read_orders(
+    rt: &crate::app::RuntimeFlags,
+    roots: &[PathBuf],
+) -> Result<(BTreeMap<String, ToolOrder>, ToolPriority)> {
+    if rt.pure {
+        return Ok(Default::default());
+    }
+    let user = ToolPriorityFile::new(&active_config_path()).read()?;
+    let files = roots.iter().map(|root| read_project_priority(root));
+    let files: Vec<_> = files.collect::<Result<_>>()?;
+    Ok((user, merge_project_priorities(&files)))
+}
+
 /// The global table, or that of the project with these fully trusted `roots`.
 async fn build_offline_table(rt: &crate::app::RuntimeFlags, roots: &[PathBuf]) -> Result<Offline> {
     let mut nodes: Vec<MountNode> = Vec::new();
-    let builtin = |point: String| {
-        MountNode::new(
-            point,
+    for agent in crate::app::builtin_agent_catalog()?.selectable() {
+        nodes.push(MountNode::new(
+            format!("hya.agent/{}", agent.stable_id),
             "builtin",
             MountTopology::ExclusiveStack,
             ExecutionMode::Scoped,
             ScopeTier::Builtin,
-        )
-    };
-    for schema in crate::app::bare_tool_registry().schemas() {
-        nodes.push(builtin(format!("{TOOL_POINT}{}", schema.name)));
+        ));
     }
-    for agent in crate::app::builtin_agent_catalog()?.selectable() {
-        nodes.push(builtin(format!("hya.agent/{}", agent.stable_id)));
-    }
-    let mut known: BTreeSet<_> = nodes.iter().map(|n| n.point.clone()).collect();
-    // As in the daemon, `--pure` ignores bundles and every order.
-    if rt.pure {
-        return Ok(Offline {
-            table: BusMountTable::build(nodes, &ToolPriority::new()),
-            orders: BTreeMap::new(),
-            known,
-        });
-    }
+    let (mut offers, mut all_offers) = (Vec::new(), Vec::new());
+    let mut placed = BTreeMap::new();
 
     let selection = crate::app::builtin_selection_for(rt.bare, rt.bundles.as_deref())?;
     let profile = config::state_profile().unwrap_or_else(|_| "default".to_owned());
@@ -99,8 +110,7 @@ async fn build_offline_table(rt: &crate::app::RuntimeFlags, roots: &[PathBuf]) -
     let mut claimed = BTreeSet::new();
     let mut add = |bundle: &Bundle, enabled: bool, tier: ScopeTier, installed_at: i64| {
         let id = bundle.identity().id.as_str();
-        let exports = crate::bundle::effective_mounts(bundle).exports;
-        known.extend(exports.iter().map(|decl| decl.point.canonical()));
+        all_offers.extend(bundle_offers(bundle, installed_at));
         // A project bundle hides an installed one with its ID or namespace.
         let names = [id, bundle.namespace()].map(str::to_owned);
         if !enabled
@@ -112,7 +122,10 @@ async fn build_offline_table(rt: &crate::app::RuntimeFlags, roots: &[PathBuf]) -
         if tier == ScopeTier::Project {
             claimed.extend(names);
         }
-        for decl in exports {
+        placed.insert(id.to_owned(), (tier, installed_at));
+        offers.extend(bundle_offers(bundle, installed_at));
+        let mounts = crate::bundle::effective_mounts(bundle).exports.into_iter();
+        for decl in mounts.filter(|d| !d.point.canonical().starts_with(TOOL_POINT)) {
             let mut node =
                 MountNode::new(decl.point.canonical(), id, decl.topology, decl.mode, tier);
             node.replaces = decl.replaces;
@@ -124,7 +137,7 @@ async fn build_offline_table(rt: &crate::app::RuntimeFlags, roots: &[PathBuf]) -
             nodes.push(node);
         }
     };
-    for root in roots {
+    for root in roots.iter().filter(|_| !rt.pure) {
         let Some(dir) = contained_bundle_root(root)? else {
             continue;
         };
@@ -134,21 +147,39 @@ async fn build_offline_table(rt: &crate::app::RuntimeFlags, roots: &[PathBuf]) -
             add(project.bundle(), !rt.bare, ScopeTier::Project, time);
         }
     }
-    for prepared in &installed.bundles {
+    for prepared in installed.bundles.iter().filter(|_| !rt.pure) {
         let id = &prepared.bundle().identity().id;
         let time = installed.installed_at.get(id).copied().unwrap_or_default();
         let enabled = selection.is_enabled(id);
         add(prepared.bundle(), enabled, ScopeTier::Global, time);
     }
 
-    let orders = ToolPriorityFile::new(&active_config_path()).read()?;
+    // The names that tools have in a session, not those in their bundle.
+    let builtins = builtin_runtime()?.active_snapshot();
+    for (tool, providers) in builtins.default_tool_order(offers) {
+        for id in providers {
+            let (tier, time) = placed.get(&id).copied().unwrap_or((ScopeTier::Builtin, 0));
+            let mut node = MountNode::new(
+                format!("{TOOL_POINT}{tool}"),
+                id,
+                MountTopology::ExclusiveStack,
+                ExecutionMode::Scoped,
+                tier,
+            );
+            node.installed_at = time;
+            nodes.push(node);
+        }
+    }
+    let known = builtins
+        .default_tool_order(all_offers)
+        .into_keys()
+        .collect();
+
+    let (orders, project) = read_orders(rt, roots)?;
     let user = orders.iter().filter(|(_, order)| order.by_user);
     let user = user
         .map(|(tool, order)| (tool.clone(), order.providers.clone()))
         .collect();
-    let files = roots.iter().map(|root| read_project_priority(root));
-    let files: Vec<_> = files.collect::<Result<_>>()?;
-    let project = merge_project_priorities(&files);
     let order = layered_priority(&project, &user);
     Ok(Offline {
         table: BusMountTable::build(nodes, &order).with_scope_priority(project),
@@ -511,59 +542,90 @@ async fn installed_bundles() -> Result<VerifiedRegistrySnapshot> {
     Ok(registry.verified_profile(&profile).await?)
 }
 
+/// Apply the change in `request`, if it has one, and return the order that is
+/// in use in `dir`.
 async fn cmd_priority(
     request: pb::SetToolPriorityRequest,
+    dir: &Path,
     db: &str,
     rt: &crate::app::RuntimeFlags,
 ) -> Result<pb::BusMountEntry> {
     let show = !request.auto && request.providers.is_empty();
     let tool = request.tool.as_str();
-    // Without a directory, the daemon shows the global table.
-    let dir = Path::new(&request.directory);
-    if let Some(sdk) = daemon_with_config(db, dir).await? {
+    let offline = if let Some(sdk) = daemon_with_config(db, dir).await? {
         if !show {
             let reply = sdk.set_tool_priority(&request).await;
-            let reply = reply.with_context(|| format!("change the order of {tool}"))?;
-            return reply.mount.context("the daemon sent no order");
+            reply.with_context(|| format!("change the order of {tool}"))?;
         }
-        let mounts = sdk.list_bus_mounts(None, Some("tool"), false).await?.mounts;
+        let failed = match show {
+            true => "show the order in use",
+            false => "the order is saved, but showing it failed",
+        };
+        let shown = sdk.list_bus_mounts(None, Some("tool"), false).await;
+        let mounts = shown.context(failed)?.mounts;
+        let orders = offline_roots(db, dir).await;
+        let orders = orders.and_then(|roots| read_orders(rt, &roots));
         let point = format!("{TOOL_POINT}{tool}");
         if let Some(entry) = mounts.into_iter().find(|entry| entry.point == point) {
+            if let Err(e) = orders {
+                eprintln!("hya: the running daemon does not use this file: {e:#}");
+            }
             return Ok(entry);
         }
-        // None of its providers runs, so only the file knows the tool.
-    } else if !show && request.project {
-        let roots = registered_roots(db, Some(dir.to_owned())).await?;
-        let root = containing_root(&roots, dir)?;
-        let offline = build_offline_table(rt, &trusted_roots(&roots)?).await?;
-        let edit = ProjectPriorityEdit {
-            roots: &roots,
-            root: &root,
-            tool,
-            known: offline.known.contains(&format!("{TOOL_POINT}{tool}")),
-            providers: (!request.auto).then_some(request.providers.as_slice()),
-        };
-        edit.apply(&active_config_path(), || trusted_roots(&roots))?;
-    } else if !show {
-        let agents = crate::app::builtin_agent_catalog()?;
-        let runtime = RuntimeRegistry::new(crate::app::bare_tool_registry(), agents);
-        let installed = installed_bundles().await?;
-        let file = ToolPriorityFile::new(&active_config_path());
-        if request.auto {
-            file.reset_order(&runtime, &installed, tool)?;
-        } else {
-            file.set_order(&runtime, &installed, tool, &request.providers)?;
+        // None of its providers runs, so only the files know the tool.
+        let (orders, project) = orders?;
+        Offline {
+            table: BusMountTable::default().with_scope_priority(project),
+            orders,
+            known: BTreeSet::new(),
         }
-    }
-    let roots = if request.project {
-        offline_roots(db, dir).await?
     } else {
-        Vec::new()
+        if !show {
+            ensure!(!rt.pure, "--pure uses no order of tool providers");
+            change_offline(&request, dir, db, rt).await?;
+        }
+        build_offline_table(rt, &offline_roots(db, dir).await?).await?
     };
-    let offline = build_offline_table(rt, &roots).await?;
     let entry = bus_tool_entry(&offline.table, tool, &offline.orders());
-    ensure!(!entry.provider_order.is_empty(), "unknown tool {tool:?}");
+    // A changed tool is known, even if nothing that runs provides it.
+    ensure!(
+        !show || !entry.provider_order.is_empty(),
+        "unknown tool {tool:?}"
+    );
     Ok(entry)
+}
+
+async fn change_offline(
+    request: &pb::SetToolPriorityRequest,
+    dir: &Path,
+    db: &str,
+    rt: &crate::app::RuntimeFlags,
+) -> Result<()> {
+    let tool = request.tool.as_str();
+    if !request.project {
+        let (runtime, installed) = (builtin_runtime()?, installed_bundles().await?);
+        let file = ToolPriorityFile::new(&active_config_path());
+        return if request.auto {
+            file.reset_order(&runtime, &installed, tool)
+        } else {
+            file.set_order(&runtime, &installed, tool, &request.providers)
+        };
+    }
+    let roots = registered_roots(db, Some(dir.to_owned())).await?;
+    let root = containing_root(&roots, dir)?;
+    let trusted = trusted_roots(&roots)?;
+    let edit = ProjectPriorityEdit {
+        roots: &roots,
+        root: &root,
+        tool,
+        known: trusted.contains(&root)
+            && build_offline_table(rt, &trusted)
+                .await?
+                .known
+                .contains(tool),
+        providers: (!request.auto).then_some(request.providers.as_slice()),
+    };
+    edit.apply(&active_config_path(), || trusted_roots(&roots))
 }
 
 // --- Command entry point ---
@@ -675,16 +737,23 @@ pub(crate) async fn cmd_bus(
             json,
         } => {
             let tool = tool.trim_start_matches(TOOL_POINT).to_owned();
-            let directory = project.then(|| resolve_dir(directory)).transpose()?;
-            let directory = directory.unwrap_or_default();
+            let dir = resolve_dir(directory)?;
+            let changes = auto || !providers.is_empty();
             let request = pb::SetToolPriorityRequest {
                 tool,
                 providers,
                 auto,
                 project,
-                directory: directory.to_string_lossy().into_owned(),
+                directory: project
+                    .then(|| dir.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
             };
-            let entry = cmd_priority(request, db, rt).await?;
+            let entry = cmd_priority(request, &dir, db, rt).await?;
+            if changes && !project && entry.set_by() == pb::BusOrderSetBy::Project {
+                eprintln!(
+                    "hya: your order is saved, but this project has its own, which decides here; change it with --project"
+                );
+            }
             if json {
                 return print_json(&entry);
             }
@@ -739,11 +808,11 @@ mod tests {
             "hya bus inspect hya.tool/read --json",
             "hya bus conflicts",
             "hya bus priority grep acme/a --project --directory /p",
+            "hya bus priority grep --directory /p",
         ] {
             assert!(parses(cmd), "failed to parse `{cmd}`");
         }
         assert!(!parses("hya bus routes"));
-        assert!(!parses("hya bus priority grep --directory /p"));
     }
 
     #[test]

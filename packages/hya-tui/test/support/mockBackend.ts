@@ -198,6 +198,10 @@ export class FakeBackend {
   todos = new Map<string, TodoItem[]>(); mcpServers: McpServerStatus[]; savedRules: SavedRule[]
   agentModels: AgentModelState[]; modelEffortPrefs: ModelEffortPreference[]; bundles: BundleSummary[]
   busMounts: BusMountEntry[]; busConflicts: BusMountConflict[]; busDiagnostics: BusDiagnostic[]; busGeneration = "gen-1"; busProject = ""
+  /** Fails reads of the mounts. */
+  busReadError = ""
+  /** The global owner, where the open session has another one. */
+  busGlobalOwner = ""
   tuiExtensions: unknown[]; workflowsUnavailable: boolean; vcs: VcsStatus; diff: string
   files = new Map<string, Uint8Array>(); calls: RecordedCall[] = []
   bundleApi = new Map<string, BundleApiRoutes>(); busy = new Map<string, string>()
@@ -613,6 +617,7 @@ export class FakeBackend {
     }
     if (method === "GET" && path === "/v2/bundles") return jsonResponse({ bundles: this.bundles })
     if (method === "GET" && path === "/v2/bus/mounts") {
+      if (this.busReadError) return errorResponse(500, "internal", this.busReadError)
       const kind = url.searchParams.get("kind") ?? ""
       const conflictsOnly = url.searchParams.get("conflictsOnly") === "true"
       const mounts = this.busMounts.filter((mt) => (!kind || mt.kind === kind) && (!conflictsOnly || mt.status === "BUS_MOUNT_STATUS_CONFLICT" || mt.status === "BUS_MOUNT_STATUS_FALLBACK" || (mt.conflictingProviders?.length ?? 0) > 0))
@@ -634,7 +639,7 @@ export class FakeBackend {
       const top = mount.candidates.findIndex((c) => !c.unavailable)
       mount.candidates.forEach((c, i) => { c.active = i === top; c.shadowed = i > top })
       mount.activeOwner = mount.candidates[top]?.providerId ?? ""
-      return jsonResponse({ mount, generation: this.busGeneration })
+      return jsonResponse({ mount: { ...mount, activeOwner: this.busGlobalOwner || mount.activeOwner }, generation: this.busGeneration })
     }
     if (method === "GET" && path === "/v2/bus/conflicts") {
       return jsonResponse({ conflicts: this.busConflicts, sharedTools: this.busMounts.filter(isBusToolShared), diagnostics: this.busDiagnostics, generation: this.busGeneration })

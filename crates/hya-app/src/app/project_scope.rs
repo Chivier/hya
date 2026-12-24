@@ -26,7 +26,7 @@ use crate::app::project_tool_priority::{
     ProjectPriorityEdit, containing_root, merge_project_priorities, project_tool_priority_path,
     read_project_priority, untrusted,
 };
-use crate::app::tool_priority::{ToolOrder, ToolPriorityFile, bundle_offers};
+use crate::app::tool_priority::{CONFIRM_EMPTY_AFTER, ToolOrder, ToolPriorityFile, bundle_offers};
 use crate::app::{runtime_reconcile::RuntimeReconciler, runtime_source::ReconcileError};
 use crate::bundle::installed::BundleProfileOverrides;
 use crate::bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
@@ -390,7 +390,7 @@ impl ProjectScopeRefresh {
     /// it is disabled.
     async fn offers_tool(&self, key: &ScopeKey, tool: &str) -> bool {
         let has = |catalog: &PreparedCatalog| {
-            bundle_offers(catalog, 0)
+            bundle_offers(catalog.bundle(), 0)
                 .iter()
                 .any(|offer| offer.tool == tool)
         };
@@ -411,8 +411,30 @@ impl ProjectScopeRefresh {
     }
     fn sync_tool_priority(&self, runtime: &RuntimeRegistry, force: bool) -> bool {
         let base = self.installed.base_catalogs();
-        self.tool_priority
-            .refresh(runtime, base.registry.as_deref(), base.revision, force)
+        let unconfirmed = self.tool_priority.unconfirmed();
+        let known = unconfirmed();
+        let changed =
+            self.tool_priority
+                .refresh(runtime, base.registry.as_deref(), base.revision, force);
+        if !known
+            && unconfirmed()
+            && let Ok(tokio) = tokio::runtime::Handle::try_current()
+        {
+            let look_again = self.changes.invalidator();
+            tokio.spawn(async move {
+                // A pass that runs now may miss the call, so repeat it.
+                let mut delay = CONFIRM_EMPTY_AFTER;
+                loop {
+                    tokio::time::sleep(delay).await;
+                    if !unconfirmed() {
+                        break;
+                    }
+                    look_again();
+                    delay *= 2;
+                }
+            });
+        }
+        changed
     }
     pub(crate) fn with_permissions(mut self, permissions: Option<RuntimePermissions>) -> Self {
         self.permissions = permissions;

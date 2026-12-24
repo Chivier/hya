@@ -1,13 +1,26 @@
 """Negative and positive fixtures for the release SDK and driver checks."""
 import json
 from pathlib import Path
+import re
 import runpy
 import tempfile
 import unittest
 
 
 prepare = runpy.run_path("scripts/prepare-bus-sdk.py")["prepare"]
+validate_mount_point = runpy.run_path("scripts/check-bus.py")["validate_mount_point"]
 check_runs = runpy.run_path("scripts/test-bus-drivers.py")["check_runs"]
+
+
+class MountGate(unittest.TestCase):
+    def test_knows_every_system_mount_kind(self):
+        source = Path("../crates/hya-domain/src/domain/bus_mount.rs").read_text()
+        kinds = re.findall(r'Self::\w+ => "(\w+)"', source.split("fn as_str")[1].split("fn parse")[0])
+        self.assertIn("events", kinds)
+        for kind in kinds:
+            validate_mount_point("test", f"hya.{kind}/target")
+        with self.assertRaises(ValueError):
+            validate_mount_point("test", "hya.unknown/target")
 
 
 class SdkGate(unittest.TestCase):

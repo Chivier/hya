@@ -22,6 +22,7 @@ SYSTEM_MOUNT_KINDS = {
     "skill",
     "agent",
     "command",
+    "events",
 }
 MOUNT_TOPOLOGIES = {"exclusive", "pipeline", "fan_out"}
 MOUNT_MODES = {"pure", "scoped"}

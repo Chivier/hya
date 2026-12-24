@@ -174,11 +174,23 @@ fn a_link_cannot_lead_outside_the_project() {
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
     };
     symlink(&outside, h.root.join(".hya")).unwrap();
-    check("is outside the project");
+    check("leads outside the project");
     std::fs::remove_file(h.root.join(".hya")).unwrap();
     std::fs::create_dir(h.root.join(".hya")).unwrap();
     symlink(&target, h.file()).unwrap();
-    check("must be a regular file");
+    check("leads outside the project");
+    std::fs::remove_file(h.file()).unwrap();
+
+    // An edit through a link inside the project keeps the link.
+    let config = h.root.join("order.toml");
+    std::fs::write(&config, text).unwrap();
+    symlink("../order.toml", h.file()).unwrap();
+    h.set("grep", &["acme/a"]).unwrap();
+    assert_eq!(read_project_priority(&h.root).unwrap()["grep"], ["acme/a"]);
+    assert!(std::fs::read_to_string(&config).unwrap().contains("acme/a"));
+    h.remove("grep").unwrap();
+    assert!(h.file().is_symlink() && config.is_file());
+    assert!(read_project_priority(&h.root).unwrap().is_empty());
     std::fs::remove_file(h.file()).unwrap();
 
     // A dangling link is not followed either.

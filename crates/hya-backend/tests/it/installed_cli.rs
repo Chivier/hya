@@ -602,7 +602,6 @@ async fn install_prepared_native(
                 source_digest: [salt; 32],
                 prepared_digest: prepared.digest().to_string(),
                 prepared_bytes: prepared.bytes().to_vec(),
-                installed_at: i64::from(salt),
             },
         )
         .await?;

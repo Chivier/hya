@@ -87,10 +87,15 @@ impl ServerReloader {
         self.catalog_refresh.watch_global();
         let reloader = Arc::clone(self);
         self.state.spawn_background_until_drained(async move {
+            let mut changed = notify.notified();
             loop {
-                notify.notified().await;
+                changed.await;
                 // Coalesce burst writes briefly (e.g. editor rename/save sequences).
                 tokio::time::sleep(Duration::from_millis(75)).await;
+                // Listen before reading, so a change during the reload starts another one.
+                changed = notify.notified();
+                // The change may have created a directory of a watched file.
+                reloader.catalog_refresh.watch_global();
                 if let Err(err) = reloader.reconcile_from_fs().await {
                     tracing::debug!(target: LOG_TARGET, error = %err.message(), "background file-watch reload skipped");
                 }

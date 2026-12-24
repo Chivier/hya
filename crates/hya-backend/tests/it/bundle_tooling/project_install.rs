@@ -284,6 +284,14 @@ fn a_project_bundle_keeps_its_install_time_until_it_is_removed() {
     install("acme/copied", "2.0.0", DENY);
     assert_eq!(time("acme/copied"), None);
 
+    // The clock went back since the last install.
+    let ahead = time("acme/one").unwrap() + 3_600_000;
+    let recorded = std::collections::BTreeMap::from([("acme/two", two), ("acme/one", ahead)]);
+    let file = dir.join(".install-times.json");
+    std::fs::write(file, serde_json::to_string(&recorded).unwrap()).unwrap();
+    install("acme/late", "1.0.0", DENY);
+    assert_eq!(time("acme/late"), Some(ahead + 1));
+
     // A displaced bundle takes its time with it.
     let rival = bundle_files("acme/rival", "two", "1.0.0", "Rival.");
     install_project_bundle(&dir, rival, &[], OVERWRITE).unwrap();

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::bundle::installed::UnreadableBundleRegistryRecord;
-use crate::bundle::{BundleSource, SourceFile, prepare::prepare_package};
+use crate::bundle::{BundleSource, PreparedCatalog, SourceFile, prepare::prepare_package};
 use crate::engine::{RuntimeSource, RuntimeSourceExport, RuntimeSourceId};
 use crate::tool::{Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry};
 use futures::future::BoxFuture;
@@ -70,6 +70,11 @@ impl Host {
     fn refresh(&self) -> bool {
         let installed = Some(&self.installed);
         self.file.refresh(&self.runtime, installed, 1, true)
+    }
+    /// The look that follows a first one at an empty file.
+    fn confirm(&self) {
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        self.refresh();
     }
     /// The next process, which knows only what is on disk.
     fn restart(&mut self) {
@@ -268,7 +273,61 @@ fn auto_or_a_deleted_entry_returns_the_tool() {
     h.refresh();
     std::fs::remove_file(h.path()).unwrap();
     h.refresh();
+    h.confirm();
     h.expect(&auto);
+    assert_eq!(h.in_use().last().unwrap(), "builtin");
+}
+
+#[test]
+fn a_file_that_an_editor_just_emptied_is_not_written() {
+    use std::io::Write as _;
+    let mut h = Host::new();
+    h.install("acme/a", 1, "grep");
+    h.refresh();
+    let (auto, list) = (h.text(), r#"["acme/a", "builtin"]"#);
+    let mine = auto.replace(list, r#"["builtin", "acme/a"]"#);
+    // The first edit, and one of an entry that belongs to the user.
+    let next = mine.replace("\"auto\"\n", "\"user\"\n# mine\n");
+    for text in [mine, next] {
+        let mut editor = std::fs::File::create(h.path()).unwrap();
+        for _ in 0..2 {
+            assert!(!h.refresh(), "the order in use stays");
+            assert_eq!(h.text(), "");
+        }
+        editor.write_all(text.as_bytes()).unwrap();
+        drop(editor);
+        h.confirm();
+        h.expect(&["grep: builtin acme/a (user)"]);
+        assert_eq!(h.in_use()[0], "builtin");
+    }
+    assert!(h.text().ends_with("# mine\n"));
+    // It stays empty, so the user returned the tools.
+    std::fs::write(h.path(), "").unwrap();
+    h.refresh();
+    h.confirm();
+    h.expect(&["grep: acme/a builtin (auto)"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_file_is_written_at_its_target() {
+    let mut h = Host::new();
+    let dotfiles = h.dir.path().join("dotfiles");
+    std::fs::create_dir(&dotfiles).unwrap();
+    // The target does not exist yet.
+    std::os::unix::fs::symlink("dotfiles/order.toml", h.path()).unwrap();
+    for id in ["acme/a", "acme/b"] {
+        h.install(id, 1, "grep");
+        h.refresh();
+        assert!(h.path().is_symlink());
+        let target = std::fs::read_to_string(dotfiles.join("order.toml")).unwrap();
+        assert!(target.contains(id), "{target}");
+    }
+    h.set("grep", &["builtin"]).unwrap();
+    let link = std::fs::read_link(h.path()).unwrap();
+    assert_eq!(link, Path::new("dotfiles/order.toml"));
+    // Only the file itself is there, and none that hya keeps for itself.
+    assert_eq!(std::fs::read_dir(&dotfiles).unwrap().count(), 1);
 }
 
 #[test]

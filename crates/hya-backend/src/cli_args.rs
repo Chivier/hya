@@ -292,8 +292,8 @@ cli_enums! {
             #[arg(help = "Tool name, such as grep")] tool: String,
             #[arg(value_name = "PROVIDER", help = "New order, highest first")] providers: Vec<String>,
             #[arg(long, conflicts_with = "providers", help = "Return the tool to hya, which uses the default order")] auto: bool,
-            #[arg(long, help = "Use the order of the project instead of yours (needs full trust to change it)")] project: bool,
-            #[arg(long, value_name = "DIR", requires = "project", help = "Directory in the project [default: current directory]")] directory: Option<PathBuf>,
+            #[arg(long, help = "Change the order of the project instead of yours (needs full trust)")] project: bool,
+            #[arg(long, value_name = "DIR", help = "Directory whose order is shown or whose project is changed [default: current directory]")] directory: Option<PathBuf>,
             #[arg(long)] json: bool,
         },
         #[command(about = "List unresolved mount conflicts, tools with several providers, and diagnostics")]

@@ -147,8 +147,14 @@ impl FileChanges {
             .flatten()
     }
     pub(crate) fn invalidate(&self) {
-        self.generation.fetch_add(1, Ordering::Release);
-        self.notify.notify_waiters();
+        self.invalidator()();
+    }
+    pub(crate) fn invalidator(&self) -> impl Fn() + Send + use<> {
+        let (generation, notify) = (Arc::clone(&self.generation), Arc::clone(&self.notify));
+        move || {
+            generation.fetch_add(1, Ordering::Release);
+            notify.notify_waiters();
+        }
     }
     pub(crate) fn subscribe_notify(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.notify)

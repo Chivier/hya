@@ -317,7 +317,6 @@ async fn install_host_peer(registry: &BundleRegistry, catalog: &PreparedCatalog,
                 source_digest: [revision; 32],
                 prepared_digest: catalog.digest().to_owned(),
                 prepared_bytes: catalog.bytes().to_vec(),
-                installed_at: revision.into(),
             },
         )
         .await
