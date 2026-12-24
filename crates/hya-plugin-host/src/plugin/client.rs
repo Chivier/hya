@@ -13,13 +13,15 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::plugin::bus_stream::{
-    BusReverseHandler, BusStreamHandle, BusStreams, METHOD_BUS_DISCOVER, METHOD_BUS_INVOKE,
-    METHOD_BUS_INVOKE_NEXT, METHOD_BUS_STREAM_CLOSE, METHOD_BUS_STREAM_CREDIT,
-    METHOD_BUS_STREAM_FRAME, METHOD_BUS_STREAM_OPEN, close_params, decode_frame, register_stream,
+    BUS_STREAM_RECORD_BYTES, BusReverseHandler, BusStreamHandle, BusStreams, METHOD_BUS_DISCOVER,
+    METHOD_BUS_INVOKE, METHOD_BUS_INVOKE_NEXT, METHOD_BUS_STREAM_CLOSE, METHOD_BUS_STREAM_CREDIT,
+    METHOD_BUS_STREAM_FRAME, METHOD_BUS_STREAM_OPEN, OVERSIZED_RECORD, decode_frame, fail_stream,
+    frame_line_bytes, register_stream,
 };
 use crate::plugin::child_io::codec::{FrameError, MAX_LINE_BYTES};
 use crate::plugin::child_io::rpc::scope_reverse_rpc;
-use crate::plugin::child_io::{ChildReaper, StdioTransport, lock, spawn_child};
+use crate::plugin::child_io::writer::WriterLane;
+use crate::plugin::child_io::{ChildReaper, SpawnedHandler, StdioTransport, lock, spawn_child};
 use crate::plugin::messages::{
     ActivationMetadata, ApiRequestParams, ApiRequestResult, BusStreamOpenParams,
     BusStreamOpenResult, FULL_HISTORY_FRAME_BYTES, HostCapabilityParams, HostInfo,
@@ -43,6 +45,14 @@ use hya_plugin_wire::PluginError;
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The child's reader must not wait for the child's input pipe.
+fn notify_later(writer: &WriterLane, notice: JsonRpcNotification) -> Option<SpawnedHandler> {
+    let writer = writer.clone();
+    Some(Box::pin(async move {
+        let _ = writer.reply(&notice).await;
+    }))
+}
 
 type Capabilities = Arc<StdMutex<HashMap<String, RegisteredCapability>>>;
 // Bound both bursts of small deltas and queued wire bytes. One extra channel
@@ -354,9 +364,10 @@ impl PluginClient {
         let bus_streams: BusStreams = Arc::new(StdMutex::new(Some(HashMap::new())));
         let bstreams = bus_streams.clone();
         let close_bstreams = bus_streams.clone();
+        let oversized_bstreams = bus_streams.clone();
         let bus_handler: Arc<StdMutex<Option<Arc<dyn BusReverseHandler>>>> = Arc::default();
         let bhandler = bus_handler.clone();
-        let io = StdioTransport::new_with_on_close(
+        let io = StdioTransport::new_with_hooks(
             r,
             w,
             move |bytes, pri, closer| {
@@ -422,23 +433,13 @@ impl PluginClient {
                             .ok_or_else(|| PluginError::Json("missing bus stream_id".into()))?
                             .to_owned();
                         let frame = decode_frame(&n.params).map_err(PluginError::Json)?;
-                        let mut guard = lock(&bstreams);
-                        if let Some(map) = guard.as_mut()
-                            && let Some(stream) = map.get(&stream_id)
-                            && let Err(reason) = stream.deliver_frame(frame)
-                            && let Some(stream) = map.remove(&stream_id)
-                        {
-                            stream.close(codes::INTERNAL_ERROR, Some(reason.into()));
-                            let close_note = JsonRpcNotification::new(
-                                METHOD_BUS_STREAM_CLOSE,
-                                close_params(&stream_id, codes::INTERNAL_ERROR, Some(reason)),
-                            );
-                            let writer = pri.clone();
-                            return Ok(Some(Box::pin(async move {
-                                let _ = writer.reply(&close_note).await;
-                            })));
-                        }
-                        return Ok(None);
+                        let delivered = lock(&bstreams)
+                            .as_ref()
+                            .and_then(|map| map.get(&stream_id))
+                            .map_or(Ok(()), |stream| stream.deliver_frame(frame));
+                        return Ok(delivered.err().and_then(|reason| {
+                            notify_later(pri, fail_stream(&bstreams, &stream_id, reason)?)
+                        }));
                     }
                     Frame::Notification(n) if n.method == METHOD_BUS_STREAM_CREDIT => {
                         let stream_id = n.params["stream_id"]
@@ -513,6 +514,13 @@ impl PluginClient {
                         closer.close(e.into());
                     }
                 })))
+            },
+            move |route, err, pri| match (route.method.as_deref(), route.stream_id) {
+                (Some(METHOD_BUS_STREAM_FRAME), Some(id)) => {
+                    let notice = fail_stream(&oversized_bstreams, &id, OVERSIZED_RECORD);
+                    Ok(notice.and_then(|notice| notify_later(pri, notice)))
+                }
+                _ => Err(err),
             },
             move |err| {
                 let reason = err.to_string();
@@ -682,12 +690,17 @@ impl PluginClient {
     }
 
     /// Open a credit-windowed bidirectional bus stream with this JS child.
-    /// Returns once the child has accepted it.
+    /// Returns once the child has accepted it. A record with more than
+    /// `record_bytes` of payload ends the stream and nothing else.
     pub async fn open_bus_stream(
         &self,
         params: BusStreamOpenParams,
+        record_bytes: usize,
         timeout: Duration,
     ) -> Result<BusStreamHandle, PluginError> {
+        let record_bytes = record_bytes.min(BUS_STREAM_RECORD_BYTES);
+        self.io
+            .raise_notification_limit(frame_line_bytes(record_bytes));
         let window = params.initial_credit;
         let stream_id = params
             .stream_id
@@ -698,6 +711,7 @@ impl PluginClient {
             Arc::clone(&self.io),
             Arc::clone(&self.bus_streams),
             window,
+            record_bytes,
         );
         register_stream(&self.bus_streams, stream_id.clone(), active)?;
         let res = self
@@ -1086,6 +1100,7 @@ mod tests {
                         session: None,
                         host_capability: None,
                     },
+                    1024,
                     Duration::from_secs(2),
                 )
                 .await
@@ -1146,7 +1161,7 @@ mod tests {
             host_capability: None,
         };
         let (stream, ()) = tokio::join!(
-            client.open_bus_stream(params, Duration::from_secs(5)),
+            client.open_bus_stream(params, 1024, Duration::from_secs(5)),
             async {
                 let open: Value =
                     serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
@@ -1184,6 +1199,177 @@ mod tests {
             close["params"],
             json!({"stream_id":"s","code":0,"reason":"over"})
         );
+    }
+
+    /// A child that the test drives by hand.
+    struct Child {
+        lines: tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        out: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    }
+
+    impl Child {
+        fn connect() -> (PluginClient, Self) {
+            let (host, child) = duplex(1 << 16);
+            let (read, write) = tokio::io::split(host);
+            let (lines, out) = tokio::io::split(child);
+            let lines = BufReader::new(lines).lines();
+            (PluginClient::new(read, write), Self { lines, out })
+        }
+
+        async fn next(&mut self) -> serde_json::Value {
+            let line = tokio::time::timeout(Duration::from_secs(10), self.lines.next_line());
+            serde_json::from_str(&line.await.unwrap().unwrap().unwrap()).unwrap()
+        }
+
+        async fn write(&mut self, line: &str) {
+            self.out.write_all(line.as_bytes()).await.unwrap();
+            self.out.write_all(b"\n").await.unwrap();
+        }
+
+        /// Open a stream whose windows are `credit` frames both ways.
+        async fn open(
+            &mut self,
+            client: &PluginClient,
+            id: &str,
+            credit: u32,
+            record_bytes: usize,
+        ) -> crate::plugin::BusStreamHandle {
+            let accept = async {
+                let open = self.next().await;
+                let result = json!({ "stream_id": id, "initial_credit": credit });
+                let reply = json!({ "jsonrpc": "2.0", "id": open["id"], "result": result });
+                self.write(&reply.to_string()).await;
+            };
+            let open = client.open_bus_stream(
+                bus_params(id, credit),
+                record_bytes,
+                Duration::from_secs(5),
+            );
+            tokio::join!(open, accept).0.unwrap()
+        }
+    }
+
+    fn bus_params(id: &str, credit: u32) -> crate::plugin::messages::BusStreamOpenParams {
+        crate::plugin::messages::BusStreamOpenParams {
+            stream_id: Some(id.into()),
+            mount_point: Some("demo.eval/verify".parse().unwrap()),
+            exact: None,
+            preferred_provider: None,
+            initial_credit: credit,
+            metadata: serde_json::Value::Null,
+            session: None,
+            host_capability: None,
+        }
+    }
+
+    fn bus_frame(seq: u64, bytes: usize) -> crate::plugin::BusStreamFrame {
+        crate::plugin::BusStreamFrame {
+            seq,
+            flags: 0,
+            payload: vec![b'x'; bytes],
+        }
+    }
+
+    /// The child grants credit only after the host has taken many more frames.
+    #[tokio::test]
+    async fn a_bus_stream_receives_while_its_sender_waits_for_credit() {
+        use crate::plugin::BusStreamEvent;
+        let (client, mut child) = Child::connect();
+        let (sender, mut receiver) = child.open(&client, "s", 2, 1024).await.split();
+        let all = async {
+            tokio::join!(
+                async {
+                    for seq in 1..=3 {
+                        sender.send(&bus_frame(seq, 1)).await.unwrap();
+                    }
+                },
+                async {
+                    for seq in 1..=9 {
+                        let event = receiver.recv().await;
+                        assert_eq!(event, Some(BusStreamEvent::Data(bus_frame(seq, 1))));
+                    }
+                },
+                async {
+                    let (mut window, mut frames) = (2, 0);
+                    for seq in 1..=9 {
+                        while window == 0 {
+                            let note = child.next().await;
+                            match note["params"]["credit"].as_u64() {
+                                Some(credit) => window += credit,
+                                None => frames += 1,
+                            }
+                        }
+                        window -= 1;
+                        child
+                            .write(&format!(
+                                r#"{{"jsonrpc":"2.0","method":"bus/stream_frame","params":{{"stream_id":"s","seq":{seq},"payload_base64":"eA=="}}}}"#
+                            ))
+                            .await;
+                    }
+                    assert_eq!(frames, 2, "the third frame has no credit yet");
+                    child
+                        .write(r#"{"jsonrpc":"2.0","method":"bus/stream_credit","params":{"stream_id":"s","credit":1}}"#)
+                        .await;
+                }
+            );
+        };
+        tokio::time::timeout(Duration::from_secs(10), all)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_oversized_bus_record_fails_only_its_stream() {
+        use crate::plugin::{BUS_STREAM_RECORD_BYTES, BusStreamEvent};
+        const RECORD: usize = 900_000;
+        let (client, mut child) = Child::connect();
+        let mut kept = child
+            .open(&client, "kept", 4, BUS_STREAM_RECORD_BYTES)
+            .await;
+        let encoded = |bytes: usize| "eHh4".repeat(bytes / 3);
+        // The parameters may come in any order.
+        let frame = |id: &str, bytes: usize| {
+            format!(
+                r#"{{"params":{{"payload_base64":"{}","seq":1,"stream_id":"{id}"}},"method":"bus/stream_frame","jsonrpc":"2.0"}}"#,
+                encoded(bytes)
+            )
+        };
+        for (n, bytes) in [RECORD + 3, 2 * BUS_STREAM_RECORD_BYTES]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("s{n}");
+            let mut stream = child.open(&client, &id, 4, RECORD).await;
+            let (within, over) = (frame(&id, RECORD), frame(&id, bytes));
+            let (event, ()) = tokio::join!(stream.recv(), child.write(&within));
+            assert_eq!(event, Some(BusStreamEvent::Data(bus_frame(1, RECORD))));
+            let (event, ()) = tokio::join!(stream.recv(), child.write(&over));
+            let Some(BusStreamEvent::Closed(end)) = event else {
+                panic!("expected a close, got {event:?}");
+            };
+            assert_eq!(end.code, crate::plugin::protocol::codes::INTERNAL_ERROR);
+            let note = child.next().await;
+            assert_eq!(note["method"], "bus/stream_close");
+            assert_eq!(note["params"]["stream_id"], id.as_str());
+            // A late frame of the ended stream is dropped.
+            child.write(&over).await;
+
+            // The host does not write such a record either.
+            let limited = child.open(&client, "limited", 4, RECORD).await;
+            let sent = limited.send(&bus_frame(1, RECORD + 1)).await;
+            assert!(matches!(sent, Err(PluginError::OversizedLine(_))));
+            limited.close(0, None);
+            assert_eq!(child.next().await["method"], "bus/stream_close");
+        }
+        // The largest record of all still fits, and the connection is intact.
+        let most = BUS_STREAM_RECORD_BYTES / 3 * 3;
+        let line = frame("kept", most);
+        assert!(line.len() < 16 * 1024 * 1024);
+        let (event, ()) = tokio::join!(kept.recv(), child.write(&line));
+        assert_eq!(event, Some(BusStreamEvent::Data(bus_frame(1, most))));
+        assert!(!client.is_closed());
+        kept.send(&bus_frame(1, 1)).await.unwrap();
+        assert_eq!(child.next().await["params"]["stream_id"], "kept");
     }
 
     async fn shutdown_joins_child_host_capability_requests() {

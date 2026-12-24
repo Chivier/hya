@@ -345,9 +345,10 @@ impl PluginConn {
     pub async fn open_bus_stream(
         &self,
         params: BusStreamOpenParams,
+        record_bytes: usize,
         timeout: Duration,
     ) -> Result<BusStreamHandle, PluginError> {
-        self.with_client(|c| async move { c.open_bus_stream(params, timeout).await })
+        self.with_client(|c| async move { c.open_bus_stream(params, record_bytes, timeout).await })
             .await
     }
 

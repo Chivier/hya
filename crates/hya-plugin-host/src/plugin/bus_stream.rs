@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::plugin::child_io::{StdioTransport, codec::FrameError, lock};
-use crate::plugin::protocol::JsonRpcError;
+use crate::plugin::protocol::{JsonRpcError, JsonRpcNotification, codes};
 pub use crate::tool::host_runtime::BusStreamFrame;
 use hya_plugin_wire::PluginError;
 pub use hya_plugin_wire::messages::{
@@ -16,6 +16,20 @@ pub use hya_plugin_wire::messages::{
     METHOD_BUS_INVOKE, METHOD_BUS_INVOKE_NEXT, METHOD_BUS_STREAM_CLOSE, METHOD_BUS_STREAM_CREDIT,
     METHOD_BUS_STREAM_FRAME, METHOD_BUS_STREAM_OPEN,
 };
+
+/// Largest JSON line that carries a frame in either direction, the limit that
+/// JS adapters set for their input.
+const FRAME_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Room in that line for everything except the payload.
+const FRAME_ENVELOPE_BYTES: usize = 4096;
+/// Largest payload whose base64 text fits in one line.
+pub const BUS_STREAM_RECORD_BYTES: usize = (FRAME_LINE_BYTES - FRAME_ENVELOPE_BYTES) / 4 * 3;
+pub(crate) const OVERSIZED_RECORD: &str = "bus stream frame exceeds the stream's record limit";
+
+/// Line length that admits every frame with at most `record_bytes` of payload.
+pub(crate) fn frame_line_bytes(record_bytes: usize) -> usize {
+    record_bytes.div_ceil(3) * 4 + FRAME_ENVELOPE_BYTES
+}
 
 /// Reverse handler attached to a [`PluginClient`] for JS -> host `bus/*` requests.
 #[async_trait]
@@ -43,10 +57,14 @@ pub struct BusStreamClosed {
 pub(crate) struct ActiveBusStream {
     tx: mpsc::Sender<BusStreamEvent>,
     send_credits: Arc<Semaphore>,
+    record_bytes: usize,
 }
 
 impl ActiveBusStream {
     pub(crate) fn deliver_frame(&self, frame: BusStreamFrame) -> Result<(), &'static str> {
+        if frame.payload.len() > self.record_bytes {
+            return Err(OVERSIZED_RECORD);
+        }
         // The last slot is for `close`, which must not find the queue full.
         if self.tx.capacity() <= 1 {
             return Err("bus stream receive window exceeded");
@@ -70,6 +88,21 @@ impl ActiveBusStream {
 
 pub(crate) type BusStreams = Arc<StdMutex<Option<HashMap<String, ActiveBusStream>>>>;
 
+/// End one stream after a frame that it cannot accept, and return the notice
+/// for the child. A stream that has already ended needs none.
+pub(crate) fn fail_stream(
+    streams: &BusStreams,
+    stream_id: &str,
+    reason: &str,
+) -> Option<JsonRpcNotification> {
+    let stream = lock(streams).as_mut()?.remove(stream_id)?;
+    stream.close(codes::INTERNAL_ERROR, Some(reason.to_owned()));
+    Some(JsonRpcNotification::new(
+        METHOD_BUS_STREAM_CLOSE,
+        close_params(stream_id, codes::INTERNAL_ERROR, Some(reason)),
+    ))
+}
+
 /// Bidirectional credit-windowed stream handle connected to a JS `ProcessBus` v2 child.
 /// Dropping it closes the stream.
 pub struct BusStreamHandle {
@@ -83,6 +116,7 @@ pub struct BusStreamSender {
     io: Arc<StdioTransport<PluginError>>,
     bus_streams: BusStreams,
     send_credits: Arc<Semaphore>,
+    record_bytes: usize,
 }
 
 /// The receiving half. It still yields queued frames after a close.
@@ -100,6 +134,7 @@ impl BusStreamHandle {
         io: Arc<StdioTransport<PluginError>>,
         bus_streams: BusStreams,
         window: u32,
+        record_bytes: usize,
     ) -> (Self, ActiveBusStream) {
         let window = window.max(1);
         let (tx, rx) = mpsc::channel((window as usize).saturating_add(1));
@@ -107,6 +142,7 @@ impl BusStreamHandle {
         let active = ActiveBusStream {
             tx,
             send_credits: Arc::clone(&send_credits),
+            record_bytes,
         };
         let handle = Self {
             sender: BusStreamSender {
@@ -114,6 +150,7 @@ impl BusStreamHandle {
                 io: Arc::clone(&io),
                 bus_streams,
                 send_credits,
+                record_bytes,
             },
             receiver: BusStreamReceiver {
                 stream_id,
@@ -192,7 +229,13 @@ impl BusStreamSender {
     }
 
     /// Send one frame to the JS child, awaiting send credit if its window is full.
+    /// A frame over the stream's record limit is refused and never written.
     pub async fn send(&self, frame: &BusStreamFrame) -> Result<(), PluginError> {
+        if frame.payload.len() > self.record_bytes {
+            return Err(PluginError::OversizedLine(frame_line_bytes(
+                self.record_bytes,
+            )));
+        }
         let permit = self
             .send_credits
             .acquire()

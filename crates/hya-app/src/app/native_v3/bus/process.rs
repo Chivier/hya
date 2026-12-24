@@ -1,5 +1,5 @@
 //! Streams to the mounts of a JS `ProcessBus` v2 child.
-use super::stream::accept_budget;
+use super::stream::{accept_budget, conduit_ref};
 use crate::app::bus_bridge;
 use crate::app::host_runtime::AppHostRuntime;
 use crate::app::host_runtime::bus::{Access, Dispatch};
@@ -140,8 +140,10 @@ impl StreamEndpoint for Process {
                 host_capability: None,
             };
             let budget = accept_budget(&ctx)?;
+            let record_bytes = conduit_ref(&request.limits).max_record_bytes as usize;
             // The child may have to restart before it can answer.
-            let opening = tokio::time::timeout(budget, conn.open_bus_stream(params, budget));
+            let opening = conn.open_bus_stream(params, record_bytes, budget);
+            let opening = tokio::time::timeout(budget, opening);
             let stream = tokio::select! {
                 biased;
                 () = ctx.cancel.cancelled() => return Err(Error::Cancelled),

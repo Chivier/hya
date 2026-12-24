@@ -2,6 +2,7 @@
 use std::time::Duration;
 
 use crate::engine::hya_bus::{CallContext, Error, StreamLimits};
+use crate::plugin::BUS_STREAM_RECORD_BYTES;
 use crate::tool_loader::BusContext;
 use hya_native_v3_wire::{
     ffi::*,
@@ -57,11 +58,14 @@ pub(super) fn conduit(limits: &StreamLimits, direction: u32) -> ConduitConfig {
     }
 }
 
+/// Advertise records that every kind of provider can carry. The caller does not
+/// know which kind accepted its stream.
 pub(super) fn conduit_ref(limits: &StreamLimits) -> w::ConduitRef {
     w::ConduitRef {
         id: 0,
         conduit_cap: limits.total_bytes,
-        max_record_bytes: limits.session_bytes - size_of::<ConduitRecordHeader>() as u64,
+        max_record_bytes: (limits.session_bytes - size_of::<ConduitRecordHeader>() as u64)
+            .min(BUS_STREAM_RECORD_BYTES as u64),
     }
 }
 
@@ -102,6 +106,9 @@ mod tests {
         for limits in [zero, stream_limits(&equal), stream_limits(&most)] {
             assert!(limits.session_bytes <= limits.total_bytes / 2);
             assert!(limits.session_records <= limits.total_records / 2);
+            let advertised = conduit_ref(&limits).max_record_bytes;
+            assert!(advertised > 0 && advertised < limits.session_bytes);
+            assert!(advertised <= BUS_STREAM_RECORD_BYTES as u64);
         }
     }
 }
