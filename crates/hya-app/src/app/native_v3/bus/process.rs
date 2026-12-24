@@ -1,5 +1,5 @@
 //! Streams to the mounts of a JS `ProcessBus` v2 child.
-use super::stream::{accept_budget, conduit_ref};
+use super::stream::{accept_budget, conduit_ref, process_credit};
 use crate::app::bus_bridge;
 use crate::app::host_runtime::AppHostRuntime;
 use crate::app::host_runtime::bus::{Access, Dispatch};
@@ -7,7 +7,7 @@ use crate::engine::hya_bus::{
     CallContext, Error, Spec, StreamEndpoint, StreamHandler, StreamPeer, StreamRequest,
 };
 use crate::engine::mount_table::MountNode;
-use crate::plugin::messages::{BusSpecWire, BusStreamOpenParams, DEFAULT_BUS_STREAM_CREDIT_WINDOW};
+use crate::plugin::messages::{BusSpecWire, BusStreamOpenParams};
 use crate::plugin::{PluginConn, PluginError, protocol::codes};
 use futures::future::BoxFuture;
 use hya_domain::domain::bus_mount::{
@@ -134,7 +134,7 @@ impl StreamEndpoint for Process {
                     schema_sha256: Some(hex::encode(s.schema_sha256)),
                 }),
                 preferred_provider: None,
-                initial_credit: DEFAULT_BUS_STREAM_CREDIT_WINDOW,
+                initial_credit: process_credit(&request.limits),
                 metadata,
                 session: Some(ctx.session),
                 host_capability: None,
