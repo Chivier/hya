@@ -68,20 +68,37 @@ pub fn without_marker_criteria(body: &str) -> &str {
             .unwrap_or(&body[..at])
     })
 }
-/// Normalize a model reference to its bare upstream model id.
-#[must_use]
-pub fn bare_model_id(model: &ModelRef) -> &str {
+/// Split off the `#variant` and find where a pinned `@version` or `@preset/...`
+/// starts, or the end of the reference without one.
+fn split_reference(model: &ModelRef) -> (&str, usize) {
     let s = model.as_str();
     let head = s
         .rsplit_once('#')
         .filter(|(_, v)| !v.is_empty())
         .map_or(s, |(h, _)| h);
     // An `@` that starts a path segment belongs to the id, as in `@cf/qwen/qwq-32b`.
-    let head = head
+    let at = head
         .match_indices('@')
-        .find(|&(at, _)| at > 0 && !head[..at].ends_with('/'))
-        .map_or(head, |(at, _)| &head[..at]);
-    head.rsplit_once('/').map_or(head, |(_, tail)| tail)
+        .map(|(at, _)| at)
+        .find(|&at| at > 0 && !head[..at].ends_with('/'))
+        .unwrap_or(head.len());
+    (head, at)
+}
+/// The id a provider receives for a model reference: no provider path and no
+/// `#variant`, but still the pinned `@version` or `@preset/...`.
+#[must_use]
+pub fn wire_model_id(model: &ModelRef) -> &str {
+    let (head, at) = split_reference(model);
+    &head[head[..at].rfind('/').map_or(0, |i| i + 1)..]
+}
+/// Normalize a model reference to its bare upstream model id, for comparison and
+/// capability lookup. Send [`wire_model_id`] to a provider instead.
+#[must_use]
+pub fn bare_model_id(model: &ModelRef) -> &str {
+    let (head, at) = split_reference(model);
+    head[..at]
+        .rsplit_once('/')
+        .map_or(&head[..at], |(_, tail)| tail)
 }
 /// Whether two model references identify the same upstream model.
 #[must_use]
