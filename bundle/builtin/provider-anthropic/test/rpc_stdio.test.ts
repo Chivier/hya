@@ -163,7 +163,7 @@ async function runStdioRoundTrip(entrypoint: string): Promise<void> {
     expect(init.id).toBe(1);
     expect(init.result).toEqual({
       protocol_version: 1,
-      plugin: { id: "provider-anthropic", version: "0.4.4", kind: "bun" },
+      plugin: { id: "provider-anthropic", version: "0.4.5", kind: "bun" },
       hooks: [],
       tools: [],
       providers: [
