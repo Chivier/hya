@@ -62,6 +62,10 @@ impl InstalledSource {
         Self(Some(Source::File { paths, open }))
     }
 
+    pub(super) fn is_disabled(&self) -> bool {
+        self.0.is_none()
+    }
+
     pub(super) fn watch_files(&self) -> &[PathBuf] {
         match &self.0 {
             Some(Source::File { paths, .. }) => paths,

@@ -923,6 +923,17 @@ impl InstalledBundleRefresh {
                 .map(|r| (r.bundle_id.clone(), r.error.clone()))
                 .collect()
         });
+        // Before the first install there is no registry file.
+        let whole = !self.builtin_selection.is_bare() && !self.source.is_disabled();
+        let nothing_installed = whole.then(|| {
+            Arc::new(VerifiedRegistrySnapshot {
+                generation: 0,
+                bundles: Vec::new(),
+                installed_at: BTreeMap::new(),
+                unreadable: Vec::new(),
+                profile_overrides: BundleProfileOverrides::default(),
+            })
+        });
         let (installed, installed_at) = loaded
             .as_ref()
             .map(|l| (l.bundles.clone(), l.installed_at.clone()))
@@ -1297,7 +1308,7 @@ impl InstalledBundleRefresh {
                 revision: base.revision + 1,
                 installed: published,
                 profile_overrides,
-                registry: loaded,
+                registry: loaded.or(nothing_installed),
                 unreadable_errors: errors.clone(),
             });
         }
