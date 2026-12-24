@@ -33,6 +33,14 @@ pub struct NestedToolPlane {
 
 pub trait NestedTools: Send + Sync {
     fn list(&self) -> Vec<ToolSchema>;
+    /// Whether child-agent execution is available in this caller's view.
+    ///
+    /// This is deliberately a capability query on the live nested plane. The
+    /// Code Mode tool itself is registered once for the runtime, while the
+    /// effective agent view is selected per turn.
+    fn can_run_agent(&self) -> bool {
+        false
+    }
     fn namespaces(&self) -> Vec<crate::tool::ToolNamespace> {
         Vec::new()
     }
@@ -60,6 +68,7 @@ impl NestedToolPlane {
     getters! {
         pub fn is_connected -> bool: |s| s.tools.is_some();
         pub fn list -> Vec<ToolSchema>: |s| s.tools.as_ref().map_or_else(Vec::new, |t| t.list());
+        pub fn can_run_agent -> bool: |s| s.tools.as_ref().is_some_and(|t| t.can_run_agent());
         pub fn namespaces -> Vec<crate::tool::ToolNamespace>: |s| s.tools.as_ref().map_or_else(Vec::new, |t| t.namespaces());
     }
     fn require(&self) -> Result<&Arc<dyn NestedTools>, ToolError> {

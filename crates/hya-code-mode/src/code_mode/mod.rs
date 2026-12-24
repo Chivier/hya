@@ -25,8 +25,8 @@ use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::{identifier::is_white_space, operator::UnaryOperator, scope::ScopeFlags};
 use rquickjs::{
-    CatchResultExt, CaughtError, Context, Error, FromJs, Function as JsFn, Promise, Runtime,
-    Value as JsValue, context::EvalOptions,
+    CatchResultExt, CaughtError, Context, Ctx, Error, Exception, FromJs, Function as JsFn, Promise,
+    Runtime, Value as JsValue, context::EvalOptions,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,7 @@ const AGENT_KEYS: &[&str] = &[
 ];
 const AGENT_REQ: &[&str] = &["agent", "prompt"];
 const JUDGE_KEYS: &[&str] = &["state", "questions"];
+const SCRIPT_TOOL_METHODS: &[&str] = &["search", "call", "call_async", "get_result"];
 const UNAVAIL: &[&str] = &[
     "require",
     "import",
@@ -99,6 +100,10 @@ pub struct CodeModeTool {
 struct Options {
     timeout_ms: u64,
     max_output_chars: usize,
+    max_calls: usize,
+    max_call_bytes: usize,
+    max_concurrency: usize,
+    max_queue: usize,
 }
 #[derive(Deserialize, Serialize)]
 struct Metadata {
@@ -179,6 +184,10 @@ impl Default for Options {
         Self {
             timeout_ms: 1_800_000,
             max_output_chars: 3000,
+            max_calls: 256,
+            max_call_bytes: 1 << 20,
+            max_concurrency: 32,
+            max_queue: 64,
         }
     }
 }
@@ -284,6 +293,7 @@ impl CodeModeTool {
             Instant::now(),
         );
         let sdir = dir.join("scripts");
+        let agent_run = ctx.nested.can_run_agent();
         let lock = || {
             self.scripts
                 .lock()
@@ -316,11 +326,11 @@ impl CodeModeTool {
             Input::Inline(s, args, save) => (s, args, None, save),
         };
         let (opt, fail, log) = match Options::parse(&script) {
-            Ok(opt) => match check_script(&script, || ctx.nested.list(), self.config.agent_run) {
+            Ok(opt) => match check_script(&script, || ctx.nested.list(), agent_run) {
                 Ok(c) => {
                     let log = Rc::new(RefCell::new(RunLog::default()));
                     let dl = Deadline::new(cancel.clone(), opt.timeout_ms);
-                    let r = run_vm(&c, &args, self, &ctx.nested, run, &dl, &log);
+                    let r = run_vm(&c, &args, self, &ctx.nested, run, &dl, &log, &opt);
                     (opt, r.err(), std::mem::take(&mut *log.borrow_mut()))
                 }
                 Err(ds) => (opt, Some(render_diags(&script, &ds)), RunLog::default()),
@@ -376,7 +386,10 @@ impl Tool for CodeModeTool {
     }
 
     fn schema(&self) -> ToolSchema {
-        contract::schema(self.config.agent_run)
+        // The effective child-agent capability belongs to the live turn view.
+        // The registry creates this tool once, so it cannot advertise that
+        // capability from the static ToolSchema.
+        contract::schema(false)
     }
 
     fn execute<'a>(
@@ -420,6 +433,10 @@ impl Options {
                 match k.as_str() {
                     "timeout_ms" => opt.timeout_ms = bint(v, 3_000_000, k)?,
                     "max_output_chars" => opt.max_output_chars = bint(v, 3600, k)? as usize,
+                    "max_calls" => opt.max_calls = bint(v, 4096, k)? as usize,
+                    "max_call_bytes" => opt.max_call_bytes = bint(v, 16 << 20, k)? as usize,
+                    "max_concurrency" => opt.max_concurrency = bint(v, 256, k)? as usize,
+                    "max_queue" => opt.max_queue = bint(v, 1024, k)? as usize,
                     _ => return Err(format!("unknown @options key: {k}")),
                 }
             }
@@ -576,6 +593,7 @@ fn run_vm(
     run: RunContext,
     dl: &Deadline,
     log: &Rc<RefCell<RunLog>>,
+    opt: &Options,
 ) -> Result<(), String> {
     if dl.hit() {
         return Err(dl.err());
@@ -590,12 +608,15 @@ fn run_vm(
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let (fin, (req_tx, req_rx), (upd_tx, mut upd_rx), mut seen) = (
+    let (fin, (req_tx, req_rx), (upd_tx, mut upd_rx), calls, host_failed, mut seen) = (
         Arc::new(AtomicBool::new(false)),
-        mpsc::unbounded_channel(),
-        mpsc::unbounded_channel(),
+        mpsc::channel::<Req>(opt.max_queue),
+        mpsc::channel::<Upd>(opt.max_queue.max(opt.max_concurrency)),
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
         HashSet::new(),
     );
+    let schema_catalog: Arc<[ToolSchema]> = Arc::from(checked.schemas.clone());
     let driver = tokio::spawn(run.scope(drive_host(
         tool.clone(),
         nested.clone(),
@@ -603,6 +624,9 @@ fn run_vm(
         Arc::clone(&fin),
         req_rx,
         upd_tx,
+        Arc::clone(&schema_catalog),
+        opt.max_concurrency,
+        Arc::clone(&host_failed),
     )));
     let Checked {
         javascript: script,
@@ -622,26 +646,45 @@ fn run_vm(
     let res = ctx_wrap.with(|ctx| {
         LocalSet::new().block_on(&local_rt, async {
             let (l1, l2) = (Rc::clone(log), Rc::clone(log));
+            let (max_call_bytes, max_calls) = (opt.max_call_bytes, opt.max_calls);
             let setup = || -> rquickjs::Result<JsFn<'_>> {
-                let enq = JsFn::new(ctx.clone(), move |k: String, n: String, line: usize, raw: String| {
+                let enq = JsFn::new(ctx.clone(), move |enq_ctx: Ctx<'_>, k: String, n: String, line: usize, raw: String| -> rquickjs::Result<usize> {
                     let kind = match k.as_str() { "tool" => Kind::Tool, "agent" => Kind::Agent, _ => Kind::Classify };
+                    if raw.len() > max_call_bytes {
+                        return Err(Exception::throw_message(&enq_ctx, "Code Mode call rejected: argument payload exceeds max_call_bytes"));
+                    }
+                    let prior = calls.fetch_add(1, Ordering::Relaxed);
+                    if prior >= max_calls {
+                        calls.fetch_sub(1, Ordering::Relaxed);
+                        return Err(Exception::throw_message(&enq_ctx, "Code Mode call rejected: max_calls exceeded"));
+                    }
                     let mut l = l1.borrow_mut();
                     let idx = l.entries.len();
                     l.entries.push(Entry::new(idx + 1, line, kind, n.clone(), &raw));
-                    let _ = req_tx.send((idx, kind, n, raw));
-                    idx + 1
+                    match req_tx.try_send((idx, kind, n, raw)) {
+                        Ok(()) => Ok(idx + 1),
+                        Err(_) => {
+                            l.entries.pop();
+                            calls.fetch_sub(1, Ordering::Relaxed);
+                            Err(Exception::throw_message(&enq_ctx, "Code Mode backpressure: request queue is full"))
+                        }
+                    }
                 })?;
                 let emit = JsFn::new(ctx.clone(), move |is_log: bool, v: String| {
                     let mut l = l2.borrow_mut();
                     if is_log { l.logs.push(v); } else { l.items.push(v); }
                 })?;
                 let (a, c, ns) = (ctx.json_parse(args.to_string())?, ctx.json_parse(json!(cat).to_string())?, ctx.json_parse(ns_json)?);
-                ctx.eval::<JsFn, _>(include_str!("bridge.js"))?.call((enq, emit, a, c, names, ns, tool.config.agent_run))
+                ctx.eval::<JsFn, _>(include_str!("bridge.js"))?.call((enq, emit, a, c, names, ns, nested.can_run_agent()))
             };
             let (settle, mut opt, mut ovs) = (setup().catch(&ctx).map_err(located)?, EvalOptions::default(), Vec::new());
             (opt.filename, opt.strict) = (Some(FILE.into()), false);
             let exec: Promise = ctx.eval_with_options(format!("{PFX}{script}{SFX}"), opt).catch(&ctx).map_err(located)?;
             loop {
+                if host_failed.load(Ordering::Acquire) {
+                    log.borrow_mut().overloaded = true;
+                    return Err("Code Mode backpressure: host update queue is full".into());
+                }
                 match exec.finish::<JsValue>() {
                     Err(Error::WouldBlock) => {}
                     done => {
@@ -709,33 +752,185 @@ fn located(err: CaughtError<'_>) -> String {
     line.map_or(msg.clone(), |l| format!("{msg} (line {l})"))
 }
 
+fn validate_tool_call(
+    schemas: &[ToolSchema],
+    requested: &str,
+    input: &Value,
+) -> Result<String, ToolError> {
+    let schema = schemas
+        .iter()
+        .find(|s| s.name.as_str() == requested || tool_id(s.name.as_str()) == requested);
+    let Some(schema) = schema else {
+        return Err(ToolError::Input(format!(
+            "unknown dynamic tool `{requested}`"
+        )));
+    };
+    validate_json_schema(&schema.input_schema, input, "arguments")
+        .map_err(|e| ToolError::Input(format!("{}: {e}", schema.name)))?;
+    Ok(schema.name.as_str().to_owned())
+}
+
+fn validate_json_schema(schema: &Value, input: &Value, path: &str) -> Result<(), String> {
+    if let Some(enabled) = schema.as_bool() {
+        return if enabled {
+            Ok(())
+        } else {
+            Err(format!("{path} is not allowed"))
+        };
+    }
+    if let Some(branches) = schema.get("oneOf").and_then(Value::as_array) {
+        let valid = branches
+            .iter()
+            .filter(|branch| validate_json_schema(branch, input, path).is_ok())
+            .count();
+        if valid != 1 {
+            return Err(if valid == 0 {
+                format!("{path} does not match any allowed shape")
+            } else {
+                format!("{path} matches more than one allowed shape")
+            });
+        }
+    }
+    if let Some(branches) = schema.get("anyOf").and_then(Value::as_array)
+        && !branches
+            .iter()
+            .any(|branch| validate_json_schema(branch, input, path).is_ok())
+    {
+        return Err(format!("{path} does not match any allowed shape"));
+    }
+    if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
+        for branch in branches {
+            validate_json_schema(branch, input, path)?;
+        }
+    }
+    if let Some(expected) = schema.get("const")
+        && expected != input
+    {
+        return Err(format!("{path} must equal {expected}"));
+    }
+    if let Some(values) = schema.get("enum").and_then(Value::as_array)
+        && !values.iter().any(|v| v == input)
+    {
+        return Err(format!("{path} must be one of the declared values"));
+    }
+    if let Some(types) = schema.get("type") {
+        let matches_type = |t: &str| match t {
+            "null" => input.is_null(),
+            "boolean" => input.is_boolean(),
+            "object" => input.is_object(),
+            "array" => input.is_array(),
+            "string" => input.is_string(),
+            "number" => input.is_number(),
+            "integer" => input.as_i64().is_some() || input.as_u64().is_some(),
+            _ => true,
+        };
+        let ok = types
+            .as_str()
+            .map(matches_type)
+            .or_else(|| {
+                types
+                    .as_array()
+                    .map(|ts| ts.iter().any(|t| t.as_str().is_some_and(matches_type)))
+            })
+            .unwrap_or(true);
+        if !ok {
+            return Err(format!("{path} has the wrong type"));
+        }
+    }
+    if let Some(obj) = input.as_object() {
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            for field in required.iter().filter_map(Value::as_str) {
+                if !obj.contains_key(field) {
+                    return Err(format!("{path}.{field} is required"));
+                }
+            }
+        }
+        let map = schema.get("properties").and_then(Value::as_object);
+        let closed = schema
+            .get("additionalProperties")
+            .and_then(Value::as_bool)
+            .is_some_and(|v| !v);
+        for (field, value) in obj {
+            let child = format!("{path}.{field}");
+            match map.and_then(|m| m.get(field)) {
+                Some(field_schema) => validate_json_schema(field_schema, value, &child)?,
+                None if closed => return Err(format!("{child} is not allowed")),
+                None => {
+                    if let Some(extra) =
+                        schema.get("additionalProperties").filter(|v| v.is_object())
+                    {
+                        validate_json_schema(extra, value, &child)?;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        if let Some(values) = input.as_array() {
+            for (i, value) in values.iter().enumerate() {
+                validate_json_schema(items, value, &format!("{path}[{i}]"))?;
+            }
+        }
+    }
+    if let Some(len) = schema.get("minLength").and_then(Value::as_u64)
+        && input
+            .as_str()
+            .is_some_and(|s| s.chars().count() < len as usize)
+    {
+        return Err(format!("{path} is shorter than {len} characters"));
+    }
+    if let Some(len) = schema.get("maxLength").and_then(Value::as_u64)
+        && input
+            .as_str()
+            .is_some_and(|s| s.chars().count() > len as usize)
+    {
+        return Err(format!("{path} is longer than {len} characters"));
+    }
+    Ok(())
+}
+
 async fn drive_host(
     tool: CodeModeTool,
     nested: NestedToolPlane,
     dl: Deadline,
     fin: Arc<AtomicBool>,
-    mut reqs: mpsc::UnboundedReceiver<Req>,
-    upds: mpsc::UnboundedSender<Upd>,
+    mut reqs: mpsc::Receiver<Req>,
+    upds: mpsc::Sender<Upd>,
+    schemas: Arc<[ToolSchema]>,
+    max_concurrency: usize,
+    host_failed: Arc<AtomicBool>,
 ) {
     let send = |u: Upd| {
         if !fin.load(Ordering::Acquire) && !dl.hit() {
-            let _ = upds.send(u);
+            if upds.try_send(u).is_err() {
+                host_failed.store(true, Ordering::Release);
+            }
         }
     };
     let mut pend = FuturesUnordered::new();
     loop {
+        if host_failed.load(Ordering::Acquire) {
+            return;
+        }
+        if pend.len() >= max_concurrency {
+            let _ = pend.next().await;
+            continue;
+        }
         tokio::select! {
             biased;
             _ = dl.wait() => return,
             Some(()) = pend.next() => {}
             req = reqs.recv() => {
                 let Some((idx, kind, name, raw)) = req else { return };
-                let (tool, nested, dl, send) = (&tool, &nested, &dl, &send);
+                let (tool, nested, dl, send, schemas) = (&tool, &nested, &dl, &send, &schemas);
                 let mut fut = Box::pin(async move {
                     let (inp, res) = match serde_json::from_slice::<Value>(raw.as_bytes()) {
                         Ok(inp) => (inp.clone(), match kind {
                             Kind::Tool if !inp.is_object() => Err(ToolError::Input(format!("tools.{name} expects an argument object"))),
-                            Kind::Tool => nested.call(&name, inp).await,
+                            Kind::Tool => match validate_tool_call(schemas, &name, &inp) {
+                                Ok(canonical) => nested.call(&canonical, inp).await,
+                                Err(e) => Err(e),
+                            },
                             Kind::Classify => classify(&tool.config.judge, tool.transport.as_ref(), &inp, &dl.cancel).await.map_err(ToolError::Other),
                             Kind::Agent => async {
                                 send(Upd::State(idx, "state_before", nested.workspace_state().await?));
@@ -1385,7 +1580,14 @@ pub(crate) fn check_script(
     let schemas = load();
     let tools = schemas
         .iter()
-        .map(|s| (tool_id(s.name.as_str()), &s.input_schema))
+        .flat_map(|s| {
+            let id = tool_id(s.name.as_str());
+            let mut entries = vec![(id.clone(), &s.input_schema)];
+            if id != s.name.as_str() {
+                entries.push((s.name.as_str().to_owned(), &s.input_schema));
+            }
+            entries
+        })
         .collect();
     let mut v = Checker {
         starts: &starts,
@@ -1622,6 +1824,64 @@ impl Checker<'_> {
             }
         }
     }
+
+    /// Check the statically knowable portion of `tools.call(name, args)` and
+    /// `tools.call_async(name, args)`.  The name may be computed at runtime,
+    /// in which case the host-side gateway validates it after evaluation.
+    fn check_dynamic_tool_call(&mut self, c: &CallExpression<'_>, method: &str, sp: Span) {
+        if c.arguments.len() < 2 {
+            self.diag(
+                sp,
+                format!("tools.{method} expects a tool name and an argument object"),
+            );
+            return;
+        }
+        let name = c
+            .arguments
+            .first()
+            .and_then(Argument::as_expression)
+            .map(Expression::without_parentheses)
+            .and_then(|e| match e {
+                Expression::StringLiteral(s) => Some(s.value.as_str()),
+                _ => None,
+            });
+        let Some(name) = name else {
+            // Dynamic names are intentionally permitted.  They are checked by
+            // `validate_tool_call` in the host driver once the expression has
+            // produced a concrete value.
+            return;
+        };
+        let Some((_, schema)) = self.tools.iter().find(|(id, _)| id == name) else {
+            self.diag(sp, format!("tools.{method}: unknown tool `{name}`"));
+            return;
+        };
+        let keys: Vec<_> = schema["properties"]
+            .as_object()
+            .into_iter()
+            .flat_map(|p| p.keys().cloned())
+            .collect();
+        let required: Vec<_> = schema["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        if let Some(Expression::ObjectExpression(lit)) = c
+            .arguments
+            .get(1)
+            .and_then(Argument::as_expression)
+            .map(Expression::without_parentheses)
+        {
+            self.check_args(
+                &format!("tools.{method}"),
+                sp,
+                lit,
+                &keys,
+                &required,
+                schema["additionalProperties"] == false,
+            );
+        }
+    }
 }
 
 impl<'a> Visit<'a> for Checker<'_> {
@@ -1655,7 +1915,10 @@ impl<'a> Visit<'a> for Checker<'_> {
     }
     fn visit_static_member_expression(&mut self, m: &StaticMemberExpression<'a>) {
         let name = m.property.name.as_str();
-        if self.global(&m.object, "tools") && !self.tools.iter().any(|(c, _)| c == name) {
+        if self.global(&m.object, "tools")
+            && !SCRIPT_TOOL_METHODS.contains(&name)
+            && !self.tools.iter().any(|(c, _)| c == name)
+        {
             let mut sp: Vec<_> = self
                 .tools
                 .iter()
@@ -1677,6 +1940,12 @@ impl<'a> Visit<'a> for Checker<'_> {
         walk::walk_static_member_expression(self, m);
     }
     fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
+        if let Expression::StaticMemberExpression(m) = c.callee.without_parentheses()
+            && self.global(&m.object, "tools")
+            && matches!(m.property.name.as_str(), "call" | "call_async")
+        {
+            self.check_dynamic_tool_call(c, m.property.name.as_str(), m.property.span);
+        }
         if let Some(Expression::ObjectExpression(lit)) = c
             .arguments
             .first()

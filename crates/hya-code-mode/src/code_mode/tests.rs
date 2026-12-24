@@ -64,6 +64,7 @@ struct Host {
     methods: Mutex<Vec<String>>,
     schemas: Vec<ToolSchema>,
     namespaces: Vec<crate::tool::ToolNamespace>,
+    can_agent: bool,
     agent: Box<AgentCall>,
     call: Box<ToolCall>,
 }
@@ -73,6 +74,7 @@ impl Default for Host {
             methods: Mutex::default(),
             schemas: echo_schemas(),
             namespaces: Vec::new(),
+            can_agent: false,
             call: Box::new(|_, input| async move { Ok(json!({"echoed": input})) }.boxed()),
             agent: Box::new(|p| {
                 async move {
@@ -99,6 +101,9 @@ impl NestedTools for Host {
     }
     fn namespaces(&self) -> Vec<crate::tool::ToolNamespace> {
         self.namespaces.clone()
+    }
+    fn can_run_agent(&self) -> bool {
+        self.can_agent
     }
     fn call<'a>(&'a self, name: &'a str, input: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async move {
@@ -146,7 +151,10 @@ impl Fixture {
             PermissionPlane::new(PermissionPolicy::default()).0,
             CancellationToken::new(),
         );
-        let host = Arc::new(host);
+        let host = Arc::new(Host {
+            can_agent: agent_run,
+            ..host
+        });
         ctx.nested = NestedToolPlane::new(host.clone());
         ctx.session = Some(SessionId::new());
         Self {
@@ -255,7 +263,11 @@ async fn options_truncation_and_input_validation() {
         Options::parse("// @options: {\"timeout_ms\":3000000,\"max_output_chars\":3600}").unwrap(),
         Options {
             timeout_ms: 3_000_000,
-            max_output_chars: 3600
+            max_output_chars: 3600,
+            max_calls: 256,
+            max_call_bytes: 1 << 20,
+            max_concurrency: 32,
+            max_queue: 64,
         }
     );
     for bad in [
@@ -292,6 +304,35 @@ async fn options_truncation_and_input_validation() {
     let bad_opt = failure(f.script("// @options: {\"timeout_ms\":0}\nreturn 1;").await);
     contains(&bad_opt, "timeout_ms");
     assert_eq!(f.records().last().unwrap()["status"], "failed");
+}
+
+#[tokio::test]
+async fn code_mode_call_budget_stops_unbounded_submission() {
+    let f = Fixture::new(false);
+    let err = f
+        .script(
+            "// @options: {\"max_calls\":1}\nconst first = tools.echo({value:'a'}); const second = tools.echo({value:'b'}); return await first;",
+        )
+        .await
+        .expect_err("the second submission must exceed max_calls");
+    assert!(err.to_string().contains("max_calls exceeded"));
+}
+
+#[tokio::test]
+async fn dynamic_tool_calls_are_checked_at_runtime() {
+    let f = Fixture::new(false);
+    let out = output(
+        f.script("const name = 'echo'; return await tools.call(name, {value:'dynamic'});")
+            .await,
+    );
+    contains(&out, "dynamic");
+
+    let err = f
+        .script("const name = 'echo'; return await tools.call(name, {});")
+        .await
+        .expect_err("the host gateway must reject missing required arguments");
+    assert!(err.to_string().contains("echo"));
+    assert!(err.to_string().contains("required"));
 }
 
 #[tokio::test]
@@ -436,11 +477,11 @@ async fn deadlines_cancellation_and_quickjs_limits() {
     );
     let to = failure(
         f2.script(
-            "// @options: {\"timeout_ms\": 40}\ntext('partial');\nawait tools.echo({value:'x'});",
+            "// @options: {\"timeout_ms\": 200}\ntext('partial');\nawait tools.echo({value:'x'});",
         )
         .await,
     );
-    contains(&to, "timed out after 40 ms");
+    contains(&to, "timed out after 200 ms");
     contains(&to, "partial");
     assert!(dropped.load(Ordering::SeqCst));
 
@@ -613,7 +654,7 @@ async fn agent_helper_gating_prompt_and_result_parsing() {
             ..Host::default()
         },
     );
-    assert!(on.tool.schema().description.contains("agents.run"));
+    assert!(!on.tool.schema().description.contains("agents.run"));
     let out = output(on.script("return await agent({agent:'worker', prompt:'check', result:{ok:'status'}, timeout_secs:12});").await);
     contains(&out, r#""handle":"h1""#);
     contains(&out, r#""result":{"ok":true}"#);
@@ -647,6 +688,20 @@ fn static_checker_syntax_tools_scopes_and_ts_erasure() {
         args.iter()
             .any(|d| d.message.contains("missing required argument `command`"))
     );
+    assert!(diags("const name = 'read'; tools.call(name, {path:'a'}); tools.call_async(name, {path:'b'});", false).is_empty());
+    let helper_unknown = diags("tools.call('missing', {});", false);
+    assert!(
+        helper_unknown
+            .iter()
+            .any(|d| d.message.contains("tools.call: unknown tool `missing`"))
+    );
+    let helper_args = diags("tools.call('bash', {cmd:'ls'});", false);
+    assert!(
+        helper_args
+            .iter()
+            .any(|d| d.message.contains("unknown argument `cmd`"))
+    );
+    assert!(diags("const name = 'read'; tools[name]({path:'a'});", false).is_empty());
     assert!(diags("const fetch = 1; fetch; typeof process;", false).is_empty());
     assert!(!diags("fetch('x'); import('y');", false).is_empty());
     assert!(
@@ -718,6 +773,7 @@ async fn host_calls_start_while_js_runs_synchronously_and_ts_lines_match() {
 #[tokio::test]
 async fn search_tools_and_describe_namespace_and_register_effects() {
     let schemas = vec![
+        schema("echo", &["value"], &["value"], true),
         ToolSchema {
             name: ToolName::new("bash"),
             description: "Run shell command.".into(),
@@ -749,10 +805,11 @@ async fn search_tools_and_describe_namespace_and_register_effects() {
             ..Host::default()
         },
     );
-    let out = output(f.script("return { h: searchTools('search github code', {limit: 2}), exact: searchTools('search code get_issue', {limit: 1}), filt: searchTools('search', {namespace: 'github'}), d: describeTool('bash')?.declaration, ns: describeNamespace('github'), none: describeNamespace('x') ?? null };").await);
+    let out = output(f.script("const found = await tools.search('search github code', {limit: 2}); const h = tools.call_async('echo', {value: 'async'}); const got = await tools.get_result(h); return { h: found, exact: tools.search('search code get_issue', {limit: 1}), filt: tools.search('search', {namespace: 'github'}), d: describeTool('bash')?.declaration, ns: describeNamespace('github'), none: describeNamespace('x') ?? null, got };").await);
     contains(&out, "mcp__github__search_code");
     contains(&out, r#""exact":[{"name":"mcp__github__get_issue""#);
     contains(&out, "Use search.");
+    contains(&out, "async");
     contains(&out, r#""none":null"#);
 
     let reg = crate::tool::ToolRegistry::default();

@@ -3,6 +3,7 @@
   const ScriptError = Error;
   const HostPromise = Promise;
   const pending = new Map();
+  const asyncCalls = new Map();
   const insert = pending.set.bind(pending);
   const remove = pending.delete.bind(pending);
   const get = pending.get.bind(pending);
@@ -53,16 +54,51 @@
 
   const display = (value) =>
     typeof value === "string" ? value : stringify(value) ?? "undefined";
-  const invoke = (kind, name) => (input) => {
+  const schedule = (kind, name, input) => {
     const site = locate(new ScriptError().stack);
     if (!site) throw new ScriptError("could not locate the script call site");
     const raw = stringify(input);
     if (raw === undefined) parse("undefined");
     const seq = enqueue(kind, name, +site[1], raw);
-    return new HostPromise((resolve, reject) => insert(seq, [resolve, reject, +site[1]]));
+    const promise = new HostPromise((resolve, reject) => insert(seq, [resolve, reject, +site[1]]));
+    return { seq, promise };
+  };
+  const invoke = (kind, name) => (input) => schedule(kind, name, input).promise;
+  const callTool = (name, input) => {
+    if (typeof name !== "string" || name.trim() === "") {
+      throw new TypeError("tools.call needs a non-empty canonical tool name");
+    }
+    return schedule("tool", name, input).promise;
+  };
+  const callAsync = (name, input) => {
+    if (typeof name !== "string" || name.trim() === "") {
+      throw new TypeError("tools.call_async needs a non-empty canonical tool name");
+    }
+    const { seq, promise } = schedule("tool", name, input);
+    const handle = `code-mode-call:${seq}`;
+    asyncCalls.set(handle, promise);
+    return handle;
+  };
+  const getResult = async (handle) => {
+    if (typeof handle !== "string" || !asyncCalls.has(handle)) {
+      throw new TypeError("tools.get_result needs a handle returned by tools.call_async");
+    }
+    const result = asyncCalls.get(handle);
+    try {
+      return await result;
+    } finally {
+      asyncCalls.delete(handle);
+    }
   };
   const tools = Object.create(null);
-  for (let i = 0; i < schemas.length; i++) tools[names[i]] = invoke("tool", schemas[i].name);
+  for (let i = 0; i < schemas.length; i++) {
+    const name = names[i];
+    if (!["search", "call", "call_async", "get_result"].includes(name)) {
+      const fn = invoke("tool", schemas[i].name);
+      tools[name] = fn;
+      if (schemas[i].name !== name) tools[schemas[i].name] = fn;
+    }
+  }
   const catalog = new Map(schemas.map(({ name, description, declaration }) => [name, { name, description, declaration }]));
   const describeTool = catalog.get.bind(catalog);
   const searchTools = (query, options) => {
@@ -114,6 +150,12 @@
     models: { classify: invoke("classify", "models.classify") },
     text: (value) => emit(false, display(value)),
     console: { log: (...values) => emit(true, values.map(display).join(" ")) },
+  });
+  Object.assign(tools, {
+    search: searchTools,
+    call: callTool,
+    call_async: callAsync,
+    get_result: getResult,
   });
   if (agentRun) {
     const run = invoke("agent", "agents.run");

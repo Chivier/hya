@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::app::config::{CodeJudgeConfig, EngineSettings, resolve_secret};
 use crate::engine::RuntimeRegistry;
-use crate::tool::{Tool, ToolPermission};
+use crate::tool::Tool;
 use anyhow::Context as _;
 use hya_code_mode::code_mode::{CodeModeConfig, CodeModeTool, JudgeConfig, register};
 use secrecy::SecretString;
@@ -16,14 +16,9 @@ fn config_dir(config_file: &Path) -> PathBuf {
 }
 
 #[must_use]
-fn build_tool(
-    config_file: &Path,
-    judge: Option<CodeJudgeConfig>,
-    agent_run: bool,
-) -> Arc<dyn Tool> {
+fn build_tool(config_file: &Path, judge: Option<CodeJudgeConfig>) -> Arc<dyn Tool> {
     Arc::new(CodeModeTool::new(CodeModeConfig {
         config_dir: config_dir(config_file),
-        agent_run,
         judge: judge.map(|j| {
             Arc::new(move || resolve_judge(&j).map(Some).map_err(|e| format!("{e:#}")))
                 as Arc<dyn Fn() -> Result<Option<JudgeConfig>, String> + Send + Sync>
@@ -38,15 +33,9 @@ pub(super) fn configure(
 ) -> anyhow::Result<RuntimeRegistry> {
     let path = settings.resolved_config_file();
     let judge = settings.code_judge();
-    let tool = build_tool(&path, judge.cloned(), false);
-    let agent_tool = build_tool(&path, judge.cloned(), true);
+    let tool = build_tool(&path, judge.cloned());
     Ok(registry.with_tool_configuration(move |reg| {
-        let chosen = if reg.has_permission(ToolPermission::Task) {
-            &agent_tool
-        } else {
-            &tool
-        };
-        register(reg, Arc::clone(chosen))?;
+        register(reg, Arc::clone(&tool))?;
         Ok(())
     })?)
 }

@@ -1,6 +1,4 @@
 //! Build visible tools, messages and prompt data from the recorded turn.
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::path::Path;
 
 use hya_domain::domain::{ModelRef, Projection, Role, ToolSchema};
@@ -13,7 +11,7 @@ use crate::engine::engine::{AgentSpec, CodeTool};
 use crate::engine::hooks::{ToolVisibilityInput, ToolVisibilityOutcome};
 use crate::engine::runtime_registry::CompiledResourceView;
 use crate::provider::ReasoningEffort;
-use crate::tool::{NAMESPACE_SEPARATOR, ToolRegistrySnapshot};
+use crate::tool::ToolRegistrySnapshot;
 use hya_domain::domain::{AgentName, ConfigGeneration, Event, MessageId, SessionId};
 
 pub(super) fn delivery_tool<'a>(
@@ -126,8 +124,6 @@ fn collect_text(parts: &[PartProjection]) -> String {
         })
         .collect()
 }
-const DECLARATION_BUDGET: usize = 12_000;
-
 pub(super) fn attachment_blobs(proj: &Projection) -> impl Iterator<Item = (String, String)> + '_ {
     compacted_messages(proj)
         .iter()
@@ -236,61 +232,16 @@ pub(super) fn filtered_tool_schemas(
     let Some(code) = code.filter(|c| offered.iter().any(|s| s.name.as_str() == &*c.name)) else {
         return offered;
     };
-    let (mut shown, mut declared, mut namespaces) = (Vec::new(), Vec::new(), BTreeMap::new());
+    let mut shown = Vec::new();
     for s in offered {
         let n = s.name.as_str();
         match res.resolve_tool(n) {
             Some(r) if n != &*code.name && !r.tool.ends_turn() => {
-                if r.is_code_only() {
-                    let ns = n.rsplit_once(NAMESPACE_SEPARATOR).map_or(n, |(ns, _)| ns);
-                    namespaces.insert(
-                        ns.to_owned(),
-                        r.namespace().and_then(|ns| ns.description.clone()),
-                    );
-                } else if code.exclusive {
-                    declared.push(s);
-                } else {
+                if !r.is_code_only() && !code.exclusive {
                     shown.push(s);
                 }
             }
             _ => shown.push(s),
-        }
-    }
-    if let Some(tool) = shown.iter_mut().find(|s| s.name.as_str() == &*code.name) {
-        if code.exclusive {
-            let (mut decls, mut undecl) = (String::new(), Vec::new());
-            for s in &declared {
-                let d = crate::tool::declaration::declaration(s);
-                if undecl.is_empty() && decls.len() + d.len() <= DECLARATION_BUDGET {
-                    for line in d.lines() {
-                        let _ = write!(decls, "\n  {line}");
-                    }
-                } else {
-                    undecl.push(s.name.as_str());
-                }
-            }
-            let _ = write!(
-                tool.description,
-                "\n\nYou are offered no other tool. These tools exist only inside this one, as methods of the `tools` object a script calls:\n\n```ts\ndeclare const tools: {{{decls}\n}};\n```"
-            );
-            if !undecl.is_empty() {
-                let _ = write!(
-                    tool.description,
-                    "\n\nAlso callable, declared by `describeTool(name)`: {}.",
-                    undecl.join(", ")
-                );
-            }
-        }
-        if !namespaces.is_empty() {
-            tool.description.push_str(
-                "\n\nScripts can also call the tools of these namespaces. Find them with `searchTools(query, { namespace })` or `ALL_TOOLS`, and read one with `describeTool(name)` or a namespace with `describeNamespace(name)`:",
-            );
-            for (name, desc) in &namespaces {
-                let _ = write!(tool.description, "\n- `{name}`");
-                if let Some(d) = desc {
-                    let _ = write!(tool.description, ": {d}");
-                }
-            }
         }
     }
     shown
