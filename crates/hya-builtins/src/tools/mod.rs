@@ -279,7 +279,9 @@ async fn post_write_norm(
     else {
         return Ok((None, false));
     };
-    let job_running = ctx.session.is_some_and(|s| ctx.job_hub.running(s) > 0);
+    let job_running = ctx
+        .session
+        .is_some_and(|s| ctx.job_hub.has_live_processes(s));
     let res = crate::tool::tool_host::with_post_write_cancel(
         &ctx.cancel,
         p.normalize(&ctx.workdir, file),
@@ -356,7 +358,9 @@ async fn exec_write(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
         );
     }
     let (file, is_handle) = resolve_mut_target(ctx, &path).await?;
-    let job_running = ctx.session.is_some_and(|s| ctx.job_hub.running(s) > 0);
+    let job_running = ctx
+        .session
+        .is_some_and(|s| ctx.job_hub.has_live_processes(s));
     let (ef, text) = (file.clone(), content);
     let record_write = write_recorder();
     let (existed, content) = blocking_mutation::spawn(move || {

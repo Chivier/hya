@@ -785,6 +785,15 @@ impl JobHub {
             .map_or(0, |s| s.jobs.values().filter(|j| j.end.is_none()).count())
     }
 
+    /// Whether a process of any job of `session` may still write files. This
+    /// includes processes that a finished job's shell left behind.
+    #[must_use]
+    pub fn has_live_processes(&self, session: SessionId) -> bool {
+        self.lock()
+            .get(&session)
+            .is_some_and(|s| s.jobs.values().any(|j| !j.released))
+    }
+
     /// Whether any finite job of `session` is still running.
     #[must_use]
     pub fn has_running_finite(&self, session: SessionId) -> bool {

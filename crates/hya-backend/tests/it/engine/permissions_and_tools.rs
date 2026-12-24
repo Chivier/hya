@@ -1173,6 +1173,8 @@ enum EditCase {
     BackgroundAfterEdit,
     BackgroundOverwrite,
     BackgroundIdentical,
+    DetachedNormalized,
+    DetachedOverwrite,
     Secondary(fn() -> Result<Value, ToolError>),
 }
 
@@ -1226,6 +1228,13 @@ async fn earlier_edit_does_not_override_a_skipped_background_write() {
 #[tokio::test]
 async fn normalized_overwrite_does_not_claim_a_background_write() {
     check_parallel_edit(EditCase::BackgroundOverwrite, false).await;
+}
+
+/// The job's shell has exited, but a process it left behind still writes.
+#[tokio::test]
+async fn normalized_edit_does_not_claim_a_write_by_a_finished_jobs_leftover() {
+    check_parallel_edit(EditCase::DetachedNormalized, false).await;
+    check_parallel_edit(EditCase::DetachedOverwrite, false).await;
 }
 
 #[tokio::test]
@@ -1370,9 +1379,15 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
     let dir = support::TestDir::new("failed-edit");
     let file = dir.path().join("a.txt");
     std::fs::write(&file, "original").unwrap();
+    let detached = matches!(
+        case,
+        EditCase::DetachedNormalized | EditCase::DetachedOverwrite
+    );
     let normalized_in_job = matches!(
         case,
         EditCase::BackgroundNormalized
+            | EditCase::DetachedNormalized
+            | EditCase::DetachedOverwrite
             | EditCase::BackgroundOverwrite
             | EditCase::BackgroundAfterEdit
     );
@@ -1382,7 +1397,11 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
     let earlier_edit = matches!(case, EditCase::BackgroundAfterEdit);
     let prior = if earlier_edit { "first" } else { "original" };
     let old = if normalize { prior } else { "missing" };
-    let (name, edit) = if matches!(case, EditCase::BackgroundOverwrite) || identical {
+    let (name, edit) = if matches!(
+        case,
+        EditCase::BackgroundOverwrite | EditCase::DetachedOverwrite
+    ) || identical
+    {
         let content = if identical { "original" } else { "replacement" };
         ("write", json!({"path":"a.txt", "content":content}))
     } else {
@@ -1395,6 +1414,11 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
         "test -f finished && printf shell > a.txt"
     } else {
         "for i in {1..500}; do if test -f finished; then printf shell > a.txt && touch done; exit; fi; sleep 0.01; done; exit 1"
+    };
+    let command = if detached {
+        format!("( {command} ) > /dev/null 2>&1 & sleep 0")
+    } else {
+        command.to_owned()
     };
     let bash = json!({"command": command, "background": background});
     let mut steps = if nested {
@@ -1417,9 +1441,17 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
             ),
         );
     }
+    let mut turns = Vec::new();
+    if detached {
+        // Edit in a later round, once the job's shell is gone.
+        let job = steps.remove(0);
+        turns.push(vec![job, FakeStep::Finish(FinishReason::ToolCalls)]);
+        turns.push(FakeStep::tool_round("bash", json!({"command": "sleep 1"})));
+    }
     steps.push(FakeStep::Finish(FinishReason::ToolCalls));
-    let provider =
-        FakeProvider::scripted_turns(vec![steps, vec![FakeStep::Finish(FinishReason::Stop)]]);
+    turns.push(steps);
+    turns.push(vec![FakeStep::Finish(FinishReason::Stop)]);
+    let provider = FakeProvider::scripted_turns(turns);
     let tools = nested_tools();
     if let EditCase::Secondary(outcome) = case {
         let mut edit = tools.resolve("edit").unwrap();
