@@ -225,6 +225,12 @@ impl Conduit {
         lock(&self.queue.state).reader.ok_or(STATUS_CLOSED)
     }
 
+    /// Whether the bundle itself ended its writing. Accepted records may still
+    /// be queued. False once the host has closed the conduit.
+    pub fn is_finished(&self) -> bool {
+        lock(&self.queue.state).finished
+    }
+
     pub async fn wait_closed(&self) {
         wait_notify(&self.queue.changed, || {
             lock(&self.queue.state).closed.then_some(())

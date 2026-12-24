@@ -585,6 +585,7 @@ async fn records_accepted_before_a_bundle_closes_still_drain() {
         2
     );
     assert_eq!(bundle_close(&conduits, &from), (STATUS_OK, 0));
+    assert!(from.is_finished());
     from.wait_readable(0).await.unwrap();
     assert_eq!(from.wait_readable(3).await, Err(STATUS_CLOSED));
     assert_eq!(from.drain_batch(0, 8).unwrap().len(), 2);
@@ -605,7 +606,9 @@ async fn every_other_close_still_discards() {
         if finished {
             assert_eq!(bundle_close(&conduits, &from), (STATUS_OK, 0));
         }
+        assert_eq!(from.is_finished(), finished);
         assert_eq!(from.close(), 2);
+        assert!(!from.is_finished(), "the host cut it short");
         assert!(matches!(from.drain_batch(0, 8), Err(STATUS_CLOSED)));
     }
     // A conduit opened by the bundle.

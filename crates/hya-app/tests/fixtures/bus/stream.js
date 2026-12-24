@@ -11,7 +11,7 @@ const note = (method, params) => send({ method, params });
 /** Tell the test how a stream ended. */
 function ended(s, params) {
   if (!s?.meta.marker) return;
-  writeFileSync(s.meta.marker + ".tmp", JSON.stringify({ ...params, seen: s.seen }));
+  writeFileSync(s.meta.marker + ".tmp", JSON.stringify({ ...params, seen: s.seen, granted: s.granted }));
   renameSync(s.meta.marker + ".tmp", s.meta.marker);
 }
 
@@ -20,6 +20,10 @@ function flush(id) {
   while (s && s.credit > 0 && s.queue.length > 0) {
     s.credit -= 1;
     note("bus/stream_frame", { stream_id: id, ...s.queue.shift() });
+  }
+  if (s && s.ending !== undefined && s.queue.length === 0) {
+    note("bus/stream_frame", { stream_id: id, seq: s.ending, end: true });
+    s.ending = undefined;
   }
   if (s && s.closing !== undefined && s.queue.length === 0) {
     streams.delete(id);
@@ -35,7 +39,8 @@ function open(id, params) {
   if (meta.mode === "missing") return send({ id, error: { code: -32601, message: "unknown method" } });
   if (meta.mode === "silent") return;
   const key = params.stream_id;
-  const s = { credit: params.initial_credit, queue: [], seen: 0, consumed: 0, meta };
+  const granted = params.initial_credit;
+  const s = { credit: granted, granted, queue: [], held: [], seen: 0, consumed: 0, meta };
   streams.set(key, s);
   send({ id, result: { stream_id: key, initial_credit: WINDOW } });
   for (let seq = 1; seq <= (meta.push ?? 0); seq++) {
@@ -52,6 +57,8 @@ function open(id, params) {
     }
   }
   s.closing = meta.code;
+  // This side sends no more, but still counts what it receives.
+  if (meta.mode === "half") s.ending = (meta.push ?? 0) + 1;
   flush(key);
 }
 
@@ -90,14 +97,24 @@ createInterface({ input: process.stdin, terminal: false }).on("line", (line) => 
       return open(id, params);
     case "bus/stream_frame":
       if (!s) return;
+      if (params.end) {
+        if (s.meta.mode === "sink" || s.meta.mode === "half") return;
+        const finish = () => {
+          s.queue.push(...s.held);
+          s.closing = 0;
+          flush(params.stream_id);
+        };
+        if (s.meta.delay) setTimeout(finish, s.meta.delay);
+        else finish();
+        return;
+      }
       s.seen += 1;
       s.consumed += 1;
-      if (s.meta.mode !== "sink") {
-        const last = s.seen === s.meta.expect;
+      if (s.meta.mode !== "sink" && s.meta.mode !== "half") {
         const reply = () => {
-          s.queue.push({ seq: params.seq, flags: params.flags, payload_base64: params.payload_base64 });
-          // Nothing tells a child that its peer sends no more, so it counts.
-          if (last) s.closing = 0;
+          // One that collects replies only after its input has ended.
+          const replies = s.meta.mode === "collect" ? s.held : s.queue;
+          replies.push({ seq: params.seq, flags: params.flags, payload_base64: params.payload_base64 });
           flush(params.stream_id);
         };
         if (s.meta.delay) setTimeout(reply, s.meta.delay);

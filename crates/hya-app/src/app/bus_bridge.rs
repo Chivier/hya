@@ -114,11 +114,18 @@ async fn next(conduit: &Conduit) -> Result<ConduitItem, StatusCode> {
 }
 
 /// Ends when the caller has closed and its records are sent, or on a failure.
+/// The child then hears that its input ends.
 /// A frame has no session, kind or conflation key. The first and last are lost,
 /// but the child would misread a record of another kind.
 async fn send_frames(caller: &NativeSide, sender: &BusStreamSender) {
-    while let Ok(item) = next(&caller.from_bundle).await {
+    let mut last = 0;
+    let finished = loop {
+        let Ok(item) = next(&caller.from_bundle).await else {
+            // Otherwise the host closed it, perhaps before the last record.
+            break caller.from_bundle.is_finished();
+        };
         let header = item.header;
+        last = header.seq;
         let sent = if header.kind == CONDUIT_RECORD_DATA {
             let frame = BusStreamFrame {
                 seq: header.seq,
@@ -127,7 +134,7 @@ async fn send_frames(caller: &NativeSide, sender: &BusStreamSender) {
             };
             match sender.send(&frame).await {
                 // `receive_frames` reports why the child ended the stream.
-                Err(PluginError::Closed) => break,
+                Err(PluginError::Closed) => break false,
                 sent => sent.map_err(|e| e.to_string()),
             }
         } else {
@@ -138,14 +145,18 @@ async fn send_frames(caller: &NativeSide, sender: &BusStreamSender) {
         };
         if let Err(reason) = sent {
             fail(sender, &reason);
-            break;
+            break false;
         }
+    };
+    if finished {
+        // Fails only if the stream or its connection has ended.
+        let _ = sender.end(last.saturating_add(1)).await;
     }
     caller.from_bundle.close();
 }
 
-/// Ends when the child closes, on a failure, or when the caller has closed both
-/// directions. `sent` tells that it sends no more.
+/// Ends when the child closes, on a failure, or when both directions have
+/// ended. `sent` tells that the caller sends no more.
 async fn receive_frames(
     stream_id: u64,
     caller: &NativeSide,
@@ -154,10 +165,17 @@ async fn receive_frames(
     sent: &CancellationToken,
 ) {
     let mut reading = true;
+    let mut ended = false;
     loop {
         let event = tokio::select! {
             biased;
             () = caller.to_bundle.wait_closed(), if reading => {
+                reading = false;
+                continue;
+            }
+            // The caller still sends, but it has read the child's last record.
+            () = caller.to_bundle.wait_drained(), if reading && ended => {
+                caller.to_bundle.close();
                 reading = false;
                 continue;
             }
@@ -178,6 +196,7 @@ async fn receive_frames(
                     }
                 }
             }
+            Some(BusStreamEvent::End) => ended = true,
             Some(BusStreamEvent::Closed(end)) => {
                 // Conduits carry no close reason, so the log is its only place.
                 if end.code == 0 {

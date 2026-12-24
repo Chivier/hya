@@ -416,7 +416,7 @@ async fn hya_bus_native_streams_reach_a_process() {
         .run(json!({
             "exact": contract, "then": "echo", "count": 500, "size": 100,
             "session": 9, "read": 9, "window": 16,
-            "metadata": { "marker": marker, "expect": 500 },
+            "metadata": { "marker": marker },
         }))
         .await;
     assert_eq!(
@@ -534,9 +534,15 @@ async fn hya_bus_streams_deliver_what_was_accepted_before_a_close() {
     assert_eq!(finish(POINT, 40, echo).await, whole(PROVIDER, 40));
     let received = s.settled().await["received"].as_u64().unwrap() - before;
     assert_eq!(received, 40);
-    // The child answers each record only after the caller has closed.
-    let late = json!({ "expect": 20, "delay": 200 });
-    assert_eq!(finish(JS_POINT, 20, late).await, whole(JS, 20));
+    // The child answers each record only after the caller has closed, and then
+    // only once its input has ended.
+    for late in [json!({ "delay": 200 }), json!({ "mode": "collect" })] {
+        assert_eq!(finish(JS_POINT, 20, late).await, whole(JS, 20));
+    }
+    assert_eq!(
+        finish(JS_POINT, 0, json!({ "mode": "collect" })).await,
+        whole(JS, 0)
+    );
 
     // Closing both directions keeps the accepted records too.
     let marker = dir.join("left");
@@ -565,8 +571,7 @@ async fn hya_bus_process_streams_fail_alone_on_an_oversized_record() {
         let size = (1 << 20) - size_of::<ConduitRecordHeader>();
         let echoed = s
             .run(json!({
-                "stream": JS_POINT, "then": "finish", "count": 2, "size": size,
-                "metadata": { "expect": 2 },
+                "stream": JS_POINT, "then": "finish", "count": 2, "size": size, "metadata": {},
             }))
             .await;
         assert_eq!(
@@ -591,10 +596,11 @@ async fn hya_bus_process_streams_fail_alone_on_an_oversized_record() {
             );
         }
         // So does the caller, whose conduit admits it.
+        let sent_marker = s.f._dir.path().join("sent");
         let sent = s
             .run(json!({
                 "stream": JS_POINT, "then": "finish", "session_bytes": 16 << 20,
-                "count": 1, "size": 13 << 20, "metadata": { "expect": 1 },
+                "count": 1, "size": 13 << 20, "metadata": { "marker": sent_marker },
             }))
             .await;
         assert_eq!(
@@ -602,6 +608,10 @@ async fn hya_bus_process_streams_fail_alone_on_an_oversized_record() {
             (&json!(0), &json!(STATUS_CLOSED)),
             "{sent}"
         );
+        // The child's window holds no more bytes than the stream may.
+        appears(&sent_marker).await;
+        let end: Value = serde_json::from_slice(&std::fs::read(&sent_marker).unwrap()).unwrap();
+        assert_eq!(end["granted"], 2, "{end}");
         s.run(json!({ "stream": JS_POINT, "metadata": { "release": true } }))
             .await;
     });
