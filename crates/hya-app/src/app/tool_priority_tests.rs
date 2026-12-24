@@ -286,9 +286,9 @@ fn a_file_that_an_editor_just_emptied_is_not_written() {
     h.refresh();
     let (auto, list) = (h.text(), r#"["acme/a", "builtin"]"#);
     let mine = auto.replace(list, r#"["builtin", "acme/a"]"#);
-    let text = mine.clone() + "# mine\n";
     // The first edit, and one of an entry that belongs to the user.
-    for text in [mine, text] {
+    let next = mine.replace("\"auto\"\n", "\"user\"\n# mine\n");
+    for text in [mine, next] {
         let mut editor = std::fs::File::create(h.path()).unwrap();
         for _ in 0..2 {
             assert!(!h.refresh(), "the order in use stays");

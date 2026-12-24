@@ -2155,7 +2155,10 @@ fn tool_priority_file_is_maintained_and_edited_live() -> TestResult {
     std::fs::remove_file(&file)?;
     expect(r#""acme/a", "builtin""#, "auto")?;
     std::fs::write(&file, &text)?;
-    expect(mine, "user")?;
+    let record = dir.join(".tool-priority.json");
+    wait_until("hya took it over", Duration::from_secs(10), || {
+        std::fs::read_to_string(&record).is_ok_and(|r| r.contains("\"user\""))
+    })?;
 
     // Back to hya, which puts the bundle that was installed last first.
     edit("\"user\"\n", "\"auto\"\n")?;

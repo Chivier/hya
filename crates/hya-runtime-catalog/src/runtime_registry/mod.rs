@@ -3286,7 +3286,13 @@ impl TurnBinding {
                 Ok((0, id)) if by_kind[0][&id].local => {
                     withheld.extend(self.refusal_keys(&id, &by_kind[0][&id], true));
                 }
-                Ok((_, id)) if by_kind[2].get(&id).is_some_and(|c| c.local) => {
+                // An MCP server or tool that is named itself, by its id only.
+                Ok((2, id)) if harness_name(&id).is_none_or(|n| n == ref_slot(r)) => {
+                    let c = &by_kind[2][&id];
+                    if !c.local {
+                        let lost = c.names().chain(&c.aliases);
+                        withheld.extend(lost.map(|n| format!("harness:tool/{n}")));
+                    }
                     withheld.insert(id);
                 }
                 _ => names.extend(self.refused_names(r)),
@@ -3294,7 +3300,9 @@ impl TurnBinding {
         }
         for (id, c) in [0, 2].into_iter().flat_map(|k| &by_kind[k]) {
             if self.refuses_tool(&names, id) {
-                withheld.extend(self.refusal_keys(id, c, false));
+                let itself = harness_name(id).is_some_and(|n| names.contains(n));
+                let own = |k: &String| !c.names().chain(&c.aliases).any(|n| n == k);
+                withheld.extend(self.refusal_keys(id, c, itself).into_iter().filter(own));
                 // This agent has lost its names, whoever serves them below.
                 let lost = c.names().chain(&c.aliases);
                 withheld.extend(lost.map(|n| format!("harness:tool/{n}")));
