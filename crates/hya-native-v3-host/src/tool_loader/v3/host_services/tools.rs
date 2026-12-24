@@ -1,4 +1,6 @@
 use super::*;
+use crate::tool::{NextTool, NextToolError};
+use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
 
 impl ToolScope {
     async fn interruptible<T>(&self, call: &Incoming, fut: impl Future<Output = T>) -> Result<T> {
@@ -50,6 +52,31 @@ impl ToolScope {
         }
         Ok(())
     }
+    /// Serve `InvokeNext` for the tool call that owns this scope.
+    pub(in crate::tool_loader::v3) async fn call_next(
+        &self,
+        call: &Incoming,
+        caller: &str,
+        instance: u64,
+        input: Value,
+    ) -> Result<NextTool> {
+        let _active = self.active()?;
+        // The lower layer may need the slot that this waiting call holds.
+        super::super::rpc::lock(&self.permit).take();
+        self.interruptible(call, self.ctx.nested.call_next(caller, instance, input))
+            .await?
+            .map_err(|e| {
+                let code = match &e {
+                    NextToolError::NotMounted => STATUS_FAILED_PRECONDITION,
+                    NextToolError::Bottom { .. } => STATUS_NOT_FOUND,
+                    NextToolError::Unhandled { .. } => STATUS_UNIMPLEMENTED,
+                    NextToolError::AboveCeiling { .. } => STATUS_PERMISSION_DENIED,
+                    NextToolError::Tool(e) => failure_status(&e.failure()),
+                };
+                error(code, e.to_string())
+            })
+    }
+
     async fn nested<M, O>(
         &self,
         call: &Incoming,
@@ -78,19 +105,9 @@ impl ToolScope {
             outcome: Some(match out {
                 Ok(v) => w::tool_result::Outcome::Output(json(reply, &v)?),
                 Err(e) => {
-                    use hya_domain::domain::tool_error::FailureKind as K;
                     let failure = e.failure();
-                    let code = match failure.kind() {
-                        K::Cancelled => STATUS_CANCELLED,
-                        K::Input => STATUS_INVALID_ARGUMENT,
-                        K::Permission => STATUS_PERMISSION_DENIED,
-                        K::Overloaded => STATUS_RESOURCE_EXHAUSTED,
-                        K::Conflict => STATUS_FAILED_PRECONDITION,
-                        K::Timeout => STATUS_DEADLINE_EXCEEDED,
-                        _ => STATUS_INTERNAL,
-                    };
                     w::tool_result::Outcome::Error(w::OperationError {
-                        code,
+                        code: failure_status(&failure),
                         message: failure.to_string(),
                         detail: Some(w::ErrorDetail {
                             domain: "hya.tool".into(),
@@ -103,6 +120,18 @@ impl ToolScope {
             }),
             ..Default::default()
         })
+    }
+}
+
+fn failure_status(failure: &ToolFailure) -> StatusCode {
+    match failure.kind() {
+        FailureKind::Cancelled => STATUS_CANCELLED,
+        FailureKind::Input => STATUS_INVALID_ARGUMENT,
+        FailureKind::Permission => STATUS_PERMISSION_DENIED,
+        FailureKind::Overloaded => STATUS_RESOURCE_EXHAUSTED,
+        FailureKind::Conflict => STATUS_FAILED_PRECONDITION,
+        FailureKind::Timeout => STATUS_DEADLINE_EXCEEDED,
+        _ => STATUS_INTERNAL,
     }
 }
 

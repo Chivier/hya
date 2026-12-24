@@ -1,5 +1,8 @@
-//! First provider also implements a legacy declared Hook.
-use hya_bus::bus::{self, ExecuteCapabilityRequest, ExecuteCapabilityResponse, provider};
+//! First provider also implements a legacy declared Hook and is the lower
+//! layer of `test/bus-layer`.
+use hya_bus::bus::{
+    self, ExecuteCapabilityRequest, ExecuteCapabilityResponse, MountBuilder, provider,
+};
 use hya_bus::dispatch::bundle::hook;
 use hya_bus::status::*;
 use hya_bus::wire::{
@@ -28,6 +31,10 @@ impl BundleAuthor for Basic {
             ..Default::default()
         };
         bus::offer(&mut d, 42, "normalize", false, [contract::spec(1)]);
+        bus::mount(
+            &mut d,
+            MountBuilder::exclusive("hya.api/layered", 43).pure_mode(),
+        );
         d
     }
     fn route(router: &mut Router<Self>) {
@@ -56,6 +63,16 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Basic {
         req: Packet<ExecuteCapabilityRequest, AttachmentData>,
     ) -> Result<Packet<ExecuteCapabilityResponse, AttachmentData>, CallError> {
         let msg = req.message;
+        if msg.handle == 43 {
+            let point = msg.mount_point.as_deref().unwrap_or_default();
+            if msg.exact.is_some() {
+                return Err(STATUS_INVALID_ARGUMENT.into());
+            }
+            return Ok(Packet::new(ExecuteCapabilityResponse {
+                payload: format!("{point}@{}", msg.stack_cursor).into_bytes(),
+                ..Default::default()
+            }));
+        }
         if msg.handle != 42 || msg.exact != Some(contract::spec(1)) || !req.attachments.is_empty() {
             return Err(STATUS_INVALID_ARGUMENT.into());
         }

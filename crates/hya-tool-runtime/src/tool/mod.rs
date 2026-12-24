@@ -29,6 +29,7 @@ macro_rules! async_defaults {
 }
 
 pub mod blocking_mutation;
+pub mod call_chain;
 pub mod deadline;
 pub mod declaration;
 pub mod effects;
@@ -67,7 +68,10 @@ pub use interaction::{
 pub use namespace::{
     InvalidNamespacedName, NAMESPACE_SEPARATOR, ToolNamespace, namespace_of, namespaced_name,
 };
-pub use nested::{NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, NestedTools};
+pub use nested::{
+    NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, NestedTools, NextTool,
+    NextToolError,
+};
 pub use permission::{
     Action, AskOutcome, AskRequest, Decision, GrantScope, Invocation, InvocationDecision, Mode,
     ParsedRule, PermissionError, PermissionInterceptor, PermissionModel, PermissionPlane,

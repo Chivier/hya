@@ -4,7 +4,9 @@
 use crate::agent_catalog::AgentCatalog;
 use crate::bundle_apis::SourceApis;
 use crate::hooks::HookEntry;
-use crate::hya_bus::{Discovery, Error, MAX_ACCEPT, MAX_MATCHES, Match, Offer, Spec};
+use crate::hya_bus::{
+    Discovery, Endpoint, Error, MAX_ACCEPT, MAX_MATCHES, Match, MountHandler, Offer, Spec,
+};
 use std::collections::{HashMap, hash_map::Entry};
 use std::hash::BuildHasher;
 use std::sync::Arc;
@@ -15,6 +17,7 @@ pub(super) struct SourceSlot {
     pub(super) hooks: Arc<[HookEntry]>,
     pub(super) apis: Option<Arc<SourceApis>>,
     pub(super) offers: Arc<[Offer]>,
+    pub(super) handlers: Arc<[MountHandler]>,
 }
 
 #[derive(Clone, Copy)]
@@ -118,6 +121,22 @@ impl SnapshotDirectory {
         self.active
             .get(id)
             .map_or(0, |slot| self.sources[slot.index].instance)
+    }
+
+    /// The contracts one provider offers, in declaration order.
+    pub(super) fn offers(&self, id: &str) -> &[Offer] {
+        self.active
+            .get(id)
+            .map_or(&[], |s| &self.sources[s.index].offers)
+    }
+
+    pub(super) fn handler(&self, id: &str, point: &str) -> Option<&Arc<dyn Endpoint>> {
+        let slot = self.active.get(id)?.index;
+        self.sources[slot]
+            .handlers
+            .iter()
+            .find(|h| h.point == point)
+            .map(|h| &h.endpoint)
     }
 
     pub(super) fn is_caller(&self, id: &str, instance: u64) -> bool {
@@ -265,7 +284,7 @@ mod tests {
         fn execute<'a>(
             &'a self,
             _: CallContext,
-            _: &'a Spec,
+            _: Option<&'a Spec>,
             _: Vec<u8>,
         ) -> BoxFuture<'a, Result<Vec<u8>, Error>> {
             unreachable!("resolving contracts does not dispatch")
@@ -297,6 +316,7 @@ mod tests {
                 offer("test/text", "trim"),
                 offer("test/text", "normalize"),
             ]),
+            handlers: Arc::default(),
         });
         let bucket = Bucket {
             first: Slot { source: 0, row: 0 },

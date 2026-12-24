@@ -2,7 +2,8 @@
 use super::directory::{Resolution, SourceSlot};
 use super::{RefRes, RuntimeSource, RuntimeSourceKind, TurnBinding, inv};
 use crate::hooks::HookChain;
-use crate::hya_bus::{Error, MAX_OFFERS, Offer, Spec};
+use crate::hya_bus::{Endpoint, Error, MAX_OFFERS, MountHandler, Offer, Spec};
+use crate::mount_table::{MountNode, MountStatus};
 use std::{collections::HashSet, sync::Arc};
 
 impl RuntimeSource {
@@ -20,6 +21,7 @@ impl RuntimeSource {
             }),
             apis: self.apis.clone(),
             offers: Arc::clone(self.offers.as_ref().ok()?),
+            handlers: Arc::clone(&self.mount_handlers),
         })
     }
 
@@ -27,6 +29,12 @@ impl RuntimeSource {
     /// upsert_sources before any candidate can be published.
     pub fn with_bus(mut self, offers: Vec<Offer>) -> Self {
         self.offers = check_offers(offers, self.id.kind == RuntimeSourceKind::Bundle);
+        self
+    }
+
+    /// Handlers of this source's system mounts, at most one per point.
+    pub fn with_mount_handlers(mut self, handlers: Vec<MountHandler>) -> Self {
+        self.mount_handlers = handlers.into();
         self
     }
 
@@ -41,11 +49,16 @@ impl RuntimeSource {
         let (Ok(a), Ok(b)) = (&self.offers, &other.offers) else {
             return false;
         };
-        Arc::ptr_eq(a, b)
+        let (m, n) = (&self.mount_handlers, &other.mount_handlers);
+        (Arc::ptr_eq(a, b)
             || (a.len() == b.len()
                 && a.iter()
                     .zip(b.iter())
-                    .all(|(a, b)| a.spec == b.spec && Arc::ptr_eq(&a.endpoint, &b.endpoint)))
+                    .all(|(a, b)| a.spec == b.spec && Arc::ptr_eq(&a.endpoint, &b.endpoint))))
+            && m.len() == n.len()
+            && m.iter()
+                .zip(n.iter())
+                .all(|(a, b)| a.point == b.point && Arc::ptr_eq(&a.endpoint, &b.endpoint))
     }
 }
 
@@ -110,19 +123,26 @@ impl TurnBinding {
         allow: impl Fn(&str, &Spec) -> bool,
     ) -> Result<Resolution<'_>, Error> {
         let dir = &self.snapshot.directory;
-        let trusted = |id: &str| {
-            self.project_bundle_dirs()
-                .get(id)
-                .is_none_or(|p| self.allows_bundle_dir(p))
-        };
         // An active old caller may outlive a global switch. Only its own
         // pinned view can authorize it, never a replacement with the same ID.
-        if !dir.is_caller(caller, caller_instance) || !trusted(caller) {
-            return Err(Error::Denied);
-        }
+        self.admit_caller(caller, caller_instance)?;
         dir.resolve(accept, preferred, |id, s| {
-            id != caller && trusted(id) && allow(id, s)
+            id != caller && self.trusts(id) && allow(id, s)
         })
+    }
+
+    fn trusts(&self, provider: &str) -> bool {
+        self.project_bundle_dirs()
+            .get(provider)
+            .is_none_or(|p| self.allows_bundle_dir(p))
+    }
+
+    fn admit_caller(&self, caller: &str, instance: u64) -> Result<(), Error> {
+        if self.snapshot.directory.is_caller(caller, instance) && self.trusts(caller) {
+            Ok(())
+        } else {
+            Err(Error::Denied)
+        }
     }
 
     /// Resolve an `ExclusiveStack` mount point (e.g. `hya.api/workspace-files` or `<ns>/<op>`)
@@ -133,23 +153,15 @@ impl TurnBinding {
         caller_instance: u64,
         point: &str,
         preferred: Option<&str>,
-        allow: impl Fn(&str, &str) -> bool,
-    ) -> Result<(usize, &crate::mount_table::MountNode), Error> {
-        let dir = &self.snapshot.directory;
-        let trusted = |id: &str| {
-            self.project_bundle_dirs()
-                .get(id)
-                .is_none_or(|p| self.allows_bundle_dir(p))
-        };
-        if !dir.is_caller(caller, caller_instance) || !trusted(caller) {
-            return Err(Error::Denied);
-        }
+        allow: impl Fn(&str) -> bool,
+    ) -> Result<(usize, &MountNode), Error> {
+        self.admit_caller(caller, caller_instance)?;
         let stack = self
             .snapshot
             .mount_table
             .exclusive(point)
             .ok_or(Error::Missing)?;
-        if stack.status == crate::mount_table::MountStatus::Conflict {
+        if stack.status == MountStatus::Conflict {
             return Err(Error::Conflict);
         }
         let (cursor, node) = match preferred {
@@ -157,8 +169,8 @@ impl TurnBinding {
             None => (0, stack.active().ok_or(Error::Missing)?),
         };
         if node.provider_id == caller
-            || !trusted(&node.provider_id)
-            || !allow(&node.provider_id, point)
+            || !self.trusts(&node.provider_id)
+            || !allow(&node.provider_id)
         {
             return Err(Error::Denied);
         }
@@ -167,34 +179,43 @@ impl TurnBinding {
 
     /// Advance `stack_cursor` by one along the pinned `ExclusiveStack` for `bus::invoke_next`.
     ///
-    /// Returns `Error::Missing` when already at the bottom of the stack.
+    /// The caller must own the layer at `current_cursor`. Returns
+    /// `Error::Missing` when that is already the bottom of the stack.
     pub fn resolve_mount_next(
         &self,
         caller: &str,
         caller_instance: u64,
         point: &str,
         current_cursor: usize,
-        allow: impl Fn(&str, &str) -> bool,
-    ) -> Result<(usize, &crate::mount_table::MountNode), Error> {
-        let dir = &self.snapshot.directory;
-        let trusted = |id: &str| {
-            self.project_bundle_dirs()
-                .get(id)
-                .is_none_or(|p| self.allows_bundle_dir(p))
-        };
-        if !dir.is_caller(caller, caller_instance) || !trusted(caller) {
-            return Err(Error::Denied);
-        }
+        allow: impl Fn(&str) -> bool,
+    ) -> Result<(usize, &MountNode), Error> {
+        self.admit_caller(caller, caller_instance)?;
         let stack = self
             .snapshot
             .mount_table
             .exclusive(point)
             .ok_or(Error::Missing)?;
-        let next_cursor = current_cursor.checked_add(1).ok_or(Error::Missing)?;
-        let node = stack.next_after(current_cursor).ok_or(Error::Missing)?;
-        if !trusted(&node.provider_id) || !allow(&node.provider_id, point) {
+        if stack
+            .stack
+            .get(current_cursor)
+            .is_none_or(|own| own.provider_id != caller || own.instance_id != caller_instance)
+        {
             return Err(Error::Denied);
         }
-        Ok((next_cursor, node))
+        let node = stack.next_after(current_cursor).ok_or(Error::Missing)?;
+        if !self.trusts(&node.provider_id) || !allow(&node.provider_id) {
+            return Err(Error::Denied);
+        }
+        Ok((current_cursor + 1, node))
+    }
+
+    /// The contracts `provider` offers in this snapshot.
+    pub fn bus_offers(&self, provider: &str) -> &[Offer] {
+        self.snapshot.directory.offers(provider)
+    }
+
+    /// The capability handler `provider` exports for a system mount point.
+    pub fn mount_handler(&self, provider: &str, point: &str) -> Option<&Arc<dyn Endpoint>> {
+        self.snapshot.directory.handler(provider, point)
     }
 }

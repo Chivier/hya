@@ -10,7 +10,7 @@ use arc_swap::ArcSwap;
 use serde::Deserialize;
 
 use crate::app::config::{BusConfigFile, BusRouteAction, BusRouteRuleFile};
-use crate::engine::hya_bus::Spec;
+use crate::engine::hya_bus::{Access, Spec};
 use crate::engine::mount_table::MountPolicyOverride;
 use hya_domain::domain::SessionId;
 
@@ -61,6 +61,16 @@ pub(in crate::app) enum RouteDecision {
     Allow,
     DiscoverOnly,
     Deny,
+}
+
+/// One provider about to be called.
+#[derive(Clone, Copy)]
+pub(in crate::app) struct Dispatch<'a> {
+    pub(in crate::app) access: Access,
+    pub(in crate::app) caller: &'a str,
+    pub(in crate::app) provider: &'a str,
+    pub(in crate::app) point: Option<&'a str>,
+    pub(in crate::app) session: SessionId,
 }
 
 fn read_policy(path: &Path) -> anyhow::Result<Vec<u8>> {
@@ -270,6 +280,27 @@ impl Rules {
             self.route_decision(caller, &target, false),
             RouteDecision::Allow | RouteDecision::DiscoverOnly
         )
+    }
+
+    /// Authorize one dispatch, by how the caller addressed the provider.
+    /// The owner of a layer may delegate below it without declaring the
+    /// mount in `mounts.consumes`, but no route may deny it.
+    pub(in crate::app) fn permits(&self, call: Dispatch<'_>, spec: Option<&Spec>) -> bool {
+        if self.discover_only {
+            return false;
+        }
+        let granted = |spec: &Spec| self.allows(call.caller, call.provider, spec, call.session);
+        match (call.access, call.point) {
+            (Access::Point | Access::Next, Some(point)) => {
+                match self.route_decision(call.caller, point, call.access == Access::Next) {
+                    RouteDecision::Allow => true,
+                    RouteDecision::DiscoverOnly => false,
+                    // An exact grant stands in for a route to its contract.
+                    RouteDecision::Deny => spec.is_some_and(granted),
+                }
+            }
+            _ => spec.is_some_and(granted),
+        }
     }
 
     /// Build effective `BusMountTable` policy overrides combining `[bus.mounts]`
@@ -515,6 +546,64 @@ mod tests {
             snap2.mount_policies()["hya.tool/read"].owner.as_deref(),
             Some("acme/read")
         );
+    }
+
+    #[test]
+    fn a_layer_owner_delegates_without_consumes_until_a_policy_denies() -> anyhow::Result<()> {
+        let session = SessionId::new();
+        let policy = Policy::from_path(None);
+        let point = "hya.api/files";
+        let permits = |access| {
+            policy.snapshot().permits(
+                Dispatch {
+                    access,
+                    caller: "acme/top",
+                    provider: "acme/base",
+                    point: Some(point),
+                    session,
+                },
+                None,
+            )
+        };
+        assert!(permits(Access::Next));
+        assert!(!permits(Access::Point), "probing needs a declared mount");
+        let route = |action| {
+            policy.apply_config(BusConfigFile {
+                mounts: BTreeMap::new(),
+                routes: vec![BusRouteRuleFile {
+                    caller: "acme/top".into(),
+                    target: point.into(),
+                    action,
+                }],
+            });
+        };
+        route(BusRouteAction::Allow);
+        assert!(permits(Access::Point));
+        for action in [BusRouteAction::Deny, BusRouteAction::DiscoverOnly] {
+            route(action);
+            assert!(!permits(Access::Next));
+        }
+        let file = tempfile::NamedTempFile::new()?;
+        let admin = |routes: serde_json::Value| -> anyhow::Result<bool> {
+            std::fs::write(file.path(), json!({ "routes": routes }).to_string())?;
+            Ok(Policy::from_path(Some(file.path().to_owned()))
+                .snapshot()
+                .permits(
+                    Dispatch {
+                        access: Access::Next,
+                        caller: "acme/top",
+                        provider: "acme/base",
+                        point: Some(point),
+                        session,
+                    },
+                    None,
+                ))
+        };
+        assert!(!admin(json!([]))?, "an administrator list is exhaustive");
+        assert!(admin(json!([
+            {"caller": "acme/top", "target": point, "action": "allow"}
+        ]))?);
+        Ok(())
     }
 
     #[test]

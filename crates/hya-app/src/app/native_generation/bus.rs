@@ -59,6 +59,7 @@ pub(crate) fn validate(d: &DescribeResponse, apis: bool) -> anyhow::Result<()> {
     let mut declared = HashSet::new();
     let mut keys = HashMap::new();
     let mut mounted = HashSet::new();
+    let mut points = HashSet::new();
     let has_service = d.exports.iter().any(|e| {
         e.interface == "hya.native.v3.bundle.Service"
             && (e.interface_id == 0 || e.interface_id == service::ID)
@@ -98,7 +99,14 @@ pub(crate) fn validate(d: &DescribeResponse, apis: bool) -> anyhow::Result<()> {
                 "invalid or repeated hya-bus mount contract `{point}`"
             );
             declared.insert(row.handle);
-        } else if exported.contains(&row.handle) {
+        }
+        if matches!(point, MountPoint::System { .. }) {
+            anyhow::ensure!(
+                points.insert(row.point.as_str()),
+                "repeated hya-bus mount offer `{point}`"
+            );
+        }
+        if row.spec.is_none() && exported.contains(&row.handle) {
             declared.insert(row.handle);
         }
     }
@@ -107,6 +115,7 @@ pub(crate) fn validate(d: &DescribeResponse, apis: bool) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use hya_native_v3_wire::wire::{
@@ -187,6 +196,10 @@ mod tests {
         assert!(validate(&mounted("hya.events/demo", false), true).is_ok());
         let desc = mounted("demo/text/normalize", true);
         assert!(validate(&desc, true).is_ok());
+
+        let mut repeated = mounted("hya.api/demo", false);
+        repeated.mount_offers.push(repeated.mount_offers[0].clone());
+        assert!(validate(&repeated, true).is_err());
 
         // One contract revision cannot have two mounts, handles or schemas.
         let mut twice = desc.clone();

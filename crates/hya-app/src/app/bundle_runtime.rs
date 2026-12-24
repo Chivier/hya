@@ -1170,7 +1170,9 @@ pub(crate) async fn prepare_source(
         {
             let offers = crate::app::native_v3::bus::offers(n, host)
                 .map_err(|e| CoreError::Invalid(e.to_string()))?;
-            source = source.with_bus(offers);
+            source = source
+                .with_bus(offers.contracts)
+                .with_mount_handlers(offers.mounts);
         }
         source = source.with_native_integrations(
             native_hooks,

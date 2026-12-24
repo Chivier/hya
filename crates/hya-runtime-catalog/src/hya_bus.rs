@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use hya_domain::domain::SessionId;
-pub use hya_domain::domain::bus_mount::{CallChainId, MAX_BUS_HOPS};
+use hya_tool_runtime::tool::call_chain::{CallChain, ChainRefused};
 use tokio_util::sync::CancellationToken;
 
 pub const MAX_OFFERS: usize = 64;
@@ -12,81 +12,6 @@ pub const MAX_ACCEPT: usize = 8;
 pub const MAX_MATCHES: usize = 32;
 /// Per-direction resource budget, independent of native control frame size.
 pub const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
-
-/// One active hop recorded on a [`CallChain`] for per-chain cycle detection.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct CallChainHop {
-    /// Physical runtime instance identity of the node (`0` for builtin/static).
-    pub instance_id: u64,
-    /// Mount point or contract operation entered at this hop.
-    pub mount_point: String,
-}
-
-/// Per-call-chain cycle detector and hop counter (`MAX_BUS_HOPS = 16`).
-///
-/// Unlike a host-global physical-instance wait graph, independent call chains
-/// (including opposite-direction concurrent calls across sessions) never block
-/// one another.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CallChain {
-    /// Root chain identity.
-    pub id: CallChainId,
-    /// Visited `(instance_id, mount_point)` frames on this call chain.
-    pub hops: Vec<CallChainHop>,
-}
-
-impl Default for CallChain {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CallChain {
-    /// Start a new root call chain.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            id: CallChainId::new(),
-            hops: Vec::new(),
-        }
-    }
-
-    /// Number of hops currently active on this chain.
-    #[must_use]
-    pub fn depth(&self) -> usize {
-        self.hops.len()
-    }
-
-    /// Validate and append a new hop onto this chain.
-    ///
-    /// Rejects cycles (`(instance_id, mount_point)` already visited when
-    /// `instance_id != 0`) and chains exceeding [`MAX_BUS_HOPS`] with
-    /// [`Error::Unavailable`].
-    pub fn enter_hop(
-        &self,
-        instance_id: u64,
-        mount_point: impl Into<String>,
-    ) -> Result<Self, Error> {
-        if self.hops.len() >= usize::from(MAX_BUS_HOPS) {
-            return Err(Error::Unavailable);
-        }
-        let mount_point = mount_point.into();
-        if instance_id != 0
-            && self
-                .hops
-                .iter()
-                .any(|h| h.instance_id == instance_id && h.mount_point == mount_point)
-        {
-            return Err(Error::Unavailable);
-        }
-        let mut next = self.clone();
-        next.hops.push(CallChainHop {
-            instance_id,
-            mount_point,
-        });
-        Ok(next)
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -112,6 +37,12 @@ pub enum Error {
     Deadline,
     #[error("invalid capability reply")]
     BadReply,
+}
+
+impl From<ChainRefused> for Error {
+    fn from(_: ChainRefused) -> Self {
+        Self::Unavailable
+    }
 }
 
 /// A complete, exact business contract. Transport revisions are independent.
@@ -155,10 +86,24 @@ pub struct CallContext {
     pub caller_instance: u64,
     /// Active call chain carrying visited `(instance_id, mount_point)` hops and hop count.
     pub call_chain: CallChain,
-    /// Current cursor inside an `ExclusiveStack` for `bus::invoke_next`.
+    /// Position of the called layer in the stack at `mount_point`.
     pub stack_cursor: usize,
-    /// Logical mount point being invoked, when dispatched via mount-point addressing.
+    /// Mount point whose layer is called. `None` for a provider that is
+    /// callable by contract but has no layer in the stack.
     pub mount_point: Option<String>,
+    /// Why this caller may reach the layer.
+    pub access: Access,
+}
+
+/// How a call was addressed. Each way needs a different authorization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// By exact contract, chosen among all visible providers.
+    Contract,
+    /// By mount point.
+    Point,
+    /// From the layer directly above, which the caller owns.
+    Next,
 }
 
 impl CallContext {
@@ -180,17 +125,19 @@ impl CallContext {
             call_chain: CallChain::new(),
             stack_cursor: 0,
             mount_point: None,
+            access: Access::Contract,
         }
     }
 }
 
 /// An adapter owns activation, authorization at the dispatch boundary and
 /// validation of the provider response. It must not rebind by logical name.
+/// A system mount is called without a contract.
 pub trait Endpoint: Send + Sync {
     fn execute<'a>(
         &'a self,
         ctx: CallContext,
-        spec: &'a Spec,
+        spec: Option<&'a Spec>,
         payload: Vec<u8>,
     ) -> BoxFuture<'a, Result<Vec<u8>, Error>>;
 }
@@ -199,6 +146,32 @@ pub trait Endpoint: Send + Sync {
 pub struct Offer {
     pub spec: Spec,
     pub endpoint: Arc<dyn Endpoint>,
+}
+
+/// Handler of one system mount point (`hya.<kind>/<target>`).
+#[derive(Clone)]
+pub struct MountHandler {
+    pub point: String,
+    pub endpoint: Arc<dyn Endpoint>,
+}
+
+/// Outcome of calling one layer of an exclusive stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayerReply {
+    Served {
+        provider: String,
+        /// The contract served, or `None` for a system mount.
+        spec: Option<Spec>,
+        payload: Vec<u8>,
+    },
+    /// The layer was selected but exports no capability handler for the
+    /// point. Nothing ran. An adapter for that mount kind may still serve it.
+    Unhandled {
+        provider: String,
+        instance: u64,
+        cursor: usize,
+        payload: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

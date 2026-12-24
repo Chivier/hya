@@ -5,6 +5,12 @@ use super::*;
 #[path = "../../../../../tests/fixtures/bus_contract.rs"]
 mod contract;
 
+const READ: &str = r#"{
+  "schema_version": 2, "name": "read", "description": "Read through the next layer.",
+  "permission": "read_only", "overrides": "hya/bare", "entrypoint": { "native": "read" },
+  "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+}"#;
+
 fn prepare(name: &str, capabilities: &str) -> PreparedCatalog {
     let file = format!(
         "{}test_bus_{name}{}",
@@ -12,10 +18,14 @@ fn prepare(name: &str, capabilities: &str) -> PreparedCatalog {
         std::env::consts::DLL_SUFFIX
     );
     let image = crate::app::native_test_support::peer_library(&format!("test_bus_{name}"));
-    let interfaces = if name == "client" {
-        "  optional_interfaces: [{ interface_id: 16, min_revision: 1 }]"
-    } else {
-        ""
+    let interfaces = match name {
+        "client" => "  optional_interfaces: [{ interface_id: 16, min_revision: 1 }]",
+        "layer" => {
+            r"  optional_interfaces: [{ interface_id: 16, min_revision: 2 }]
+resources:
+  tools: [{ id: read, path: read.json, overrides: hya/bare }]"
+        }
+        _ => "",
     };
     let manifest = format!(
         r#"kind: Bundle
@@ -34,7 +44,10 @@ runtime:
         vec![
             SourceFile::new("bundle.yaml", manifest),
             SourceFile::new(format!("native/{file}"), image),
-        ],
+        ]
+        .into_iter()
+        .chain((name == "layer").then(|| SourceFile::new("read.json", READ)))
+        .collect(),
     ))
     .unwrap()
 }
@@ -307,6 +320,11 @@ mod activation;
 
 #[path = "execute_bounds.rs"]
 mod execute_bounds;
+
+// The layered bundle replaces the builtin `read`.
+#[cfg(feature = "builtins")]
+#[path = "layers.rs"]
+mod layers;
 
 /// A provider already inside foreign code may outlive the caller's deadline.
 async fn check_slow_provider(

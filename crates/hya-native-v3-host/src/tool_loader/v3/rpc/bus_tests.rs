@@ -75,4 +75,60 @@ async fn cancelling_one_reverse_call_preserves_sibling_borrowers() {
     );
 }
 
+#[tokio::test]
+async fn reverse_calls_continue_the_chain_and_layer_of_the_call_they_borrow() {
+    use crate::tool::call_chain::CallChain;
+    use crate::tool_loader::{BusFrame, BusLayer};
+    use hya_native_v3_wire::dispatch::bundle::{bundle_api, hook};
+
+    let mut opts = call_opts(bus::ID, bus::INVOKE_NEXT.id.method, ffi::ENCODING_PROTOBUF);
+    opts.context_token = 31;
+    let call = Incoming::for_test(opts);
+    let layer = BusLayer {
+        point: "hya.api/files".into(),
+        cursor: 1,
+        exact: None,
+    };
+    let chain = CallChain::new().enter_hop(4, "hya.api/files").unwrap();
+    let scope = || Scope {
+        session: Some(SessionId::new()),
+        ..Default::default()
+    };
+    call.set_test_scope(Scope {
+        layer: Some(layer.clone()),
+        call_chain: Some(chain.clone()),
+        ..scope()
+    });
+    let ctx = call.bus_context().unwrap();
+    assert_eq!(
+        (ctx.layer, ctx.call_chain),
+        (Some(layer.clone()), chain.clone())
+    );
+
+    // A native call that serves the request through another interface keeps
+    // the chain. Only the API of the selected bundle executes the layer.
+    let frame = BusFrame {
+        call_chain: chain.clone(),
+        api_layer: Some(("acme/files".into(), layer.clone())),
+    };
+    let served = |bundle: &'static str, interface| {
+        let mut scope = scope();
+        frame.clone().scope(async move {
+            BusFrame::apply(&mut scope, bundle, interface);
+            (scope.layer, scope.call_chain)
+        })
+    };
+    let own = served("acme/files", bundle_api::ID).await;
+    assert_eq!(own, (Some(layer), Some(chain.clone())));
+    for other in [
+        served("acme/files", hook::ID).await,
+        served("acme/other", bundle_api::ID).await,
+    ] {
+        assert_eq!(other, (None, Some(chain.clone())));
+    }
+    let mut root = scope();
+    BusFrame::apply(&mut root, "acme/files", bundle_api::ID);
+    assert!(root.layer.is_none() && root.call_chain.is_none());
+}
+
 mod transport;

@@ -28,7 +28,7 @@ async fn deferred(catalog: &PreparedCatalog, outcome: Outcome) {
     let mut pending = refresh.take_deferred_services();
     assert_eq!(pending.len(), 1);
     let (generation, ready) = pending.pop().unwrap();
-    let offers = bus::offers(&generation, &f.host).unwrap();
+    let offers = bus::offers(&generation, &f.host).unwrap().contracts;
     let offer = &offers[0];
     let mut calls = Vec::new();
     let mut cancels = Vec::new();
@@ -46,7 +46,7 @@ async fn deferred(catalog: &PreparedCatalog, outcome: Outcome) {
             cancel.clone(),
         );
         let bytes = br#"{"text":"  ready ","locale":"en"}"#.to_vec();
-        let mut call = offer.endpoint.execute(ctx, &offer.spec, bytes);
+        let mut call = offer.endpoint.execute(ctx, Some(&offer.spec), bytes);
         assert!(futures::poll!(&mut call).is_pending());
         calls.push(call);
         cancels.push(cancel);

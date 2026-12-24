@@ -343,11 +343,11 @@ impl Incoming {
 
     fn bus_context_inner(&self, allow_sessionless: bool) -> Result<super::BusContext, CallError> {
         let token = self.options.context_token;
-        let (session, parent_deadline, cancel, stack_cursor, mount_point) = if token == 0 {
+        let (session, parent_deadline, cancel, layer, call_chain) = if token == 0 {
             if !allow_sessionless {
                 return Err(ffi::STATUS_PERMISSION_DENIED.into());
             }
-            (None, 0, CancellationToken::new(), 0, None)
+            (None, 0, CancellationToken::new(), None, None)
         } else {
             let mut scopes = lock(&self.endpoint.scopes);
             let scope = scopes
@@ -361,8 +361,8 @@ impl Incoming {
                 scope.session,
                 scope.deadline_mono_ns,
                 cancel,
-                scope.stack_cursor,
-                scope.mount_point.clone(),
+                scope.layer.clone(),
+                scope.call_chain.clone(),
             )
         };
         let mut st = lock(&self.inner.state);
@@ -379,8 +379,8 @@ impl Incoming {
             session,
             deadline_mono_ns,
             cancel,
-            stack_cursor,
-            mount_point,
+            layer,
+            call_chain: call_chain.unwrap_or_default(),
         })
     }
 
@@ -1110,6 +1110,7 @@ impl Outbound {
                 scope.map(|mut s| {
                     opts.context_token = id;
                     (s.run, s.deadline_mono_ns) = (Some(run), opts.deadline_mono_ns);
+                    super::BusFrame::apply(&mut s, &self.bundle_id, opts.interface_id);
                     lock(&self.scopes).insert(id, s);
                     id
                 })

@@ -136,7 +136,9 @@ impl Negotiated {
             move |lazy| {
                 let raw = load_raw(&source, rpc.clone()).map_err(|e| e.to_string())?;
                 if raw.description.capability_offers != lazy.description.capability_offers
-                    || (!lazy.description.capability_offers.is_empty()
+                    || raw.description.mount_offers != lazy.description.mount_offers
+                    || ((!lazy.description.capability_offers.is_empty()
+                        || !lazy.description.mount_offers.is_empty())
                         && (raw.description.exports != lazy.description.exports
                             || raw.description.requires != lazy.description.requires
                             || raw.description.optional != lazy.description.optional))

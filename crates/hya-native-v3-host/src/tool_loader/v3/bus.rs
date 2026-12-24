@@ -8,7 +8,7 @@ use futures::future::BoxFuture;
 use hya_domain::domain::SessionId;
 use hya_native_v3_transport::{conduit::Conduit, payload::Attachment};
 use hya_native_v3_wire::{
-    dispatch::host::capability_directory as directory,
+    dispatch::{bundle::bundle_api, host::capability_directory as directory},
     ffi::*,
     rpc::{CallError, Packet},
     wire::host::{
@@ -19,7 +19,8 @@ use hya_native_v3_wire::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::scope::{CallOptions, apply_run, monotonic_ns};
+use super::scope::{BusLayer, CallOptions, Scope, apply_run, monotonic_ns};
+use crate::tool::{NextTool, call_chain::CallChain};
 
 /// Negotiation offer for an opted-in host that will mount a bus dispatcher.
 pub const BUS_INTERFACE: (&str, u32, u32) = (
@@ -38,10 +39,46 @@ pub struct BusContext {
     pub deadline_mono_ns: u64,
     /// Cancelled on reverse cancellation, expiry or parent completion.
     pub cancel: CancellationToken,
-    /// Current `ExclusiveStack` cursor for `InvokeNext` delegation (0 for root).
-    pub stack_cursor: u32,
-    /// Logical mount point of the enclosing `ExclusiveStack` call, if any.
-    pub mount_point: Option<String>,
+    /// The mount layer the borrowing native call executes, if any.
+    pub layer: Option<BusLayer>,
+    /// Bus hops that led to the borrowing native call.
+    pub call_chain: CallChain,
+}
+
+/// Bus state for native calls that an adapter other than `CapabilityProvider`
+/// makes to serve one bus request, such as a bundle API or a hook.
+#[derive(Clone)]
+pub struct BusFrame {
+    /// Hops up to and including the one being served.
+    pub call_chain: CallChain,
+    /// Bundle ID and layer, when the request reaches a stack through
+    /// that bundle's API.
+    pub api_layer: Option<(String, BusLayer)>,
+}
+
+tokio::task_local! { static FRAME: BusFrame; }
+
+impl BusFrame {
+    /// Give the frame to native calls started while polling `future`.
+    /// Spawned tasks do not inherit it, so a turn starts its own chain.
+    pub fn scope<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
+        FRAME.scope(self, future)
+    }
+
+    /// Fill what an ordinary call from `bundle`'s host adapter left open.
+    pub(super) fn apply(scope: &mut Scope, bundle: &str, interface: u32) {
+        if scope.call_chain.is_some() {
+            return;
+        }
+        let _ = FRAME.try_with(|frame| {
+            scope.call_chain = Some(frame.call_chain.clone());
+            scope.layer = frame
+                .api_layer
+                .as_ref()
+                .filter(|(id, _)| id == bundle && interface == bundle_api::ID)
+                .map(|(_, layer)| layer.clone());
+        });
+    }
 }
 
 impl BusContext {
@@ -85,6 +122,18 @@ pub trait BusCallPort: Send + Sync {
 
     /// Reserve a host-managed Slab conduit on this bundle generation for `OpenStream`.
     fn open_bus_conduit(&self, cfg: ConduitConfig) -> Result<(ConduitHandle, Conduit), StatusCode>;
+
+    /// Mount point of the tool call this request borrows, if it borrows one.
+    fn tool_point(&self) -> Option<String>;
+
+    /// Run the layer below `caller`'s own one in that tool's stack, with the
+    /// permissions, effects and lifetime of a nested tool call.
+    fn call_next_tool<'a>(
+        &'a self,
+        caller: &'a str,
+        instance: u64,
+        input: serde_json::Value,
+    ) -> BoxFuture<'a, Result<NextTool, CallError>>;
 }
 
 /// Backend scoped to the authenticated caller. Its implementation owns

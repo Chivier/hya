@@ -1,13 +1,16 @@
 //! A published slot belongs to one native generation. Do not look it up by
 //! bundle name after activation, even if another generation has taken over.
 use crate::app::host_runtime::AppHostRuntime;
-use crate::app::host_runtime::bus::Access;
+use crate::app::host_runtime::bus::{Access, Dispatch};
 use crate::app::native_generation::bus::{read_spec, write_spec};
 use crate::app::native_rpc::{LazyLoaded, Peer};
-use crate::engine::hya_bus::{self as bus, CallContext, Endpoint, Error, Offer, Spec};
+use crate::engine::hya_bus::{
+    self as bus, CallContext, Endpoint, Error, MountHandler, Offer, Spec,
+};
 use crate::engine::mount_table::ExecutionMode;
-use crate::tool_loader::{BusContext, CallOptions, HOST_MESSAGE_BYTES};
+use crate::tool_loader::{BusContext, BusLayer, CallOptions, HOST_MESSAGE_BYTES};
 use futures::future::BoxFuture;
+use hya_domain::domain::bus_mount::{MountPoint, SystemMountKind};
 use hya_native_v3_wire::{
     dispatch::bundle::capability_provider, ffi::*, rpc::bus as transport,
     wire::bundle::ExecuteCapabilityRequest,
@@ -29,10 +32,17 @@ struct Provider<G> {
     mode: ExecutionMode,
 }
 
+/// Callable endpoints of one generation.
+#[derive(Default)]
+pub(crate) struct Offers {
+    pub(crate) contracts: Vec<Offer>,
+    pub(crate) mounts: Vec<MountHandler>,
+}
+
 pub(crate) fn offers<G: Generation>(
     generation: &Arc<G>,
     host: &AppHostRuntime,
-) -> Result<Vec<Offer>, Error> {
+) -> Result<Offers, Error> {
     let desc = &generation.peer().description;
     // A project-only copy or a server-only service in a CLI host cannot START.
     if !generation.has_services()
@@ -41,34 +51,52 @@ pub(crate) fn offers<G: Generation>(
             .iter()
             .any(|e| e.interface == "hya.native.v3.bundle.Service")
     {
-        return Ok(vec![]);
+        return Ok(Offers::default());
     }
-    let mut out = Vec::with_capacity(desc.capability_offers.len() + desc.mount_offers.len());
-    for row in &desc.capability_offers {
-        out.push(Offer {
-            spec: read_spec(row.spec.clone().ok_or(Error::Invalid)?)?,
-            endpoint: Arc::new(Provider {
-                generation: Arc::downgrade(generation),
-                access: host.bus.clone(),
-                handle: row.handle,
-                mode: ExecutionMode::Pure,
-            }),
-        });
-    }
+    let endpoint = |handle, mode| {
+        Arc::new(Provider {
+            generation: Arc::downgrade(generation),
+            access: host.bus.clone(),
+            handle,
+            mode,
+        })
+    };
+    let mut out = Offers::default();
+    // The SDK lists a contract mount in both tables. Its mount row wins,
+    // because only that one carries the execution mode.
     for row in &desc.mount_offers {
-        let Some(raw_spec) = row.spec.clone() else {
-            continue;
-        };
         let mode = ExecutionMode::from_proto_u32(row.mode).unwrap_or(ExecutionMode::Scoped);
-        out.push(Offer {
-            spec: read_spec(raw_spec)?,
-            endpoint: Arc::new(Provider {
-                generation: Arc::downgrade(generation),
-                access: host.bus.clone(),
-                handle: row.handle,
-                mode,
-            }),
-        });
+        if let Some(spec) = row.spec.clone() {
+            out.contracts.push(Offer {
+                spec: read_spec(spec)?,
+                endpoint: endpoint(row.handle, mode),
+            });
+        }
+        // A tool runs through its own export, never through this interface.
+        let callable = match MountPoint::parse(&row.point) {
+            Ok(MountPoint::System { kind, .. }) => kind != SystemMountKind::Tool,
+            _ => false,
+        };
+        if callable
+            && desc
+                .exports
+                .iter()
+                .any(|e| e.interface_id == capability_provider::ID && e.handle == row.handle)
+        {
+            out.mounts.push(MountHandler {
+                point: row.point.clone(),
+                endpoint: endpoint(row.handle, mode),
+            });
+        }
+    }
+    for row in &desc.capability_offers {
+        let spec = read_spec(row.spec.clone().ok_or(Error::Invalid)?)?;
+        if out.contracts.iter().all(|o| o.spec != spec) {
+            out.contracts.push(Offer {
+                spec,
+                endpoint: endpoint(row.handle, ExecutionMode::Pure),
+            });
+        }
     }
     Ok(out)
 }
@@ -77,17 +105,13 @@ impl<G: Generation> Endpoint for Provider<G> {
     fn execute<'a>(
         &'a self,
         ctx: CallContext,
-        spec: &'a Spec,
+        spec: Option<&'a Spec>,
         payload: Vec<u8>,
     ) -> BoxFuture<'a, Result<Vec<u8>, Error>> {
         Box::pin(async move {
             let generation = self.generation.upgrade().ok_or(Error::Unavailable)?;
             let lazy = generation.peer();
             let instance = &lazy.bus;
-            let mount_point = ctx
-                .mount_point
-                .clone()
-                .unwrap_or_else(|| format!("{}/{}", spec.namespace, spec.operation));
             // Hot providers without a service have no START barrier. Avoid
             // registering two waiters for a load that has already completed.
             // Admission below still checks retirement, revocation and cancellation.
@@ -117,7 +141,7 @@ impl<G: Generation> Endpoint for Provider<G> {
             }
             let packet = transport::pack(ExecuteCapabilityRequest {
                 handle: self.handle,
-                exact: Some(write_spec(spec.clone())),
+                exact: spec.cloned().map(write_spec),
                 payload,
                 mount_point: ctx.mount_point.clone(),
                 stack_cursor: ctx.stack_cursor as u32,
@@ -137,18 +161,22 @@ impl<G: Generation> Endpoint for Provider<G> {
             };
             let client = loaded.client();
             let _in_flight = instance.admit()?;
-            let policy = self.access.policy.snapshot();
-            if policy.discover_only
-                || !policy.allows(&ctx.caller, &lazy.description.bundle_id, spec, ctx.session)
-            {
+            let target = Dispatch {
+                access: ctx.access,
+                caller: &ctx.caller,
+                provider: &lazy.description.bundle_id,
+                point: ctx.mount_point.as_deref(),
+                session: ctx.session,
+            };
+            if !self.access.policy.snapshot().permits(target, spec) {
                 return Err(Error::Denied);
             }
             BusContext {
                 session: Some(ctx.session),
                 cancel: ctx.cancel.clone(),
                 deadline_mono_ns: ctx.deadline_mono_ns,
-                stack_cursor: ctx.stack_cursor as u32,
-                mount_point: Some(mount_point.clone()),
+                layer: None,
+                call_chain: ctx.call_chain.clone(),
             }
             .check()
             .map_err(|e| {
@@ -168,8 +196,12 @@ impl<G: Generation> Endpoint for Provider<G> {
                         opts,
                         packet,
                         None,
-                        ctx.stack_cursor as u32,
-                        Some(mount_point),
+                        ctx.mount_point.map(|point| BusLayer {
+                            point,
+                            cursor: ctx.stack_cursor as u32,
+                            exact: spec.cloned().map(write_spec),
+                        }),
+                        ctx.call_chain,
                     )
                     .map_err(|_| Error::Unavailable)?,
             };
@@ -185,7 +217,15 @@ impl<G: Generation> Endpoint for Provider<G> {
                     STATUS_UNAVAILABLE => Error::Unavailable,
                     _ => Error::BadReply,
                 })?;
-            if response.exact.and_then(|raw| read_spec(raw).ok()).as_ref() != Some(spec) {
+            if response
+                .exact
+                .map(read_spec)
+                .transpose()
+                .ok()
+                .as_ref()
+                .map(Option::as_ref)
+                != Some(spec)
+            {
                 return Err(Error::BadReply);
             }
             if response.payload.len() > bus::MAX_PAYLOAD {
