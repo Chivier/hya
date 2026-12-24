@@ -213,12 +213,14 @@ pub(super) mod tracked {
     /// while exiting, or one faulting on a hung network mount) blocks the
     /// read indefinitely; this is also what makes `ps` hang. After
     /// [`ENV_TIMEOUT`] the stuck helper is abandoned (the wait is killable and
-    /// ends with this process) and the next read starts a new one.
+    /// ends with this process) and the next read starts a new one. A path that
+    /// got stuck is not read again, so a reader kept across scans loses one
+    /// helper per stuck process, not one per scan.
     #[cfg(target_os = "linux")]
     #[derive(Default)]
     pub(crate) struct EnvReader {
         helper: Option<EnvHelper>,
-        abandoned: usize,
+        stuck: Vec<PathBuf>,
     }
 
     #[cfg(target_os = "linux")]
@@ -228,7 +230,7 @@ pub(super) mod tracked {
         }
 
         pub(crate) fn read_file(&mut self, path: PathBuf) -> Option<Vec<u8>> {
-            if self.abandoned >= MAX_ABANDONED {
+            if self.stuck.len() >= MAX_ABANDONED || self.stuck.contains(&path) {
                 return None;
             }
             if self.helper.is_none() {
@@ -248,14 +250,14 @@ pub(super) mod tracked {
             }
             let (req, replies) = self.helper.as_ref()?;
             let got = req
-                .send(path)
+                .send(path.clone())
                 .ok()
                 .and_then(|()| replies.recv_timeout(ENV_TIMEOUT).ok());
             match got {
                 Some(data) => data,
                 None => {
                     self.helper = None;
-                    self.abandoned += 1;
+                    self.stuck.push(path);
                     None
                 }
             }
@@ -446,7 +448,7 @@ pub(super) mod tracked {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::OWNER_ENV;
-    use super::tracked::{Identity, Owner, Verdict, sweep, verdict};
+    use super::tracked::{EnvReader, Identity, Owner, Verdict, sweep, verdict};
     use std::os::unix::process::ExitStatusExt as _;
     use std::path::Path;
 
@@ -581,6 +583,32 @@ mod tests {
             verdict(&me, 300, 1000, Some(DEAD), |_| true, alive),
             Verdict::Kill(DEAD)
         );
+    }
+
+    /// One process whose environment never reads must not blind a reader that
+    /// is kept across scans to the other processes.
+    #[test]
+    fn a_stuck_read_does_not_hide_other_processes() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (stuck, fine) = (dir.path().join("1"), dir.path().join("2"));
+        for p in [&stuck, &fine] {
+            std::fs::create_dir(p).unwrap();
+        }
+        // Opening a FIFO without a writer blocks, like a stuck `environ`.
+        let fifo = std::ffi::CString::new(stuck.join("environ").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        std::fs::write(fine.join("environ"), b"A=1").unwrap();
+        let mut reader = EnvReader::default();
+        for scan in 0..12 {
+            assert_eq!(reader.read(&stuck), None);
+            assert_eq!(
+                reader.read(&fine).as_deref(),
+                Some(&b"A=1"[..]),
+                "scan {scan}"
+            );
+        }
     }
 
     /// Real processes: only those marked with the selected dead owner are
