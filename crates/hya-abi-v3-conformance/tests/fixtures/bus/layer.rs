@@ -21,6 +21,7 @@ const CONTRACT: u64 = 11;
 const ALONE: u64 = 12;
 const OVER_API: u64 = 13;
 const OVER_HOLD: u64 = 14;
+const OFFERED: u64 = 15;
 
 struct Read;
 struct Layer(Tools<Read>);
@@ -68,6 +69,7 @@ impl BundleAuthor for Layer {
                 .contract(contract::spec(1))
                 .replaces(peer),
             MountBuilder::exclusive("hya.api/alone", ALONE),
+            MountBuilder::exclusive("hya.api/offered", OFFERED).replaces(peer),
             // The layers below serve these through their bundle APIs.
             MountBuilder::exclusive("hya.api/host-peer", OVER_API).replaces(["test/host-peer"]),
             MountBuilder::exclusive("hya.api/bus-a", OVER_HOLD).replaces(peer),
@@ -85,7 +87,8 @@ impl BundleAuthor for Layer {
 
 /// `{"on": <point>}` names another mount point, `{"again": true}` re-enters
 /// the caller's own stack from the top. Anything else is passed down. With
-/// `{"raise": true}` a provider fails like the layer below it.
+/// `{"raise": true}` a provider fails like the layer below it, and with
+/// `{"offer": <session>}` every provider offers an event of its own.
 async fn delegate(ctx: &CallContext<'_>, payload: Vec<u8>) -> Value {
     let args: Value = serde_json::from_slice(&payload).unwrap_or_default();
     let reply = if let Some(point) = args["on"].as_str() {
@@ -105,11 +108,20 @@ async fn delegate(ctx: &CallContext<'_>, payload: Vec<u8>) -> Value {
             .map(|_| json!("accepted"))
     } else {
         bus::invoke_next(ctx, payload).await.map(|r| {
-            json!({
+            let mut below = json!({
                 "provider": r.served_by.provider,
                 "revision": r.served_by.spec.revision,
                 "payload": String::from_utf8_lossy(&r.payload),
-            })
+            });
+            if !r.prepared_events.is_empty() {
+                below["events"] = json!(
+                    r.prepared_events
+                        .iter()
+                        .map(|e| &e.event)
+                        .collect::<Vec<_>>()
+                );
+            }
+            below
         })
     };
     reply.unwrap_or_else(|e| json!({ "error": e.code, "message": e.message }))
@@ -127,6 +139,7 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Layer {
             CONTRACT => ("test/text/normalize", Some(contract::spec(1))),
             ALONE => ("hya.api/alone", None),
             OVER_API => ("hya.api/host-peer", None),
+            OFFERED => ("hya.api/offered", None),
             OVER_HOLD => ("hya.api/bus-a", None),
             _ => return Err(STATUS_INVALID_ARGUMENT.into()),
         };
@@ -142,11 +155,20 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Layer {
         if let (true, Some(code)) = (args["raise"] == true, below["error"].as_u64()) {
             return Err((code as u32).into());
         }
-        Ok(Packet::new(ExecuteCapabilityResponse {
+        let mut reply = Packet::new(ExecuteCapabilityResponse {
             exact: msg.exact,
             payload: json!({ "below": below }).to_string().into_bytes(),
             prepared_event_offers: Vec::new(),
-        }))
+        });
+        if let Some(session) = args["offer"].as_str() {
+            let payload = hya_bus::conversion::json(&mut reply, &json!("layer"))?;
+            reply.message.prepared_event_offers = vec![w::PreparedEventOffer {
+                session: session.into(),
+                kind: "offered".into(),
+                payload: Some(payload),
+            }];
+        }
+        Ok(reply)
     }
 }
 

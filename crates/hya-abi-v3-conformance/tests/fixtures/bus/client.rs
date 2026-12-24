@@ -89,12 +89,21 @@ fn finish_v1(reply: Result<(&str, &[u8]), u32>) -> Result<String, CallError> {
 
 fn reply_stdout(reply: Result<bus::Reply, CallError>) -> Result<String, CallError> {
     let reply = reply?;
-    Ok(json!({
+    let mut out = json!({
         "provider": reply.served_by.provider,
         "revision": reply.served_by.spec.revision,
         "payload": String::from_utf8_lossy(&reply.payload),
-    })
-    .to_string())
+    });
+    if !reply.prepared_events.is_empty() {
+        out["events"] = json!(
+            reply
+                .prepared_events
+                .iter()
+                .map(|e| &e.event)
+                .collect::<Vec<_>>()
+        );
+    }
+    Ok(out.to_string())
 }
 
 async fn normalize(ctx: &CallContext<'_>, args: &Value) -> Result<String, CallError> {
@@ -122,6 +131,9 @@ async fn normalize(ctx: &CallContext<'_>, args: &Value) -> Result<String, CallEr
         _ => return Err(STATUS_DATA_LOSS.into()),
     };
     let reply = bus::invoke(ctx, &exact, preferred, bytes).await?;
+    if args["events"] == true {
+        return reply_stdout(Ok(reply));
+    }
     if exact.revision == 1 {
         return finish_v1(Ok((&reply.served_by.provider, &reply.payload)));
     }

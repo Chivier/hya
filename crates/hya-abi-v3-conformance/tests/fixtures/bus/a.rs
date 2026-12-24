@@ -53,6 +53,10 @@ impl BundleAuthor for Basic {
                 .pure_mode()
                 .with_streams(),
         );
+        bus::mount(
+            &mut d,
+            MountBuilder::exclusive("hya.api/offered", 44).scoped_mode(),
+        );
         d
     }
     fn route(router: &mut Router<Self>) {
@@ -99,15 +103,25 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Basic {
         req: Packet<ExecuteCapabilityRequest, AttachmentData>,
     ) -> Result<Packet<ExecuteCapabilityResponse, AttachmentData>, CallError> {
         let msg = req.message;
-        if msg.handle == 43 {
+        if matches!(msg.handle, 43 | 44) {
             let point = msg.mount_point.as_deref().unwrap_or_default();
             if msg.exact.is_some() {
                 return Err(STATUS_INVALID_ARGUMENT.into());
             }
-            return Ok(Packet::new(ExecuteCapabilityResponse {
+            let mut reply = Packet::new(ExecuteCapabilityResponse {
                 payload: format!("{point}@{}", msg.stack_cursor).into_bytes(),
                 ..Default::default()
-            }));
+            });
+            let args: serde_json::Value = serde_json::from_slice(&msg.payload).unwrap_or_default();
+            if let Some(session) = args["offer"].as_str() {
+                let payload = hya_bus::conversion::json(&mut reply, &serde_json::json!("a"))?;
+                reply.message.prepared_event_offers = vec![w::PreparedEventOffer {
+                    session: session.into(),
+                    kind: "offered".into(),
+                    payload: Some(payload),
+                }];
+            }
+            return Ok(reply);
         }
         if msg.handle != 42 || msg.exact != Some(contract::spec(1)) || !req.attachments.is_empty() {
             return Err(STATUS_INVALID_ARGUMENT.into());

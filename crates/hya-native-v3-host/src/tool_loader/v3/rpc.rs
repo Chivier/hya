@@ -31,6 +31,9 @@ use super::scope::{self, Scope, Scopes, ToolScope};
 /// Maximum encoded control message or counted frame, excluding attachments.
 pub const HOST_MESSAGE_BYTES: usize = 64 * 1024;
 
+/// Most events that one batch can append, and so one reply can offer.
+pub(super) const MAX_BATCH_WRITES: usize = 2048;
+
 pub(super) type HostObject = Arc<dyn std::any::Any + Send + Sync>;
 
 pub use super::scope::{CallOptions, EventStager};
@@ -845,7 +848,7 @@ impl Inbound {
                 .scope(contain_future(&ep.bundle_id, async {
                     // Refuse an over-budget borrowed buffer before copying it.
                     if opts.interface_id == super::BUS_INTERFACE.1
-                        && !unsafe { bus_frame_fits(req.0, req.1) }
+                        && !unsafe { bus_frame_fits(req.0, req.1, 1) }
                     {
                         unsafe { discard(req.1, &ep.slabs) };
                         return Reply::status(ffi::STATUS_RESOURCE_EXHAUSTED);
@@ -1431,7 +1434,8 @@ unsafe extern "C" fn outbound_complete(
     let reply = contain(&call.owner.bundle_id, || {
         if call.bus_execute {
             let table = unsafe { attachment_table(attachments) };
-            if !unsafe { bus_frame_fits(message, table) } {
+            // Each offered event has an attachment besides the payload's.
+            if !unsafe { bus_frame_fits(message, table, MAX_BATCH_WRITES + 1) } {
                 unsafe { discard(table, &call.owner.slabs) };
                 return Reply::status(ffi::STATUS_RESOURCE_EXHAUSTED);
             }
@@ -1486,13 +1490,17 @@ unsafe extern "C" fn outbound_complete(
 }
 
 // SAFETY: the ABI lends the descriptor table for the duration of the call.
-unsafe fn bus_frame_fits(message: ffi::Bytes, table: ffi::Attachments) -> bool {
+/// Bound a frame before copying it: at most `count` attachments, which share
+/// the payload budget.
+unsafe fn bus_frame_fits(message: ffi::Bytes, table: ffi::Attachments, count: usize) -> bool {
     message.len <= HOST_MESSAGE_BYTES
-        && match table.len {
-            0 => true,
-            1 => unsafe { table.ptr.as_ref() }.is_some_and(|a| a.bytes.len <= ffi::BUS_MAX_PAYLOAD),
-            _ => false,
-        }
+        && table.len <= count
+        && unsafe { slice(table.ptr, table.len) }.is_some_and(|rows| {
+            let total = rows
+                .iter()
+                .try_fold(0usize, |sum, a| sum.checked_add(a.bytes.len));
+            total.is_some_and(|bytes| bytes <= ffi::BUS_MAX_PAYLOAD)
+        })
 }
 
 unsafe fn attachment_table(att: *const ffi::Attachments) -> ffi::Attachments {

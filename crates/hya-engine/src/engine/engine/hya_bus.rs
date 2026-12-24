@@ -6,7 +6,7 @@ use super::{
 };
 use crate::engine::TurnBinding;
 use crate::engine::hya_bus::{
-    Access, CallContext, Discovery, Endpoint, Error, LayerReply, MAX_PAYLOAD, Match, Spec,
+    Access, CallContext, Discovery, Endpoint, Error, LayerReply, MAX_PAYLOAD, Match, Reply, Spec,
     StreamPeer, StreamRequest, StreamTarget,
 };
 use hya_domain::domain::SessionId;
@@ -57,7 +57,7 @@ impl SessionEngine {
         preferred: Option<&str>,
         payload: Vec<u8>,
         allow: impl Fn(&str, &Spec) -> bool,
-    ) -> Result<(Match, Vec<u8>), Error> {
+    ) -> Result<(Match, Reply), Error> {
         exact.validate()?;
         if payload.len() > MAX_PAYLOAD {
             return Err(Error::Limit);
@@ -93,10 +93,10 @@ impl SessionEngine {
         ctx.call_chain = ctx
             .call_chain
             .enter_hop(binding.bus_instance(&selected.provider), point)?;
-        let payload = self
+        let reply = self
             .dispatch_bus(&lease, ctx, &*offer.endpoint, Some(&offer.spec), payload)
             .await?;
-        Ok((selected, payload))
+        Ok((selected, reply))
     }
 
     /// Call the layer of the stack at `point` that is active or named by
@@ -204,13 +204,13 @@ impl SessionEngine {
         ctx.call_chain = ctx
             .call_chain
             .enter_hop(binding.bus_instance(&provider), point)?;
-        let payload = self
+        let reply = self
             .dispatch_bus(&lease, ctx, &**endpoint, spec, payload)
             .await?;
         Ok(LayerReply::Served {
             provider,
             spec: spec.cloned(),
-            payload,
+            reply,
         })
     }
 
@@ -221,7 +221,7 @@ impl SessionEngine {
         endpoint: &dyn Endpoint,
         spec: Option<&Spec>,
         payload: Vec<u8>,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<Reply, Error> {
         if ctx.cancel.is_cancelled() || lease.cancellation().is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -229,7 +229,7 @@ impl SessionEngine {
         let cancel = ctx.cancel.child_token();
         ctx.cancel = cancel.clone();
         let mut call = endpoint.execute(ctx, spec, payload);
-        let response = tokio::select! {
+        let reply = tokio::select! {
             biased;
             () = lease.cancellation().cancelled() => {
                 // Never cancel siblings via the parent's token. Keep the
@@ -240,10 +240,10 @@ impl SessionEngine {
             }
             result = &mut call => result?,
         };
-        if response.len() > MAX_PAYLOAD {
+        if reply.payload.len() > MAX_PAYLOAD {
             return Err(Error::Limit);
         }
-        Ok(response)
+        Ok(reply)
     }
 
     /// Resolve and authorize one layer like a call, then ask that instance to

@@ -327,7 +327,7 @@ impl<'a> Resolution<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hya_bus::{CallContext, Endpoint};
+    use crate::hya_bus::{CallContext, Endpoint, Reply};
     use futures::future::BoxFuture;
 
     struct Probe;
@@ -337,7 +337,7 @@ mod tests {
             _: CallContext,
             _: Option<&'a Spec>,
             _: Vec<u8>,
-        ) -> BoxFuture<'a, Result<Vec<u8>, Error>> {
+        ) -> BoxFuture<'a, Result<Reply, Error>> {
             unreachable!("resolving contracts does not dispatch")
         }
     }

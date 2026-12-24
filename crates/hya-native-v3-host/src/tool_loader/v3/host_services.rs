@@ -28,6 +28,7 @@ use serde_json::Value;
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tokio_util::sync::CancellationToken;
 
+use super::rpc::MAX_BATCH_WRITES;
 use super::scope::{Reservation, ToolScope};
 use super::{Attachment, CallOptions, HOST_MESSAGE_BYTES, HostRpc, Incoming, Reply, Slab};
 
@@ -58,7 +59,6 @@ pub(super) use shared::{attachment, body};
 
 const BATCH_MESSAGE_BYTES: usize = 1024 * 1024;
 const PAGE_ITEMS: usize = 32;
-const MAX_BATCH_WRITES: usize = 2048;
 const FENCE_NAMESPACE: &str = "hya.session.turn_fence";
 
 type Request<T> = Packet<T, Attachment>;

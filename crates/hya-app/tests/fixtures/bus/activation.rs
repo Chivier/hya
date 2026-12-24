@@ -104,7 +104,7 @@ async fn deferred(catalog: &PreparedCatalog, outcome: Outcome) {
             match outcome {
                 Outcome::Revoke => Err(Error::Denied),
                 Outcome::Expired => Err(Error::Deadline),
-                _ => Ok(br#"{"normalized":"ready"}"#.to_vec()),
+                _ => Ok(br#"{"normalized":"ready"}"#.to_vec().into()),
             }
         }
     };

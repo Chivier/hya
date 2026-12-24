@@ -59,6 +59,7 @@ fn allow(f: &Fixture, denied: &[&str]) {
         "hya.api/host-peer",
         "hya.api/bus-a",
         "hya.api/bus-layer",
+        "hya.api/offered",
         "hya.tool/read",
         "test/text/normalize",
     ];
@@ -134,6 +135,7 @@ async fn hya_bus_native_layers_delegate_capabilities_and_apis() {
         assert_eq!(api["provider"], ID, "{api}");
         let answer: Value = serde_json::from_str(api["payload"].as_str().unwrap()).unwrap();
         assert_eq!(answer["status"], 200);
+        assert_eq!(api["events"].as_array().unwrap().len(), 1, "{api}");
     }
 
     let error = async |point: &str, payload| below(&f, point, payload).await["error"].clone();
@@ -192,6 +194,38 @@ async fn hya_bus_native_layers_delegate_capabilities_and_apis() {
     for point in ["hya.api/layered", "test/text/normalize"] {
         assert_eq!(error(point, json!({})).await, STATUS_PERMISSION_DENIED);
     }
+    f.engine.runtime_registry().shutdown_sources().await;
+}
+
+/// Events that a scoped provider offers reach the caller that it answers, on
+/// every path. A pure provider may not offer any.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hya_bus_native_capabilities_offer_prepared_events() {
+    let f = layered(host_catalog(), Vec::new()).await;
+    allow(&f, &[]);
+    let event = |bundle: &str, payload: &str| {
+        json!([Event::Extension {
+            session: f.root,
+            bundle: bundle.into(),
+            kind: "offered".into(),
+            payload: json!(payload),
+        }])
+    };
+    let offer = json!({ "offer": f.root.to_string() });
+    let reply = drive(&f, json!({ "point": "hya.api/offered", "payload": offer })).await;
+    assert_eq!(reply["events"], event(LAYER, "layer"), "{reply}");
+    let lower = below(&f, "hya.api/offered", offer.clone()).await;
+    assert_eq!(lower["events"], event("test/bus-a", "a"), "{lower}");
+    // An exact contract, and a payload that needs an attachment of its own.
+    for pad in [0, BINARY_MAX_PAYLOAD] {
+        let text = json!({ "offer": f.root.to_string(), "pad": "x".repeat(pad) }).to_string();
+        let args = json!({ "text": text, "exact_v1": true, "provider": LAYER, "events": true });
+        let reply = drive(&f, args).await;
+        assert_eq!(reply["events"], event(LAYER, "layer"), "{pad} {reply}");
+        assert!(reply["payload"].as_str().unwrap().len() > pad);
+    }
+    let pure = below(&f, "hya.api/layered", offer).await;
+    assert_eq!(pure["error"], STATUS_DATA_LOSS, "{pure}");
     f.engine.runtime_registry().shutdown_sources().await;
 }
 

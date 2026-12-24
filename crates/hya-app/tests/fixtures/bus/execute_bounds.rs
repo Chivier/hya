@@ -148,10 +148,11 @@ async fn hya_bus_legacy_provider_receives_only_inline_requests() {
     let generation = source.native.as_ref().unwrap();
     let offers = bus::offers(generation, &f.host).unwrap().contracts;
     let offer = &offers[0];
-    let invoke = |bytes| {
-        offer
+    let invoke = async |bytes| {
+        let reply = offer
             .endpoint
-            .execute(context(&f), Some(&offer.spec), bytes)
+            .execute(context(&f), Some(&offer.spec), bytes);
+        reply.await.map(|reply| reply.payload)
     };
     let mut bytes = br#"{"locale":"en","text":" ok "}"#.to_vec();
     bytes.resize(BINARY_MAX_PAYLOAD + 1, b' ');
@@ -175,10 +176,11 @@ async fn hya_bus_execute_rejects_provider_faults_and_releases_every_generation()
         let generation = source.native.as_ref().unwrap();
         let offers = bus::offers(generation, &f.host).unwrap().contracts;
         let offer = &offers[0];
-        let invoke = |bytes| {
-            offer
+        let invoke = async |bytes| {
+            let reply = offer
                 .endpoint
-                .execute(context(&f), Some(&offer.spec), bytes)
+                .execute(context(&f), Some(&offer.spec), bytes);
+            reply.await.map(|reply| reply.payload)
         };
 
         for input in [BINARY_MAX_PAYLOAD, BINARY_MAX_PAYLOAD + 1, 256 * 1024] {

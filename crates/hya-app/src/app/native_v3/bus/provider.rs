@@ -6,9 +6,9 @@ use crate::app::bus_bridge::{self, NativeSide};
 use crate::app::host_runtime::AppHostRuntime;
 use crate::app::host_runtime::bus::{Access, Dispatch};
 use crate::app::native_generation::bus::{read_spec, write_spec};
-use crate::app::native_rpc::{LazyLoaded, Peer};
+use crate::app::native_rpc::{LazyLoaded, Peer, offered_events};
 use crate::engine::hya_bus::{
-    self as bus, CallContext, Endpoint, Error, MountHandler, Offer, Spec, StreamEndpoint,
+    self as bus, CallContext, Endpoint, Error, MountHandler, Offer, Reply, Spec, StreamEndpoint,
     StreamHandler, StreamPeer, StreamRequest,
 };
 use crate::engine::mount_table::ExecutionMode;
@@ -229,7 +229,7 @@ impl<G: Generation> Endpoint for Provider<G> {
         ctx: CallContext,
         spec: Option<&'a Spec>,
         payload: Vec<u8>,
-    ) -> BoxFuture<'a, Result<Vec<u8>, Error>> {
+    ) -> BoxFuture<'a, Result<Reply, Error>> {
         Box::pin(async move {
             let generation = self.generation.upgrade().ok_or(Error::Unavailable)?;
             let lazy = generation.peer();
@@ -261,15 +261,24 @@ impl<G: Generation> Endpoint for Provider<G> {
             let call = self.start(&client, ctx, spec, opts, packet)?;
             let reply = Peer::wait_with(&client, call, Some(&cancel)).await;
             let response = Peer::decode_reply_raw(encoding, method, reply)
-                .and_then(transport::unpack)
+                .and_then(transport::unpack_packet)
                 .map_err(|err| failure(&err))?;
-            if !echoes(response.exact, spec) {
+            if !echoes(response.message.exact.clone(), spec) {
                 return Err(Error::BadReply);
             }
-            if response.payload.len() > bus::MAX_PAYLOAD {
+            if response.message.payload.len() > bus::MAX_PAYLOAD {
                 return Err(Error::Limit);
             }
-            Ok(response.payload)
+            let offers = &response.message.prepared_event_offers;
+            if self.mode == ExecutionMode::Pure && !offers.is_empty() {
+                return Err(Error::PureEvents);
+            }
+            let events = offered_events(&response, offers, &lazy.description.bundle_id)
+                .map_err(|_| Error::BadReply)?;
+            Ok(Reply {
+                payload: response.message.payload,
+                events,
+            })
         })
     }
 }

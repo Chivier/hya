@@ -36,9 +36,9 @@ impl Endpoint for Layer {
         ctx: CallContext,
         _: Option<&'a Spec>,
         body: Vec<u8>,
-    ) -> BoxFuture<'a, Result<Vec<u8>, Error>> {
+    ) -> BoxFuture<'a, Result<Reply, Error>> {
         self.0.lock().unwrap().push(ctx);
-        Box::pin(async move { Ok(body) })
+        Box::pin(async move { Ok(body.into()) })
     }
 }
 
@@ -113,7 +113,7 @@ async fn layers_keep_their_contract_position_owner_and_call_chain() {
     let served = |provider: &str, revision: Option<u32>| LayerReply::Served {
         provider: provider.into(),
         spec: revision.map(contract),
-        payload: b"x".to_vec(),
+        reply: b"x".to_vec().into(),
     };
     let point = async |ctx: CallContext, point: &str, preferred: Option<&str>| {
         engine

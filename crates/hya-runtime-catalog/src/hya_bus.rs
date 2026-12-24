@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::bundle_apis::SourceApis;
 use futures::future::BoxFuture;
-use hya_domain::domain::SessionId;
+use hya_domain::domain::{Event, SessionId};
 use hya_tool_runtime::tool::call_chain::{CallChain, ChainRefused};
 use tokio_util::sync::CancellationToken;
 
@@ -45,6 +45,8 @@ pub enum Error {
     /// The provider's own status, which the caller sees unchanged.
     #[error("the capability provider failed with status {0}")]
     Provider(u32),
+    #[error("a pure capability provider cannot offer prepared events")]
+    PureEvents,
 }
 
 impl From<ChainRefused> for Error {
@@ -138,6 +140,24 @@ impl CallContext {
     }
 }
 
+/// What a provider answered.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reply {
+    pub payload: Vec<u8>,
+    /// Extension events that the provider offers its caller to commit. A caller
+    /// that cannot take them must refuse the reply.
+    pub events: Vec<Event>,
+}
+
+impl From<Vec<u8>> for Reply {
+    fn from(payload: Vec<u8>) -> Self {
+        Self {
+            payload,
+            events: Vec::new(),
+        }
+    }
+}
+
 /// An adapter owns activation, authorization at the dispatch boundary and
 /// validation of the provider response. It must not rebind by logical name.
 /// A system mount is called without a contract.
@@ -147,7 +167,7 @@ pub trait Endpoint: Send + Sync {
         ctx: CallContext,
         spec: Option<&'a Spec>,
         payload: Vec<u8>,
-    ) -> BoxFuture<'a, Result<Vec<u8>, Error>>;
+    ) -> BoxFuture<'a, Result<Reply, Error>>;
 }
 
 #[derive(Clone)]
@@ -218,7 +238,7 @@ pub enum LayerReply {
         provider: String,
         /// The contract served, or `None` for a system mount.
         spec: Option<Spec>,
-        payload: Vec<u8>,
+        reply: Reply,
     },
     /// The layer was selected but exports no capability handler for the
     /// point. Nothing ran.
