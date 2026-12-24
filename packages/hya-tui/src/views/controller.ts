@@ -208,10 +208,10 @@ export function createViewsController({ store, client, directory, ui, refresh, o
         if (ch !== "a" && !id) { info("No provider selected"); return }
         const order = ch === "a" ? undefined : busMovedOrder(mount, id!, ch === "u" ? -1 : 1)
         if (ch !== "a" && !order) { info(`${id} is already ${ch === "u" ? "first" : "last"}`); return }
-        act(`Changing the order of ${tool}`, async (s) => { const saved = (await client.setToolPriority(tool, order, s)).mount; await loadBus(s); return saved }, (saved) => {
+        act(`Changing the order of ${tool}`, (s) => client.setToolPriority(tool, order, s), async () => {
+          try { await loadBus() } catch (e) { r.notify({ tone: "error", text: `Order saved, but the refresh failed: ${errorText(e)}` }); return }
           const shown = store.state.busMounts.find((m) => m.point === mount.point)
-          const later = saved?.activeOwner !== shown?.activeOwner ? " · this session follows with its next turn" : ""
-          r.patch((c) => ({ ...settle(c), notice: { tone: "ok", text: `${saved?.activeOwner || "No provider"} serves ${tool}${ch === "a" ? " · default order" : ""}${later}` } }))
+          r.patch((c) => ({ ...settle(c), notice: { tone: "ok", text: `${shown?.activeOwner || "No provider"} serves ${tool}${ch === "a" ? " · default order" : ""}` } }))
         }, { errPfx: "Order not changed: ", onCancel: () => void reload("bus") })
         return
       }

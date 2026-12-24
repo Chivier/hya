@@ -256,6 +256,26 @@ describe("TUI /bus interactive view", () => {
     }
   })
 
+  test("names the provider of the open session, and tells a saved order from a failed refresh", async () => {
+    const app = await renderApp({ seed: { busMounts: sampleMounts } })
+    try {
+      await app.submit("/bus peek")
+      await app.waitForText("hya.tool")
+      await app.press("RETURN")
+      await app.waitForText("u/d move up/down")
+      app.backend.busGlobalOwner = "acme/global"
+      await app.press("a")
+      await app.waitForText("other/fast-peek serves peek · default order")
+      expect(app.frame()).not.toContain("next turn")
+      app.backend.busReadError = "read failed"
+      await app.press("a")
+      await app.waitForText("Order saved, but the refresh failed: ")
+      expect(app.frame()).not.toContain("Order not changed")
+    } finally {
+      await app.dispose()
+    }
+  })
+
   test("reports a refused order and leaves other mounts alone", async () => {
     const app = await renderApp({ seed: { busMounts: sampleMounts } })
     try {
