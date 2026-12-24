@@ -126,7 +126,11 @@ const busProviderIds = (mount: BusMountEntry): string[] =>
   mount.providerOrder?.length ? mount.providerOrder : (mount.candidates ?? []).map((c) => c.providerId)
 
 export const busSetBy = (mount: BusMountEntry): string | undefined =>
-  ({ BUS_ORDER_SET_BY_AUTO: "auto", BUS_ORDER_SET_BY_USER: "user" })[mount.setBy ?? ""]
+  ({ BUS_ORDER_SET_BY_AUTO: "auto", BUS_ORDER_SET_BY_USER: "user", BUS_ORDER_SET_BY_PROJECT: "project" })[mount.setBy ?? ""]
+
+/** The project whose order a change goes to, or undefined for the user's own. */
+export const busSaveProject = (view: { busSaveToProject?: boolean }, project: string): string | undefined =>
+  view.busSaveToProject && project ? project : undefined
 
 /** The order with `id` moved past the next loaded provider, if there is one. */
 export function busMovedOrder(mount: BusMountEntry, id: string, step: -1 | 1): string[] | undefined {

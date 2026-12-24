@@ -1,3 +1,30 @@
+# 4.0.0 (major)
+
+Adds the order of tool providers of a Project to the `hya.v2` protocol and the
+Rust client. The release is major only because generated Rust structs gain
+fields and an enum gains a value. Native ABI v3, `hya-bus`, `hya-bundle-sdk`
+and the TUI SDK are unchanged from 3.1.0, and existing bundles keep loading.
+
+Impact: Rust code no longer compiles if it
+
+- builds `SetToolPriorityRequest` (`project`, `directory`) or
+  `ListMountsResponse` (`project`) with a complete struct literal, or
+- matches `BusOrderSetBy` (`Project`) without a wildcard arm.
+
+Migration: set the new fields or end the literal with `..Default::default()`,
+and add an arm for `BusOrderSetBy::Project`. For `hya-bus` or
+`hya-bundle-sdk`, only change the Cargo requirement from `3` to `4`.
+
+New in this release:
+
+- `Bus.SetToolPriority` with `project` and `directory` changes the order in
+  `<project>/.hya/tool-priority.toml`. The daemon refuses it unless the Project
+  is fully trusted.
+- `BUS_ORDER_SET_BY_PROJECT` marks a mount entry whose order comes from the
+  Project of the session or directory.
+- `project` in the answer of `Bus.ListMounts` is the Project root that can have
+  its own order. It is empty without full trust.
+
 # 3.1.0 (minor)
 
 Adds bus inspection, the order of tool providers and logical API calls to the

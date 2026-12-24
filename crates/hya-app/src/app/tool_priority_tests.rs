@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::bundle::installed::UnreadableBundleRegistryRecord;
-use crate::bundle::{BundleSource, SourceFile, prepare::prepare_package};
+use crate::bundle::{BundleSource, PreparedCatalog, SourceFile, prepare::prepare_package};
 use crate::engine::{RuntimeSource, RuntimeSourceExport, RuntimeSourceId};
 use crate::tool::{Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry};
 use futures::future::BoxFuture;

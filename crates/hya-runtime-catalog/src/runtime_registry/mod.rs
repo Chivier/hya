@@ -37,7 +37,7 @@ use crate::{
     mount_table::effect_allowed,
     mount_table::{
         BusMountTable, ExecutionMode, MountDiagnostic, MountNode, MountTopology, ResolvedMount,
-        ScopeTier, ToolPriority,
+        ScopeTier, ToolPriority, layered_priority,
     },
     permission_mode::{PublishedPermissionMode, RuntimePermissionMode},
 };
@@ -229,6 +229,8 @@ pub struct ScopeOverlay {
     pub fingerprint: [u8; 32],
     pub trusted_skill_roots: Option<Vec<PathBuf>>,
     pub permission: Option<crate::tool::PermissionPlane>,
+    /// The scope's own order of tool providers. It comes before the user's.
+    pub tool_priority: ToolPriority,
 }
 impl ScopeOverlay {
     pub fn new(catalog: Arc<AgentCatalog>) -> Self {
@@ -242,6 +244,7 @@ impl ScopeOverlay {
             fingerprint: [0; 32],
             trusted_skill_roots: None,
             permission: None,
+            tool_priority: ToolPriority::new(),
         }
     }
 }
@@ -254,6 +257,7 @@ pub struct RuntimeCandidate {
     sources: BTreeMap<RuntimeSourceId, RuntimeSource>,
     schemes: BTreeMap<String, SchemeBinding>,
     tool_priority: ToolPriority,
+    scope_priority: ToolPriority,
 }
 #[derive(Clone)]
 /// Immutable base catalog. Only the registry may derive and publish a new generation.
@@ -898,6 +902,7 @@ impl RuntimeCandidate {
             sources: s.sources.clone(),
             schemes: s.schemes.as_ref().clone(),
             tool_priority: s.tool_priority.as_ref().clone(),
+            scope_priority: s.mount_table.scope_priority().clone(),
         }
     }
     fn replace_skills(&mut self, w: &Path, skills: Vec<SkillCatalogEntry>) {
@@ -947,6 +952,7 @@ impl RuntimeCandidate {
             && self.tools.logically_matches(&s.source_tools)
             && self.skills == s.skills
             && self.tool_priority == *s.tool_priority
+            && self.scope_priority == *s.mount_table.scope_priority()
             && self.unavailable() == *s.unavailable
             && self.sources.len() == s.sources.len()
             && self.sources.iter().all(|(id, a)| {
@@ -996,6 +1002,7 @@ impl RuntimeCandidate {
             sources,
             schemes,
             tool_priority,
+            scope_priority,
             ..
         } = self;
         let (source_tools, same) = (tools.snapshot(), tools.logically_matches(&base_tools));
@@ -1012,7 +1019,13 @@ impl RuntimeCandidate {
             let own = nodes.iter_mut().filter(|n| n.provider_id == label);
             own.for_each(|node| node.available = false);
         }
-        let mount_table = Arc::new(build_mount_table(nodes, &sources, &tool_priority));
+        let mount_table = if scope_priority.is_empty() {
+            build_mount_table(nodes, &sources, &tool_priority)
+        } else {
+            let order = layered_priority(&scope_priority, &tool_priority);
+            build_mount_table(nodes, &sources, &order).with_scope_priority(scope_priority)
+        };
+        let mount_table = Arc::new(mount_table);
         let masks = tool_masks(&mount_table);
         let ordered_sources = |point: &str| -> Vec<&RuntimeSource> {
             let mut by_label: HashMap<String, &RuntimeSource> = sources
@@ -4659,6 +4672,7 @@ fn compose_scope(
         return Err(fail(inv(format!("scope plugin {} not Plugin", s.id))));
     }
     let mut cand = RuntimeCandidate::from_snapshot(base);
+    cand.scope_priority = ov.tool_priority.clone();
     if !inherits {
         let (mut sources, bbs) = (ov.bundle_sources.clone(), base.catalog.bundles().bundles());
         for b in ov.catalog.bundles().bundles() {
@@ -5186,7 +5200,9 @@ mod tests {
         )
     }
     fn view_of(reg: &RuntimeRegistry, resources: ResourceView) -> Views {
-        let binding = reg.bind_turn(Path::new(".")).unwrap();
+        view_in(reg.bind_turn(Path::new(".")).unwrap(), resources)
+    }
+    fn view_in(binding: TurnBinding, resources: ResourceView) -> Views {
         let mut policy = binding.agent_resource_policy(crate::BARE_AGENT_ID).unwrap();
         policy.resource_view = Arc::new(resources);
         Views {
@@ -5455,6 +5471,138 @@ mod tests {
             let limit = std::time::Duration::from_secs(20);
             assert!(finished.recv_timeout(limit).is_ok(), "a thread is stuck");
         }
+    }
+
+    #[test]
+    fn a_scope_order_restricts_agents_like_the_users_order() {
+        let names = ["edit", "bash", "shell", "look", "alpha__x", "beta__x"];
+        let registry = || {
+            let reg = registry();
+            let sources = ["alpha", "beta"].map(|id| {
+                let tool = if id == "alpha" { "alpha__x" } else { "beta__x" };
+                plugin(id, tool, &["edit", "bash", "shell", "look"])
+            });
+            reg.refresh(|c| c.upsert_sources(sources.into())).unwrap();
+            reg
+        };
+        let ids = |list: &[&str]| list.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        let order = ToolPriority::from([
+            ("edit".to_owned(), ids(&["builtin", "plugin:beta"])),
+            ("shell".to_owned(), ids(&["plugin:beta", "builtin"])),
+            ("bash".to_owned(), ids(&["builtin"])),
+            ("look".to_owned(), ids(&["plugin:beta"])),
+        ]);
+        let user = registry();
+        user.publish_tool_priority(order.clone()).unwrap();
+        let project = registry();
+        let scope = CatalogScope::Directory("/one".into());
+        let mut overlay = ScopeOverlay::new(project.base_catalog());
+        overlay.tool_priority = order;
+        project
+            .publish_scope_inheriting_base(scope.key(), overlay)
+            .unwrap();
+        let bindings = || {
+            let user = user.bind_turn(Path::new("."));
+            let project = project.bind_scoped(&scope, Path::new("/one"));
+            [user.unwrap(), project.unwrap()]
+        };
+        let seen = |v: &Views| {
+            let seen = names.map(|name| {
+                let layers = v.layers(name).join(" ");
+                (name, v.listed(name), v.runs(name), layers)
+            });
+            seen.to_vec()
+        };
+        for (allow, deny) in [
+            (&[][..], &[][..]),
+            (&[], &["harness:tool/edit"]),
+            (&[], &["harness:tool/shell"]),
+            (&[], &["harness:tool/bash", "look"]),
+            (&[], &["harness:tool/beta__x"]),
+            (&["harness:tool/beta__x"], &[]),
+            (&["harness:tool/shell"], &[]),
+        ] {
+            let views = bindings().map(|binding| {
+                let resources = ResourceView {
+                    allow: ids(allow),
+                    deny: ids(deny),
+                    ..ResourceView::default()
+                };
+                let v = view_in(binding, resources);
+                (seen(&v), seen(&v.child()))
+            });
+            assert_eq!(views[0], views[1], "{allow:?} {deny:?}");
+        }
+        let [_, binding] = bindings();
+        let v = view_in(binding, ResourceView::default());
+        assert_eq!(
+            v.layers("shell"),
+            ["plugin:beta", "builtin", "plugin:alpha"]
+        );
+        assert_eq!(v.layers("look"), ["plugin:beta", "plugin:alpha"]);
+    }
+
+    #[test]
+    fn a_scope_order_comes_before_the_users_and_stays_in_its_scope() {
+        let reg = registry();
+        let source = |id: &str| {
+            let name = format!("{id}__edit");
+            let tool = Arc::new(StubTool(Box::leak(name.clone().into_boxed_str())));
+            let export = RuntimeSourceExport::tool(
+                "e",
+                &name,
+                vec!["edit".into()],
+                tool,
+                ToolPermission::Tool,
+            );
+            RuntimeSource::new(
+                RuntimeSourceId::plugin(id),
+                [1; 32],
+                Arc::new(()),
+                vec![export],
+            )
+        };
+        reg.refresh(|c| c.upsert_sources(vec![source("a"), source("b"), source("c")]))
+            .unwrap();
+        let order = |ids: &[&str]| -> ToolPriority {
+            let ids = ids.iter().map(|id| format!("plugin:{id}")).collect();
+            [("edit".to_owned(), ids)].into()
+        };
+        let scope = |dir: &str| CatalogScope::Directory(dir.into());
+        let publish = |dir: &str, priority: ToolPriority| {
+            let mut overlay = ScopeOverlay::new(reg.base_catalog());
+            overlay.tool_priority = priority;
+            reg.publish_scope_inheriting_base(scope(dir).key(), overlay)
+                .unwrap();
+        };
+        let bind = |dir: &str| reg.bind_scoped(&scope(dir), Path::new(dir)).unwrap();
+        let providers = |b: &TurnBinding| {
+            let stack = b.mount_table().exclusive("hya.tool/edit").unwrap();
+            assert_eq!(
+                b.masks().get("edit"),
+                stack.active().unwrap().canonical_name.as_ref()
+            );
+            let ids = stack.stack.iter().map(|n| n.provider_id.clone());
+            ids.collect::<Vec<_>>().join(" ").replace("plugin:", "")
+        };
+        publish("/one", order(&["gone", "c"]));
+        publish("/two", order(&["b"]));
+        publish("/none", ToolPriority::new());
+        let pinned = bind("/one");
+        assert_eq!(providers(&pinned), "c a b builtin");
+        assert_eq!(providers(&bind("/two")), "b a c builtin");
+        // The user's order decides about what the scope does not list.
+        reg.publish_tool_priority(order(&["b", "c", "a"])).unwrap();
+        assert_eq!(providers(&bind("/one")), "c b a builtin");
+        assert_eq!(providers(&bind("/none")), "b c a builtin");
+        assert_eq!(
+            bind("/one").mount_table().scope_priority(),
+            &order(&["gone", "c"])
+        );
+        assert!(reg.mount_table().scope_priority().is_empty());
+        assert_eq!(providers(&pinned), "c a b builtin");
+        publish("/one", ToolPriority::new());
+        assert_eq!(providers(&bind("/one")), "b c a builtin");
     }
 
     #[test]

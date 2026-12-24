@@ -2581,6 +2581,9 @@
             "items": {
               "$ref": "#/components/schemas/BusDiagnostic"
             }
+          },
+          "project": {
+            "type": "string"
           }
         }
       },
@@ -2674,6 +2677,12 @@
           },
           "auto": {
             "type": "boolean"
+          },
+          "project": {
+            "type": "boolean"
+          },
+          "directory": {
+            "type": "string"
           }
         }
       },
@@ -8114,7 +8123,8 @@
         "enum": [
           "BUS_ORDER_SET_BY_UNSPECIFIED",
           "BUS_ORDER_SET_BY_AUTO",
-          "BUS_ORDER_SET_BY_USER"
+          "BUS_ORDER_SET_BY_USER",
+          "BUS_ORDER_SET_BY_PROJECT"
         ]
       },
       "BusScopeTier": {

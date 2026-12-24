@@ -494,23 +494,29 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 
 ### `hya bus`
 
-Inspect the unified [hya-bus](../developers/hya-bus.md) mount table. The commands ask the running daemon on `--db`. Without one, they show the globally installed bundles, and `--session` fails:
+Inspect the unified [hya-bus](../developers/hya-bus.md) mount table. The commands ask the running daemon on `--db`. Without one, they show what a new daemon would load for the directory, and `--session` fails:
 
 | Command | Description |
 | --- | --- |
 | `hya bus tree [--session <ID>] [--directory <DIR>] [--kind <KIND>] [--conflicts] [--json]` | Print the mounts by domain, each with its topology, status, active owner, and provider or pipeline order. `--conflicts` keeps only mounts with an unresolved conflict. |
 | `hya bus inspect <MOUNT_POINT> [--session <ID>] [--directory <DIR>] [--json]` | Show one mount point: its active owner, order, conflicts and candidates (tier, runtime kind, execution mode, lazy state). For a tool such as `hya.tool/read`, this is the full provider order, with unavailable providers marked. |
 | `hya bus conflicts [--session <ID>] [--directory <DIR>] [--json]` | List unresolved mount conflicts (fallback or frozen), then every tool with more than one provider, and pipeline diagnostics. A tool with several providers is no conflict: the list shows their order and the active one. |
-| `hya bus priority <TOOL> [--json]` | Show the order of the tool's providers, who set it (`auto` or `user`), the active one, and those that are unavailable or not loaded, such as a disabled bundle. |
+| `hya bus priority <TOOL> [--json]` | Show the order of the tool's providers, who set it (`auto`, `user`, or the current `project`), the active one, and those that are unavailable or not loaded, such as a disabled bundle. |
 | `hya bus priority <TOOL> <PROVIDER>... [--json]` | Set the order, highest first. A provider is a bundle ID, `plugin:<id>`, or `builtin`. Those you leave out follow in the default order. |
 | `hya bus priority <TOOL> --auto [--json]` | Return the tool to the default order. |
+| `hya bus priority <TOOL> <PROVIDER>...\|--auto --project [--json]` | Set or remove the [Project's own order](configuration.md#the-order-of-a-project). Without `--project`, the command changes your order for all Projects. |
 
 `hya bus priority` edits [`tool-priority.toml`](configuration.md#tool-provider-order-tool-prioritytoml) next to the active `config.toml` (`--config`, then `$HYA_CONFIG`). If the daemon of `--db` uses the same `config.toml`, the daemon makes the change, and the command succeeds once new turns use the order. Otherwise the command edits the file itself, unless `--pure` is set. An unknown tool, a malformed provider ID or an invalid file is an error, and nothing is written.
+
+The answer is always the order in use in the current directory, or in `--directory <DIR>`. If you change your own order where the Project has one, `hya` saves it and tells you that the Project's order decides there.
+
+With `--project`, the command edits `<project>/.hya/tool-priority.toml` instead. It refuses, before it writes anything, a directory in no Project that `hya` knows, and a Project whose saved checkout trust is not `all`. Run `hya trust all <path>` to trust it.
 
 ```bash
 hya bus priority grep                     # show the order
 hya bus priority grep builtin acme/search # your order
 hya bus priority grep --auto              # back to the default
+hya bus priority grep acme/search --project # only in this Project
 ```
 
 ### `hya doctor`, `hya abi info`, `hya completions` & `hya update`

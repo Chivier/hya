@@ -11,7 +11,7 @@ import { createDebounce } from "../app/debounce"
 import { errorText } from "../state/errors"
 import { defaultModelRef } from "../state/modelSelection"
 import { type ViewKind, type ViewBusy, type ViewNotice, type FormField, type FormState, type DiffFile, type ActiveView, plural, offlineProviderId, localModelId, shownProviders, shownModels, shownServers, skillLinesGrouped, wrapBody, bundleRows, shownBundles, agentRef, agentLinesGrouped, ruleRowId, shownRules, agentSec } from "./model"
-import { busCandidateRows, busMountLinesGrouped, busMovedOrder, busTargetOf, isBusToolShared } from "./busView"
+import { busCandidateRows, busMountLinesGrouped, busMovedOrder, busSaveProject, busSetBy, busTargetOf, isBusToolShared } from "./busView"
 
 const isPrintable = (k: KeyLike) => !k.ctrl && !k.meta && k.sequence.length === 1 && k.sequence >= " " && k.sequence !== "\x7f"
 const isEnter = (k: KeyLike) => !k.meta && (k.name === "return" || k.name === "enter" || k.name === "kpenter")
@@ -64,6 +64,7 @@ export function createViewsController({ store, client, directory, ui, refresh, o
     store.set("busMounts", mountsResp.mounts ?? [])
     store.set("busConflicts", conflictsResp.conflicts ?? [])
     store.set("busDiagnostics", conflictsResp.diagnostics ?? mountsResp.diagnostics ?? [])
+    store.set("busProject", mountsResp.project ?? "")
     store.set("busGeneration", mountsResp.generation || conflictsResp.generation || "")
   }
   const loadDiff = () => void r.run("Loading the diff", () => client.getVcsDiff()).then((o) => o.ok ? r.patch((c) => settle({ ...c, files: parseDiff(o.value, client.directory) })) : !o.cancelled ? r.notify({ tone: "error", text: errorText(o.error) }) : undefined)
@@ -201,17 +202,23 @@ export function createViewsController({ store, client, directory, ui, refresh, o
       else if (ch === "c") { if (row.configured) info(`${row.agentId}'s model is pinned in ${row.configurationPath || "its configuration"}; m changes it`); else if (!row.preference?.providerId) info(`${row.agentId} has no remembered preference`); else saveModel(undefined) }
     } else if (v.kind === "bus") {
       if (ch === "r") { act("Refreshing bus mounts", (s) => loadBus(s), () => { r.patch((c) => ({ ...settle(c), notice: { tone: "ok", text: `Refreshed · ${plural(store.state.busMounts.length, "mount")}` } })) }, { errPfx: "Bus refresh failed: " }); return }
-      if (v.screen === "detail" && ["u", "d", "a"].includes(ch)) {
+      if (v.screen === "detail" && ["u", "d", "a", "p"].includes(ch)) {
         const mount = store.state.busMounts.find((m) => m.point === v.selected), id = v.busCandidate
         if (!mount || !isBusToolShared(mount)) { info("Only a tool with several providers has an order to change"); return }
-        const tool = busTargetOf(mount)
+        const tool = busTargetOf(mount), project = busSaveProject(v, store.state.busProject)
+        if (ch === "p") {
+          if (!store.state.busProject) { info("Only a fully trusted project can have its own order"); return }
+          r.set({ ...v, busSaveToProject: !project, notice: { tone: "info", text: project ? "Changes are saved for you" : `Changes are saved in ${store.state.busProject}` } }); return
+        }
+        // The shown order is not the user's, so a move in it cannot be saved as theirs.
+        if (!project && busSetBy(mount) === "project") { info(`The project sets the order of ${tool} here${store.state.busProject ? " · p to change it there" : ""}`); return }
         if (ch !== "a" && !id) { info("No provider selected"); return }
         const order = ch === "a" ? undefined : busMovedOrder(mount, id!, ch === "u" ? -1 : 1)
         if (ch !== "a" && !order) { info(`${id} is already ${ch === "u" ? "first" : "last"}`); return }
-        act(`Changing the order of ${tool}`, (s) => client.setToolPriority(tool, order, s), async () => {
+        act(`Changing the order of ${tool}`, (s) => client.setToolPriority(tool, order, project, s), async () => {
           try { await loadBus() } catch (e) { r.notify({ tone: "error", text: `Order saved, but the refresh failed: ${errorText(e)}` }); return }
           const shown = store.state.busMounts.find((m) => m.point === mount.point)
-          r.patch((c) => ({ ...settle(c), notice: { tone: "ok", text: `${shown?.activeOwner || "No provider"} serves ${tool}${ch === "a" ? " · default order" : ""}` } }))
+          r.patch((c) => ({ ...settle(c), notice: { tone: "ok", text: `${shown?.activeOwner || "No provider"} serves ${tool}${ch === "a" ? (!project ? " · default order" : shown && busSetBy(shown) === "project" ? " · another root of the project sets the order" : " · no order of the project") : project ? " · saved in the project" : ""}` } }))
         }, { errPfx: "Order not changed: ", onCancel: () => void reload("bus") })
         return
       }

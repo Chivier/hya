@@ -29,6 +29,19 @@ pub use types::{
 pub struct BusMountTable {
     entries: BTreeMap<String, ResolvedMount>,
     diagnostics: Vec<MountDiagnostic>,
+    scope_priority: ToolPriority,
+}
+
+/// One order from two: the providers of `first`, then those that only `rest` lists.
+#[must_use]
+pub fn layered_priority(first: &ToolPriority, rest: &ToolPriority) -> ToolPriority {
+    let mut order = rest.clone();
+    for (tool, ids) in first {
+        let rest = order.remove(tool).unwrap_or_default();
+        let rest = rest.into_iter().filter(|id| !ids.contains(id));
+        order.insert(tool.clone(), ids.iter().cloned().chain(rest).collect());
+    }
+    order
 }
 
 impl BusMountTable {
@@ -86,7 +99,22 @@ impl BusMountTable {
         Self {
             entries,
             diagnostics,
+            scope_priority: ToolPriority::new(),
         }
+    }
+
+    /// Record which part of the order comes from the project.
+    #[must_use]
+    pub fn with_scope_priority(mut self, priority: ToolPriority) -> Self {
+        self.scope_priority = priority;
+        self
+    }
+
+    /// The project's own order of tool providers, which this table follows
+    /// before the user's.
+    #[must_use]
+    pub fn scope_priority(&self) -> &ToolPriority {
+        &self.scope_priority
     }
 
     /// Look up a resolved mount entry by mount point.

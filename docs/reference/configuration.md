@@ -25,6 +25,7 @@ All user configuration files default to `~/.config/hya/` (or `$XDG_CONFIG_HOME/h
 | `bundles/<publisher>/<name>.toml` | Extension-owned TOML | External per-bundle settings merged underneath inline `[bundles."<publisher>/<name>"]` tables. |
 | `<project>/.hya/config.toml` | Subset of `config.toml` | Shared repository overrides (loaded only when Project checkout trust is `all`). |
 | `<project>/.hya/config.local.toml` | Subset of `config.toml` | Machine-local gitignored repository overrides (loaded only when Project checkout trust is `all`). |
+| `<project>/.hya/tool-priority.toml` | None | The Project's own [order of tool providers](#the-order-of-a-project), used only when Project checkout trust is `all`. |
 
 ### Merge & layer precedence (lowest → highest)
 
@@ -491,8 +492,9 @@ models = ["qwen3-coder:30b"]
 
 Several bundles can provide a tool with the same name. All of them stay installed, and the first available one in this order serves the name:
 
-1. Your order in `tool-priority.toml`, if you set one for that tool.
-2. Project bundles, then globally installed ones, then the built-in tool. Within one level, the bundle you installed later comes first.
+1. The order of [the Project](#the-order-of-a-project), if it has one for that tool and you fully trust it.
+2. Your order in `tool-priority.toml`, if you set one for that tool.
+3. Project bundles, then globally installed ones, then the built-in tool. Within one level, the bundle you installed later comes first.
 
 `hya` maintains `tool-priority.toml` next to `config.toml`. It lists every tool name that several installed bundles, plugins or `hya` itself provide:
 
@@ -527,6 +529,25 @@ Updating a bundle keeps its place. Removing it and installing it again makes it 
 If a provider cannot be called, the next one serves: it is disabled or removed, its library does not load, or its process does not start. The next provider checks the arguments and asks for permission itself. Later turns show its description of the tool. `hya bundle refresh` gives the first one another try. Once a provider has received a call, its result stands: an error, a timeout or a crash never runs the next provider.
 
 `read` is protected. A bundle can only replace it with a native tool that declares `overrides` for the built-in one. Other bundles with a `read` tool are not listed.
+
+### The order of a Project
+
+A Project can have its own order in `<project>/.hya/tool-priority.toml`. It applies only when the Project's checkout trust is `all` (`hya trust all <path>`), and then completely. With any other trust level the file has no effect. When you lower the trust, the order ends with the next turn.
+
+```toml
+[grep]
+providers = ["acme/semantic-grep"]
+```
+
+The file holds only what you set. `hya` never adds entries and never writes the file unless you ask for a change, so nothing changes in a repository by itself. Every entry is yours, so the file has no `set_by`. With that key, the file is invalid.
+
+- **To change it**, add `--project` to [`hya bus priority`](cli.md#hya-bus) in the Project's directory, press `p` in `/bus` to save your changes for the Project, or edit the file.
+- **To remove an entry**, run `hya bus priority <tool> --auto --project`. Without entries or comments of your own, the file goes away.
+- **Providers it does not list** follow in the order that applies without the entry: your own order, then the default one. A provider that is not installed is no error and keeps its place.
+
+The order applies to the sessions of this Project only. It is found like `.hya/config.toml`: in the registered roots of the Project, also for sessions in a directory below them or opened through a link. In a Project with several roots, the first fully trusted root with an entry for the tool decides. A change goes to the root that contains the directory, and is refused if an earlier root already sets the tool.
+
+An edit applies to the running daemon without a restart, while active turns keep their order. An invalid file is reported with its path and key and is never overwritten. The last valid order stays in use. After a restart, the order without the file applies until you fix it. If the file is a symbolic link, `hya` writes the file it points to, and neither reads nor writes one outside the Project. `--pure` ignores it.
 
 ---
 

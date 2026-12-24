@@ -287,11 +287,13 @@ cli_enums! {
             #[arg(long, value_name = "DIR")] directory: Option<PathBuf>,
             #[arg(long)] json: bool,
         },
-        #[command(about = "Show or change the order of the providers of a tool", after_help = "Providers are bundle ids, plugin:<id> or builtin. Those you leave out follow in the default order.")]
+        #[command(about = "Show or change the order of the providers of a tool", after_help = "Providers are bundle ids, plugin:<id> or builtin. Those you leave out follow in the default order. With --project, they follow in the order that applies without the project's entry.")]
         Priority {
             #[arg(help = "Tool name, such as grep")] tool: String,
             #[arg(value_name = "PROVIDER", help = "New order, highest first")] providers: Vec<String>,
             #[arg(long, conflicts_with = "providers", help = "Return the tool to hya, which uses the default order")] auto: bool,
+            #[arg(long, help = "Change the order of the project instead of yours (needs full trust)")] project: bool,
+            #[arg(long, value_name = "DIR", help = "Directory whose order is shown or whose project is changed [default: current directory]")] directory: Option<PathBuf>,
             #[arg(long)] json: bool,
         },
         #[command(about = "List unresolved mount conflicts, tools with several providers, and diagnostics")]

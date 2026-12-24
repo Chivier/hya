@@ -1,7 +1,7 @@
 //! Process reload control and the first shutdown reason seen by streams.
 use super::{error::ApiError, str_enum};
 use crate::app::tool_priority::ToolOrder;
-use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 str_enum! {
@@ -42,13 +42,15 @@ pub trait ServerReloadControl: Send + Sync {
     }
 
     /// Save and apply the order of a tool's providers, or return the tool to
-    /// hya if there are no `providers`.
+    /// hya if there are no `providers`. With `project`, a directory, change the
+    /// order of the project that contains it instead of the user's.
     fn set_tool_order<'a>(
         &'a self,
         tool: &'a str,
         providers: Option<&'a [String]>,
+        project: Option<&'a Path>,
     ) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send + 'a>> {
-        let _ = (tool, providers);
+        let _ = (tool, providers, project);
         Box::pin(async {
             Err(ApiError::failed_precondition(
                 "this server cannot change tool-priority.toml",
