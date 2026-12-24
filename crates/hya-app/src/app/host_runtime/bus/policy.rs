@@ -13,6 +13,7 @@ use crate::app::config::{BusConfigFile, BusRouteAction, BusRouteRuleFile};
 use crate::engine::hya_bus::{Access, Spec};
 use crate::engine::mount_table::MountPolicyOverride;
 use hya_domain::domain::SessionId;
+use hya_domain::domain::hook_matcher::glob_match;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -171,9 +172,7 @@ impl Rules {
         // Last matching rule wins; explicit Deny always pierces if any deny matches.
         let mut matched = None;
         for rule in rules {
-            let caller_ok = rule.caller == "*" || rule.caller == caller;
-            let target_ok = rule.target == "*" || rule.target == target;
-            if caller_ok && target_ok {
+            if glob_match(&rule.caller, caller) && glob_match(&rule.target, target) {
                 if rule.action == BusRouteAction::Deny {
                     return Some(BusRouteAction::Deny);
                 }
@@ -604,6 +603,46 @@ mod tests {
             {"caller": "acme/top", "target": point, "action": "allow"}
         ]))?);
         Ok(())
+    }
+
+    fn routes(rules: &[(&str, &str, BusRouteAction)]) -> BusConfigFile {
+        BusConfigFile {
+            mounts: BTreeMap::new(),
+            routes: rules
+                .iter()
+                .map(|&(caller, target, action)| BusRouteRuleFile {
+                    caller: caller.into(),
+                    target: target.into(),
+                    action,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn routes_match_glob_patterns_of_callers_and_targets() {
+        use BusRouteAction::{Allow, Deny};
+        let policy = Policy::from_path(None);
+        policy.apply_config(routes(&[
+            ("acme/*", "hya.api/*", Allow),
+            ("acme/*", "demo/*/normalize", Allow),
+            ("*/guest", "hya.api/*", Deny),
+        ]));
+        let rules = policy.snapshot();
+        for (caller, target, want) in [
+            ("acme/a", "hya.api/files", RouteDecision::Allow),
+            ("acme/a", "demo/text/normalize", RouteDecision::Allow),
+            ("acme/guest", "hya.api/files", RouteDecision::Deny),
+            ("acme/a", "hya.apis/files", RouteDecision::Deny),
+            ("acme/a", "hya.hook/files", RouteDecision::Deny),
+            ("acmes/a", "hya.api/files", RouteDecision::Deny),
+        ] {
+            assert_eq!(
+                rules.route_decision(caller, target, false),
+                want,
+                "{caller} {target}"
+            );
+        }
     }
 
     #[test]
