@@ -367,9 +367,10 @@ replacement for deprecated APIs. Rebase before merging if another SDK change
 landed first.
 
 While the version on `main` has no `sdk-vX.Y.Z` tag, a change that fits its level
-joins it: keep the version and add the change to its entry. A change that needs a
-higher level takes the next version. Once a version is tagged, its entry is
-final. Never rewrite earlier entries.
+joins it: keep the version and add the change to its entry. Keep the list items of
+earlier changes; CI rejects an entry that loses items and warns about reworded
+ones. A change that needs a higher level takes the next version. Once a version
+is tagged, its entry is final. Never rewrite earlier entries.
 
 - **Patch**: fixes only, with no interface or observable behavior change.
 - **Minor**: add features or mark APIs deprecated without removing them. An
@@ -390,7 +391,9 @@ against its HTTP/SSE fixtures and type-check and import the packaged TUI SDK.
 Reviewers must verify behavior
 with regression tests; a source comparison alone cannot establish equivalence.
 
-Only tag a green main commit `sdk-vX.Y.Z`. The SDK jobs in the release workflow
+Only tag a green main commit `sdk-vX.Y.Z`, and tag the latest one with SDK
+changes for that version: publishing fails if `main` has newer SDK changes under
+the same version. The SDK jobs in the release workflow
 publish target-specific Native and tools archives plus portable TUI and Rust
 client archives. Each archive, the release manifest and the checksum list get a
 Sigstore proof. The tag never promotes host `latest`; never reuse an SDK tag.

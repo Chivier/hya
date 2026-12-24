@@ -46,6 +46,31 @@ def check_step(old, new, kind):
         raise ValueError(f'{kind} after {old} requires {".".join(map(str, expected))}, got {new}')
 
 
+def check_newest(client, sdk, sha):
+    """An untagged version can grow over several main commits. Publish only the last state."""
+    main = client.get('git/ref/heads/main')['object']['sha']
+    if main == sha:
+        return
+    def reader(ref):
+        def read(path):
+            text = client.get(f'contents/{path}?ref={ref}', mode='text', allow_404=True)
+            if text is None:
+                raise FileNotFoundError(path)
+            return text
+        return read
+    def files(ref):
+        tree = client.get(f'git/trees/{ref}?recursive=1')
+        if tree['truncated']:
+            raise ValueError(f'cannot list all files of {ref}')
+        return {(e['path'], e['mode'], e['sha']) for e in tree['tree'] if e['type'] != 'tree'}
+    tagged_files, main_files = reader(sha), reader(main)
+    if tomllib.loads(main_files(SDK))['package']['version'] != sdk:
+        return
+    changed = {path for path, _, _ in files(sha) ^ files(main)}
+    if relevant := sdk_changes(tagged_files, main_files, changed):
+        raise ValueError(f'main has a newer SDK {sdk}; tag its latest commit instead: {sorted(relevant)[:5]}')
+
+
 def check_publish(client, tag, sha):
     verify_live_tag_sha(client, tag, sha)
     if client.get(f'compare/{sha}...main?per_page=1')['status'] not in ('ahead', 'identical'):
@@ -60,6 +85,7 @@ def check_publish(client, tag, sha):
         other = release['tag_name']
         if other.startswith('sdk-v') and version(other[5:]) >= version(tag[5:]):
             raise ValueError(f'{other} already exists (including drafts); never replace or downgrade an SDK')
+    check_newest(client, tag[5:], sha)
 
 
 def metadata(read):
@@ -136,6 +162,30 @@ def check_interfaces(old, new, kind):
             raise ValueError(f"{row['name']}: keep the existing API through this SDK major")
 
 
+def sdk_changes(base, current, changed):
+    relevant = {f for f in changed if f.startswith(INPUTS) or f in FILES}
+    if not relevant and changed & {'Cargo.toml', 'Cargo.lock'}:
+        if dependencies(base) != dependencies(current):
+            relevant.add('workspace dependencies')
+    return relevant
+
+
+def items(notes):
+    """The list items of an entry, each on one line."""
+    return [' '.join(item.split()) for item in re.findall(r'^- .*(?:\n(?!- )[ \t]+\S.*)*', notes, re.M)]
+
+
+def check_amended(sdk, notes, old_notes, relevant):
+    if ' '.join(notes.split()) == ' '.join(old_notes.split()):
+        raise ValueError(f'describe the change in the {sdk} entry of {LOG}: {sorted(relevant)[:5]}')
+    before, after = items(old_notes), items(notes)
+    if len(after) < len(before):
+        raise ValueError(f'the {sdk} entry of {LOG} lost {len(before) - len(after)} list item(s) of earlier changes')
+    for item in before:
+        if item not in after:
+            print(f'::warning file={LOG}::Unreleased SDK {sdk} note changed or removed: {item}')
+
+
 def tagged(sdk):
     """Ask origin: a shallow or stale clone may lack the tag."""
     return bool(git('ls-remote', '--tags', 'origin', f'refs/tags/sdk-v{sdk}').strip())
@@ -144,10 +194,7 @@ def tagged(sdk):
 def gate(base, current, changed, released=lambda sdk: True):
     sdk, kind, notes, history = metadata(current)
     previous = tomllib.loads(base(SDK))['package']['version']
-    relevant = {f for f in changed if f.startswith(INPUTS) or f in FILES}
-    if not relevant and changed & {'Cargo.toml', 'Cargo.lock'}:
-        if dependencies(base) != dependencies(current):
-            relevant.add('workspace dependencies')
+    relevant = sdk_changes(base, current, changed)
     if not relevant and previous == sdk:
         return 'unchanged'
     if previous == sdk:
@@ -157,8 +204,7 @@ def gate(base, current, changed, released=lambda sdk: True):
         _, old_kind, old_notes, old_history = metadata(base)
         if (kind, history) != (old_kind, old_history):
             raise ValueError(f'keep the level of unreleased SDK {sdk} and all earlier entries')
-        if notes == old_notes:
-            raise ValueError(f'describe the change in the {sdk} entry of {LOG}: {sorted(relevant)[:5]}')
+        check_amended(sdk, notes, old_notes, relevant)
     else:
         check_step(previous, sdk, kind)
         try:
