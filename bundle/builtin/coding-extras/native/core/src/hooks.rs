@@ -129,12 +129,10 @@ impl hook::Handler<CallContext<'_>, AttachmentData> for CodingExtras {
                         hidden.push("project_activity".into());
                     }
                 }
-                (!hidden.is_empty()).then(|| {
-                    Outcome::Visibility(b::VisibilityOutcome {
-                        decision: b::VisibilityDecision::Hide as i32,
-                        tools: hidden,
-                    })
-                })
+                (!hidden.is_empty()).then_some(Outcome::Visibility(b::VisibilityOutcome {
+                    decision: b::VisibilityDecision::Hide as i32,
+                    tools: hidden,
+                }))
             }
             Some(Input::ToolAfter(input)) => {
                 let (Some(call), Some(result)) = (&input.call, &input.result) else {
