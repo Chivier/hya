@@ -201,7 +201,9 @@ mod tests {
         split.mount_offers[0].handle = 43;
         assert!(validate(&split, true).is_err());
         let mut schema = desc;
-        schema.mount_offers[0].spec.as_mut().unwrap().schema_sha256 = vec![8; 32];
+        if let Some(spec) = &mut schema.mount_offers[0].spec {
+            spec.schema_sha256 = vec![8; 32];
+        }
         assert!(validate(&schema, true).is_err());
         assert!(validate(&mounted("hya.unknown/demo", false), true).is_err());
     }
