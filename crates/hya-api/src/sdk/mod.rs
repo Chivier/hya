@@ -342,7 +342,6 @@ impl Client {
         list_bus_mounts(sess: Option<&str>, dir: Option<&str>, kind: Option<&str>, conflicts_only: bool) -> pb::ListMountsResponse : GET "/v2/bus/mounts", q = jq([sess.map(|v| format!("session={}", enc(v))), dir.map(|v| format!("directory={}", enc(v))), kind.map(|v| format!("kind={}", enc(v))), conflicts_only.then(|| "conflictsOnly=true".into())]);
         inspect_bus_mount(point: &str, sess: Option<&str>, dir: Option<&str>) -> pb::InspectMountResponse : GET format!("/v2/bus/mounts/{}", enc(point)), q = jq([sess.map(|v| format!("session={}", enc(v))), dir.map(|v| format!("directory={}", enc(v)))]);
         list_bus_conflicts(sess: Option<&str>, dir: Option<&str>) -> pb::ListConflictsResponse : GET "/v2/bus/conflicts", q = jq([sess.map(|v| format!("session={}", enc(v))), dir.map(|v| format!("directory={}", enc(v)))]);
-        update_bus_mount_policy(r: &pb::UpdateMountPolicyRequest) -> pb::UpdateMountPolicyResponse : POST "/v2/bus/policy", b = r;
         reload_server(r: &pb::ReloadServerRequest) -> pb::ReloadServerResponse : POST "/v2/server:reload", b = r;
         reload_session(r: &pb::ReloadSessionRequest) -> pb::ReloadSessionResponse : POST format!("/v2/sessions/{}/reload", enc(&r.session)), b = r;
         check_update(r: &pb::CheckUpdateRequest) -> pb::CheckUpdateResponse : GET "/v2/system/update/check", q = jq([(!r.version.is_empty()).then(|| format!("version={}", enc(&r.version))), (!r.bundles_mode.is_empty()).then(|| format!("bundlesMode={}", enc(&r.bundles_mode)))]);
@@ -521,16 +520,6 @@ impl Sdk {
     pub async fn list_bus_conflicts(&self, sess: Option<&str>) -> SRes<pb::ListConflictsResponse> {
         let q = jq([sess.map(|v| format!("session={}", enc(v))), self.dq()]);
         Ok(self.1.get("/v2/bus/conflicts", q.as_deref()).await?)
-    }
-
-    pub async fn update_bus_mount_policy(
-        &self,
-        r: &pb::UpdateMountPolicyRequest,
-    ) -> SRes<pb::UpdateMountPolicyResponse> {
-        Ok(self
-            .1
-            .send(Method::POST, "/v2/bus/policy", None, Some(r), true)
-            .await?)
     }
 
     bundle_api! { session 1, SdkError; invoke_session_bundle_api => false; invoke_session_bundle_api_unbounded => true; }

@@ -384,7 +384,7 @@
     "/v2/bus/conflicts": {
       "get": {
         "operationId": "Bus.ListConflicts",
-        "summary": "List unresolved same-tier mount conflicts and pipeline diagnostics in",
+        "summary": "List unresolved mount conflicts, tools with more than one provider, and",
         "tags": [
           "Bus"
         ],
@@ -411,17 +411,6 @@
           "Bus"
         ],
         "x-grpc-method": "hya.v2.Bus.InspectMount",
-        "x-server-streaming": false
-      }
-    },
-    "/v2/bus/policy": {
-      "post": {
-        "operationId": "Bus.UpdateMountPolicy",
-        "summary": "Update `[bus]` mount or route policy in user or project `config.toml`",
-        "tags": [
-          "Bus"
-        ],
-        "x-grpc-method": "hya.v2.Bus.UpdateMountPolicy",
         "x-server-streaming": false
       }
     },
@@ -2384,7 +2373,7 @@
           "shadowed": {
             "type": "boolean"
           },
-          "disabled": {
+          "isolated": {
             "type": "boolean"
           },
           "lazy": {
@@ -2392,10 +2381,6 @@
           },
           "instanceId": {
             "type": "string"
-          },
-          "priority": {
-            "type": "integer",
-            "format": "int64"
           },
           "replaces": {
             "type": "array",
@@ -2428,6 +2413,9 @@
           },
           "schemaSha256": {
             "type": "string"
+          },
+          "unavailable": {
+            "type": "boolean"
           }
         }
       },
@@ -2451,9 +2439,6 @@
             "$ref": "#/components/schemas/BusMountStatus"
           },
           "activeOwner": {
-            "type": "string"
-          },
-          "pinnedOwner": {
             "type": "string"
           },
           "candidates": {
@@ -2536,24 +2521,6 @@
           }
         }
       },
-      "BusRouteRule": {
-        "type": "object",
-        "description": "Cross-bundle route policy rule as the host enforces it.",
-        "properties": {
-          "caller": {
-            "type": "string"
-          },
-          "target": {
-            "type": "string"
-          },
-          "action": {
-            "$ref": "#/components/schemas/BusRouteAction"
-          },
-          "source": {
-            "type": "string"
-          }
-        }
-      },
       "ListMountsRequest": {
         "type": "object",
         "description": "",
@@ -2589,12 +2556,6 @@
           "generation": {
             "type": "string"
           },
-          "routes": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/BusRouteRule"
-            }
-          },
           "diagnostics": {
             "type": "array",
             "items": {
@@ -2624,12 +2585,6 @@
         "properties": {
           "mount": {
             "$ref": "#/components/schemas/BusMountEntry"
-          },
-          "routes": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/BusRouteRule"
-            }
           },
           "conflicts": {
             "type": "array",
@@ -2667,6 +2622,12 @@
               "$ref": "#/components/schemas/BusMountConflict"
             }
           },
+          "sharedTools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BusMountEntry"
+            }
+          },
           "diagnostics": {
             "type": "array",
             "items": {
@@ -2675,143 +2636,6 @@
           },
           "generation": {
             "type": "string"
-          }
-        }
-      },
-      "PinOwnerAction": {
-        "type": "object",
-        "description": "Pin an explicit owner at the top of an `ExclusiveStack` mount point.",
-        "properties": {
-          "point": {
-            "type": "string"
-          },
-          "owner": {
-            "type": "string"
-          }
-        }
-      },
-      "UnpinOwnerAction": {
-        "type": "object",
-        "description": "Remove an explicit owner pin from a mount point.",
-        "properties": {
-          "point": {
-            "type": "string"
-          }
-        }
-      },
-      "SetOrderAction": {
-        "type": "object",
-        "description": "Set the explicit execution order of an `OrderedPipeline` mount point.",
-        "properties": {
-          "point": {
-            "type": "string"
-          },
-          "order": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        }
-      },
-      "SetPriorityAction": {
-        "type": "object",
-        "description": "Set target-level priority overrides for candidates on a mount point.",
-        "properties": {
-          "point": {
-            "type": "string"
-          },
-          "priority": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "integer",
-              "format": "int64"
-            },
-            "x-map-key": "string"
-          }
-        }
-      },
-      "SetDisabledAction": {
-        "type": "object",
-        "description": "Set disabled providers for a mount point.",
-        "properties": {
-          "point": {
-            "type": "string"
-          },
-          "disable": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        }
-      },
-      "UpsertRouteAction": {
-        "type": "object",
-        "description": "Add or update a `[[bus.routes]]` rule.",
-        "properties": {
-          "caller": {
-            "type": "string"
-          },
-          "target": {
-            "type": "string"
-          },
-          "action": {
-            "$ref": "#/components/schemas/BusRouteAction"
-          }
-        }
-      },
-      "UpdateMountPolicyRequest": {
-        "type": "object",
-        "description": "",
-        "properties": {
-          "directory": {
-            "type": "string"
-          },
-          "project": {
-            "type": "boolean"
-          },
-          "pinOwner": {
-            "$ref": "#/components/schemas/PinOwnerAction"
-          },
-          "unpinOwner": {
-            "$ref": "#/components/schemas/UnpinOwnerAction"
-          },
-          "setOrder": {
-            "$ref": "#/components/schemas/SetOrderAction"
-          },
-          "setPriority": {
-            "$ref": "#/components/schemas/SetPriorityAction"
-          },
-          "setDisabled": {
-            "$ref": "#/components/schemas/SetDisabledAction"
-          },
-          "upsertRoute": {
-            "$ref": "#/components/schemas/UpsertRouteAction"
-          }
-        }
-      },
-      "UpdateMountPolicyResponse": {
-        "type": "object",
-        "description": "",
-        "properties": {
-          "applied": {
-            "type": "boolean"
-          },
-          "configPath": {
-            "type": "string"
-          },
-          "generation": {
-            "type": "string"
-          },
-          "mount": {
-            "$ref": "#/components/schemas/BusMountEntry"
-          },
-          "conflicts": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/BusMountConflict"
-            }
           }
         }
       },
@@ -8243,19 +8067,7 @@
           "BUS_SCOPE_TIER_GLOBAL",
           "BUS_SCOPE_TIER_PROFILE",
           "BUS_SCOPE_TIER_PROJECT",
-          "BUS_SCOPE_TIER_SESSION",
-          "BUS_SCOPE_TIER_POLICY_PIN",
-          "BUS_SCOPE_TIER_ADMIN_ENV_LOCK"
-        ]
-      },
-      "BusRouteAction": {
-        "type": "string",
-        "description": "Route rule authorization outcome.",
-        "enum": [
-          "BUS_ROUTE_ACTION_UNSPECIFIED",
-          "BUS_ROUTE_ACTION_ALLOW",
-          "BUS_ROUTE_ACTION_DENY",
-          "BUS_ROUTE_ACTION_DISCOVER_ONLY"
+          "BUS_SCOPE_TIER_SESSION"
         ]
       },
       "AuthStatus": {

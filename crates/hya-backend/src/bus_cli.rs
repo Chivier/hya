@@ -1,8 +1,7 @@
-//! `hya bus` CLI subcommands (`tree`, `inspect`, `conflicts`, `pin`, `unpin`, `order`, `routes`).
+//! `hya bus` CLI subcommands (`tree`, `inspect`, `conflicts`).
 //!
-//! Routes requests through the running daemon's `hya.v2.Bus` HTTP/gRPC endpoints when a
-//! daemon owns `--db`, and falls back to offline config/bundle inspection & atomic TOML
-//! policy editing when no daemon is active.
+//! They ask the daemon that owns `--db`. Without one, they show the global
+//! table of the installed bundles that a daemon started now would build.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -13,15 +12,11 @@ use hya_api::sdk::Sdk;
 use hya_api::v2 as pb;
 use hya_domain::domain::bus_mount::{ExecutionMode, MountTopology, ScopeTier};
 
-use crate::app::config::bus_policy::{BusPolicyEdit, apply_bus_policy_edit};
-use crate::app::config::{self, BusConfigFile, active_config_path, load_effective_config};
-use crate::app::enforced_bus::{enforced_mounts, enforced_routes};
+use crate::app::config::{self, active_config_path, load_effective_config};
 use crate::cli_args::BusCommand;
 use crate::cli_io::{print_json, write_stdout_ok};
 use crate::engine::mount_table::{BusMountTable, MountNode};
-use crate::server::{
-    bus_diagnostics_to_pb, bus_entry_to_pb, bus_route_matches_point, bus_routes_to_pb,
-};
+use crate::server::{bus_diagnostics_to_pb, bus_entry_to_pb, bus_shared_tools};
 
 fn resolve_dir(directory: Option<PathBuf>) -> Result<PathBuf> {
     let raw = match directory {
@@ -40,16 +35,7 @@ async fn connect_running_daemon(db: &str, dir: &Path) -> Result<Option<Sdk>> {
     Ok(Some(sdk))
 }
 
-/// The layers a daemon applies. It has one bus policy for all projects.
-fn load_effective_bus_config() -> Result<BusConfigFile> {
-    let report = load_effective_config(&active_config_path(), &[])?;
-    Ok(report.settings.bus_config().clone())
-}
-
-async fn build_offline_table(
-    rt: &crate::app::RuntimeFlags,
-) -> Result<(BusMountTable, BusConfigFile)> {
-    let bus_cfg = load_effective_bus_config()?;
+async fn build_offline_table(rt: &crate::app::RuntimeFlags) -> Result<BusMountTable> {
     let mut nodes: Vec<MountNode> = Vec::new();
 
     // Built-in core tools.
@@ -92,6 +78,7 @@ async fn build_offline_table(
                     {
                         continue;
                     }
+                    let installed_at = snap.installed_at.get(id).copied().unwrap_or_default();
                     let eff = crate::bundle::effective_mounts(bundle);
                     for decl in eff.exports {
                         let mut node = MountNode::new(
@@ -106,6 +93,7 @@ async fn build_offline_table(
                         node.after = decl.after;
                         node.mutable = decl.topology == MountTopology::OrderedPipeline;
                         node.supports_stream = decl.streams;
+                        node.installed_at = installed_at;
                         nodes.push(node);
                     }
                 }
@@ -113,8 +101,9 @@ async fn build_offline_table(
         }
     }
 
-    let overrides = enforced_mounts(&bus_cfg);
-    Ok((BusMountTable::build(nodes, &overrides), bus_cfg))
+    let config = load_effective_config(&active_config_path(), &[])?;
+    let priority = config.settings.tool_priority();
+    Ok(BusMountTable::build(nodes, &priority))
 }
 
 // --- Human-readable formatting ---
@@ -153,17 +142,6 @@ fn tier_label(v: i32) -> &'static str {
         Some(pb::BusScopeTier::Profile) => "profile",
         Some(pb::BusScopeTier::Project) => "project",
         Some(pb::BusScopeTier::Session) => "session",
-        Some(pb::BusScopeTier::PolicyPin) => "policy-pin",
-        Some(pb::BusScopeTier::AdminEnvLock) => "admin-lock",
-        _ => "unspecified",
-    }
-}
-
-fn route_action_label(v: i32) -> &'static str {
-    match pb::BusRouteAction::try_from(v).ok() {
-        Some(pb::BusRouteAction::Allow) => "allow",
-        Some(pb::BusRouteAction::Deny) => "deny",
-        Some(pb::BusRouteAction::DiscoverOnly) => "discover_only",
         _ => "unspecified",
     }
 }
@@ -177,13 +155,30 @@ fn primary_mode_label(entry: &pb::BusMountEntry) -> &'static str {
         .map_or("scoped", |c| mode_label(c.mode))
 }
 
-fn shadowed_providers(entry: &pb::BusMountEntry) -> Vec<&str> {
-    entry
-        .candidates
-        .iter()
-        .filter(|c| c.shadowed)
-        .map(|c| c.provider_id.as_str())
+/// The providers of an exclusive mount in order, without tied ones. An
+/// unavailable one is marked.
+fn provider_order(entry: &pb::BusMountEntry) -> Vec<String> {
+    let tied = &entry.conflicting_providers;
+    let ranked = entry.candidates.iter();
+    ranked
+        .filter(|c| !tied.contains(&c.provider_id))
+        .map(|c| {
+            let id = &c.provider_id;
+            if c.unavailable {
+                format!("{id} (unavailable)")
+            } else {
+                id.clone()
+            }
+        })
         .collect()
+}
+
+fn owner_label(entry: &pb::BusMountEntry) -> &str {
+    if entry.active_owner.is_empty() {
+        "(none)"
+    } else {
+        &entry.active_owner
+    }
 }
 
 pub(crate) fn format_mount_tree(resp: &pb::ListMountsResponse) -> String {
@@ -223,19 +218,10 @@ pub(crate) fn format_mount_tree(resp: &pb::ListMountsResponse) -> String {
             let mode = primary_mode_label(entry);
             let detail = match pb::BusMountTopology::try_from(entry.topology).ok() {
                 Some(pb::BusMountTopology::ExclusiveStack) => {
-                    let owner = if entry.active_owner.is_empty() {
-                        "(none)".to_owned()
-                    } else if !entry.pinned_owner.is_empty()
-                        && entry.pinned_owner == entry.active_owner
-                    {
-                        format!("{} [pinned]", entry.active_owner)
-                    } else {
-                        entry.active_owner.clone()
-                    };
-                    let mut parts = vec![format!("owner={owner}")];
-                    let shadowed = shadowed_providers(entry);
-                    if !shadowed.is_empty() {
-                        parts.push(format!("shadowed=[{}]", shadowed.join(", ")));
+                    let mut parts = vec![format!("owner={}", owner_label(entry))];
+                    let order = provider_order(entry);
+                    if order.len() > 1 {
+                        parts.push(format!("order=[{}]", order.join(" -> ")));
                     }
                     if !entry.conflicting_providers.is_empty() {
                         parts.push(format!(
@@ -285,21 +271,16 @@ pub(crate) fn format_mount_inspect(resp: &pb::InspectMountResponse) -> String {
         status_label(entry.status)
     );
     if !entry.active_owner.is_empty() {
-        let pin = if entry.pinned_owner == entry.active_owner && !entry.pinned_owner.is_empty() {
-            " (pinned)"
-        } else {
-            ""
-        };
         let active_tier = entry
             .candidates
             .iter()
             .find(|c| c.provider_id == entry.active_owner)
             .map_or("unspecified", |c| tier_label(c.tier));
-        let _ = writeln!(out, "Active:   {} [{active_tier}]{pin}", entry.active_owner);
+        let _ = writeln!(out, "Active:   {} [{active_tier}]", entry.active_owner);
     }
-    let shadowed = shadowed_providers(entry);
-    if !shadowed.is_empty() {
-        let _ = writeln!(out, "Shadowed: {}", shadowed.join(" -> "));
+    let order = provider_order(entry);
+    if entry.topology == pb::BusMountTopology::ExclusiveStack as i32 && order.len() > 1 {
+        let _ = writeln!(out, "Order:    {}", order.join(" -> "));
     }
     if !entry.pipeline_order.is_empty() {
         let _ = writeln!(out, "Order:    {}", entry.pipeline_order.join(" -> "));
@@ -314,8 +295,8 @@ pub(crate) fn format_mount_inspect(resp: &pb::InspectMountResponse) -> String {
                 "active"
             } else if c.shadowed {
                 "shadowed"
-            } else if c.disabled {
-                "disabled"
+            } else if c.isolated {
+                "isolated"
             } else {
                 "candidate"
             };
@@ -325,8 +306,8 @@ pub(crate) fn format_mount_inspect(resp: &pb::InspectMountResponse) -> String {
                 mode_label(c.mode),
                 c.runtime_kind.as_str(),
             ];
-            if !entry.pinned_owner.is_empty() && entry.pinned_owner == c.provider_id {
-                tags.push("pinned");
+            if c.unavailable {
+                tags.push("unavailable");
             }
             if c.supports_stream {
                 tags.push("stream");
@@ -334,35 +315,13 @@ pub(crate) fn format_mount_inspect(resp: &pb::InspectMountResponse) -> String {
             if c.lazy {
                 tags.push("lazy");
             }
-            let _ = writeln!(
-                out,
-                "  - {:<28} priority={:<4} [{}]",
-                c.provider_id,
-                c.priority,
-                tags.join(", ")
-            );
+            let _ = writeln!(out, "  - {:<28} [{}]", c.provider_id, tags.join(", "));
         }
     }
     if !resp.conflicts.is_empty() {
         let _ = writeln!(out, "\nConflicts:");
         for c in &resp.conflicts {
             let _ = writeln!(out, "  ! [{}] {}", status_label(c.status), c.reason);
-            if let Some(first) = c.candidates.first() {
-                let _ = writeln!(out, "    fix: hya bus pin {} {first}", c.point);
-            }
-        }
-    }
-    if !resp.routes.is_empty() {
-        let _ = writeln!(out, "\nMatching routes:");
-        for r in &resp.routes {
-            let _ = writeln!(
-                out,
-                "  {} -> {}  [{}] ({})",
-                r.caller,
-                r.target,
-                route_action_label(r.action),
-                r.source
-            );
         }
     }
     out
@@ -370,11 +329,9 @@ pub(crate) fn format_mount_inspect(resp: &pb::InspectMountResponse) -> String {
 
 pub(crate) fn format_conflicts(resp: &pb::ListConflictsResponse) -> String {
     let mut out = String::new();
-    if resp.conflicts.is_empty() && resp.diagnostics.is_empty() {
-        let _ = writeln!(out, "No mount conflicts or diagnostics.");
-        return out;
-    }
-    if !resp.conflicts.is_empty() {
+    if resp.conflicts.is_empty() {
+        let _ = writeln!(out, "No unresolved mount conflicts.");
+    } else {
         let _ = writeln!(out, "Conflicts ({}):", resp.conflicts.len());
         for c in &resp.conflicts {
             let _ = writeln!(
@@ -392,43 +349,24 @@ pub(crate) fn format_conflicts(resp: &pb::ListConflictsResponse) -> String {
             if !c.reason.is_empty() {
                 let _ = writeln!(out, "    reason:     {}", c.reason);
             }
-            if let Some(first) = c.candidates.first() {
-                let _ = writeln!(out, "    resolve:    hya bus pin {} {first}", c.point);
-            }
+        }
+    }
+    if !resp.shared_tools.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nTools with several providers, no conflict ({}):",
+            resp.shared_tools.len()
+        );
+        for entry in &resp.shared_tools {
+            let _ = writeln!(out, "  {}  active={}", entry.point, owner_label(entry));
+            let _ = writeln!(out, "    order: {}", provider_order(entry).join(" -> "));
         }
     }
     if !resp.diagnostics.is_empty() {
-        let _ = writeln!(out, "Diagnostics ({}):", resp.diagnostics.len());
+        let _ = writeln!(out, "\nDiagnostics ({}):", resp.diagnostics.len());
         for d in &resp.diagnostics {
             let _ = writeln!(out, "  - [{}] {}: {}", d.code, d.point, d.message);
         }
-    }
-    out
-}
-
-pub(crate) fn format_routes(routes: &[pb::BusRouteRule]) -> String {
-    let mut out = String::new();
-    if routes.is_empty() {
-        let _ = writeln!(
-            out,
-            "No [[bus.routes]] rules configured (default policy applies)."
-        );
-        return out;
-    }
-    let _ = writeln!(
-        out,
-        "{:<28} {:<36} {:<14} SOURCE",
-        "CALLER", "TARGET", "ACTION"
-    );
-    for r in routes {
-        let _ = writeln!(
-            out,
-            "{:<28} {:<36} {:<14} {}",
-            r.caller,
-            r.target,
-            route_action_label(r.action),
-            r.source
-        );
     }
     out
 }
@@ -458,13 +396,13 @@ pub(crate) async fn cmd_bus(
                     session.is_none(),
                     "--session requires a running hya daemon for {db}"
                 );
-                let (table, cfg) = build_offline_table(rt).await?;
+                let table = build_offline_table(rt).await?;
                 let (all_conflicts, diags) = bus_diagnostics_to_pb(table.diagnostics(), &table);
                 let kind_filter = kind.unwrap_or_default().trim().to_ascii_lowercase();
                 let mounts = table
                     .entries()
                     .values()
-                    .map(|resolved| bus_entry_to_pb(resolved, &table, &all_conflicts, &diags))
+                    .map(|resolved| bus_entry_to_pb(resolved, &all_conflicts, &diags))
                     .filter(|e| {
                         if !kind_filter.is_empty() && e.kind != kind_filter {
                             return false;
@@ -483,7 +421,6 @@ pub(crate) async fn cmd_bus(
                     mounts,
                     conflict_count: u32::try_from(all_conflicts.len()).unwrap_or(u32::MAX),
                     generation: String::new(),
-                    routes: bus_routes_to_pb(&enforced_routes(&cfg)),
                     diagnostics: diags,
                 }
             };
@@ -508,18 +445,14 @@ pub(crate) async fn cmd_bus(
                     session.is_none(),
                     "--session requires a running hya daemon for {db}"
                 );
-                let (table, cfg) = build_offline_table(rt).await?;
+                let table = build_offline_table(rt).await?;
                 let Some(resolved) = table.get(&point) else {
                     bail!("mount point not found: {point}");
                 };
                 let (all_conflicts, all_diags) = bus_diagnostics_to_pb(table.diagnostics(), &table);
-                let mount = bus_entry_to_pb(resolved, &table, &all_conflicts, &all_diags);
+                let mount = bus_entry_to_pb(resolved, &all_conflicts, &all_diags);
                 pb::InspectMountResponse {
                     mount: Some(mount),
-                    routes: bus_routes_to_pb(&enforced_routes(&cfg))
-                        .into_iter()
-                        .filter(|r| bus_route_matches_point(r, &point))
-                        .collect(),
                     conflicts: all_conflicts
                         .into_iter()
                         .filter(|c| c.point == point)
@@ -550,9 +483,10 @@ pub(crate) async fn cmd_bus(
                     session.is_none(),
                     "--session requires a running hya daemon for {db}"
                 );
-                let (table, _cfg) = build_offline_table(rt).await?;
+                let table = build_offline_table(rt).await?;
                 let (conflicts, diagnostics) = bus_diagnostics_to_pb(table.diagnostics(), &table);
                 pb::ListConflictsResponse {
+                    shared_tools: bus_shared_tools(&table, &conflicts, &diagnostics),
                     conflicts,
                     diagnostics,
                     generation: String::new(),
@@ -563,160 +497,7 @@ pub(crate) async fn cmd_bus(
             }
             write_stdout_ok(format_conflicts(&resp).as_bytes(), "write bus conflicts")
         }
-        BusCommand::Routes {
-            session,
-            directory,
-            json,
-        } => {
-            let dir = resolve_dir(directory)?;
-            let routes = if let Some(sdk) = connect_running_daemon(db, &dir).await? {
-                sdk.list_bus_mounts(session.as_deref(), None, false)
-                    .await
-                    .context("list bus routes from daemon")?
-                    .routes
-            } else {
-                ensure!(
-                    session.is_none(),
-                    "--session requires a running hya daemon for {db}"
-                );
-                bus_routes_to_pb(&enforced_routes(&load_effective_bus_config()?))
-            };
-            if json {
-                return print_json(&routes);
-            }
-            write_stdout_ok(format_routes(&routes).as_bytes(), "write bus routes")
-        }
-        BusCommand::Pin {
-            point,
-            bundle_id,
-            project,
-            directory,
-            json,
-        } => {
-            let dir = resolve_dir(directory)?;
-            apply_policy_command(
-                db,
-                &dir,
-                project,
-                json,
-                pb::update_mount_policy_request::Action::PinOwner(pb::PinOwnerAction {
-                    point: point.clone(),
-                    owner: bundle_id.clone(),
-                }),
-                BusPolicyEdit::PinOwner {
-                    point: point.clone(),
-                    owner: bundle_id.clone(),
-                },
-                &format!("Pinned `{point}` to `{bundle_id}`"),
-            )
-            .await
-        }
-        BusCommand::Unpin {
-            point,
-            project,
-            directory,
-            json,
-        } => {
-            let dir = resolve_dir(directory)?;
-            apply_policy_command(
-                db,
-                &dir,
-                project,
-                json,
-                pb::update_mount_policy_request::Action::UnpinOwner(pb::UnpinOwnerAction {
-                    point: point.clone(),
-                }),
-                BusPolicyEdit::UnpinOwner {
-                    point: point.clone(),
-                },
-                &format!("Cleared explicit owner pin on `{point}`"),
-            )
-            .await
-        }
-        BusCommand::Order {
-            point,
-            providers,
-            project,
-            directory,
-            json,
-        } => {
-            let dir = resolve_dir(directory)?;
-            let summary = format!("Set `{point}` order to [{}]", providers.join(" -> "));
-            apply_policy_command(
-                db,
-                &dir,
-                project,
-                json,
-                pb::update_mount_policy_request::Action::SetOrder(pb::SetOrderAction {
-                    point: point.clone(),
-                    order: providers.clone(),
-                }),
-                BusPolicyEdit::SetOrder {
-                    point,
-                    order: providers,
-                },
-                &summary,
-            )
-            .await
-        }
     }
-}
-
-async fn apply_policy_command(
-    db: &str,
-    dir: &Path,
-    project: bool,
-    json: bool,
-    proto_action: pb::update_mount_policy_request::Action,
-    offline_edit: BusPolicyEdit,
-    summary: &str,
-) -> Result<()> {
-    let resp = if let Some(sdk) = connect_running_daemon(db, dir).await? {
-        let req = pb::UpdateMountPolicyRequest {
-            project,
-            directory: dir.to_string_lossy().into_owned(),
-            action: Some(proto_action),
-        };
-        sdk.update_bus_mount_policy(&req)
-            .await
-            .context("update bus mount policy via daemon")?
-    } else {
-        let target_path = if project {
-            dir.join(".hya").join("config.toml")
-        } else {
-            active_config_path()
-        };
-        let written = apply_bus_policy_edit(&target_path, project, &offline_edit)?;
-        pb::UpdateMountPolicyResponse {
-            applied: true,
-            config_path: written.to_string_lossy().into_owned(),
-            generation: String::new(),
-            mount: None,
-            conflicts: Vec::new(),
-        }
-    };
-    if json {
-        return print_json(&resp);
-    }
-    let mut out = String::new();
-    let _ = writeln!(out, "{summary}");
-    let _ = writeln!(out, "  config: {}", resp.config_path);
-    if !resp.generation.is_empty() {
-        let _ = writeln!(out, "  generation: {} (live-reloaded)", resp.generation);
-    }
-    if let Some(m) = &resp.mount {
-        let _ = writeln!(
-            out,
-            "  status: {}  active: {}",
-            status_label(m.status),
-            if m.active_owner.is_empty() {
-                "-"
-            } else {
-                &m.active_owner
-            }
-        );
-    }
-    write_stdout_ok(out.as_bytes(), "write bus policy confirmation")
 }
 
 #[cfg(test)]
@@ -728,65 +509,82 @@ mod tests {
 
     #[test]
     fn parses_all_bus_subcommands() {
+        let parses = |cmd: &str| Cli::try_parse_from(cmd.split_whitespace()).is_ok();
         for cmd in [
             "hya bus tree",
             "hya bus tree --kind tool --conflicts --json",
             "hya bus inspect hya.tool/read --json",
             "hya bus conflicts",
-            "hya bus pin hya.tool/read acme/semantic-read --project",
-            "hya bus unpin hya.tool/read",
-            "hya bus order hya.hook/tool.execute.before hya/direct-shell acme/guard",
-            "hya bus routes --json",
         ] {
-            assert!(
-                Cli::try_parse_from(cmd.split_whitespace()).is_ok(),
-                "failed to parse `{cmd}`"
-            );
+            assert!(parses(cmd), "failed to parse `{cmd}`");
         }
+        assert!(!parses("hya bus routes"));
     }
 
     #[test]
-    fn formats_tree_inspect_conflicts_and_routes() {
-        let resp = pb::ListMountsResponse {
-            mounts: vec![pb::BusMountEntry {
-                point: "hya.tool/read".into(),
-                domain: "hya.tool".into(),
-                kind: "tool".into(),
-                topology: pb::BusMountTopology::ExclusiveStack as i32,
-                status: pb::BusMountStatus::Fallback as i32,
-                active_owner: "builtin".into(),
-                pinned_owner: String::new(),
-                candidates: vec![pb::BusMountCandidate {
-                    provider_id: "builtin".into(),
-                    runtime_kind: "builtin".into(),
-                    tier: pb::BusScopeTier::Builtin as i32,
-                    mode: pb::BusExecutionMode::Scoped as i32,
-                    effect_class: "read_only".into(),
-                    active: true,
-                    ..Default::default()
-                }],
-                pipeline_order: vec![],
-                conflicting_providers: vec!["acme/a".into(), "acme/b".into()],
-                conflict_reason: "undeclared tie at global tier".into(),
-                diagnostics: vec![],
-            }],
-            conflict_count: 1,
-            generation: "7".into(),
-            routes: vec![pb::BusRouteRule {
-                caller: "acme/*".into(),
-                target: "hya.api/*".into(),
-                action: pb::BusRouteAction::Allow as i32,
-                source: "config".into(),
-            }],
-            diagnostics: vec![],
+    fn a_shared_tool_shows_its_order_apart_from_conflicts() {
+        let node = |point: &str, provider: &str, tier| {
+            MountNode::new(
+                point,
+                provider,
+                MountTopology::ExclusiveStack,
+                ExecutionMode::Scoped,
+                tier,
+            )
         };
-        let tree = format_mount_tree(&resp);
-        assert!(tree.contains("hya.tool/read"));
-        assert!(tree.contains("fallback"));
-        assert!(tree.contains("acme/a, acme/b"));
+        let mut broken = node("hya.tool/read", "acme/read", ScopeTier::Project);
+        broken.available = false;
+        let table = BusMountTable::build(
+            vec![
+                node("hya.tool/read", "builtin", ScopeTier::Builtin),
+                broken,
+                node("hya.tool/read", "zeta/read", ScopeTier::Global),
+                node("hya.tool/grep", "builtin", ScopeTier::Builtin),
+                node("hya.api/files", "acme/a", ScopeTier::Global),
+                node("hya.api/files", "acme/b", ScopeTier::Global),
+            ],
+            &BTreeMap::new(),
+        );
+        let (conflicts, diagnostics) = bus_diagnostics_to_pb(table.diagnostics(), &table);
+        let order = "acme/read (unavailable) -> zeta/read -> builtin";
 
-        let routes = format_routes(&resp.routes);
-        assert!(routes.contains("acme/*"));
-        assert!(routes.contains("allow"));
+        let text = format_conflicts(&pb::ListConflictsResponse {
+            shared_tools: bus_shared_tools(&table, &conflicts, &diagnostics),
+            conflicts: conflicts.clone(),
+            diagnostics: diagnostics.clone(),
+            generation: String::new(),
+        });
+        let (tied, shared) = text.split_once("Tools with several providers").unwrap();
+        assert!(tied.contains("candidates: acme/a, acme/b"), "{text}");
+        assert!(!tied.contains("hya.tool/"), "{text}");
+        assert!(shared.contains("hya.tool/read  active=zeta/read"), "{text}");
+        assert!(shared.contains(order), "{text}");
+        assert!(!shared.contains("hya.tool/grep"), "{text}");
+
+        let entry =
+            |point: &str| bus_entry_to_pb(table.get(point).unwrap(), &conflicts, &diagnostics);
+        let tree = format_mount_tree(&pb::ListMountsResponse {
+            mounts: vec![entry("hya.tool/read"), entry("hya.api/files")],
+            conflict_count: 1,
+            ..Default::default()
+        });
+        assert!(
+            tree.contains(&format!("owner=zeta/read  order=[{order}]")),
+            "{tree}"
+        );
+        assert!(
+            tree.contains("owner=(none)  conflict=[acme/a, acme/b]"),
+            "{tree}"
+        );
+
+        let inspect = format_mount_inspect(&pb::InspectMountResponse {
+            mount: Some(entry("hya.tool/read")),
+            ..Default::default()
+        });
+        assert!(inspect.contains(&format!("Order:    {order}")), "{inspect}");
+        assert!(
+            inspect.contains("[candidate, project, scoped, static, unavailable]"),
+            "{inspect}"
+        );
     }
 }

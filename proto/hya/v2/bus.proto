@@ -1,4 +1,4 @@
-// hya API v2 — unified bus mount table, policy control, and logical API routing.
+// hya API v2 — unified bus mount table and logical API routing.
 syntax = "proto3";
 
 package hya.v2;
@@ -6,7 +6,7 @@ package hya.v2;
 import "google/protobuf/struct.proto";
 import "hya/v2/bundle_api.proto";
 
-// Control and invocation surface for the unified hya-bus mount table.
+// Inspection and invocation surface for the unified hya-bus mount table.
 // Every bundle runtime (native ABI v3, JS ProcessBus v2, static resources,
 // MCP servers, and host builtins) projects into one mount table addressed
 // by system mount points (`hya.<kind>/<target>`) or extension contracts
@@ -14,7 +14,7 @@ import "hya/v2/bundle_api.proto";
 service Bus {
   // List mounted points in the requested catalog scope (session scope, else
   // directory scope, else global view), including active owners, shadowed
-  // stacks, pipeline order, routes, and diagnostics.
+  // stacks, pipeline order, and diagnostics.
   //
   // hya.http: GET /v2/bus/mounts
   rpc ListMounts(ListMountsRequest) returns (ListMountsResponse);
@@ -25,17 +25,11 @@ service Bus {
   // hya.http: GET /v2/bus/mounts/{point}
   rpc InspectMount(InspectMountRequest) returns (InspectMountResponse);
 
-  // List unresolved same-tier mount conflicts and pipeline diagnostics in
-  // the requested scope.
+  // List unresolved mount conflicts, tools with more than one provider, and
+  // pipeline diagnostics in the requested scope.
   //
   // hya.http: GET /v2/bus/conflicts
   rpc ListConflicts(ListConflictsRequest) returns (ListConflictsResponse);
-
-  // Update `[bus]` mount or route policy in user or project `config.toml`
-  // and trigger a live Tier-1 catalog reload.
-  //
-  // hya.http: POST /v2/bus/policy
-  rpc UpdateMountPolicy(UpdateMountPolicyRequest) returns (UpdateMountPolicyResponse);
 
   // Invoke one global logical API mounted at `hya.api/<service>`. Routes to
   // the active stack owner unless `?provider=<bundle_id>` explicitly selects
@@ -83,9 +77,9 @@ enum BusMountStatus {
   // Undeclared same-tier conflict fell back deterministically to a lower tier.
   BUS_MOUNT_STATUS_FALLBACK = 2;
   // Undeclared conflict with no conflict-free lower tier; calls fail with
-  // `failed_precondition` until resolved by policy.
+  // `failed_precondition` unless they name a provider.
   BUS_MOUNT_STATUS_CONFLICT = 3;
-  // No active candidate remains (for example all providers are disabled).
+  // No active candidate remains.
   BUS_MOUNT_STATUS_EMPTY = 4;
 }
 
@@ -103,22 +97,6 @@ enum BusScopeTier {
   BUS_SCOPE_TIER_PROJECT = 4;
   // Session-level override.
   BUS_SCOPE_TIER_SESSION = 5;
-  // Explicit user policy pin (`[bus.mounts]`).
-  BUS_SCOPE_TIER_POLICY_PIN = 6;
-  // Administrator environment lock (`$HYA_BUS_POLICY`).
-  BUS_SCOPE_TIER_ADMIN_ENV_LOCK = 7;
-}
-
-// Route rule authorization outcome.
-enum BusRouteAction {
-  // Unspecified action.
-  BUS_ROUTE_ACTION_UNSPECIFIED = 0;
-  // Allow cross-bundle discovery and invocation.
-  BUS_ROUTE_ACTION_ALLOW = 1;
-  // Deny discovery and invocation immediately.
-  BUS_ROUTE_ACTION_DENY = 2;
-  // Allow discovery metadata only; deny invocation.
-  BUS_ROUTE_ACTION_DISCOVER_ONLY = 3;
 }
 
 // One provider candidate attached to a mount point.
@@ -133,32 +111,33 @@ message BusMountCandidate {
   BusExecutionMode mode = 4;
   // Maximum static effect class (for example `read_only`, `workspace_write`).
   string effect_class = 5;
-  // Whether this candidate currently serves calls (stack top or active member).
+  // Whether this candidate currently serves calls (stack owner or active member).
   bool active = 6;
   // Whether this candidate is shadowed beneath an active stack owner.
   bool shadowed = 7;
-  // Whether this candidate is disabled by policy or cycle isolation.
-  bool disabled = 8;
+  // Whether a `before`/`after` cycle keeps this candidate out of its pipeline.
+  bool isolated = 8;
   // Whether the provider runtime is still lazily unloaded.
   bool lazy = 9;
   // Physical runtime instance id when started; empty when lazy or virtual.
   string instance_id = 10;
-  // Configured target-level priority override; zero when unset.
-  int32 priority = 11;
   // Explicit `replaces` targets declared by this candidate.
-  repeated string replaces = 12;
+  repeated string replaces = 11;
   // Explicit `before` pipeline peers declared by this candidate.
-  repeated string before = 13;
+  repeated string before = 12;
   // Explicit `after` pipeline peers declared by this candidate.
-  repeated string after = 14;
+  repeated string after = 13;
   // Whether this candidate supports streaming conduits.
-  bool supports_stream = 15;
+  bool supports_stream = 14;
   // Custom contract major version (0 for system mounts).
-  uint32 contract_major = 16;
+  uint32 contract_major = 15;
   // Custom contract revision (0 for system mounts).
-  uint32 contract_revision = 17;
+  uint32 contract_revision = 16;
   // Custom contract schema SHA-256 hex digest (empty for system mounts).
-  string schema_sha256 = 18;
+  string schema_sha256 = 17;
+  // Whether this tool provider could not be called. It keeps its place in the
+  // order while the next available provider serves.
+  bool unavailable = 18;
 }
 
 // Resolved mount state for one mount point.
@@ -177,18 +156,17 @@ message BusMountEntry {
   BusMountStatus status = 5;
   // Active owner provider id for `ExclusiveStack`; empty when frozen or non-exclusive.
   string active_owner = 6;
-  // Explicitly pinned owner from policy; empty when unpinned.
-  string pinned_owner = 7;
-  // Candidates in resolved stack or pipeline order.
-  repeated BusMountCandidate candidates = 8;
+  // Candidates in resolved stack or pipeline order. For a tool, this is the
+  // full provider order, highest first.
+  repeated BusMountCandidate candidates = 7;
   // Resolved execution order for `OrderedPipeline` mounts.
-  repeated string pipeline_order = 9;
+  repeated string pipeline_order = 8;
   // Providers participating in an unresolved conflict, if any.
-  repeated string conflicting_providers = 10;
+  repeated string conflicting_providers = 9;
   // Human-readable conflict explanation when `status` is `FALLBACK` or `CONFLICT`.
-  string conflict_reason = 11;
+  string conflict_reason = 10;
   // Non-fatal diagnostic notes attached to this mount point.
-  repeated string diagnostics = 12;
+  repeated string diagnostics = 11;
 }
 
 // Structured unresolved mount conflict.
@@ -205,7 +183,7 @@ message BusMountConflict {
   repeated string candidates = 5;
   // Active lower-tier fallback owner if `status` is `FALLBACK`; empty when frozen.
   string fallback_owner = 6;
-  // Human-readable explanation and remediation hint.
+  // Human-readable explanation and how to resolve it.
   string reason = 7;
 }
 
@@ -220,21 +198,6 @@ message BusDiagnostic {
   string message = 3;
   // Involved provider ids.
   repeated string providers = 4;
-}
-
-// Cross-bundle route policy rule as the host enforces it.
-message BusRouteRule {
-  // Caller bundle id, or a pattern in which `*` matches any characters.
-  string caller = 1;
-  // Target mount point or `<namespace>/<operation>`, or a pattern like `caller`.
-  string target = 2;
-  // Authorization decision.
-  BusRouteAction action = 3;
-  // `config` (`[bus.routes]`), `admin_env` (a `$HYA_BUS_POLICY` route or its
-  // final deny), `admin_rule` (an exact `$HYA_BUS_POLICY` rule, limited to one
-  // provider, revision and schema), or `config_limit` (`[bus.routes]` under an
-  // active `$HYA_BUS_POLICY`, which can only narrow an administrator route).
-  string source = 4;
 }
 
 message ListMountsRequest {
@@ -255,11 +218,8 @@ message ListMountsResponse {
   uint32 conflict_count = 2;
   // Catalog generation identifier for this view.
   string generation = 3;
-  // Enforced route rules in precedence order: the first match decides, and a
-  // `config_limit` match can narrow it. `mounts.consumes` defaults are not listed.
-  repeated BusRouteRule routes = 4;
   // Non-fatal diagnostics across the scope.
-  repeated BusDiagnostic diagnostics = 5;
+  repeated BusDiagnostic diagnostics = 4;
 }
 
 message InspectMountRequest {
@@ -274,12 +234,10 @@ message InspectMountRequest {
 message InspectMountResponse {
   // Detailed mount entry for the requested point.
   BusMountEntry mount = 1;
-  // Enforced route rules matching this mount point, in precedence order.
-  repeated BusRouteRule routes = 2;
   // Conflicts associated with this mount point.
-  repeated BusMountConflict conflicts = 3;
+  repeated BusMountConflict conflicts = 2;
   // Diagnostics associated with this mount point.
-  repeated BusDiagnostic diagnostics = 4;
+  repeated BusDiagnostic diagnostics = 3;
 }
 
 message ListConflictsRequest {
@@ -292,87 +250,13 @@ message ListConflictsRequest {
 message ListConflictsResponse {
   // Unresolved mount conflicts sorted by mount point.
   repeated BusMountConflict conflicts = 1;
+  // Tools with more than one provider, sorted by mount point. These are no
+  // conflicts: `candidates` lists the order, and the active provider serves.
+  repeated BusMountEntry shared_tools = 2;
   // Pipeline and guard diagnostics sorted by mount point.
-  repeated BusDiagnostic diagnostics = 2;
+  repeated BusDiagnostic diagnostics = 3;
   // Catalog generation identifier for this view.
-  string generation = 3;
-}
-
-// Pin an explicit owner at the top of an `ExclusiveStack` mount point.
-message PinOwnerAction {
-  // Canonical mount point.
-  string point = 1;
-  // Provider id (`bundle/id` or `builtin`) to pin as active owner.
-  string owner = 2;
-}
-
-// Remove an explicit owner pin from a mount point.
-message UnpinOwnerAction {
-  // Canonical mount point.
-  string point = 1;
-}
-
-// Set the explicit execution order of an `OrderedPipeline` mount point.
-message SetOrderAction {
-  // Canonical mount point.
-  string point = 1;
-  // Ordered list of provider ids.
-  repeated string order = 2;
-}
-
-// Set target-level priority overrides for candidates on a mount point.
-message SetPriorityAction {
-  // Canonical mount point.
-  string point = 1;
-  // Provider id to integer priority map.
-  map<string, int32> priority = 2;
-}
-
-// Set disabled providers for a mount point.
-message SetDisabledAction {
-  // Canonical mount point.
-  string point = 1;
-  // Provider ids to disable on this mount point.
-  repeated string disable = 2;
-}
-
-// Add or update a `[[bus.routes]]` rule.
-message UpsertRouteAction {
-  // Caller bundle id or pattern.
-  string caller = 1;
-  // Target mount point or pattern.
-  string target = 2;
-  // Route authorization action.
-  BusRouteAction action = 3;
-}
-
-message UpdateMountPolicyRequest {
-  // Directory scope (absolute), required when `project` is true.
-  string directory = 1;
-  // When true, write to `<directory>/.hya/config.toml`; otherwise user `config.toml`.
-  bool project = 2;
-  // Policy mutation to apply.
-  oneof action {
-    PinOwnerAction pin_owner = 3;
-    UnpinOwnerAction unpin_owner = 4;
-    SetOrderAction set_order = 5;
-    SetPriorityAction set_priority = 6;
-    SetDisabledAction set_disabled = 7;
-    UpsertRouteAction upsert_route = 8;
-  }
-}
-
-message UpdateMountPolicyResponse {
-  // Whether the policy update was written and reloaded.
-  bool applied = 1;
-  // Path of the `config.toml` file updated.
-  string config_path = 2;
-  // New catalog generation after live reload.
-  string generation = 3;
-  // Updated state of the affected mount point, when applicable.
-  BusMountEntry mount = 4;
-  // Remaining unresolved conflicts after reload.
-  repeated BusMountConflict conflicts = 5;
+  string generation = 4;
 }
 
 message InvokeGlobalLogicalApiRequest {

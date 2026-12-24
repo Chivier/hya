@@ -1,6 +1,5 @@
 //! TOML configuration, layers, profiles, permissions, edits, and provider resolution.
 
-pub mod bus_policy;
 mod document;
 mod effective;
 mod launch;

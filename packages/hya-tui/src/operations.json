@@ -37,7 +37,6 @@
   {"method":"GET","path":"/v2/bus/conflicts","operationId":"Bus.ListConflicts","streaming":false},
   {"method":"GET","path":"/v2/bus/mounts","operationId":"Bus.ListMounts","streaming":false},
   {"method":"GET","path":"/v2/bus/mounts/{point}","operationId":"Bus.InspectMount","streaming":false},
-  {"method":"POST","path":"/v2/bus/policy","operationId":"Bus.UpdateMountPolicy","streaming":false},
   {"method":"GET","path":"/v2/commands","operationId":"Catalog.ListCommands","streaming":false},
   {"method":"GET","path":"/v2/config","operationId":"Process.GetConfig","streaming":false},
   {"method":"PATCH","path":"/v2/config","operationId":"Process.UpdateConfig","streaming":false},

@@ -189,7 +189,7 @@ identical to `InvokeSessionBundleApi`.
 
 ## Service `Bus`
 
-Control and invocation surface for the unified hya-bus mount table.
+Inspection and invocation surface for the unified hya-bus mount table.
 Every bundle runtime (native ABI v3, JS ProcessBus v2, static resources,
 MCP servers, and host builtins) projects into one mount table addressed
 by system mount points (`hya.<kind>/<target>`) or extension contracts
@@ -200,7 +200,6 @@ by system mount points (`hya.<kind>/<target>`) or extension contracts
 | `ListMounts` | `GET /v2/bus/mounts` | `hya.v2.Bus.ListMounts` | `ListMountsRequest` | `ListMountsResponse` |
 | `InspectMount` | `GET /v2/bus/mounts/{point}` | `hya.v2.Bus.InspectMount` | `InspectMountRequest` | `InspectMountResponse` |
 | `ListConflicts` | `GET /v2/bus/conflicts` | `hya.v2.Bus.ListConflicts` | `ListConflictsRequest` | `ListConflictsResponse` |
-| `UpdateMountPolicy` | `POST /v2/bus/policy` | `hya.v2.Bus.UpdateMountPolicy` | `UpdateMountPolicyRequest` | `UpdateMountPolicyResponse` |
 | `InvokeGlobalLogicalApi` | `ANY /v2/bus/apis/{service}/{path}` | `hya.v2.Bus.InvokeGlobalLogicalApi` | `InvokeGlobalLogicalApiRequest` | `BundleApiResponse` |
 | `InvokeSessionLogicalApi` | `ANY /v2/sessions/{session}/bus/apis/{service}/{path}` | `hya.v2.Bus.InvokeSessionLogicalApi` | `InvokeSessionLogicalApiRequest` | `BundleApiResponse` |
 
@@ -208,7 +207,7 @@ by system mount points (`hya.<kind>/<target>`) or extension contracts
 
 List mounted points in the requested catalog scope (session scope, else
 directory scope, else global view), including active owners, shadowed
-stacks, pipeline order, routes, and diagnostics.
+stacks, pipeline order, and diagnostics.
 
 
 ### `Bus.InspectMount`
@@ -219,14 +218,8 @@ as one path segment (for example `hya.tool%2Fread`).
 
 ### `Bus.ListConflicts`
 
-List unresolved same-tier mount conflicts and pipeline diagnostics in
-the requested scope.
-
-
-### `Bus.UpdateMountPolicy`
-
-Update `[bus]` mount or route policy in user or project `config.toml`
-and trigger a live Tier-1 catalog reload.
+List unresolved mount conflicts, tools with more than one provider, and
+pipeline diagnostics in the requested scope.
 
 
 ### `Bus.InvokeGlobalLogicalApi`
@@ -1585,19 +1578,19 @@ One provider candidate attached to a mount point.
 | `tier` (3) | `BusScopeTier` | Effective precedence tier. |
 | `mode` (4) | `BusExecutionMode` | Execution mode declared by this candidate. |
 | `effect_class` (5) | `string` | Maximum static effect class (for example `read_only`, `workspace_write`). |
-| `active` (6) | `bool` | Whether this candidate currently serves calls (stack top or active member). |
+| `active` (6) | `bool` | Whether this candidate currently serves calls (stack owner or active member). |
 | `shadowed` (7) | `bool` | Whether this candidate is shadowed beneath an active stack owner. |
-| `disabled` (8) | `bool` | Whether this candidate is disabled by policy or cycle isolation. |
+| `isolated` (8) | `bool` | Whether a `before`/`after` cycle keeps this candidate out of its pipeline. |
 | `lazy` (9) | `bool` | Whether the provider runtime is still lazily unloaded. |
 | `instance_id` (10) | `string` | Physical runtime instance id when started; empty when lazy or virtual. |
-| `priority` (11) | `int32` | Configured target-level priority override; zero when unset. |
-| `replaces` (12) | `repeated string` | Explicit `replaces` targets declared by this candidate. |
-| `before` (13) | `repeated string` | Explicit `before` pipeline peers declared by this candidate. |
-| `after` (14) | `repeated string` | Explicit `after` pipeline peers declared by this candidate. |
-| `supports_stream` (15) | `bool` | Whether this candidate supports streaming conduits. |
-| `contract_major` (16) | `uint32` | Custom contract major version (0 for system mounts). |
-| `contract_revision` (17) | `uint32` | Custom contract revision (0 for system mounts). |
-| `schema_sha256` (18) | `string` | Custom contract schema SHA-256 hex digest (empty for system mounts). |
+| `replaces` (11) | `repeated string` | Explicit `replaces` targets declared by this candidate. |
+| `before` (12) | `repeated string` | Explicit `before` pipeline peers declared by this candidate. |
+| `after` (13) | `repeated string` | Explicit `after` pipeline peers declared by this candidate. |
+| `supports_stream` (14) | `bool` | Whether this candidate supports streaming conduits. |
+| `contract_major` (15) | `uint32` | Custom contract major version (0 for system mounts). |
+| `contract_revision` (16) | `uint32` | Custom contract revision (0 for system mounts). |
+| `schema_sha256` (17) | `string` | Custom contract schema SHA-256 hex digest (empty for system mounts). |
+| `unavailable` (18) | `bool` | Whether this tool provider could not be called. It keeps its place in the order while the next available provider serves. |
 
 ### `BusMountEntry`
 
@@ -1611,12 +1604,11 @@ Resolved mount state for one mount point.
 | `topology` (4) | `BusMountTopology` | Topology governing resolution for this mount point. |
 | `status` (5) | `BusMountStatus` | Current resolution status. |
 | `active_owner` (6) | `string` | Active owner provider id for `ExclusiveStack`; empty when frozen or non-exclusive. |
-| `pinned_owner` (7) | `string` | Explicitly pinned owner from policy; empty when unpinned. |
-| `candidates` (8) | `repeated BusMountCandidate` | Candidates in resolved stack or pipeline order. |
-| `pipeline_order` (9) | `repeated string` | Resolved execution order for `OrderedPipeline` mounts. |
-| `conflicting_providers` (10) | `repeated string` | Providers participating in an unresolved conflict, if any. |
-| `conflict_reason` (11) | `string` | Human-readable conflict explanation when `status` is `FALLBACK` or `CONFLICT`. |
-| `diagnostics` (12) | `repeated string` | Non-fatal diagnostic notes attached to this mount point. |
+| `candidates` (7) | `repeated BusMountCandidate` | Candidates in resolved stack or pipeline order. For a tool, this is the full provider order, highest first. |
+| `pipeline_order` (8) | `repeated string` | Resolved execution order for `OrderedPipeline` mounts. |
+| `conflicting_providers` (9) | `repeated string` | Providers participating in an unresolved conflict, if any. |
+| `conflict_reason` (10) | `string` | Human-readable conflict explanation when `status` is `FALLBACK` or `CONFLICT`. |
+| `diagnostics` (11) | `repeated string` | Non-fatal diagnostic notes attached to this mount point. |
 
 ### `BusMountConflict`
 
@@ -1630,7 +1622,7 @@ Structured unresolved mount conflict.
 | `tier` (4) | `BusScopeTier` | Scope tier where the undeclared tie occurred. |
 | `candidates` (5) | `repeated string` | Provider ids tied at the conflicting tier. |
 | `fallback_owner` (6) | `string` | Active lower-tier fallback owner if `status` is `FALLBACK`; empty when frozen. |
-| `reason` (7) | `string` | Human-readable explanation and remediation hint. |
+| `reason` (7) | `string` | Human-readable explanation and how to resolve it. |
 
 ### `BusDiagnostic`
 
@@ -1642,17 +1634,6 @@ Non-blocking diagnostic emitted by the mount table (such as `unlocked_pipeline_o
 | `code` (2) | `string` | Stable diagnostic code (for example `unlocked_pipeline_order`, `pipeline_cycle`, `replaces_cycle`, `effect_ceiling_downgrade`). |
 | `message` (3) | `string` | Human-readable diagnostic message. |
 | `providers` (4) | `repeated string` | Involved provider ids. |
-
-### `BusRouteRule`
-
-Cross-bundle route policy rule as the host enforces it.
-
-| Field | Type | Description |
-|---|---|---|
-| `caller` (1) | `string` | Caller bundle id, or a pattern in which `*` matches any characters. |
-| `target` (2) | `string` | Target mount point or `<namespace>/<operation>`, or a pattern like `caller`. |
-| `action` (3) | `BusRouteAction` | Authorization decision. |
-| `source` (4) | `string` | `config` (`[bus.routes]`), `admin_env` (a `$HYA_BUS_POLICY` route or its final deny), `admin_rule` (an exact `$HYA_BUS_POLICY` rule, limited to one provider, revision and schema), or `config_limit` (`[bus.routes]` under an active `$HYA_BUS_POLICY`, which can only narrow an administrator route). |
 
 ### `ListMountsRequest`
 
@@ -1672,8 +1653,7 @@ Cross-bundle route policy rule as the host enforces it.
 | `mounts` (1) | `repeated BusMountEntry` | Resolved mount entries sorted by mount point. |
 | `conflict_count` (2) | `uint32` | Total number of unresolved conflicts in the scope. |
 | `generation` (3) | `string` | Catalog generation identifier for this view. |
-| `routes` (4) | `repeated BusRouteRule` | Enforced route rules in precedence order: the first match decides, and a `config_limit` match can narrow it. `mounts.consumes` defaults are not listed. |
-| `diagnostics` (5) | `repeated BusDiagnostic` | Non-fatal diagnostics across the scope. |
+| `diagnostics` (4) | `repeated BusDiagnostic` | Non-fatal diagnostics across the scope. |
 
 ### `InspectMountRequest`
 
@@ -1690,9 +1670,8 @@ Cross-bundle route policy rule as the host enforces it.
 | Field | Type | Description |
 |---|---|---|
 | `mount` (1) | `BusMountEntry` | Detailed mount entry for the requested point. |
-| `routes` (2) | `repeated BusRouteRule` | Enforced route rules matching this mount point, in precedence order. |
-| `conflicts` (3) | `repeated BusMountConflict` | Conflicts associated with this mount point. |
-| `diagnostics` (4) | `repeated BusDiagnostic` | Diagnostics associated with this mount point. |
+| `conflicts` (2) | `repeated BusMountConflict` | Conflicts associated with this mount point. |
+| `diagnostics` (3) | `repeated BusDiagnostic` | Diagnostics associated with this mount point. |
 
 ### `ListConflictsRequest`
 
@@ -1708,87 +1687,9 @@ Cross-bundle route policy rule as the host enforces it.
 | Field | Type | Description |
 |---|---|---|
 | `conflicts` (1) | `repeated BusMountConflict` | Unresolved mount conflicts sorted by mount point. |
-| `diagnostics` (2) | `repeated BusDiagnostic` | Pipeline and guard diagnostics sorted by mount point. |
-| `generation` (3) | `string` | Catalog generation identifier for this view. |
-
-### `PinOwnerAction`
-
-Pin an explicit owner at the top of an `ExclusiveStack` mount point.
-
-| Field | Type | Description |
-|---|---|---|
-| `point` (1) | `string` | Canonical mount point. |
-| `owner` (2) | `string` | Provider id (`bundle/id` or `builtin`) to pin as active owner. |
-
-### `UnpinOwnerAction`
-
-Remove an explicit owner pin from a mount point.
-
-| Field | Type | Description |
-|---|---|---|
-| `point` (1) | `string` | Canonical mount point. |
-
-### `SetOrderAction`
-
-Set the explicit execution order of an `OrderedPipeline` mount point.
-
-| Field | Type | Description |
-|---|---|---|
-| `point` (1) | `string` | Canonical mount point. |
-| `order` (2) | `repeated string` | Ordered list of provider ids. |
-
-### `SetPriorityAction`
-
-Set target-level priority overrides for candidates on a mount point.
-
-| Field | Type | Description |
-|---|---|---|
-| `point` (1) | `string` | Canonical mount point. |
-| `priority` (2) | `map<string, int32>` | Provider id to integer priority map. |
-
-### `SetDisabledAction`
-
-Set disabled providers for a mount point.
-
-| Field | Type | Description |
-|---|---|---|
-| `point` (1) | `string` | Canonical mount point. |
-| `disable` (2) | `repeated string` | Provider ids to disable on this mount point. |
-
-### `UpsertRouteAction`
-
-Add or update a `[[bus.routes]]` rule.
-
-| Field | Type | Description |
-|---|---|---|
-| `caller` (1) | `string` | Caller bundle id or pattern. |
-| `target` (2) | `string` | Target mount point or pattern. |
-| `action` (3) | `BusRouteAction` | Route authorization action. |
-
-### `UpdateMountPolicyRequest`
-
-
-| Field | Type | Description |
-|---|---|---|
-| `directory` (1) | `string` | Directory scope (absolute), required when `project` is true. |
-| `project` (2) | `bool` | When true, write to `<directory>/.hya/config.toml`; otherwise user `config.toml`. |
-| `pin_owner` (3) | `oneof `action`: PinOwnerAction` | Policy mutation to apply. |
-| `unpin_owner` (4) | `oneof `action`: UnpinOwnerAction` |  |
-| `set_order` (5) | `oneof `action`: SetOrderAction` |  |
-| `set_priority` (6) | `oneof `action`: SetPriorityAction` |  |
-| `set_disabled` (7) | `oneof `action`: SetDisabledAction` |  |
-| `upsert_route` (8) | `oneof `action`: UpsertRouteAction` |  |
-
-### `UpdateMountPolicyResponse`
-
-
-| Field | Type | Description |
-|---|---|---|
-| `applied` (1) | `bool` | Whether the policy update was written and reloaded. |
-| `config_path` (2) | `string` | Path of the `config.toml` file updated. |
-| `generation` (3) | `string` | New catalog generation after live reload. |
-| `mount` (4) | `BusMountEntry` | Updated state of the affected mount point, when applicable. |
-| `conflicts` (5) | `repeated BusMountConflict` | Remaining unresolved conflicts after reload. |
+| `shared_tools` (2) | `repeated BusMountEntry` | Tools with more than one provider, sorted by mount point. These are no conflicts: `candidates` lists the order, and the active provider serves. |
+| `diagnostics` (3) | `repeated BusDiagnostic` | Pipeline and guard diagnostics sorted by mount point. |
+| `generation` (4) | `string` | Catalog generation identifier for this view. |
 
 ### `InvokeGlobalLogicalApiRequest`
 
@@ -4898,8 +4799,8 @@ Resolution state of a mount point.
 | `BUS_MOUNT_STATUS_UNSPECIFIED` | 0 | Unspecified status. |
 | `BUS_MOUNT_STATUS_ACTIVE` | 1 | Resolved cleanly with no top-tier conflict. |
 | `BUS_MOUNT_STATUS_FALLBACK` | 2 | Undeclared same-tier conflict fell back deterministically to a lower tier. |
-| `BUS_MOUNT_STATUS_CONFLICT` | 3 | Undeclared conflict with no conflict-free lower tier; calls fail with `failed_precondition` until resolved by policy. |
-| `BUS_MOUNT_STATUS_EMPTY` | 4 | No active candidate remains (for example all providers are disabled). |
+| `BUS_MOUNT_STATUS_CONFLICT` | 3 | Undeclared conflict with no conflict-free lower tier; calls fail with `failed_precondition` unless they name a provider. |
+| `BUS_MOUNT_STATUS_EMPTY` | 4 | No active candidate remains. |
 
 ### `BusScopeTier`
 
@@ -4913,19 +4814,6 @@ Precedence tier of a mount candidate.
 | `BUS_SCOPE_TIER_PROFILE` | 3 | Active configuration profile override. |
 | `BUS_SCOPE_TIER_PROJECT` | 4 | Trusted project bundle (`.hya/bundles`). |
 | `BUS_SCOPE_TIER_SESSION` | 5 | Session-level override. |
-| `BUS_SCOPE_TIER_POLICY_PIN` | 6 | Explicit user policy pin (`[bus.mounts]`). |
-| `BUS_SCOPE_TIER_ADMIN_ENV_LOCK` | 7 | Administrator environment lock (`$HYA_BUS_POLICY`). |
-
-### `BusRouteAction`
-
-Route rule authorization outcome.
-
-| Value | Number | Description |
-|---|---|---|
-| `BUS_ROUTE_ACTION_UNSPECIFIED` | 0 | Unspecified action. |
-| `BUS_ROUTE_ACTION_ALLOW` | 1 | Allow cross-bundle discovery and invocation. |
-| `BUS_ROUTE_ACTION_DENY` | 2 | Deny discovery and invocation immediately. |
-| `BUS_ROUTE_ACTION_DISCOVER_ONLY` | 3 | Allow discovery metadata only; deny invocation. |
 
 ### `AuthStatus`
 

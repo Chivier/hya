@@ -148,13 +148,6 @@ kind = "rust"
 config = { filters = [ "rs" ] }
 [bundles."hya/network"]
 webfetch.enabled = false
-[bus.mounts."hya.tool/read"]
-owner = "acme/semantic-read"
-priority = { "acme/semantic-read" = 100 }
-[[bus.routes]]
-caller = "acme/inspector"
-target = "hya.api/workspace-files"
-action = "allow"
 [admission]
 streams = [1000, 200, 100]
 queue_capacity = 0
@@ -182,8 +175,6 @@ timeout_ms = 20000
                 "schema_version = 3\n[tools.code.judge]\napi_key = 'key'\ntimeout_ms = 0",
                 "schema_version = 3\n[tools.code.judge]\napi_key = 'key'\ntimeout_ms = 3000001",
                 "schema_version = 3\n[tools.code.judge]\napi_key = 'key'\nunknown = true",
-                "schema_version = 3\n[bus.mounts.'hya.tool/read']\nunknown = true",
-                "schema_version = 3\n[[bus.routes]]\ncaller = 'a'\ntarget = 'b'\naction = 'typo'",
             ][..],
         ),
         (
@@ -237,8 +228,6 @@ projection_cache_budget_bytes = 2147483648
 strict = true
 [bundles."hya/network"]
 webfetch.enabled = false
-[bus.mounts."hya.hook/tool.execute.before"]
-disable = ["noisy/plugin"]
 [tools.code.judge]
 model = "profile-judge"
 "#,

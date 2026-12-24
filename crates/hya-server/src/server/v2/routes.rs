@@ -197,7 +197,6 @@ fn routes() -> Router<SharedState> {
             "/v2/bus/mounts" => get(bus::list_mounts);
             "/v2/bus/mounts/{*point}" => get(bus::inspect_mount);
             "/v2/bus/conflicts" => get(bus::list_conflicts);
-            "/v2/bus/policy" => post(bus::update_mount_policy);
             "/v2/bus/apis/{service}/{*path}" => any_b(bus::invoke_global_logical_api);
             "/v2/sessions/{id}/bus/apis/{service}/{*path}" => any_b(bus::invoke_session_logical_api);
             "/v2/pty/shells" => get(ex::list_shells);

@@ -22,7 +22,7 @@ use crate::app::RunFlags;
 use crate::app::{ProjectScopeRefresh, ProviderManager, config};
 use crate::cli_args::RelayFlags;
 use crate::daemon_handoff::{DEFAULT_UPDATE_FREEZE_TTL_SECS, MAX_UPDATE_FREEZE_TTL_SECS};
-use crate::server::{AppState, BUS_POLICY_RELOAD_FAILED, ServerReloadControl};
+use crate::server::{AppState, ServerReloadControl};
 
 // Keep existing user log filters working after moving reload orchestration.
 const LOG_TARGET: &str = "hya_backend::app::reload";
@@ -37,7 +37,6 @@ struct Candidate {
     values: serde_json::Value,
     agent: Option<String>,
     update: crate::engine::RuntimeConfigUpdate,
-    bus: config::BusConfigFile,
 }
 
 /// Coordinates Tier 1 live reloads (config, providers, permissions, bundles, project scope)
@@ -154,7 +153,6 @@ impl ServerReloader {
             values,
             agent,
             update,
-            bus: settings.bus_config().clone(),
         })
     }
 
@@ -233,7 +231,6 @@ impl ServerReloader {
             values,
             agent,
             update,
-            bus,
         } = Self::validated(&self.flags).map_err(|_| {
             V2Error::invalid_argument(
                 "invalid configuration: check config.toml, models.toml and permissions.toml",
@@ -244,22 +241,6 @@ impl ServerReloader {
         let mut bundles_changed = false;
         if config_changed || !watched {
             self.state.publish_config(update, agent, values).await;
-            let bus_mounts = self.catalog_refresh.installed().apply_bus_config(&bus);
-            if let Err(err) = self.state.engine.publish_bus_policy_reload(bus_mounts) {
-                errors.push(pb::BundleRefreshError {
-                    bundle_id: String::new(),
-                    message: format!("{BUS_POLICY_RELOAD_FAILED}: {err}"),
-                });
-            }
-            if self.catalog_refresh.installed().bus_policy_failed() {
-                errors.push(pb::BundleRefreshError {
-                    bundle_id: String::new(),
-                    message:
-                        "$HYA_BUS_POLICY is unreadable or invalid: every bus route is denied, \
-                              and the last valid mount locks stay in force"
-                            .into(),
-                });
-            }
             if !self.flags.runtime.pure
                 && previous.mcp != applied.mcp
                 && self

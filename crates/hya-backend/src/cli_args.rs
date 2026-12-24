@@ -287,37 +287,8 @@ cli_enums! {
             #[arg(long, value_name = "DIR")] directory: Option<PathBuf>,
             #[arg(long)] json: bool,
         },
-        #[command(about = "List active mount conflicts and resolution diagnostics")]
+        #[command(about = "List unresolved mount conflicts, tools with several providers, and diagnostics")]
         Conflicts {
-            #[arg(long, value_name = "ID")] session: Option<String>,
-            #[arg(long, value_name = "DIR")] directory: Option<PathBuf>,
-            #[arg(long)] json: bool,
-        },
-        #[command(about = "Pin the active owner for an ExclusiveStack mount point")]
-        Pin {
-            point: String,
-            bundle_id: String,
-            #[arg(long)] project: bool,
-            #[arg(long, value_name = "DIR")] directory: Option<PathBuf>,
-            #[arg(long)] json: bool,
-        },
-        #[command(about = "Remove an explicit owner pin from a mount point")]
-        Unpin {
-            point: String,
-            #[arg(long)] project: bool,
-            #[arg(long, value_name = "DIR")] directory: Option<PathBuf>,
-            #[arg(long)] json: bool,
-        },
-        #[command(about = "Set the provider execution order for an OrderedPipeline mount point")]
-        Order {
-            point: String,
-            #[arg(required = true, num_args = 1..)] providers: Vec<String>,
-            #[arg(long)] project: bool,
-            #[arg(long, value_name = "DIR")] directory: Option<PathBuf>,
-            #[arg(long)] json: bool,
-        },
-        #[command(about = "Show effective [[bus.routes]] authorization rules")]
-        Routes {
             #[arg(long, value_name = "ID")] session: Option<String>,
             #[arg(long, value_name = "DIR")] directory: Option<PathBuf>,
             #[arg(long)] json: bool,
@@ -399,7 +370,7 @@ root_commands! {
         Auth { command: AuthCommand }, Provider { command: ProviderCommand },
         Model { command: ModelCommand }, Session { command: SessionCommand },
         Agent { command: AgentCommand }, Bundle { command: BundleCommand },
-        #[command(about = "Inspect and control the unified hya-bus mount table")]
+        #[command(about = "Inspect the unified hya-bus mount table")]
         Bus { command: BusCommand },
         Abi { command: AbiCommand },
         Migrate(MigrateArgs),

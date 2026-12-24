@@ -1,4 +1,4 @@
-//! `/v2/bus/*` mount table inspection, live policy control, and logical API dispatch.
+//! `/v2/bus/*` mount table inspection and logical API dispatch.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -13,17 +13,11 @@ use hya_api::v2 as pb;
 use hya_domain::domain::SessionId;
 use hya_domain::domain::bus_mount::{ExecutionMode, MountPoint, MountTopology, ScopeTier};
 use hya_domain::domain::effects::EffectClass;
-use hya_domain::domain::hook_matcher::glob_match;
 use serde_json::Value;
 
-use crate::app::config::bus_policy::{BusPolicyEdit, EnforcedRoute, apply_bus_policy_edit};
-use crate::app::config::{
-    BusConfigFile, BusRouteAction as CfgRouteAction, active_config_path, load_effective_config,
-};
-use crate::app::enforced_bus::{enforced_mounts, enforced_routes};
 use crate::engine::mount_table::{
-    BusMountTable, ConflictReason, MountDiagnostic, MountNode, MountPolicyOverride, MountStatus,
-    ResolvedExclusiveStack, ResolvedMount,
+    BusMountTable, ConflictReason, MountDiagnostic, MountNode, MountStatus, ResolvedExclusiveStack,
+    ResolvedMount,
 };
 use crate::engine::{
     ApiMethod, BundleApiCall, BundleApiError, BundleApiOutcome, CatalogScope,
@@ -34,10 +28,6 @@ use crate::server::{ServerState, SharedState};
 use super::convert::to_pb_value;
 use super::scope::{catalog_scope, request_scope, scope_session};
 use super::{QMap, V2Error, ep, parse_session};
-
-/// Starts the `ReloadServerResponse.errors` entry of a reload that could not
-/// publish the mount policies.
-pub const BUS_POLICY_RELOAD_FAILED: &str = "bus policy reload failed";
 
 fn pb_topology(t: MountTopology) -> i32 {
     match t {
@@ -70,16 +60,6 @@ fn pb_tier(t: ScopeTier) -> i32 {
         ScopeTier::Profile => pb::BusScopeTier::Profile as i32,
         ScopeTier::Project => pb::BusScopeTier::Project as i32,
         ScopeTier::Session => pb::BusScopeTier::Session as i32,
-        ScopeTier::PolicyPin => pb::BusScopeTier::PolicyPin as i32,
-        ScopeTier::AdminEnvLock => pb::BusScopeTier::AdminEnvLock as i32,
-    }
-}
-
-fn pb_route_action(a: CfgRouteAction) -> i32 {
-    match a {
-        CfgRouteAction::Allow => pb::BusRouteAction::Allow as i32,
-        CfgRouteAction::Deny => pb::BusRouteAction::Deny as i32,
-        CfgRouteAction::DiscoverOnly => pb::BusRouteAction::DiscoverOnly as i32,
     }
 }
 
@@ -126,43 +106,34 @@ fn point_domain_and_kind(point: &str) -> (String, String) {
     }
 }
 
-fn candidate_pb(
-    node: &MountNode,
-    active: bool,
-    shadowed: bool,
-    disabled: bool,
-    policy: Option<&MountPolicyOverride>,
-) -> pb::BusMountCandidate {
-    let id = &node.provider_id;
-    let owns = |owner: Option<&String>| !disabled && owner == Some(id);
-    let tier = if node.topology != MountTopology::ExclusiveStack {
-        node.tier
-    } else if owns(policy.and_then(|p| p.admin_owner.as_ref())) {
-        ScopeTier::AdminEnvLock
-    } else if owns(policy.and_then(|p| p.owner.as_ref())) {
-        ScopeTier::PolicyPin
-    } else {
-        node.tier
-    };
-    let priority = policy.and_then(|p| p.priority.get(id).copied());
+/// How a mount point uses one of its candidates.
+enum Role {
+    Active,
+    Shadowed,
+    /// Tied for the top of a stack, or passed over because it is unavailable.
+    Idle,
+    /// Kept out of its pipeline by a cycle.
+    Isolated,
+}
+
+fn candidate_pb(node: &MountNode, role: Role) -> pb::BusMountCandidate {
     pb::BusMountCandidate {
         provider_id: node.provider_id.clone(),
         runtime_kind: runtime_kind_of(node).to_owned(),
-        tier: pb_tier(tier),
+        tier: pb_tier(node.tier),
         mode: pb_mode(node.mode),
         effect_class: node
             .effect_class
             .map_or_else(String::new, |e| effect_class_str(e).to_owned()),
-        active,
-        shadowed,
-        disabled,
+        active: matches!(role, Role::Active),
+        shadowed: matches!(role, Role::Shadowed),
+        isolated: matches!(role, Role::Isolated),
         lazy: node.needs_start && node.instance_id == 0,
         instance_id: if node.instance_id == 0 {
             String::new()
         } else {
             node.instance_id.to_string()
         },
-        priority: priority.unwrap_or(0),
         replaces: node.replaces.clone(),
         before: node.before.clone(),
         after: node.after.clone(),
@@ -170,13 +141,14 @@ fn candidate_pb(
         contract_major: 0,
         contract_revision: 0,
         schema_sha256: node.contract_digest.map_or_else(String::new, hex::encode),
+        unavailable: !node.available,
     }
 }
 
 fn conflict_reason_text(reason: ConflictReason) -> &'static str {
     match reason {
         ConflictReason::UndeclaredSameTierTie => {
-            "undeclared same-tier tie without replaces or policy order; run `hya bus pin`"
+            "providers of the same tier without `replaces`; disable or remove all but one of them"
         }
         ConflictReason::ReplacesCycle => "cyclic replaces declarations between candidates",
     }
@@ -312,18 +284,11 @@ pub fn diagnostics_to_pb(
 
 pub fn entry_to_pb(
     resolved: &ResolvedMount,
-    table: &BusMountTable,
     conflicts: &[pb::BusMountConflict],
     diags: &[pb::BusDiagnostic],
 ) -> pb::BusMountEntry {
     let point = resolved.point();
     let (domain, kind) = point_domain_and_kind(point);
-    let policy = table.policy(point);
-    let pinned_owner = policy.and_then(|p| p.owner.clone()).unwrap_or_default();
-    let disabled = table
-        .disabled(point)
-        .iter()
-        .map(|node| candidate_pb(node, false, false, true, policy));
     let point_diags: Vec<String> = diags
         .iter()
         .filter(|d| d.point == point)
@@ -339,12 +304,17 @@ pub fn entry_to_pb(
         ResolvedMount::Exclusive(stack) => {
             let mut candidates = Vec::with_capacity(stack.conflicted.len() + stack.stack.len());
             for node in &stack.conflicted {
-                candidates.push(candidate_pb(node, false, false, false, policy));
+                candidates.push(candidate_pb(node, Role::Idle));
             }
-            for (idx, node) in stack.stack.iter().enumerate() {
-                candidates.push(candidate_pb(node, idx == 0, idx > 0, false, policy));
+            let serving = stack.candidates().next().map(|(cursor, _)| cursor);
+            for (cursor, node) in stack.stack.iter().enumerate() {
+                let role = match serving {
+                    Some(top) if cursor == top => Role::Active,
+                    Some(top) if cursor > top => Role::Shadowed,
+                    _ => Role::Idle,
+                };
+                candidates.push(candidate_pb(node, role));
             }
-            candidates.extend(disabled);
             pb::BusMountEntry {
                 point: point.to_owned(),
                 domain,
@@ -355,7 +325,6 @@ pub fn entry_to_pb(
                     .active()
                     .map(|n| n.provider_id.clone())
                     .unwrap_or_default(),
-                pinned_owner,
                 candidates,
                 pipeline_order: Vec::new(),
                 conflicting_providers: stack
@@ -370,12 +339,11 @@ pub fn entry_to_pb(
         ResolvedMount::Pipeline(pipe) => {
             let mut candidates = Vec::with_capacity(pipe.chain.len() + pipe.rejected_cyclic.len());
             for node in &pipe.chain {
-                candidates.push(candidate_pb(node, true, false, false, policy));
+                candidates.push(candidate_pb(node, Role::Active));
             }
             for node in &pipe.rejected_cyclic {
-                candidates.push(candidate_pb(node, false, false, true, policy));
+                candidates.push(candidate_pb(node, Role::Isolated));
             }
-            candidates.extend(disabled);
             let status = if !pipe.rejected_cyclic.is_empty() && pipe.chain.is_empty() {
                 pb::BusMountStatus::Conflict as i32
             } else if pipe.chain.is_empty() {
@@ -390,7 +358,6 @@ pub fn entry_to_pb(
                 topology: pb_topology(MountTopology::OrderedPipeline),
                 status,
                 active_owner: String::new(),
-                pinned_owner: String::new(),
                 candidates,
                 pipeline_order: pipe.chain.iter().map(|n| n.provider_id.clone()).collect(),
                 conflicting_providers: pipe
@@ -406,8 +373,7 @@ pub fn entry_to_pb(
             let candidates: Vec<_> = fan
                 .providers
                 .iter()
-                .map(|node| candidate_pb(node, true, false, false, policy))
-                .chain(disabled)
+                .map(|node| candidate_pb(node, Role::Active))
                 .collect();
             let status = if fan.providers.is_empty() {
                 pb::BusMountStatus::Empty as i32
@@ -421,7 +387,6 @@ pub fn entry_to_pb(
                 topology: pb_topology(MountTopology::FanOut),
                 status,
                 active_owner: String::new(),
-                pinned_owner: String::new(),
                 candidates,
                 pipeline_order: Vec::new(),
                 conflicting_providers: Vec::new(),
@@ -432,45 +397,19 @@ pub fn entry_to_pb(
     }
 }
 
-/// The base and profile layers. The host has one bus policy for all projects,
-/// so a project's `[bus]` table never applies.
-fn load_effective_bus_config(st: &ServerState) -> anyhow::Result<BusConfigFile> {
-    let base = st
-        .user_settings
-        .get()
-        .map(|ctx| ctx.config_path().to_path_buf())
-        .unwrap_or_else(active_config_path);
-    Ok(load_effective_config(&base, &[])?
-        .settings
-        .bus_config()
-        .clone())
-}
-
-/// The routes the running host enforces. A state without an application has no
-/// live policy, so it reports what the configuration would enforce.
-fn live_routes(st: &ServerState) -> Vec<pb::BusRouteRule> {
-    let live = st.installed.get().and_then(|i| i.bus_routes());
-    routes_to_pb(
-        &live
-            .unwrap_or_else(|| enforced_routes(&load_effective_bus_config(st).unwrap_or_default())),
-    )
-}
-
-pub fn routes_to_pb(routes: &[EnforcedRoute]) -> Vec<pb::BusRouteRule> {
-    routes
-        .iter()
-        .map(|r| pb::BusRouteRule {
-            caller: r.caller.clone(),
-            target: r.target.clone(),
-            action: pb_route_action(r.action),
-            source: r.source.into(),
+/// The tools with more than one provider. They have an order, not a conflict.
+pub fn shared_tools(
+    table: &BusMountTable,
+    conflicts: &[pb::BusMountConflict],
+    diags: &[pb::BusDiagnostic],
+) -> Vec<pb::BusMountEntry> {
+    let mounts = table.entries().iter();
+    mounts
+        .filter(|(point, mount)| {
+            point.starts_with("hya.tool/") && mount.exclusive().is_some_and(|s| s.stack.len() > 1)
         })
+        .map(|(_, mount)| entry_to_pb(mount, conflicts, diags))
         .collect()
-}
-
-/// Match a rule's target as the host does. `busRouteCovers` in the TUI mirrors it.
-pub fn route_matches_point(rule: &pb::BusRouteRule, point: &str) -> bool {
-    glob_match(&rule.target, point)
 }
 
 async fn scoped_mount_table(
@@ -490,45 +429,16 @@ async fn scoped_mount_table(
     Ok(Arc::new(binding.mount_table().clone()))
 }
 
-/// Enforce the policy that was just written. A daemon's reload is the only
-/// thing that publishes it, so administrator locks are never lifted meanwhile.
-async fn enforce_bus_config(st: &ServerState) -> Result<(), String> {
-    if let Some(ctrl) = st.reload_control() {
-        let reloaded = ctrl
-            .reload_server(None, false)
-            .await
-            .map_err(|e| e.message)?;
-        let failed = reloaded
-            .errors
-            .into_iter()
-            .find(|e| e.message.starts_with(BUS_POLICY_RELOAD_FAILED));
-        return failed.map_or(Ok(()), |e| Err(e.message));
-    }
-    let cfg = load_effective_bus_config(st).map_err(|e| format!("{e:#}"))?;
-    let mounts = match st.installed.get() {
-        Some(installed) => installed.apply_bus_config(&cfg),
-        None => enforced_mounts(&cfg),
-    };
-    st.engine
-        .publish_bus_policy_reload(mounts)
-        .map_err(|e| format!("{BUS_POLICY_RELOAD_FAILED}: {e}"))?;
-    let next_gen = st.server_generation().saturating_add(1);
-    st.set_server_generation(next_gen);
-    st.notify_catalog_updated_with_generation(None, next_gen, false);
-    Ok(())
-}
-
-// --- Control RPCs ---
+// --- Inspection RPCs ---
 
 ep!(list_mounts(st, query req: pb::ListMountsRequest) -> pb::ListMountsResponse {
     let table = scoped_mount_table(&st, &req.session, &req.directory).await?;
     let (conflicts, diagnostics) = diagnostics_to_pb(table.diagnostics(), &table);
-    let routes = live_routes(&st);
     let kind_filter = req.kind.trim().to_ascii_lowercase();
     let mounts: Vec<pb::BusMountEntry> = table
         .entries()
         .values()
-        .map(|resolved| entry_to_pb(resolved, &table, &conflicts, &diagnostics))
+        .map(|resolved| entry_to_pb(resolved, &conflicts, &diagnostics))
         .filter(|entry| {
             if !kind_filter.is_empty() && entry.kind != kind_filter {
                 return false;
@@ -547,7 +457,6 @@ ep!(list_mounts(st, query req: pb::ListMountsRequest) -> pb::ListMountsResponse 
         mounts,
         conflict_count: u32::try_from(conflicts.len()).unwrap_or(u32::MAX),
         generation: st.server_generation().to_string(),
-        routes,
         diagnostics,
     }
 });
@@ -559,11 +468,7 @@ ep!(inspect_mount(st, path point as "point", query req: pb::InspectMountRequest)
         .get(point)
         .ok_or_else(|| V2Error::not_found(format!("mount point not found: {point}")))?;
     let (all_conflicts, all_diags) = diagnostics_to_pb(table.diagnostics(), &table);
-    let mount = entry_to_pb(resolved, &table, &all_conflicts, &all_diags);
-    let routes = live_routes(&st)
-        .into_iter()
-        .filter(|r| route_matches_point(r, point))
-        .collect();
+    let mount = entry_to_pb(resolved, &all_conflicts, &all_diags);
     let conflicts = all_conflicts
         .into_iter()
         .filter(|c| c.point == point)
@@ -574,7 +479,6 @@ ep!(inspect_mount(st, path point as "point", query req: pb::InspectMountRequest)
         .collect();
     pb::InspectMountResponse {
         mount: Some(mount),
-        routes,
         conflicts,
         diagnostics,
     }
@@ -584,112 +488,10 @@ ep!(list_conflicts(st, query req: pb::ListConflictsRequest) -> pb::ListConflicts
     let table = scoped_mount_table(&st, &req.session, &req.directory).await?;
     let (conflicts, diagnostics) = diagnostics_to_pb(table.diagnostics(), &table);
     pb::ListConflictsResponse {
+        shared_tools: shared_tools(&table, &conflicts, &diagnostics),
         conflicts,
         diagnostics,
         generation: st.server_generation().to_string(),
-    }
-});
-
-ep!(update_mount_policy(st, json req: pb::UpdateMountPolicyRequest) -> pb::UpdateMountPolicyResponse {
-    use pb::update_mount_policy_request::Action;
-    let dir = request_scope(&req.directory)?;
-    let (edit, affected_point) = match req.action {
-        Some(Action::PinOwner(a)) => (
-            BusPolicyEdit::PinOwner {
-                point: a.point.clone(),
-                owner: a.owner,
-            },
-            Some(a.point),
-        ),
-        Some(Action::UnpinOwner(a)) => (
-            BusPolicyEdit::UnpinOwner {
-                point: a.point.clone(),
-            },
-            Some(a.point),
-        ),
-        Some(Action::SetOrder(a)) => (
-            BusPolicyEdit::SetOrder {
-                point: a.point.clone(),
-                order: a.order,
-            },
-            Some(a.point),
-        ),
-        Some(Action::SetPriority(a)) => (
-            BusPolicyEdit::SetPriority {
-                point: a.point.clone(),
-                priority: a.priority.into_iter().collect(),
-            },
-            Some(a.point),
-        ),
-        Some(Action::SetDisabled(a)) => (
-            BusPolicyEdit::SetDisabled {
-                point: a.point.clone(),
-                disable: a.disable,
-            },
-            Some(a.point),
-        ),
-        Some(Action::UpsertRoute(a)) => {
-            let action = match pb::BusRouteAction::try_from(a.action) {
-                Ok(pb::BusRouteAction::Allow) => "allow",
-                Ok(pb::BusRouteAction::Deny) => "deny",
-                Ok(pb::BusRouteAction::DiscoverOnly) => "discover_only",
-                _ => {
-                    return Err(V2Error::invalid_argument(
-                        "route action must be ALLOW, DENY, or DISCOVER_ONLY",
-                    ));
-                }
-            };
-            (
-                BusPolicyEdit::UpsertRoute {
-                    caller: a.caller,
-                    target: a.target,
-                    action: action.to_owned(),
-                },
-                None,
-            )
-        }
-        None => return Err(V2Error::invalid_argument("missing bus policy action")),
-    };
-
-    let target_path = if req.project {
-        let project_dir = dir.as_deref().ok_or_else(|| {
-            V2Error::invalid_argument("project policy updates require an absolute `directory`")
-        })?;
-        project_dir.join(".hya").join("config.toml")
-    } else {
-        st.user_settings
-            .get()
-            .map(|ctx| ctx.config_path().to_path_buf())
-            .unwrap_or_else(active_config_path)
-    };
-
-    let is_project = req.project;
-    let edit_for_task = edit.clone();
-    let written = tokio::task::spawn_blocking(move || {
-        apply_bus_policy_edit(&target_path, is_project, &edit_for_task)
-    })
-    .await
-    .map_err(|e| V2Error::internal(format!("bus policy task failed: {e}")))?
-    .map_err(|e| V2Error::invalid_argument(format!("{e:#}")))?;
-
-    enforce_bus_config(&st).await.map_err(|e| {
-        let path = written.display();
-        V2Error::failed_precondition(format!("`{path}` was saved but not applied: {e}"))
-    })?;
-
-    let table = st.engine.bus_mount_table();
-    let (conflicts, diagnostics) = diagnostics_to_pb(table.diagnostics(), &table);
-    let mount = affected_point
-        .as_deref()
-        .and_then(|pt| table.get(pt))
-        .map(|resolved| entry_to_pb(resolved, &table, &conflicts, &diagnostics));
-
-    pb::UpdateMountPolicyResponse {
-        applied: true,
-        config_path: written.to_string_lossy().into_owned(),
-        generation: st.server_generation().to_string(),
-        mount,
-        conflicts,
     }
 });
 
@@ -702,13 +504,13 @@ fn conflict_error(stack: &ResolvedExclusiveStack) -> V2Error {
         .map(|n| n.provider_id.as_str())
         .collect();
     V2Error::failed_precondition(format!(
-        "mount `{}` is frozen in conflict ({}); pin an owner with `hya bus pin` or pass `?provider=<bundle_id>`",
+        "mount `{}` is frozen in conflict ({}); pass `?provider=<bundle_id>`, or disable or remove all but one provider",
         stack.point,
         tied.join(", ")
     ))
 }
 
-/// Whether `provider` is an enabled candidate, active, shadowed or tied.
+/// Whether `provider` is a candidate, active, shadowed or tied.
 fn is_candidate(stack: &ResolvedExclusiveStack, provider: &str) -> bool {
     stack.by_provider(provider).is_some()
         || stack.conflicted.iter().any(|n| n.provider_id == provider)
@@ -753,7 +555,7 @@ pub(super) async fn resolve_bundle_api_target(
 }
 
 /// The bundle that serves a request for exactly `bundle`. Another one does so
-/// only if it replaces that bundle or a policy puts it above.
+/// only if it replaces that bundle or its mount ranks higher.
 fn legacy_target(
     table: &BusMountTable,
     bundle: &str,
@@ -771,13 +573,10 @@ fn legacy_target(
     if stack.conflicted.iter().any(|n| n.provider_id == bundle) {
         return Ok(bundle.to_owned());
     }
-    let disabled = table.disabled(&point);
     stack
         .active()
         .filter(|owner| {
-            stack.by_provider(bundle).is_some()
-                || owner.replaces.iter().any(|id| id == bundle)
-                || disabled.iter().any(|n| n.provider_id == bundle)
+            stack.by_provider(bundle).is_some() || owner.replaces.iter().any(|id| id == bundle)
         })
         .map(|owner| owner.provider_id.clone())
         .ok_or_else(|| {
@@ -1085,50 +884,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matches_route_targets_like_the_host() {
-        // `busRouteCovers` in the TUI has the same cases.
-        for (target, point, covers) in [
-            ("hya.api/files", "hya.api/files", true),
-            ("*", "hya.api/files", true),
-            ("hya.api/*", "hya.api/files", true),
-            ("*/files", "hya.api/files", true),
-            ("demo/*/normalize", "demo/text/v2/normalize", true),
-            ("hya.api/*", "hya.apix/files", false),
-            ("hya.api/file?", "hya.api/files", false),
-            ("hya-api/files", "hya.api/files", false),
-            ("hya.api", "hya.api/files", false),
-        ] {
-            let rule = pb::BusRouteRule {
-                target: target.into(),
-                ..Default::default()
-            };
-            assert_eq!(
-                route_matches_point(&rule, point),
-                covers,
-                "{target} {point}"
-            );
-        }
-    }
-
-    #[test]
     fn converts_exclusive_conflict_and_pipeline_entries_to_proto() {
         let nodes = vec![
             MountNode::new(
-                "hya.tool/read",
+                "hya.uri/read",
                 "builtin",
                 MountTopology::ExclusiveStack,
                 ExecutionMode::Scoped,
                 ScopeTier::Builtin,
             ),
             MountNode::new(
-                "hya.tool/read",
+                "hya.uri/read",
                 "acme/a",
                 MountTopology::ExclusiveStack,
                 ExecutionMode::Scoped,
                 ScopeTier::Global,
             ),
             MountNode::new(
-                "hya.tool/read",
+                "hya.uri/read",
                 "acme/b",
                 MountTopology::ExclusiveStack,
                 ExecutionMode::Pure,
@@ -1152,35 +925,24 @@ mod tests {
         let table = BusMountTable::build(nodes, &BTreeMap::new());
         let (conflicts, diags) = diagnostics_to_pb(table.diagnostics(), &table);
         assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].point, "hya.tool/read");
+        assert_eq!(conflicts[0].point, "hya.uri/read");
         assert_eq!(conflicts[0].fallback_owner, "builtin");
         assert_eq!(conflicts[0].status, pb::BusMountStatus::Fallback as i32);
 
-        let read_entry = entry_to_pb(
-            table.get("hya.tool/read").unwrap(),
-            &table,
-            &conflicts,
-            &diags,
-        );
-        assert_eq!(read_entry.domain, "hya.tool");
-        assert_eq!(read_entry.kind, "tool");
+        let read_entry = entry_to_pb(table.get("hya.uri/read").unwrap(), &conflicts, &diags);
+        assert_eq!(read_entry.domain, "hya.uri");
+        assert_eq!(read_entry.kind, "uri");
         assert_eq!(read_entry.active_owner, "builtin");
         assert_eq!(read_entry.conflicting_providers, vec!["acme/a", "acme/b"]);
 
         let hook_entry = entry_to_pb(
             table.get("hya.hook/tool.execute.before").unwrap(),
-            &table,
             &conflicts,
             &diags,
         );
         assert_eq!(hook_entry.pipeline_order, vec!["hya/direct-shell"]);
 
-        let events_entry = entry_to_pb(
-            table.get("hya.events/turn").unwrap(),
-            &table,
-            &conflicts,
-            &diags,
-        );
+        let events_entry = entry_to_pb(table.get("hya.events/turn").unwrap(), &conflicts, &diags);
         assert_eq!(events_entry.domain, "hya.events");
         assert_eq!(events_entry.kind, "events");
         assert_eq!(events_entry.topology, pb::BusMountTopology::FanOut as i32);
@@ -1197,15 +959,8 @@ mod tests {
         )
     }
 
-    fn api_table(nodes: Vec<MountNode>, policy: MountPolicyOverride) -> BusMountTable {
-        BusMountTable::build(nodes, &BTreeMap::from([("hya.api/files".into(), policy)]))
-    }
-
-    fn disabling(ids: &[&str]) -> MountPolicyOverride {
-        MountPolicyOverride {
-            disable: ids.iter().map(|&id| id.to_owned()).collect(),
-            ..Default::default()
-        }
+    fn api_table(nodes: Vec<MountNode>) -> BusMountTable {
+        BusMountTable::build(nodes, &BTreeMap::new())
     }
 
     #[test]
@@ -1215,7 +970,7 @@ mod tests {
             legacy_target(table, bundle, None).map_err(|e| e.code)
         };
         // Both sides of a tie stay reachable by their own ID.
-        let tied = api_table(pair(), Default::default());
+        let tied = api_table(pair());
         for id in ["acme/files", "hya/files"] {
             assert_eq!(target(&tied, id).unwrap(), id);
             assert_eq!(
@@ -1228,31 +983,24 @@ mod tests {
         // An uninstalled bundle is not served by one that shares its name.
         assert_eq!(target(&tied, "other/files"), Err(Code::BundleApiNotFound));
 
-        let pinned = MountPolicyOverride {
-            owner: Some("acme/files".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            target(&api_table(pair(), pinned), "hya/files").unwrap(),
-            "acme/files"
-        );
+        let mut project = pair();
+        project[0].tier = ScopeTier::Project;
+        let project = api_table(project);
+        assert_eq!(target(&project, "hya/files").unwrap(), "acme/files");
         let mut replacer = api_node("acme/files");
         replacer.replaces = vec!["hya/files".into()];
-        let alone = api_table(vec![replacer], Default::default());
+        let alone = api_table(vec![replacer]);
         assert_eq!(target(&alone, "hya/files").unwrap(), "acme/files");
         assert_eq!(target(&alone, "other/files"), Err(Code::BundleApiNotFound));
     }
 
     #[test]
-    fn only_enabled_candidates_of_the_mount_can_be_named() {
-        let pair = || vec![api_node("acme/files"), api_node("hya/files")];
-        let one = api_table(pair(), disabling(&["acme/files"]));
-        let none = api_table(pair(), disabling(&["acme/files", "hya/files"]));
+    fn only_candidates_of_the_mount_can_be_named() {
+        let one = api_table(vec![api_node("hya/files")]);
         let empty = BusMountTable::default();
         for (table, provider) in [
             (&one, "acme/files"),
             (&one, "hya/workflow"),
-            (&none, "acme/files"),
             (&empty, "acme/files"),
         ] {
             let named = Some(provider.to_owned());
@@ -1261,12 +1009,6 @@ mod tests {
             let logical = logical_target(table, "hya.api/files", named).unwrap_err();
             assert_eq!(logical.code, Code::NotFound, "{provider}");
         }
-        // The other provider takes over, but an empty stack serves nothing.
-        assert_eq!(
-            legacy_target(&one, "acme/files", None).unwrap(),
-            "hya/files"
-        );
-        assert!(legacy_target(&none, "acme/files", None).is_err());
         // The engine reports a bundle that has no API mount at all.
         assert_eq!(
             legacy_target(&empty, "acme/files", None).unwrap(),
@@ -1275,29 +1017,49 @@ mod tests {
     }
 
     #[test]
-    fn inspection_shows_locks_pins_and_disabled_providers() {
-        let policy = MountPolicyOverride {
-            admin_owner: Some("hya/files".into()),
-            owner: Some("acme/files".into()),
-            ..disabling(&["noisy/files"])
+    fn a_tool_shows_its_full_order_and_unavailable_providers() {
+        let tool = |provider: &str, tier, available| {
+            let mut node = api_node(provider);
+            node.point = "hya.tool/peek".into();
+            node.tier = tier;
+            node.available = available;
+            node
         };
-        let nodes = ["acme/files", "hya/files", "noisy/files"].map(api_node);
-        let table = api_table(nodes.into(), policy);
-        let entry = entry_to_pb(table.get("hya.api/files").unwrap(), &table, &[], &[]);
-        assert_eq!(entry.active_owner, "hya/files");
-        assert_eq!(entry.pinned_owner, "acme/files");
-        let shown: Vec<_> = entry
-            .candidates
-            .iter()
-            .map(|c| (c.provider_id.as_str(), c.tier(), c.active, c.disabled))
-            .collect();
+        let shown = |available: [bool; 3]| {
+            let table = api_table(vec![
+                tool("builtin", ScopeTier::Builtin, available[2]),
+                tool("acme/peek", ScopeTier::Project, available[0]),
+                tool("hya/peek", ScopeTier::Global, available[1]),
+                api_node("acme/files"),
+                api_node("hya/files"),
+            ]);
+            let (conflicts, diags) = diagnostics_to_pb(table.diagnostics(), &table);
+            assert_eq!(conflicts.len(), 1);
+            assert_eq!(conflicts[0].point, "hya.api/files");
+            let shared = shared_tools(&table, &conflicts, &diags);
+            assert_eq!(shared.len(), 1);
+            let entry = &shared[0];
+            assert_eq!(entry.status(), pb::BusMountStatus::Active);
+            assert!(entry.conflicting_providers.is_empty());
+            let ids: Vec<_> = entry.candidates.iter().map(|c| &*c.provider_id).collect();
+            assert_eq!(ids, ["acme/peek", "hya/peek", "builtin"]);
+            let state = |c: &pb::BusMountCandidate| (c.active, c.shadowed, c.unavailable);
+            let states: Vec<_> = entry.candidates.iter().map(state).collect();
+            (entry.active_owner.clone(), states)
+        };
+        let below = (false, true, false);
         assert_eq!(
-            shown,
-            [
-                ("hya/files", pb::BusScopeTier::AdminEnvLock, true, false),
-                ("acme/files", pb::BusScopeTier::PolicyPin, false, false),
-                ("noisy/files", pb::BusScopeTier::Global, false, true),
-            ]
+            shown([true; 3]),
+            ("acme/peek".into(), vec![(true, false, false), below, below])
         );
+        assert_eq!(
+            shown([false, true, true]),
+            (
+                "hya/peek".into(),
+                vec![(false, false, true), (true, false, false), below]
+            )
+        );
+        // Without any available provider, the highest one is still tried.
+        assert_eq!(shown([false; 3]).0, "acme/peek");
     }
 }

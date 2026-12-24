@@ -65,17 +65,6 @@
         "type": "object"
       }
     },
-    "bus": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/BusConfigFile"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "Unified `hya-bus` mount ownership, priorities, pipeline ordering, disabled providers, and cross-bundle route rules."
-    },
     "catalog_scopes": {
       "anyOf": [
         {
@@ -704,100 +693,6 @@
           "maximum": 4294967295
         }
       }
-    },
-    "BusConfigFile": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "mounts": {
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": {
-            "$ref": "#/$defs/BusMountPolicyFile"
-          }
-        },
-        "routes": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "$ref": "#/$defs/BusRouteRuleFile"
-          }
-        }
-      }
-    },
-    "BusMountPolicyFile": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "owner": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "priority": {
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": {
-            "type": "integer",
-            "format": "int32",
-            "minimum": -2147483648,
-            "maximum": 2147483647
-          }
-        },
-        "order": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "type": "string"
-          }
-        },
-        "disable": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "type": "string"
-          }
-        }
-      }
-    },
-    "BusRouteRuleFile": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "caller",
-        "target",
-        "action"
-      ],
-      "properties": {
-        "caller": {
-          "type": "string"
-        },
-        "target": {
-          "type": "string"
-        },
-        "action": {
-          "$ref": "#/$defs/BusRouteAction"
-        }
-      }
-    },
-    "BusRouteAction": {
-      "type": "string",
-      "enum": [
-        "allow",
-        "deny",
-        "discover_only"
-      ]
     }
   },
   "description": "Standalone configuration overrides applied through profile inheritance.",
