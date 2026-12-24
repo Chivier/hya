@@ -64,41 +64,25 @@
     return { seq, promise };
   };
   const invoke = (kind, name) => (input) => schedule(kind, name, input).promise;
-  const callTool = (name, input) => {
-    if (typeof name !== "string" || name.trim() === "") {
-      throw new TypeError("tools.call needs a non-empty canonical tool name");
-    }
-    return schedule("tool", name, input).promise;
+  const canonical = new Map(schemas.flatMap(({ name }, i) => [[names[i], name], [name, name]]));
+  const resolve = (method, name) => {
+    const tool = canonical.get(name);
+    if (tool === undefined) throw new TypeError(`tools.${method}: unknown tool \`${String(name)}\``);
+    return tool;
   };
+  const callTool = async (name, input) => schedule("tool", resolve("call", name), input).promise;
   const callAsync = (name, input) => {
-    if (typeof name !== "string" || name.trim() === "") {
-      throw new TypeError("tools.call_async needs a non-empty canonical tool name");
-    }
-    const { seq, promise } = schedule("tool", name, input);
+    const { seq, promise } = schedule("tool", resolve("call_async", name), input);
     const handle = `code-mode-call:${seq}`;
     asyncCalls.set(handle, promise);
     return handle;
   };
   const getResult = async (handle) => {
-    if (typeof handle !== "string" || !asyncCalls.has(handle)) {
+    if (!asyncCalls.has(handle)) {
       throw new TypeError("tools.get_result needs a handle returned by tools.call_async");
     }
-    const result = asyncCalls.get(handle);
-    try {
-      return await result;
-    } finally {
-      asyncCalls.delete(handle);
-    }
+    return asyncCalls.get(handle);
   };
-  const tools = Object.create(null);
-  for (let i = 0; i < schemas.length; i++) {
-    const name = names[i];
-    if (!["search", "call", "call_async", "get_result"].includes(name)) {
-      const fn = invoke("tool", schemas[i].name);
-      tools[name] = fn;
-      if (schemas[i].name !== name) tools[schemas[i].name] = fn;
-    }
-  }
   const catalog = new Map(schemas.map(({ name, description, declaration }) => [name, { name, description, declaration }]));
   const describeTool = catalog.get.bind(catalog);
   const searchTools = (query, options) => {
@@ -140,6 +124,14 @@
     const meta = namespaces.find((n) => n.name === prefix);
     return { ...(meta ?? { name: prefix }), tools: ms.map((i) => docs[i].hit) };
   };
+  // A real tool that has a helper's name keeps it.
+  const tools = Object.assign(Object.create(null), {
+    search: searchTools,
+    call: callTool,
+    call_async: callAsync,
+    get_result: getResult,
+  });
+  for (const [id, name] of canonical) tools[id] = invoke("tool", name);
   Object.assign(globalThis, {
     args,
     tools,
@@ -150,12 +142,6 @@
     models: { classify: invoke("classify", "models.classify") },
     text: (value) => emit(false, display(value)),
     console: { log: (...values) => emit(true, values.map(display).join(" ")) },
-  });
-  Object.assign(tools, {
-    search: searchTools,
-    call: callTool,
-    call_async: callAsync,
-    get_result: getResult,
   });
   if (agentRun) {
     const run = invoke("agent", "agents.run");

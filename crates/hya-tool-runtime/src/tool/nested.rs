@@ -33,11 +33,7 @@ pub struct NestedToolPlane {
 
 pub trait NestedTools: Send + Sync {
     fn list(&self) -> Vec<ToolSchema>;
-    /// Whether child-agent execution is available in this caller's view.
-    ///
-    /// This is deliberately a capability query on the live nested plane. The
-    /// Code Mode tool itself is registered once for the runtime, while the
-    /// effective agent view is selected per turn.
+    /// Whether the calling turn can run child agents.
     fn can_run_agent(&self) -> bool {
         false
     }
