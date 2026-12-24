@@ -278,7 +278,7 @@ impl SessionEngine {
                 None,
                 binding
                     .resolve_mount_point(caller, instance, point, preferred, |_| true)
-                    .map(|(cursor, node)| (cursor, node.provider_id.as_str()))?,
+                    .map(|(cursor, node)| (Some(cursor), node.provider_id.as_str()))?,
             ),
         };
         let provider = provider.to_owned();
@@ -292,11 +292,14 @@ impl SessionEngine {
             StreamTarget::Contract(_) => Access::Contract,
             StreamTarget::Point(_) => Access::Point,
         };
-        ctx.stack_cursor = cursor;
         ctx.call_chain = ctx
             .call_chain
             .enter_hop(binding.bus_instance(&provider), point.as_str())?;
-        ctx.mount_point = Some(point);
+        // As for a call, the provider only delegates from a layer it occupies.
+        (ctx.stack_cursor, ctx.mount_point) = match cursor {
+            Some(cursor) => (cursor, Some(point)),
+            None => (0, None),
+        };
         let handoff = self.scope_service_handoff(ctx.session, binding);
         let cancel = ctx.cancel.child_token();
         ctx.cancel = cancel.clone();

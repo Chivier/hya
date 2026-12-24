@@ -551,6 +551,11 @@ async fn contract_streams_resolve_like_calls_on_a_tied_mount() {
             want,
             "{revision} {preferred:?}"
         );
+        // Tied providers occupy no layer, so they get none to delegate from.
+        if let Ok(provider) = &want {
+            let seen = if provider == A { a.last() } else { b.last() };
+            assert_eq!((seen.stack_cursor, seen.mount_point), (0, None));
+        }
         let exact = contract(revision);
         let call = engine
             .invoke_bus(context(id), &exact, preferred, b"x".to_vec(), |_, _| true)
@@ -558,7 +563,7 @@ async fn contract_streams_resolve_like_calls_on_a_tied_mount() {
             .map(|(served, _)| served.provider);
         assert_eq!(call, want, "{revision} {preferred:?}");
     }
-    // A provider disabled on the mount accepts no stream.
+    // A provider disabled on the mount accepts no stream and no call.
     let disabled = MountPolicyOverride {
         disable: [B.to_owned()].into(),
         ..Default::default()
@@ -567,6 +572,30 @@ async fn contract_streams_resolve_like_calls_on_a_tied_mount() {
     engine.refresh_session_bundles(id).await.unwrap();
     assert_eq!(open(1, Some(B)).await, Err(Error::Missing));
     assert_eq!(open(1, None).await, Ok(A.to_owned()));
+    // The one left has a layer again.
+    assert_eq!(a.last().mount_point.as_deref(), Some(POINT));
+    for (revision, preferred, want) in [
+        (1, Some(B), Err(Error::Missing)),
+        (1, None, Ok(A)),
+        (2, None, Err(Error::Incompatible)),
+    ] {
+        let exact = [contract(revision)];
+        let found = engine
+            .discover_bus(id, USER, 7, &exact, preferred, |_, _| true)
+            .await
+            .map(|found| {
+                let ids = found.matches.into_iter().map(|m| m.provider);
+                ids.collect::<Vec<_>>()
+            });
+        assert_eq!(found, want.map(|id| vec![id.to_owned()]));
+        let call = engine
+            .invoke_bus(context(id), &exact[0], preferred, b"x".to_vec(), |_, _| {
+                true
+            })
+            .await
+            .map(|(served, _)| served.provider);
+        assert_eq!(call, want.map(str::to_owned));
+    }
 }
 
 /// Streams select a layer like calls do, and never skip one that cannot stream.

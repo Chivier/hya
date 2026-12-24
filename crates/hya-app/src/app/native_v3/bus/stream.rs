@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use crate::engine::hya_bus::{CallContext, Error, StreamLimits};
 use crate::plugin::BUS_STREAM_RECORD_BYTES;
+use crate::plugin::messages::DEFAULT_BUS_STREAM_CREDIT_WINDOW;
 use crate::tool_loader::BusContext;
 use hya_native_v3_wire::{
     ffi::*,
@@ -69,6 +70,13 @@ pub(super) fn conduit_ref(limits: &StreamLimits) -> w::ConduitRef {
     }
 }
 
+/// Frames that a process may send ahead of the caller's reads. Their largest
+/// total size stays within the stream's byte limit.
+pub(super) fn process_credit(limits: &StreamLimits) -> u32 {
+    let records = limits.total_bytes / conduit_ref(limits).max_record_bytes;
+    records.clamp(1, DEFAULT_BUS_STREAM_CREDIT_WINDOW.into()) as u32
+}
+
 pub(super) fn lifetime(ctx: &CallContext) -> BusContext {
     BusContext {
         session: Some(ctx.session),
@@ -109,6 +117,17 @@ mod tests {
             let advertised = conduit_ref(&limits).max_record_bytes;
             assert!(advertised > 0 && advertised < limits.session_bytes);
             assert!(advertised <= BUS_STREAM_RECORD_BYTES as u64);
+            let credit = u64::from(process_credit(&limits));
+            assert!(credit >= 2 && credit * advertised <= limits.total_bytes);
         }
+        let small = h::OpenBusStreamRequest {
+            session_byte_cap: 1024,
+            global_byte_cap: u64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(
+            process_credit(&stream_limits(&small)),
+            DEFAULT_BUS_STREAM_CREDIT_WINDOW
+        );
     }
 }

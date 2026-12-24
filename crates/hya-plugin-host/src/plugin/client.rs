@@ -432,11 +432,11 @@ impl PluginClient {
                             .as_str()
                             .ok_or_else(|| PluginError::Json("missing bus stream_id".into()))?
                             .to_owned();
-                        let frame = decode_frame(&n.params).map_err(PluginError::Json)?;
+                        let (frame, end) = decode_frame(&n.params).map_err(PluginError::Json)?;
                         let delivered = lock(&bstreams)
-                            .as_ref()
-                            .and_then(|map| map.get(&stream_id))
-                            .map_or(Ok(()), |stream| stream.deliver_frame(frame));
+                            .as_mut()
+                            .and_then(|map| map.get_mut(&stream_id))
+                            .map_or(Ok(()), |stream| stream.deliver_frame(frame, end));
                         return Ok(delivered.err().and_then(|reason| {
                             notify_later(pri, fail_stream(&bstreams, &stream_id, reason)?)
                         }));
@@ -1405,6 +1405,78 @@ mod tests {
         assert!(!client.is_closed());
         kept.send(&bus_frame(1, 1)).await.unwrap();
         assert_eq!(child.next().await["params"]["stream_id"], "kept");
+    }
+
+    #[tokio::test]
+    async fn a_bus_stream_end_closes_only_its_senders_direction() {
+        use crate::plugin::{BusStreamEvent, PluginError};
+        let (client, mut child) = Child::connect();
+        let frame = |id: &str, seq: u64, rest: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"bus/stream_frame","params":{{"stream_id":"{id}","seq":{seq},{rest}}}}}"#
+            )
+        };
+        let data = r#""payload_base64":"eA==""#;
+        let end = r#""end":true"#;
+
+        // The end needs no credit, and fits behind a full window.
+        let mut stream = child.open(&client, "s", 2, 1024).await;
+        for (seq, rest) in [(1, data), (2, data), (3, end)] {
+            child.write(&frame("s", seq, rest)).await;
+        }
+        for seq in 1..=2 {
+            let event = stream.recv().await;
+            assert_eq!(event, Some(BusStreamEvent::Data(bus_frame(seq, 1))));
+        }
+        assert_eq!(stream.recv().await, Some(BusStreamEvent::End));
+        // The host may still send, and ends its direction without credit.
+        let (sender, mut receiver) = stream.split();
+        for seq in 1..=2 {
+            sender.send(&bus_frame(seq, 1)).await.unwrap();
+        }
+        sender.end(3).await.unwrap();
+        assert!(matches!(
+            sender.send(&bus_frame(4, 1)).await,
+            Err(PluginError::Closed)
+        ));
+        let sent = async {
+            loop {
+                let note = child.next().await;
+                if note["method"] == "bus/stream_frame" && note["params"]["end"] == true {
+                    break note;
+                }
+            }
+        };
+        assert_eq!(
+            sent.await["params"],
+            json!({ "stream_id": "s", "seq": 3, "end": true })
+        );
+
+        // Whatever follows the end fails this stream alone.
+        let mut kept = child.open(&client, "kept", 2, 1024).await;
+        child.write(&frame("s", 4, data)).await;
+        assert!(matches!(
+            receiver.recv().await,
+            Some(BusStreamEvent::Closed(end)) if end.code != 0
+        ));
+        let note = child.next().await;
+        assert_eq!(note["method"], "bus/stream_close");
+        assert_eq!(note["params"]["stream_id"], "s");
+        // So does an end that carries a record.
+        let mut full = child.open(&client, "full", 2, 1024).await;
+        child
+            .write(&frame("full", 1, &format!("{data},{end}")))
+            .await;
+        assert!(matches!(
+            full.recv().await,
+            Some(BusStreamEvent::Closed(end)) if end.code != 0
+        ));
+        child.write(&frame("kept", 1, data)).await;
+        assert_eq!(
+            kept.recv().await,
+            Some(BusStreamEvent::Data(bus_frame(1, 1)))
+        );
+        assert!(!client.is_closed());
     }
 
     async fn shutdown_joins_child_host_capability_requests() {

@@ -297,6 +297,19 @@ async fn stream(ctx: &CallContext<'_>, args: &Value) -> Result<Value, CallError>
             out["bytes"] = json!(got.iter().map(|r| r.payload.len()).sum::<usize>());
             out["end"] = json!(end);
         }
+        // Close the sending direction and return at once.
+        Some("upload") => {
+            out["pushed"] = json!(push(&mut sent).await);
+            stream.send_conduit().close()?;
+        }
+        // Send only after the other side has ended its direction.
+        Some("answer") => {
+            let (got, end) = read(&stream, session, u64::MAX).await;
+            out["received"] = json!(got.len());
+            out["end"] = json!(end);
+            out["pushed"] = json!(push(&mut sent).await);
+            stream.send_conduit().close()?;
+        }
         // Close both directions, then keep the call open until the other side
         // has seen the end.
         Some("leave") => {

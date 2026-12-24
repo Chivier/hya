@@ -42,6 +42,8 @@ pub trait BusReverseHandler: Send + Sync {
 pub enum BusStreamEvent {
     /// Binary payload frame with the child's sequence number and flags.
     Data(BusStreamFrame),
+    /// The child sends no more records. The other direction stays open.
+    End,
     /// Stream closed by the child, by a protocol error or with the connection.
     Closed(BusStreamClosed),
 }
@@ -58,19 +60,40 @@ pub(crate) struct ActiveBusStream {
     tx: mpsc::Sender<BusStreamEvent>,
     send_credits: Arc<Semaphore>,
     record_bytes: usize,
+    /// The child has sent its end frame.
+    ended: bool,
 }
 
+/// Queue slots beyond the window, for the child's end and for `close`. Neither
+/// uses credit, so neither may find the queue full.
+const CONTROL_SLOTS: usize = 2;
+
 impl ActiveBusStream {
-    pub(crate) fn deliver_frame(&self, frame: BusStreamFrame) -> Result<(), &'static str> {
-        if frame.payload.len() > self.record_bytes {
-            return Err(OVERSIZED_RECORD);
+    pub(crate) fn deliver_frame(
+        &mut self,
+        frame: BusStreamFrame,
+        end: bool,
+    ) -> Result<(), &'static str> {
+        if self.ended {
+            return Err("bus stream frame after its sender's end");
         }
-        // The last slot is for `close`, which must not find the queue full.
-        if self.tx.capacity() <= 1 {
-            return Err("bus stream receive window exceeded");
-        }
+        let event = if end {
+            if !frame.payload.is_empty() {
+                return Err("bus stream end frame carries a payload");
+            }
+            self.ended = true;
+            BusStreamEvent::End
+        } else {
+            if frame.payload.len() > self.record_bytes {
+                return Err(OVERSIZED_RECORD);
+            }
+            if self.tx.capacity() <= CONTROL_SLOTS {
+                return Err("bus stream receive window exceeded");
+            }
+            BusStreamEvent::Data(frame)
+        };
         self.tx
-            .try_send(BusStreamEvent::Data(frame))
+            .try_send(event)
             .map_err(|_| "bus stream receiver is gone")
     }
 
@@ -142,12 +165,13 @@ impl BusStreamHandle {
         record_bytes: usize,
     ) -> (Self, ActiveBusStream) {
         let window = window.max(1);
-        let (tx, rx) = mpsc::channel((window as usize).saturating_add(1));
+        let (tx, rx) = mpsc::channel((window as usize).saturating_add(CONTROL_SLOTS));
         let send_credits = Arc::new(Semaphore::new(0));
         let active = ActiveBusStream {
             tx,
             send_credits: Arc::clone(&send_credits),
             record_bytes,
+            ended: false,
         };
         let handle = Self {
             sender: BusStreamSender {
@@ -203,7 +227,7 @@ impl BusStreamHandle {
 
 impl BusStreamReceiver {
     /// Receive the next frame from the JS child, automatically replenishing
-    /// the 64-frame sliding credit window via `bus/stream_credit`.
+    /// the sliding credit window via `bus/stream_credit`.
     /// Cancelling it loses neither a frame nor credit.
     pub async fn recv(&mut self) -> Option<BusStreamEvent> {
         if self.unacked >= (self.window / 2).max(1) {
@@ -253,6 +277,17 @@ impl BusStreamSender {
         self.io.notify(METHOD_BUS_STREAM_FRAME, params).await
     }
 
+    /// Tell the JS child that no more frames follow. It may keep sending.
+    /// `seq` follows that of the last frame. Later sends fail.
+    pub async fn end(&self, seq: u64) -> Result<(), PluginError> {
+        if self.send_credits.is_closed() {
+            return Err(PluginError::Closed);
+        }
+        self.send_credits.close();
+        let params = json!({ "stream_id": self.stream_id, "seq": seq, "end": true });
+        self.io.notify(METHOD_BUS_STREAM_FRAME, params).await
+    }
+
     /// Close both directions, and tell the JS peer unless it closed first.
     /// Not async, because a caller dropped while it waits for the child's
     /// input pipe would lose the notification.
@@ -299,14 +334,20 @@ impl Drop for BusStreamSender {
 }
 
 /// Raw bytes travel as `payload_base64`. Any other `payload` is a JSON value,
-/// which reaches the consumer in its JSON encoding.
-pub(crate) fn decode_frame(params: &Value) -> Result<BusStreamFrame, String> {
+/// which reaches the consumer in its JSON encoding. The flag tells whether the
+/// frame ends the child's direction.
+pub(crate) fn decode_frame(params: &Value) -> Result<(BusStreamFrame, bool), String> {
     let flags = params["flags"].as_u64().unwrap_or(0);
-    Ok(BusStreamFrame {
+    let end = match &params["end"] {
+        Value::Null => false,
+        end => end.as_bool().ok_or("invalid bus stream end")?,
+    };
+    let frame = BusStreamFrame {
         seq: params["seq"].as_u64().unwrap_or(0),
         flags: u32::try_from(flags).map_err(|_| "invalid bus stream flags")?,
         payload: decode_payload(params)?,
-    })
+    };
+    Ok((frame, end))
 }
 
 fn decode_payload(params: &Value) -> Result<Vec<u8>, String> {

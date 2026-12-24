@@ -144,6 +144,14 @@ async fn serve(ctx: &CallContext<'_>, stats: &Stats, job: Job) -> Result<(), Cal
             let _ = send.close();
             drain.await;
         }
+        // Read nothing until the test says so.
+        Some("late") => {
+            let release = job.args["release"].as_str().unwrap_or_default();
+            while !std::path::Path::new(release).exists() && !ctx.cancellation().is_cancelled() {
+                tokio::task::yield_now().await;
+            }
+            drain.await;
+        }
         Some("close") => {
             let _ = recv.close();
             let _ = send.close();
@@ -228,8 +236,12 @@ impl provider::Handler<CallContext<'_>, AttachmentData> for Streams {
             API => ("hya.api/stream", None),
             _ => return Err(STATUS_INVALID_ARGUMENT.into()),
         };
-        if msg.exact != exact || msg.mount_point.as_deref() != Some(point) || msg.stack_cursor != 0
-        {
+        // Two bundles that tie on the contract's mount occupy no layer of it.
+        let placed = match msg.mount_point.as_deref() {
+            Some(at) => at == point,
+            None => exact.is_some(),
+        };
+        if msg.exact != exact || !placed || msg.stack_cursor != 0 {
             return Err(STATUS_INVALID_ARGUMENT.into());
         }
         let args: Value = serde_json::from_slice(&msg.metadata).unwrap_or_default();

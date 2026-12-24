@@ -125,6 +125,8 @@ impl TurnBinding {
         self.snapshot.directory.instance_of(provider)
     }
 
+    /// Find the providers of a contract. One that is disabled on the contract's
+    /// mount point is hidden, whether or not it declares that mount.
     pub fn resolve_bus(
         &self,
         caller: &str,
@@ -137,8 +139,18 @@ impl TurnBinding {
         // An active old caller may outlive a global switch. Only its own
         // pinned view can authorize it, never a replacement with the same ID.
         self.admit_caller(caller, caller_instance)?;
+        // Every accepted contract names the same operation, or none resolves.
+        let policies = &self.snapshot.bus_policies;
+        let disabled = accept
+            .first()
+            .filter(|_| !policies.is_empty())
+            .and_then(|s| policies.get(&format!("{}/{}", s.namespace, s.operation)))
+            .map(|policy| &policy.disable);
         dir.resolve(accept, preferred, |id, s| {
-            id != caller && self.trusts(id) && allow(id, s)
+            id != caller
+                && disabled.is_none_or(|ids| !ids.contains(id))
+                && self.trusts(id)
+                && allow(id, s)
         })
     }
 
@@ -191,7 +203,8 @@ impl TurnBinding {
     /// Find the provider of exactly `spec` for a stream, like `resolve_bus`
     /// finds it for a call: neither the order of the mount nor a tie on it
     /// chooses the provider. One that is disabled on the mount is hidden.
-    /// Returns the stack cursor, or 0 for a provider outside the stack.
+    /// Returns the stack cursor, or `None` for a tied provider, which occupies
+    /// no layer.
     pub fn resolve_stream_contract(
         &self,
         caller: &str,
@@ -199,7 +212,7 @@ impl TurnBinding {
         spec: &Spec,
         preferred: Option<&str>,
         allow: impl Fn(&str, &Spec) -> bool,
-    ) -> Result<(usize, &str), Error> {
+    ) -> Result<(Option<usize>, &str), Error> {
         self.admit_caller(caller, caller_instance)?;
         let point = format!("{}/{}", spec.namespace, spec.operation);
         let stack = self
@@ -217,7 +230,7 @@ impl TurnBinding {
             .resolve_stream(spec, preferred, |id, s| {
                 id != caller && mounted(id) && self.trusts(id) && allow(id, s)
             })?;
-        let cursor = stack.by_provider(provider).map_or(0, |(cursor, _)| cursor);
+        let cursor = stack.by_provider(provider).map(|(cursor, _)| cursor);
         Ok((cursor, provider))
     }
 
