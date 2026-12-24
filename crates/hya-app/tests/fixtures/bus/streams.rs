@@ -12,23 +12,46 @@ const JS_POINT: &str = "hya.api/js-stream";
 const JS_CONTRACT: &str = "test/js/echo";
 
 fn js_bundle() -> PreparedCatalog {
-    let manifest = r#"kind: Bundle
+    process_bundle(&[("stream.js", include_str!("stream.js"))])
+}
+
+/// The same provider ID and mount point, served through the shared adapter.
+fn adapter_bundle() -> PreparedCatalog {
+    process_bundle(&[
+        ("adapter.ts", include_str!("adapter.ts")),
+        (
+            "process.ts",
+            include_str!("../../../../../bundle/shared/hya-bus-process/process.ts"),
+        ),
+    ])
+}
+
+/// A Bun process that runs the first of `files`.
+fn process_bundle(files: &[(&str, &str)]) -> PreparedCatalog {
+    let assets: String = files
+        .iter()
+        .map(|(path, _)| format!("  - {{ id: {}, path: {path} }}\n", path.replace('.', "-")))
+        .collect();
+    let manifest = format!(
+        r#"kind: Bundle
 schema_version: 2
-identity: { id: test/bus-js, version: 1.0.0, publisher: test }
+identity: {{ id: test/bus-js, version: 1.0.0, publisher: test }}
 namespace: bus-js
 runtime:
   kind: js
   mode: process
-  command: [bun, '${BUNDLE_ROOT}/stream.js']
+  command: [bun, '${{BUNDLE_ROOT}}/{}']
 assets:
-  - { id: main, path: stream.js }
-"#;
+{assets}"#,
+        files[0].0
+    );
     crate::bundle::prepare::prepare_package(BundleSource::new(
         "test-bus-js",
-        vec![
-            SourceFile::new("bundle.yaml", manifest),
-            SourceFile::new("stream.js", include_str!("stream.js")),
-        ],
+        [("bundle.yaml", manifest.as_str())]
+            .iter()
+            .chain(files)
+            .map(|(path, text)| SourceFile::new(*path, *text))
+            .collect(),
     ))
     .unwrap()
 }
@@ -496,6 +519,98 @@ async fn hya_bus_native_streams_reach_a_process() {
         }
     );
     assert_eq!(result["end"], STATUS_CLOSED);
+    s.f.engine.runtime_registry().shutdown_sources().await;
+}
+
+/// The shared JS adapter against the real bridge, with one child throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hya_bus_native_streams_reach_the_shared_process_adapter() {
+    let s = Streams::new(vec![adapter_bundle()]).await;
+    let dir = s.f._dir.path();
+    let pids = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    // Run one stream, then read what its handler saw until it returned.
+    let run = async |name: &str, mut args: Value| {
+        let marker = dir.join(name);
+        args["stream"] = json!(JS_POINT);
+        args["metadata"]["marker"] = json!(marker);
+        let reply = s.run(args).await;
+        appears(&marker).await;
+        let mut seen: Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+        let pid = seen.as_object_mut().unwrap().remove("pid").unwrap();
+        pids.borrow_mut().insert(pid.to_string());
+        assert_eq!(pids.borrow().len(), 1, "{name}: the child restarted");
+        (reply, seen)
+    };
+    for mode in ["refuse", "reject"] {
+        let args = json!({ "stream": JS_POINT, "metadata": { "mode": mode } });
+        assert_eq!(s.run(args).await["error"], STATUS_FAILED_PRECONDITION);
+    }
+    let all =
+        |seen: u64, sent: u64| json!({ "seen": seen, "sent": sent, "closed": true, "error": null });
+
+    // Far past the window of either side, at once in both directions.
+    let echo = json!({
+        "then": "echo", "count": 500, "size": 100, "session": 9, "read": 9, "window": 16,
+        "metadata": {},
+    });
+    let (reply, seen) = run("echo", echo).await;
+    assert_eq!(
+        reply,
+        json!({
+            "provider": JS, "revision": 0, "ordered": true, "pushed": null,
+            "received": 500, "same": true, "end": STATUS_CLOSED,
+        })
+    );
+    assert_eq!(seen, all(500, 0));
+
+    // The handler answers only after the end of its input, even an empty one.
+    for count in [0, 200] {
+        let collect = json!({
+            "then": "finish", "count": count, "size": 7, "metadata": { "mode": "collect" },
+        });
+        let (reply, seen) = run(&format!("collect-{count}"), collect).await;
+        assert_eq!(
+            reply,
+            json!({
+                "provider": JS, "revision": 0, "pushed": null,
+                "received": count, "bytes": count * 7, "end": STATUS_CLOSED,
+            })
+        );
+        assert_eq!(seen, all(count, 0));
+    }
+
+    // The handler ends its own direction first and still reads every record.
+    let half = json!({
+        "then": "answer", "count": 200, "metadata": { "mode": "half", "push": 150 },
+    });
+    let (reply, seen) = run("half", half).await;
+    assert_eq!(
+        reply,
+        json!({
+            "provider": JS, "revision": 0, "received": 150, "end": STATUS_CLOSED, "pushed": null,
+        })
+    );
+    assert_eq!(seen, all(200, 150));
+
+    // The handler closes both directions, normally or not.
+    for code in [0, -32000] {
+        let close = json!({
+            "then": "wait", "metadata": { "mode": "close", "push": 150, "code": code },
+        });
+        let (reply, seen) = run(&format!("close{code}"), close).await;
+        assert_eq!(
+            reply,
+            json!({
+                "provider": JS, "revision": 0, "received": 150, "end": STATUS_CLOSED,
+                "pushed": STATUS_CLOSED,
+            })
+        );
+        assert_eq!(seen, all(0, 150));
+    }
+    // So does the caller, by returning with its stream open.
+    let (reply, seen) = run("left", json!({ "metadata": {} })).await;
+    assert_eq!(reply["pushed"], Value::Null, "{reply}");
+    assert_eq!(seen, all(0, 0));
     s.f.engine.runtime_registry().shutdown_sources().await;
 }
 
