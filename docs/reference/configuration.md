@@ -8,7 +8,7 @@ Authoritative reference for Hya's TOML configuration files, profile inheritance,
 
 ### Live server reload
 
-The daemon watches `config.toml`, `tool-priority.toml` and the selected models and permissions files. To reload explicitly, run `hya server reload` or POST `{}` to `/v2/server:reload`. An invalid file rejects the request with HTTP 400 (`invalid_argument`); automatic reload keeps the last valid settings. Successful changes advance the server generation and publish `CatalogUpdated`. `GET /v2/config` returns redacted effective settings under `values`. Changes to `default_agent` affect new sessions; running turns keep their pinned runtime settings.
+The daemon watches `config.toml`, `tool-priority.toml` and the selected models and permissions files. To reload explicitly, run `hya server reload` or POST `{}` to `/v2/server:reload`. An invalid file rejects the request with HTTP 400 (`invalid_argument`); automatic reload keeps the last valid settings. An invalid `tool-priority.toml` is the exception: the request returns HTTP 200 with the reason in `errors`, the other files still apply, and the last valid order of the providers stays. Successful changes advance the server generation and publish `CatalogUpdated`. `GET /v2/config` returns redacted effective settings under `values`. Changes to `default_agent` affect new sessions; running turns keep their pinned runtime settings.
 
 ### Configuration files
 
