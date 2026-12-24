@@ -131,6 +131,7 @@ describe("UI Commands, Pickers, Layout Tree, Config, Help, and Keybindings", () 
 
   test("/theme switches live theme and /api displays catalog & executes live request", async () => {
     app = await renderApp({
+      height: 60,
       seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] },
     })
     await runCmd(app, "/theme")
