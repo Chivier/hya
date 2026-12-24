@@ -73,6 +73,21 @@ impl PreparedEffects {
     }
 }
 
+impl PendingCall {
+    /// Whether this started call conflicts with `later`, which is prepared.
+    fn blocks(&self, later: &Self) -> bool {
+        let (Some(started), Some(later)) = (&self.started, &later.prepared) else {
+            return false;
+        };
+        let conflicts = |own| ToolCallEffects::waits_for_earlier(Some(own), Some(&later.effects));
+        conflicts(started)
+            || self
+                .prepared
+                .as_ref()
+                .is_some_and(|prepared| conflicts(&prepared.effects))
+    }
+}
+
 fn may_mutate(effects: &ToolCallEffects) -> bool {
     effects.effect_class != EffectClass::ReadOnly
         || effects.exclusivity == Exclusivity::Exclusive
@@ -137,7 +152,7 @@ impl NestedCall<'_> {
                     .iter()
                     .position(|call| call.id == self.id)
                     .unwrap_or_else(|| unreachable!("queued nested call"));
-                let suspended = queue.suspended_for(idx);
+                let exempt = queue.exempt_for(idx, refresh_paths);
                 let (earlier, rest) = queue.calls.split_at_mut(idx);
                 let (call, later) = rest.split_first_mut().unwrap_or_else(|| unreachable!());
                 let effects = call
@@ -150,9 +165,9 @@ impl NestedCall<'_> {
                 let running = later.iter_mut().filter(|entry| entry.started.is_some());
                 let earlier = earlier
                     .iter_mut()
-                    .filter(|entry| suspended.as_ref().is_none_or(|_| entry.started.is_some()));
+                    .filter(|entry| exempt.as_ref().is_none_or(|_| entry.started.is_some()));
                 if !earlier.chain(running).any(|entry| {
-                    if suspended
+                    if exempt
                         .as_ref()
                         .is_some_and(|calls| calls.contains(&entry.id))
                     {
@@ -183,14 +198,72 @@ impl NestedCall<'_> {
 }
 
 impl NestedQueue {
-    /// Calls that wait for a lower layer, when `idx` is a lower layer itself.
-    /// Its caller holds a reservation until it returns, so it must not wait
-    /// for one. Two delegating calls must not wait for each other either.
-    /// Such a call also never waits for one that has not started.
-    fn suspended_for(&self, idx: usize) -> Option<Vec<ToolCallId>> {
-        self.calls[idx]
-            .parent
-            .map(|_| self.calls.iter().filter_map(|call| call.parent).collect())
+    /// Started calls that `idx` must not wait for, when it is a lower layer.
+    /// Its callers hold their reservations until it returns. Another call is
+    /// only skipped if it cannot finish before one of those callers does.
+    /// A lower layer also never waits for a call that has not started.
+    fn exempt_for(&mut self, idx: usize, refresh_paths: bool) -> Option<Vec<ToolCallId>> {
+        self.calls[idx].parent?;
+        let callers = self.callers(idx);
+        let mut exempt = callers.clone();
+        let delegating = |call: &PendingCall| {
+            call.parent
+                .is_some_and(|parent| call.started.is_none() && !callers.contains(&parent))
+        };
+        // Without another waiting lower layer there is no cycle to look for.
+        if self.calls.iter().any(delegating) {
+            let generation = self.path_generation;
+            for prepared in self.calls.iter_mut().filter_map(|c| c.prepared.as_mut()) {
+                prepared.current(generation, refresh_paths);
+            }
+            exempt.extend(
+                (0..self.calls.len())
+                    .filter(|&other| self.calls[other].started.is_some())
+                    .filter(|&other| self.waits_for_any(other, &callers))
+                    .map(|other| self.calls[other].id),
+            );
+        }
+        Some(exempt)
+    }
+
+    /// The calls that delegated to `idx`, nearest first.
+    fn callers(&self, idx: usize) -> Vec<ToolCallId> {
+        let parent = |id| self.calls.iter().find(|call| call.id == id)?.parent;
+        std::iter::successors(self.calls[idx].parent, |&id| parent(id)).collect()
+    }
+
+    /// Whether the started call `idx` waits for one of `targets`, through its
+    /// lower layers and the reservations that block them.
+    fn waits_for_any(&self, idx: usize, targets: &[ToolCallId]) -> bool {
+        let mut reached = vec![idx];
+        let mut next = 0;
+        while let Some(&current) = reached.get(next) {
+            next += 1;
+            let id = self.calls[current].id;
+            if targets.contains(&id) {
+                return true;
+            }
+            for (lower, call) in self.calls.iter().enumerate() {
+                if call.parent != Some(id) {
+                    continue;
+                }
+                let found: Vec<usize> = if call.started.is_some() {
+                    vec![lower]
+                } else {
+                    let own = self.callers(lower);
+                    (0..self.calls.len())
+                        .filter(|&other| !own.contains(&self.calls[other].id))
+                        .filter(|&other| self.calls[other].blocks(call))
+                        .collect()
+                };
+                for other in found {
+                    if !reached.contains(&other) {
+                        reached.push(other);
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn release(&mut self, id: ToolCallId) -> usize {
@@ -998,7 +1071,76 @@ mod tests {
         let back = calls.enqueue(ToolCallId::new(), Some(b));
         back.prepare(edit("a.txt"));
         back.admit(&cancel).now_or_never().unwrap().unwrap();
+        // That one runs now, so the first can wait for it after all.
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(back);
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(second);
         waiting.now_or_never().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lower_layer_waits_for_a_caller_whose_own_lower_layer_can_finish() {
+        let calls = NestedCalls::default();
+        let cancel = CancellationToken::new();
+        let (a, b) = (ToolCallId::new(), ToolCallId::new());
+        let first = calls.enqueue(a, None);
+        let second = calls.enqueue(b, None);
+        first.prepare(edit("a.txt"));
+        first.admit(&cancel).await.unwrap();
+        second.prepare(edit("b.txt"));
+        second.admit(&cancel).await.unwrap();
+        let unrelated = calls.enqueue(ToolCallId::new(), Some(a));
+        unrelated.prepare(edit("x.txt"));
+        unrelated.admit(&cancel).await.unwrap();
+
+        let lower = calls.enqueue(ToolCallId::new(), Some(b));
+        lower.prepare(edit("a.txt"));
+        let waiting = lower.admit(&cancel);
+        tokio::pin!(waiting);
+        assert!(waiting.as_mut().now_or_never().is_none());
+        // The caller resumes and still holds its file.
+        drop(unrelated);
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(first);
+        waiting.now_or_never().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn lower_layers_never_wait_in_a_longer_cycle() {
+        let calls = NestedCalls::default();
+        let cancel = CancellationToken::new();
+        let files = ["a.txt", "b.txt", "c.txt"];
+        let ids = files.map(|_| ToolCallId::new());
+        let mut callers = Vec::new();
+        for (id, file) in ids.into_iter().zip(files) {
+            let caller = calls.enqueue(id, None);
+            caller.prepare(edit(file));
+            caller.admit(&cancel).await.unwrap();
+            callers.push(caller);
+        }
+        // Each lower layer needs the file of the next caller.
+        let lower = [1, 2, 0].map(|next: usize| {
+            let call = calls.enqueue(ToolCallId::new(), Some(ids[(next + 2) % 3]));
+            (call, files[next])
+        });
+        let [(ab, b), (bc, c), (ca, a)] = lower;
+        ab.prepare(edit(b));
+        let mut first = Box::pin(ab.admit(&cancel));
+        assert!(first.as_mut().now_or_never().is_none());
+        bc.prepare(edit(c));
+        let mut second = Box::pin(bc.admit(&cancel));
+        assert!(second.as_mut().now_or_never().is_none());
+        // Only the call that would close the cycle goes ahead.
+        ca.prepare(edit(a));
+        ca.admit(&cancel).now_or_never().unwrap().unwrap();
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(second.as_mut().now_or_never().is_none());
+        drop((ca, callers.pop()));
+        second.now_or_never().unwrap().unwrap();
+        assert!(first.as_mut().now_or_never().is_none());
+        drop((bc, callers.pop()));
+        first.now_or_never().unwrap().unwrap();
     }
 
     #[tokio::test]
