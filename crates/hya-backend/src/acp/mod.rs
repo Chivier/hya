@@ -851,6 +851,13 @@ impl Session {
     fn observe_with_wants(&self, c: &Editor, w: u8, ev: pb::StreamEvent) -> Result<()> {
         self.observe_event(c, w, ev, false)
     }
+    fn resync_observed(&self) {
+        let (mirror, _) = &mut *lock(&self.observed);
+        let f = pb::stream_frame::Frame::Resync(pb::ResyncFrame {
+            last_seq: mirror.last_seq,
+        });
+        mirror.apply(&pb::StreamFrame { frame: Some(f) });
+    }
     fn observe_event(&self, c: &Editor, w: u8, ev: pb::StreamEvent, waiting: bool) -> Result<()> {
         if ev.seq != 0 && ev.seq <= self.wm() {
             return Ok(());
@@ -1782,6 +1789,7 @@ async fn watch_run(
                         return;
                     }
                 }
+                when_idle(&session, Session::resync_observed).await;
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
             refi = match sdk.get_session(&id).await {
@@ -3150,6 +3158,7 @@ impl<'a> Output<'a> {
             last_seq: self.4.last_seq,
         });
         self.4.apply(&pb::StreamFrame { frame: Some(f) });
+        self.0.resync_observed();
     }
     async fn replay_before_turn(&mut self) -> Result<()> {
         self.replay_events(true).await
@@ -6666,6 +6675,256 @@ mod tests {
             }
         }
         assert_eq!(statuses, ["in_progress", "completed"]);
+    }
+
+    #[tokio::test]
+    async fn watch_run_resyncs_observed_mirror_on_disconnect() {
+        use axum::{Json, Router, extract::Query, routing::get};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Gap {
+            ResyncFrame,
+            StreamError,
+            Eof,
+        }
+
+        let frame_ev = |v: Value| -> pb::StreamFrame {
+            pb::StreamFrame {
+                frame: Some(pb::stream_frame::Frame::Event(
+                    serde_json::from_value(v).unwrap(),
+                )),
+            }
+        };
+
+        for gap in [Gap::ResyncFrame, Gap::StreamError, Gap::Eof] {
+            let events_calls = Arc::new(AtomicU64::new(0));
+            let seen_since = Arc::new(Mutex::new(Vec::<u64>::new()));
+            let events_calls_q = events_calls.clone();
+            let seen_since_q = seen_since.clone();
+
+            let reconnected_sse = [
+                json!({"event":{"seq":"0","session":"S","partAppended":{"message":"A","part":"P_text","textDelta":"world"}}}),
+                json!({"event":{"seq":"0","session":"S","partAppended":{"message":"A","part":"P_utf8","textDelta":"x"}}}),
+                json!({"event":{"seq":"0","session":"S","partAppended":{"message":"A","part":"P_tool","textDelta":"ho hi\"}"}}}),
+                json!({"event":{"seq":"3","session":"S","partReplaced":{"message":"A","part":"P_text","text":"hello world"}}}),
+                json!({"event":{"seq":"4","session":"S","partReplaced":{"message":"A","part":"P_utf8","text":"hi 😀!"}}}),
+                json!({"event":{"seq":"5","session":"S","sessionUpdated":{"title":"done"}}}),
+            ]
+            .into_iter()
+            .map(|f| format!("data: {f}\n\n"))
+            .collect::<String>();
+
+            let app = Router::new()
+                .route(
+                    "/v2/sessions/S",
+                    get(|| async { Json(json!({"id":"S","lastSeq":"5"})) }),
+                )
+                .route(
+                    "/v2/sessions/S/events",
+                    get(move |Query(q): Query<HashMap<String, String>>| {
+                        let calls = events_calls_q.clone();
+                        let seen = seen_since_q.clone();
+                        async move {
+                            let since = q
+                                .get("sinceSeq")
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .unwrap_or(0);
+                            lock(&seen).push(since);
+                            let n = calls.fetch_add(1, Relaxed);
+                            if n == 0 {
+                                Json(json!({"nextSeq":"0","events":[]}))
+                            } else if since < 2 {
+                                Json(json!({
+                                    "nextSeq":"2",
+                                    "events":[
+                                        {"seq":"2","session":"S","sessionUpdated":{"title":"replayed"}}
+                                    ]
+                                }))
+                            } else {
+                                Json(json!({"nextSeq":since.to_string(),"events":[]}))
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/v2/sessions/S/events/stream",
+                    get(move || {
+                        let body = reconnected_sse.clone();
+                        async move { body }
+                    }),
+                );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let agent = steering_agent(format!("http://{}", listener.local_addr().unwrap()));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let session = steering_session(&agent, "S", None);
+            let (editor, mut peer) = capture_editor().await;
+
+            let mut initial: Vec<std::result::Result<pb::StreamFrame, SdkError>> = vec![
+                Ok(frame_ev(
+                    json!({"seq":"1","session":"S","messageStarted":{"message":"A","role":"ROLE_ASSISTANT"}}),
+                )),
+                Ok(frame_ev(
+                    json!({"seq":"0","session":"S","partStarted":{"message":"A","part":"P_text","kind":"text"}}),
+                )),
+                Ok(frame_ev(
+                    json!({"seq":"0","session":"S","partAppended":{"message":"A","part":"P_text","textDelta":"hel"}}),
+                )),
+                Ok(frame_ev(
+                    json!({"seq":"0","session":"S","partStarted":{"message":"A","part":"P_utf8","kind":"text"}}),
+                )),
+                Ok(frame_ev(
+                    json!({"seq":"0","session":"S","partAppended":{"message":"A","part":"P_utf8","textDelta":"hi "}}),
+                )),
+                Ok(frame_ev(
+                    json!({"seq":"0","session":"S","partStarted":{"message":"A","part":"P_tool","kind":"tool_call","callId":"C1","tool":"bash"}}),
+                )),
+                Ok(frame_ev(
+                    json!({"seq":"0","session":"S","partAppended":{"message":"A","part":"P_tool","textDelta":"{\"cmd\":\"ec"}}),
+                )),
+            ];
+            match gap {
+                Gap::ResyncFrame => initial.push(Ok(pb::StreamFrame {
+                    frame: Some(pb::stream_frame::Frame::Resync(pb::ResyncFrame {
+                        last_seq: 99,
+                    })),
+                })),
+                Gap::StreamError => initial.push(Err(SdkError::Stream("dropped".into()))),
+                Gap::Eof => {}
+            }
+
+            let stop = CancellationToken::new();
+            let watch = tokio::spawn(watch_run(
+                Arc::downgrade(&session),
+                futures::stream::iter(initial).boxed(),
+                editor,
+                0,
+                stop.clone(),
+            ));
+
+            let mut text_chunks = Vec::new();
+            let mut utf8_chunks = Vec::new();
+            let mut titles = Vec::new();
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(5)) => panic!("timed out for {gap:?}"),
+                () = async {
+                    while let Some(TransportFrame::Single(frame)) = peer.rx.next().await {
+                        let wire = serde_json::to_value(frame).unwrap();
+                        let update = &wire["params"]["update"];
+                        match update["sessionUpdate"].as_str() {
+                            Some("agent_message_chunk") => {
+                                let mid = update["messageId"].as_str().unwrap_or_default();
+                                let text = update["content"]["text"].as_str().unwrap_or_default().to_owned();
+                                if mid == "A:P_text" {
+                                    text_chunks.push(text);
+                                } else if mid == "A:P_utf8" {
+                                    utf8_chunks.push(text);
+                                }
+                            }
+                            Some("session_info_update") => {
+                                if let Some(title) = update["title"].as_str() {
+                                    titles.push(title.to_owned());
+                                    if title == "done" {
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } => {}
+            }
+
+            stop.cancel();
+            let _ = watch.await;
+            server.abort();
+
+            assert_eq!(text_chunks, ["hel", "lo world"], "gap={gap:?}");
+            assert_eq!(utf8_chunks, ["hi ", "😀!"], "gap={gap:?}");
+            assert_eq!(titles, ["replayed", "done"], "gap={gap:?}");
+            assert!(
+                lock(&seen_since).contains(&1),
+                "durable catch-up replay should resume from seq 1 for {gap:?}, got {:?}",
+                *lock(&seen_since),
+            );
+            let tool_input = {
+                let (mirror, _) = &*lock(&session.observed);
+                let msg = mirror.message("A").unwrap();
+                msg.parts
+                    .iter()
+                    .find(|p| p.id == "P_tool")
+                    .and_then(|p| match &p.kind {
+                        Some(pb::part_info::Kind::ToolCall(t)) => Some(t.input_json.clone()),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            assert!(
+                tool_input.is_empty(),
+                "pending tool input_json should be cleared on resync and ignore post-gap deltas for {gap:?}, got {tool_input:?}",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn output_resync_also_resyncs_observed_mirror() {
+        let (editor, mut peer) = capture_editor().await;
+        let agent = steering_agent("http://127.0.0.1:1".into());
+        let session = steering_session(&agent, "S", None);
+        let mut out = Output::new(&session, editor, String::new(), 0, 0);
+
+        for ev in [
+            json!({"seq":"1","session":"S","messageStarted":{"message":"A","role":"ROLE_ASSISTANT"}}),
+            json!({"seq":"0","session":"S","partStarted":{"message":"A","part":"P_text","kind":"text"}}),
+            json!({"seq":"0","session":"S","partAppended":{"message":"A","part":"P_text","textDelta":"hel"}}),
+            json!({"seq":"0","session":"S","partStarted":{"message":"A","part":"P_tool","kind":"tool_call","callId":"C1","tool":"bash"}}),
+            json!({"seq":"0","session":"S","partAppended":{"message":"A","part":"P_tool","textDelta":"{\"cmd\":\"ec"}}),
+        ] {
+            out.event(serde_json::from_value(ev).unwrap())
+                .await
+                .unwrap();
+        }
+
+        out.resync();
+
+        // Post-gap deltas must be dropped, while durable replacement emits only the missing suffix.
+        for ev in [
+            json!({"seq":"0","session":"S","partAppended":{"message":"A","part":"P_text","textDelta":"world"}}),
+            json!({"seq":"0","session":"S","partAppended":{"message":"A","part":"P_tool","textDelta":"ho\"}"}}),
+            json!({"seq":"2","session":"S","partReplaced":{"message":"A","part":"P_text","text":"hello world"}}),
+        ] {
+            out.event(serde_json::from_value(ev).unwrap())
+                .await
+                .unwrap();
+        }
+
+        let mut text_chunks = Vec::new();
+        while let Ok(Some(TransportFrame::Single(frame))) =
+            tokio::time::timeout(Duration::from_millis(200), peer.rx.next()).await
+        {
+            let wire = serde_json::to_value(frame).unwrap();
+            let update = &wire["params"]["update"];
+            if update["sessionUpdate"] == "agent_message_chunk" && update["messageId"] == "A:P_text"
+            {
+                text_chunks.push(update["content"]["text"].as_str().unwrap().to_owned());
+            }
+        }
+        assert_eq!(text_chunks, ["hel", "lo world"]);
+
+        let (mirror, _) = &*lock(&session.observed);
+        assert_eq!(mirror.last_seq, 2);
+        let tool_input = mirror
+            .message("A")
+            .unwrap()
+            .parts
+            .iter()
+            .find(|p| p.id == "P_tool")
+            .and_then(|p| match &p.kind {
+                Some(pb::part_info::Kind::ToolCall(t)) => Some(t.input_json.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(tool_input.is_empty());
     }
 }
 
