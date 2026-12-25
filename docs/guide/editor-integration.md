@@ -252,13 +252,22 @@ severity `warning`, a title such as `Model request failed; retrying in 10s
 (attempt 2 of 8)`, and the provider error as its description. Cancel the prompt
 to stop retrying.
 
-### Background work and the end of a prompt
+### Busy session admission
 
-If a turn is already running when you submit a prompt, ACP retries while it
-runs. If that turn is waiting for a permission or question, ACP returns
-`-32010` (session busy) without submitting your prompt. This can happen after
-reconnecting or when a service wakes the session. Answer the request in the
-original client or open the same session in the Hya TUI, then retry your prompt.
+After `session/load` or a service wake-up, the daemon may still be running a
+turn in the same session. ACP retries `session/prompt` for up to 10 seconds.
+If the session becomes free, the prompt starts normally. If the running turn
+needs a permission or an answer, ACP returns `-32010` right away. Resolve the
+request in the original client or the Hya TUI, then retry your prompt.
+
+If the session stays busy, ACP returns `-32010` with `data.timeoutMs` set to
+`10000` and `data.turnId` when the daemon confirms the running turn. Wait for
+that turn to finish, then resend your prompt. Neither the timeout nor
+`session/cancel` while waiting stops the other turn. The deadline limits
+retries. ACP still handles the response to a request already sent to the
+daemon, so a newly accepted turn remains under the editor's control.
+
+### Background work and the end of a prompt
 
 A turn can leave work running after the model's last reply: a finite
 [background job](../reference/tools-and-bundles.md#background-jobs) (`bash` with

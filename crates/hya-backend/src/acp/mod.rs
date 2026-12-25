@@ -55,6 +55,7 @@ type SdkRes<T> = std::result::Result<T, SdkError>;
 const TUI_COMMANDS: [&str; 4] = ["help", "model", "clear", "sessions"];
 const TURN_POLL: Duration = Duration::from_millis(350);
 const BUSY_MS: [u64; 10] = [100, 150, 250, 400, 600, 800, 1000, 1000, 1000, 1000];
+const BUSY_ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
 const GROUP_ALLOW: [(&str, &str, ASc); 4] = [
     ("allow_step", "Allow for this step", ASc::Step),
     ("allow_turn", "Allow for this turn", ASc::Turn),
@@ -2306,11 +2307,19 @@ async fn run_turn(
     let (sid, wm) = (&session.id, session.wm());
     let mut live = ok(read_during_turn(|| sdk.stream_session(sid, wm)).await)?;
     let (mut seen, mut not_ans, mut backoff) = (wm, HashSet::new(), BUSY_MS.as_slice());
+    let deadline = tokio::time::Instant::now() + BUSY_ADMISSION_TIMEOUT;
+    let timeout = busy_admission_timeout(session, &sdk, deadline);
+    tokio::pin!(timeout);
     let turn = 'admit: loop {
         for delay in backoff.iter().map(Some).chain([None]) {
             if cancel.is_cancelled() {
                 return cancelled();
             }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(timeout.await);
+            }
+            // Never race a sent create against cancellation or the deadline.
+            // If admitted, bind and drive that turn even when its reply is late.
             match create_turn(session, &sdk, kind.clone(), None).await {
                 Ok(t) => break 'admit t,
                 Err(SdkError::Api { code, .. }) if code == "session_busy" => {
@@ -2319,6 +2328,7 @@ async fn run_turn(
                     let pending = tokio::select! {
                         biased;
                         () = cancel.cancelled() => return cancelled(),
+                        error = &mut timeout => return Err(error),
                         r = read_during_turn(|| sdk.has_pending_interactions(sid)) => ok(r)?,
                     };
                     if pending {
@@ -2331,18 +2341,37 @@ async fn run_turn(
                 Err(e) => return Err(api(e)),
             }
             let Some(&ms) = delay else { break };
-            tokio::select! { () = cancel.cancelled() => return cancelled(), () = tokio::time::sleep(Duration::from_millis(ms)) => {} }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return cancelled(),
+                error = &mut timeout => return Err(error),
+                () = tokio::time::sleep(Duration::from_millis(ms)) => {}
+            }
         }
         backoff = &[];
         let poll = tokio::time::sleep(Duration::from_secs(1));
         tokio::pin!(poll);
         loop {
-            let fr = tokio::select! { () = cancel.cancelled() => return cancelled(), () = &mut poll => break, f = live.next() => f };
+            let fr = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return cancelled(),
+                error = &mut timeout => return Err(error),
+                () = &mut poll => break,
+                f = live.next() => f,
+            };
             let Some(ev) = (match fr {
                 Some(Ok(f)) => ev_of(f),
                 _ => {
-                    live = ok(read_during_turn(|| sdk.stream_session(sid, seen)).await)?;
-                    tokio::select! { () = cancel.cancelled() => return cancelled(), () = &mut poll => {} }
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return cancelled(),
+                        error = &mut timeout => return Err(error),
+                        result = async {
+                            let stream = ok(read_during_turn(|| sdk.stream_session(sid, seen)).await)?;
+                            (&mut poll).await;
+                            Ok::<_, Error>(stream)
+                        } => live = result?,
+                    }
                     None
                 }
             }) else {
@@ -2418,6 +2447,45 @@ async fn create_turn(
         client_message_id,
     })
     .await
+}
+
+// The mirror retains the last user message, which may be a steer. WaitTurn
+// resolves it to the original turn. Zero would wait for completion, and a
+// projected Admitted state alone does not prove that the turn is running.
+async fn busy_turn_id(session: &Session, sdk: &Sdk) -> Option<String> {
+    let user = lock(&session.observed)
+        .0
+        .messages()
+        .into_iter()
+        .find(|m| m.role == Role::User as i32)?
+        .id
+        .clone();
+    let turn = sdk
+        .wait_turn(&session.id, &user, Duration::from_millis(1))
+        .await
+        .ok()?;
+    (turn.session == session.id && turn.state() == TurnState::Running && !turn.id.is_empty())
+        .then_some(turn.id)
+}
+
+async fn busy_admission_timeout(
+    session: &Session,
+    sdk: &Sdk,
+    deadline: tokio::time::Instant,
+) -> Error {
+    // Look up the optional ID during the final backoff, within the same budget.
+    tokio::time::sleep_until(deadline - Duration::from_millis(100)).await;
+    let mut data = json!({"timeoutMs": BUSY_ADMISSION_TIMEOUT.as_millis()});
+    if let Ok(Some(id)) = tokio::time::timeout_at(deadline, busy_turn_id(session, sdk)).await {
+        data["turnId"] = json!(id);
+    }
+    tokio::time::sleep_until(deadline).await;
+    let message = format!(
+        "Session is still busy after {} seconds. This prompt did not start. \
+         Check the running turn in the original client or Hya TUI, then retry when it finishes.",
+        BUSY_ADMISSION_TIMEOUT.as_secs(),
+    );
+    Error::new(-32010, message).data(data)
 }
 
 async fn run_compact(
@@ -4768,6 +4836,204 @@ mod tests {
             "prompt": [{"type":"text","text":text}],
             "_meta": meta,
         })
+    }
+
+    #[derive(Default)]
+    struct BusyAdmission {
+        attempts: AtomicU64,
+        checked: Notify,
+        admitting: Notify,
+        release: Notify,
+        cancellations: Mutex<Vec<(String, Value)>>,
+    }
+
+    // Drive session/prompt over ACP. The daemon can hold the successful retry's
+    // HTTP response after admission until cancellation or the retry deadline.
+    async fn busy_prompt(
+        busy_attempts: u64,
+        pending: bool,
+    ) -> (Channel, Arc<Session>, Arc<BusyAdmission>) {
+        use axum::{
+            Json, Router,
+            extract::{Path as RoutePath, State},
+            http::StatusCode,
+            routing::{get, post},
+        };
+        let mock = Arc::new(BusyAdmission::default());
+        let app = Router::new()
+            .route("/v2/sessions/S/events/stream", get(|| async { "" }))
+            .route("/v2/sessions/S/events", get(|| async { Json(json!({})) }))
+            .route(
+                "/v2/sessions/S/turns",
+                post(move |State(m): State<Arc<BusyAdmission>>| async move {
+                    if m.attempts.fetch_add(1, Relaxed) < busy_attempts {
+                        return Err((
+                            StatusCode::CONFLICT,
+                            Json(json!({"error":{"code":"session_busy","message":"busy"}})),
+                        ));
+                    }
+                    m.admitting.notify_one();
+                    m.release.notified().await;
+                    Ok(Json(json!({"turn":{"session":"S","id":"new"}})))
+                }),
+            )
+            .route(
+                "/v2/interactions",
+                get(move |State(m): State<Arc<BusyAdmission>>| async move {
+                    m.checked.notify_one();
+                    Json(if pending {
+                        json!({"interactions":[{"session":"S"}]})
+                    } else {
+                        json!({})
+                    })
+                }),
+            )
+            .route(
+                "/v2/sessions/S/turns/steer/wait",
+                post(|uri: axum::http::Uri| async move {
+                    assert_eq!(uri.query(), Some("timeoutMs=1"));
+                    Json(json!({"session":"S","id":"owner","state":"TURN_STATE_RUNNING"}))
+                }),
+            )
+            .route(
+                "/v2/sessions/S/turns/new/wait",
+                post(|| async {
+                    Json(json!({"session":"S","id":"new","state":"TURN_STATE_FINISHED"}))
+                }),
+            )
+            .route(
+                "/v2/sessions/S/turns/{turn}/cancel",
+                post(
+                    |State(m): State<Arc<BusyAdmission>>,
+                     RoutePath(id): RoutePath<String>,
+                     body: Option<Json<Value>>| async move {
+                        lock(&m.cancellations).push((id, body.map_or(Value::Null, |b| b.0)));
+                        Json(json!({"state":"TURN_STATE_CANCELLED"}))
+                    },
+                ),
+            )
+            .with_state(mock.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let agent = steering_agent(format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let session = steering_session(&agent, "S", None);
+        lock(&session.observed).0 = SessionMirror::from_messages(
+            vec![pb::MessageInfo {
+                id: "steer".into(),
+                role: Role::User as i32,
+                ..Default::default()
+            }],
+            0,
+        );
+        lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+        let (mut editor, _task) = start_rpc(agent).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+        rpc_send(
+            &editor,
+            Some(2),
+            "session/prompt",
+            json!({"sessionId":"S","prompt":[{"type":"text","text":"next"}]}),
+        );
+        tokio::time::timeout(Duration::from_secs(3), mock.checked.notified())
+            .await
+            .unwrap();
+        (editor, session, mock)
+    }
+
+    #[tokio::test]
+    async fn busy_admission_has_one_deadline_and_reports_the_confirmed_turn() {
+        let (mut editor, _session, mock) = busy_prompt(u64::MAX, false).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(9)).await;
+        tokio::time::resume();
+        let wire = rpc_recv(&mut editor, 2).await;
+        let error = &wire["error"];
+        assert_eq!(error["code"], -32010, "{wire}");
+        assert_eq!(error["data"], json!({"turnId":"owner","timeoutMs":10000}));
+        assert!(error["message"].as_str().unwrap().contains("retry"));
+        assert!(mock.attempts.load(Relaxed) > 1);
+        assert!(lock(&mock.cancellations).is_empty());
+    }
+
+    #[tokio::test]
+    async fn busy_admission_omits_a_finished_turn_from_the_error() {
+        let (mut editor, session, mock) = busy_prompt(u64::MAX, false).await;
+        lock(&session.observed).0 = SessionMirror::from_messages(
+            vec![pb::MessageInfo {
+                id: "new".into(),
+                role: Role::User as i32,
+                ..Default::default()
+            }],
+            0,
+        );
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(9)).await;
+        tokio::time::resume();
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(wire["error"]["code"], -32010, "{wire}");
+        assert_eq!(wire["error"]["data"], json!({"timeoutMs":10000}));
+        assert!(lock(&mock.cancellations).is_empty());
+    }
+
+    #[tokio::test]
+    async fn busy_admission_pending_interaction_fails_before_retry() {
+        let (mut editor, _session, mock) = busy_prompt(u64::MAX, true).await;
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(wire["error"]["code"], -32010, "{wire}");
+        assert!(
+            wire["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("pending permission or question")
+        );
+        assert_eq!(mock.attempts.load(Relaxed), 1);
+        assert!(lock(&mock.cancellations).is_empty());
+    }
+
+    #[tokio::test]
+    async fn busy_admission_cancel_leaves_the_running_turn_alone() {
+        let (mut editor, _session, mock) = busy_prompt(u64::MAX, false).await;
+        rpc_send(&editor, None, "session/cancel", json!({"sessionId":"S"}));
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(wire["result"]["stopReason"], "cancelled", "{wire}");
+        assert!(lock(&mock.cancellations).is_empty());
+    }
+
+    #[tokio::test]
+    async fn busy_admission_drives_a_successful_retry_even_after_the_deadline() {
+        let (mut editor, _session, mock) = busy_prompt(1, false).await;
+        tokio::time::timeout(Duration::from_secs(3), mock.admitting.notified())
+            .await
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::time::resume();
+        mock.release.notify_one();
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(wire["result"]["stopReason"], "end_turn", "{wire}");
+        assert_eq!(mock.attempts.load(Relaxed), 2);
+        assert!(lock(&mock.cancellations).is_empty());
+    }
+
+    #[tokio::test]
+    async fn busy_admission_cancel_during_create_targets_only_the_new_turn() {
+        let (mut editor, session, mock) = busy_prompt(1, false).await;
+        tokio::time::timeout(Duration::from_secs(3), mock.admitting.notified())
+            .await
+            .unwrap();
+        let prompt = session.active_prompt().unwrap();
+        rpc_send(&editor, None, "session/cancel", json!({"sessionId":"S"}));
+        tokio::time::timeout(Duration::from_secs(3), prompt.cancel.cancelled())
+            .await
+            .unwrap();
+        mock.release.notify_one();
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(wire["result"]["stopReason"], "cancelled", "{wire}");
+        assert_eq!(
+            *lock(&mock.cancellations),
+            [("new".to_owned(), json!({"onlyIfCurrent":true}))]
+        );
     }
 
     #[tokio::test]
