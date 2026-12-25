@@ -1068,3 +1068,102 @@ async fn foreground_leftover_warns_and_is_reaped_on_exit() {
     })
     .await;
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn finite_job_with_residual_process_completes_on_shell_exit() {
+    use hya_native_v3_wire::domain::{Envelope, Event, JobEndReason};
+
+    let env = E2eEnvBuilder::new()
+        .route(
+            ROOT,
+            vec![
+                tool_step(
+                    "bash",
+                    json!({
+                        "command": "sleep 120 >/dev/null 2>&1 & echo $! > residual.pid; echo main-done; sleep 2; exit 7",
+                        "background": true
+                    }),
+                ),
+                text_step("Job started."),
+                text_step("FINISHED_WITH_RESIDUAL"),
+            ],
+        )
+        .build_headless()
+        .await
+        .unwrap();
+    let out = run_exec(&env, "residual.db", &[], "run a job leaving a child").await;
+    let stream = String::from_utf8(out.stdout).unwrap();
+    let pid: u32 = env
+        .read_project_file("residual.pid")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let proc = Proc::new(pid);
+    let _reap = Reap(proc.into_iter().collect());
+
+    let envelopes: Vec<_> = stream
+        .lines()
+        .map(|line| serde_json::from_str::<Envelope>(line).unwrap())
+        .collect();
+    let (id, started_ms) = envelopes
+        .iter()
+        .find_map(|env| match &env.event {
+            Event::JobStarted { id, .. } => Some((id.clone(), env.ts_millis)),
+            _ => None,
+        })
+        .unwrap();
+    let (finished_ms, finished) = envelopes
+        .iter()
+        .find_map(|env| match &env.event {
+            Event::JobFinished {
+                id: j,
+                exit_code,
+                reason,
+                oom_killed,
+                residual_processes,
+                ..
+            } if *j == id => Some((
+                env.ts_millis,
+                (*exit_code, *reason, *oom_killed, residual_processes.clone()),
+            )),
+            _ => None,
+        })
+        .expect("JobFinished event");
+    let job_duration_ms = finished_ms.saturating_sub(started_ms);
+    assert!(
+        job_duration_ms < 10_000,
+        "background job took {job_duration_ms}ms instead of finishing immediately on shell exit"
+    );
+    assert_eq!(finished.0, Some(7));
+    assert_eq!(finished.1, JobEndReason::Exited);
+    assert!(!finished.2);
+    assert!(
+        finished
+            .3
+            .iter()
+            .any(|p| p.pid == pid && p.command.contains("sleep")),
+        "{:?}",
+        finished.3
+    );
+
+    let requests = route_strings(&env, ROOT);
+    let last = requests.last().unwrap();
+    assert!(
+        last.contains(&format!("BACKGROUND JOB {id} FINISHED · exited 7")),
+        "{last}"
+    );
+    assert!(last.contains("main-done"), "{last}");
+    assert!(
+        last.contains("Residual processes still running:") && last.contains(&format!("pid {pid}:")),
+        "{last}"
+    );
+    assert!(stream.contains("FINISHED_WITH_RESIDUAL"), "{stream}");
+    until(
+        "residual background child is reaped after hya exits",
+        10,
+        || proc.is_none_or(|p| !p.running()),
+    )
+    .await;
+}

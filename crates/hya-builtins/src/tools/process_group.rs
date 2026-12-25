@@ -1,18 +1,24 @@
 //! Unix process group supervision for Bash calls.
 
 use super::capture::Output;
+use super::oom::{OomSnapshot, should_check_oom};
 use super::process_identity::capture_marker;
 #[cfg(target_os = "linux")]
-use super::process_identity::{ProcStat, open_pidfd};
+use super::process_identity::{
+    MAX_RESIDUAL_PROCESSES, ProcStat, open_pidfd, sanitize_residual_command,
+};
 use super::tool_owner;
 use crate::tool::ToolError;
 use crate::tool::deadline::{self, RunDeadline};
-use hya_domain::domain::JobEndReason;
+use crate::tool::jobs::JobEnd;
+use hya_domain::domain::{JobEndReason, ResidualProcess};
 use std::io::Read as _;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
+#[cfg(target_os = "macos")]
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs::File, io};
 use tokio::io::{Interest, unix::AsyncFd};
 use tokio::process::{Child, Command};
@@ -22,7 +28,15 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 const POLL: Duration = Duration::from_millis(15);
-const MAX_BACKGROUND_POLL: Duration = Duration::from_secs(1);
+/// Members can outlive the shell for hours, and each check scans processes.
+const MAX_HOLD_POLL: Duration = Duration::from_secs(1);
+/// Start of a background job: its process group, its end, and the end of
+/// supervision with any processes that survived it.
+pub type BackgroundJob = (
+    u32,
+    oneshot::Receiver<JobEnd>,
+    oneshot::Receiver<Vec<ResidualProcess>>,
+);
 #[cfg(test)]
 use crate::tool::execution::with_shell_job_context;
 pub enum GroupOutcome {
@@ -306,91 +320,143 @@ impl BudgetGroup {
     /// process group (`process_group(0)` or a new session).
     ///
     /// The job holds no step reservation or capture token: the call returns
-    /// at once. Supervision ends when the group exits, `stop` is cancelled,
-    /// run shutdown cancels background jobs, the run's time budget ends, or
-    /// `lifetime` passes. Service jobs are exempt from run shutdown and the
-    /// budget and can outlive the supervisor. `done` resolves with the shell's
-    /// exit code (`128 + signal` for a signal) and the end reason.
+    /// at once. The first receiver resolves with a [`JobEnd`] as soon as the
+    /// main shell exits, listing processes the job left behind. Supervision
+    /// continues until those are gone too; then the second receiver resolves.
+    /// At any time before that, `stop`, run shutdown, the end of the run's
+    /// time budget, or `lifetime` kills what remains of the group and scope.
+    /// Service jobs are exempt from run shutdown, the budget, and ownership
+    /// markers, and can outlive the supervisor.
     pub fn spawn_background(
         mut cmd: Command,
         dl: Option<&RunDeadline>,
         stop: CancellationToken,
         lifetime: Option<Duration>,
         service: bool,
-    ) -> Result<(u32, oneshot::Receiver<crate::tool::jobs::JobEnd>), ToolError> {
+    ) -> Result<BackgroundJob, ToolError> {
         let now = tokio::time::Instant::now();
-        let (shutdown, reg, end) = if service {
+        let (shutdown, reg, end, scope_marker, _descriptor) = if service {
             cmd.env_remove(tool_owner::OWNER_ENV)
                 .env_remove(tool_owner::CAPTURE_SCOPE_ENV);
-            (CancellationToken::new(), None, None)
+            (CancellationToken::new(), None, None, None, None)
         } else {
             let (shutdown, reg) = deadline::register_job(dl)?;
-            tool_owner::mark(&mut cmd, None);
-            (shutdown, Some(reg), dl.map(|d| now + d.remaining()))
+            let marker = capture_marker();
+            let descriptor = tool_owner::mark(&mut cmd, Some(marker));
+            (
+                shutdown,
+                Some(reg),
+                dl.map(|d| now + d.remaining()),
+                Some(marker),
+                descriptor,
+            )
         };
+        let mut oom = OomSnapshot::capture_before_spawn();
+        #[cfg(target_os = "macos")]
+        let since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as u64;
         let child = cmd.spawn().map_err(process_start_failed)?;
         let pgid = child
             .id()
             .ok_or_else(|| io::Error::other("spawned Bash has no PID"))?;
-        let mut g = Self(Leader::Tokio(child), pgid, !service);
+        oom.merge_child(pgid);
+        #[cfg(target_os = "linux")]
+        let leader_start = ProcStat::read(&proc_path(pgid)).map_or(0, |s| s.start);
+        #[cfg(target_os = "macos")]
+        let exit_q = super::darwin::exit_queue(pgid).ok();
+        let g = Self(Leader::Tokio(child), pgid, !service);
         let life = lifetime.map(|l| now + l);
         let (tx, rx) = oneshot::channel();
+        let (released_tx, released) = oneshot::channel();
         tokio::spawn(async move {
             let _reg = reg;
+            let _descriptor = _descriptor;
+            #[cfg(target_os = "macos")]
+            let exit_q = exit_q.and_then(|q| AsyncFd::with_interest(q, Interest::READABLE).ok());
+            let mut kill = std::pin::pin!(async {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => JobEndReason::Stopped,
+                    () = shutdown.cancelled() => JobEndReason::Shutdown,
+                    () = async { match end { Some(e) => tokio::time::sleep_until(e).await, None => std::future::pending().await } } => JobEndReason::Budget,
+                    () = async { match life { Some(e) => tokio::time::sleep_until(e).await, None => std::future::pending().await } } => JobEndReason::TimedOut,
+                }
+            });
             let out = tokio::select! {
                 biased;
-                () = stop.cancelled() => Err(JobEndReason::Stopped),
-                () = shutdown.cancelled() => Err(JobEndReason::Shutdown),
-                () = async { match end { Some(e) => tokio::time::sleep_until(e).await, None => std::future::pending().await } } => Err(JobEndReason::Budget),
-                () = async { match life { Some(e) => tokio::time::sleep_until(e).await, None => std::future::pending().await } } => Err(JobEndReason::TimedOut),
-                s = async {
-                    let s = match &mut g.0 {
-                        Leader::Tokio(child) => child.wait().await?,
-                        #[cfg(target_os = "macos")]
-                        Leader::Native => return Err(io::Error::other("native foreground shell in background job")),
-                    };
-                    // Members can outlive the shell for hours, and each check scans /proc.
-                    let mut poll = POLL;
-                    while signal_group(pgid, 0)? && tokio::task::spawn_blocking(move || group_live(pgid)).await.map_err(io::Error::other)? {
-                        tokio::time::sleep(poll).await;
-                        poll = (poll * 2).min(MAX_BACKGROUND_POLL);
-                    }
-                    Ok::<_, io::Error>(s)
-                } => Ok(s),
+                reason = &mut kill => Err(reason),
+                s = wait_leader_with_detail(
+                    pgid,
+                    #[cfg(target_os = "macos")]
+                    exit_q.as_ref(),
+                ) => Ok(s),
             };
-            let res = match out {
-                Ok(Ok(s)) => {
-                    g.detach();
-                    (
-                        s.code().or_else(|| s.signal().map(|n| 128 + n)),
-                        JobEndReason::Exited,
-                    )
-                }
-                Ok(Err(_)) => {
-                    g.detach();
-                    (None, JobEndReason::Lost)
-                }
-                Err(reason) => {
-                    let _ = g.stop().await;
-                    (Some(128 + libc::SIGKILL), reason)
-                }
-            };
+            let (res, held) = finish_background(
+                g,
+                pgid,
+                out,
+                oom,
+                #[cfg(target_os = "linux")]
+                leader_start,
+                #[cfg(target_os = "macos")]
+                since,
+                #[cfg(target_os = "macos")]
+                exit_q.as_ref(),
+                scope_marker,
+            )
+            .await;
             let _ = tx.send(res);
+            let Some(g) = held else { return };
+            // The exited leader stays unreaped while the job is held, so the
+            // kernel cannot reuse `pgid` and a late stop hits only this job.
+            let survivors = tokio::select! {
+                biased;
+                _ = &mut kill => {
+                    stop_background_group_and_scope(
+                        g,
+                        pgid,
+                        #[cfg(target_os = "linux")]
+                        leader_start,
+                        #[cfg(target_os = "macos")]
+                        since,
+                        scope_marker,
+                    )
+                    .await
+                    .1
+                }
+                () = wait_for_residual_exit(
+                    pgid,
+                    #[cfg(target_os = "linux")]
+                    leader_start,
+                    #[cfg(target_os = "macos")]
+                    since,
+                    scope_marker,
+                ) => {
+                    g.reap().await;
+                    Vec::new()
+                }
+            };
+            let _ = released_tx.send(survivors);
         });
-        Ok((pgid, rx))
+        Ok((pgid, rx, released))
     }
 
-    async fn reap(mut self) {
+    async fn reap(self) {
+        let _ = self.reap_status().await;
+    }
+
+    async fn reap_status(mut self) -> Option<ExitStatus> {
         self.detach();
         match &mut self.0 {
-            Leader::Tokio(child) => {
-                let _ = child.wait().await;
-            }
+            Leader::Tokio(child) => child.wait().await.ok(),
             #[cfg(target_os = "macos")]
-            Leader::Native => {} // Reaped in Drop.
+            Leader::Native => None, // Reaped in Drop.
         }
     }
 
+    #[cfg(test)]
     async fn stop(self) -> io::Result<()> {
         let pgid = self.1;
         if signal_group(pgid, libc::SIGTERM)? {
@@ -400,6 +466,429 @@ impl BudgetGroup {
         let stopped = wait_for_group_stop(pgid).await;
         self.reap().await;
         stopped
+    }
+}
+
+#[cfg(target_os = "linux")]
+use tool_owner::tracked::EnvReader;
+/// Only Linux reads another process's environment through a helper.
+#[cfg(not(target_os = "linux"))]
+#[derive(Default)]
+struct EnvReader {}
+
+/// Wait until no process of the job is left besides its exited leader.
+async fn wait_for_residual_exit(
+    pgid: u32,
+    #[cfg(target_os = "linux")] leader_start: u64,
+    #[cfg(target_os = "macos")] since: u64,
+    scope_marker: Option<u64>,
+) {
+    let mut poll = POLL;
+    // One reader for the whole hold, so its limit on stuck reads covers it.
+    let mut reader = EnvReader::default();
+    // A process in the middle of `exec` shows an empty environment, so one
+    // empty scan is not enough.
+    let mut empty_scans = 0;
+    while empty_scans < 2 {
+        let scan = tokio::task::spawn_blocking(move || {
+            let live = group_live(pgid)
+                || !collect_residual_processes(
+                    pgid,
+                    #[cfg(target_os = "linux")]
+                    leader_start,
+                    &mut reader,
+                    #[cfg(target_os = "macos")]
+                    since,
+                    scope_marker,
+                )
+                .is_empty();
+            (live, reader)
+        })
+        .await;
+        let Ok((live, returned)) = scan else { return };
+        reader = returned;
+        if live {
+            empty_scans = 0;
+            tokio::time::sleep(poll).await;
+            poll = (poll * 2).min(MAX_HOLD_POLL);
+        } else {
+            empty_scans += 1;
+            tokio::time::sleep(POLL).await;
+        }
+    }
+}
+
+/// The job's end, and its group while the exited, unreaped leader still
+/// needs supervision for the processes it left behind.
+#[allow(clippy::too_many_arguments)]
+async fn finish_background(
+    mut g: BudgetGroup,
+    pgid: u32,
+    out: Result<io::Result<(ExitStatus, bool)>, JobEndReason>,
+    oom: OomSnapshot,
+    #[cfg(target_os = "linux")] leader_start: u64,
+    #[cfg(target_os = "macos")] since: u64,
+    #[cfg(target_os = "macos")] exit_q: Option<&AsyncFd<std::os::fd::OwnedFd>>,
+    scope_marker: Option<u64>,
+) -> (JobEnd, Option<BudgetGroup>) {
+    let end = match out {
+        Ok(Ok((status, darwin_exit_memory))) => {
+            // Keep the exited leader unreaped (`WNOWAIT`) until residual scan
+            // finishes so `pgid` stays reserved by the kernel.
+            let residual_processes = tokio::task::spawn_blocking(move || {
+                collect_residual_processes(
+                    pgid,
+                    #[cfg(target_os = "linux")]
+                    leader_start,
+                    &mut EnvReader::default(),
+                    #[cfg(target_os = "macos")]
+                    since,
+                    scope_marker,
+                )
+            })
+            .await
+            .unwrap_or_default();
+            let signal = status.signal();
+            let exit_code = status.code().or_else(|| signal.map(|n| 128 + n));
+            let oom_killed = if should_check_oom(exit_code, signal) {
+                tokio::task::spawn_blocking(move || {
+                    oom.detect_oom(pgid, exit_code, signal, darwin_exit_memory)
+                })
+                .await
+                .unwrap_or(false)
+            } else {
+                false
+            };
+            let end = JobEnd {
+                exit_code,
+                reason: JobEndReason::Exited,
+                signal,
+                oom_killed,
+                residual_processes,
+            };
+            return (end, Some(g));
+        }
+        Ok(Err(_)) => {
+            g.detach();
+            JobEnd::simple(None, JobEndReason::Lost)
+        }
+        Err(reason) => {
+            // Check whether the main shell already exited before sending stop
+            // signals so its real exit status is never overwritten by synthetic 137.
+            if let Ok(Some(status)) = peek_exit(pgid) {
+                #[cfg(target_os = "macos")]
+                let darwin_exit_memory =
+                    exit_q.is_some_and(|fd| super::darwin::read_exit_memory_detail(fd.get_ref()));
+                #[cfg(not(target_os = "macos"))]
+                let darwin_exit_memory = false;
+                let signal = status.signal();
+                let exit_code = status.code().or_else(|| signal.map(|n| 128 + n));
+                let oom_killed = if should_check_oom(exit_code, signal) {
+                    tokio::task::spawn_blocking(move || {
+                        oom.detect_oom(pgid, exit_code, signal, darwin_exit_memory)
+                    })
+                    .await
+                    .unwrap_or(false)
+                } else {
+                    false
+                };
+                // Still clean up remaining processes in the group/scope.
+                let (_, residual_processes) = stop_background_group_and_scope(
+                    g,
+                    pgid,
+                    #[cfg(target_os = "linux")]
+                    leader_start,
+                    #[cfg(target_os = "macos")]
+                    since,
+                    scope_marker,
+                )
+                .await;
+                JobEnd {
+                    exit_code,
+                    reason: JobEndReason::Exited,
+                    signal,
+                    oom_killed,
+                    residual_processes,
+                }
+            } else {
+                let (reaped, residual_processes) = stop_background_group_and_scope(
+                    g,
+                    pgid,
+                    #[cfg(target_os = "linux")]
+                    leader_start,
+                    #[cfg(target_os = "macos")]
+                    since,
+                    scope_marker,
+                )
+                .await;
+                let (exit_code, signal) = match reaped {
+                    Some(st) => {
+                        let sig = st.signal();
+                        (st.code().or_else(|| sig.map(|n| 128 + n)), sig)
+                    }
+                    None => (Some(128 + libc::SIGKILL), Some(libc::SIGKILL)),
+                };
+                JobEnd {
+                    exit_code,
+                    reason,
+                    signal,
+                    oom_killed: false,
+                    residual_processes,
+                }
+            }
+        }
+    };
+    (end, None)
+}
+
+async fn stop_background_group_and_scope(
+    g: BudgetGroup,
+    pgid: u32,
+    #[cfg(target_os = "linux")] leader_start: u64,
+    #[cfg(target_os = "macos")] since: u64,
+    scope_marker: Option<u64>,
+) -> (Option<ExitStatus>, Vec<ResidualProcess>) {
+    if signal_group(pgid, libc::SIGTERM).unwrap_or(false)
+        && tokio::task::spawn_blocking(move || group_live(pgid))
+            .await
+            .unwrap_or(false)
+    {
+        let until = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < until {
+            if !tokio::task::spawn_blocking(move || group_live(pgid))
+                .await
+                .unwrap_or(false)
+            {
+                break;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+    let _ = signal_group(pgid, libc::SIGKILL);
+    let _ = wait_for_group_stop(pgid).await;
+    if let Some(scope) = scope_marker {
+        let _ = tokio::task::spawn_blocking(move || {
+            #[cfg(target_os = "macos")]
+            super::darwin::stop_scope(pgid, since, scope);
+            #[cfg(target_os = "linux")]
+            stop_scope_linux(pgid, leader_start, scope);
+        })
+        .await;
+    }
+    // Check for any unkillable survivors while leader still reserves pgid.
+    let residual = tokio::task::spawn_blocking(move || {
+        collect_residual_processes(
+            pgid,
+            #[cfg(target_os = "linux")]
+            leader_start,
+            &mut EnvReader::default(),
+            #[cfg(target_os = "macos")]
+            since,
+            scope_marker,
+        )
+    })
+    .await
+    .unwrap_or_default();
+    let status = g.reap_status().await;
+    (status, residual)
+}
+
+fn collect_residual_processes(
+    pgid: u32,
+    #[cfg(target_os = "linux")] leader_start: u64,
+    reader: &mut EnvReader,
+    #[cfg(target_os = "macos")] since: u64,
+    scope_marker: Option<u64>,
+) -> Vec<ResidualProcess> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = reader;
+        super::darwin::list_residual_processes(pgid, since, scope_marker)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        list_residual_processes_in(
+            std::path::Path::new("/proc"),
+            pgid,
+            leader_start,
+            scope_marker,
+            tool_owner::tracked::Identity::current(),
+            Some(reader),
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (pgid, reader, scope_marker);
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn list_residual_processes_in(
+    proc_root: &std::path::Path,
+    pgid: u32,
+    leader_start: u64,
+    scope_marker: Option<u64>,
+    me: Option<tool_owner::tracked::Identity>,
+    mut reader: Option<&mut EnvReader>,
+) -> Vec<ResidualProcess> {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::MetadataExt as _;
+    use tool_owner::tracked::{Owner, PF_EXITING};
+
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+    let self_pid = me.map_or_else(std::process::id, |id| id.owner.pid);
+    let wanted_scope = scope_marker.and_then(|marker| {
+        me.map(|id| {
+            (
+                id.owner,
+                format!(
+                    "{}={}-{marker}",
+                    tool_owner::CAPTURE_SCOPE_ENV,
+                    id.owner.pid
+                ),
+            )
+        })
+    });
+    let mut found: BTreeMap<u32, String> = BTreeMap::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == pgid || pid == self_pid {
+            continue;
+        }
+        let path = entry.path();
+        if let Some(ref id) = me
+            && entry.metadata().is_ok_and(|m| m.uid() != id.uid)
+        {
+            continue;
+        }
+        let Some(stat) = ProcStat::read(&path) else {
+            continue;
+        };
+        if !stat.live || (stat.flags & PF_EXITING != 0) {
+            continue;
+        }
+        if leader_start > 0 && stat.start < leader_start {
+            continue;
+        }
+        let matched = if stat.group == pgid {
+            true
+        } else if let Some((owner, ref scope_kv)) = wanted_scope {
+            let vars = match reader.as_deref_mut() {
+                Some(reader) => reader.read(&path),
+                None => std::fs::read(path.join("environ")).ok(),
+            };
+            vars.is_some_and(|vars| {
+                Owner::in_environ(&vars) == Some(owner)
+                    && vars.split(|&b| b == 0).any(|v| v == scope_kv.as_bytes())
+            })
+        } else {
+            false
+        };
+        if !matched {
+            continue;
+        }
+        let cmdline = match reader.as_deref_mut() {
+            Some(reader) => reader.read_file(path.join("cmdline")),
+            None => std::fs::read(path.join("cmdline")).ok(),
+        };
+        let cmd = cmdline
+            .as_deref()
+            .and_then(format_linux_cmdline)
+            .or_else(|| std::fs::read_to_string(path.join("comm")).ok())
+            .unwrap_or_default();
+        found.insert(pid, sanitize_residual_command(&cmd));
+    }
+    found
+        .into_iter()
+        .take(MAX_RESIDUAL_PROCESSES)
+        .map(|(pid, command)| ResidualProcess { pid, command })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn format_linux_cmdline(bytes: &[u8]) -> Option<String> {
+    let parts: Vec<_> = bytes
+        .split(|&b| b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+#[cfg(target_os = "linux")]
+fn stop_scope_linux(pgid: u32, leader_start: u64, scope_marker: u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    use tool_owner::tracked::{Identity, Owner, PF_EXITING};
+
+    let Some(me) = Identity::current() else {
+        return;
+    };
+    let scope_kv = format!(
+        "{}={}-{scope_marker}",
+        tool_owner::CAPTURE_SCOPE_ENV,
+        me.owner.pid
+    );
+    let mut env = EnvReader::default();
+    for _ in 0..super::process_identity::MAX_PASSES {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            break;
+        };
+        let mut killed = false;
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid == pgid || pid == me.owner.pid {
+                continue;
+            }
+            let path = entry.path();
+            if entry.metadata().is_ok_and(|m| m.uid() != me.uid) {
+                continue;
+            }
+            let Some(stat) = ProcStat::read(&path) else {
+                continue;
+            };
+            if !stat.live
+                || (stat.flags & PF_EXITING != 0)
+                || (leader_start > 0 && stat.start < leader_start)
+            {
+                continue;
+            }
+            let Some(vars) = env.read(&path) else {
+                continue;
+            };
+            let matches_scope = |vars: &[u8]| {
+                Owner::in_environ(vars) == Some(me.owner)
+                    && vars.split(|&b| b == 0).any(|v| v == scope_kv.as_bytes())
+            };
+            if !matches_scope(&vars) {
+                continue;
+            }
+            let signalled = kill_capture_holder(pid, || {
+                ProcStat::read(&path).is_some_and(|now| now.start == stat.start)
+                    && env.read(&path).is_some_and(|v| matches_scope(&v))
+            });
+            if matches!(signalled, Ok(true)) {
+                killed = true;
+            }
+        }
+        if !killed {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -449,7 +938,7 @@ impl WriterScope {
 
     fn has_live_descendants(&self) -> bool {
         use std::os::unix::fs::MetadataExt as _;
-        use tool_owner::tracked::{EnvReader, Identity, Owner, PF_EXITING};
+        use tool_owner::tracked::{Identity, Owner, PF_EXITING};
 
         let Some(me) = Identity::current() else {
             return false;
@@ -570,53 +1059,77 @@ fn proc_path(pid: u32) -> std::path::PathBuf {
 }
 
 #[cfg(target_os = "linux")]
-fn kill_capture_holder(pid: u32, still_holds_capture: impl FnOnce() -> bool) -> io::Result<()> {
+fn kill_capture_holder(pid: u32, still_holds_capture: impl FnOnce() -> bool) -> io::Result<bool> {
     let pidfd = match open_pidfd(pid) {
         Ok(fd) => fd,
-        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(false),
         Err(e) => return Err(e),
     };
     // Pin the PID before rechecking the fd so a recycled PID cannot receive the signal.
-    if still_holds_capture()
-        && unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                pidfd.as_raw_fd(),
-                libc::SIGKILL,
-                std::ptr::null::<libc::siginfo_t>(),
-                0u32,
-            )
-        } < 0
+    if !still_holds_capture() {
+        return Ok(false);
+    }
+    if unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        )
+    } < 0
     {
         let e = io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::ESRCH) {
-            return Err(e);
+        if e.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(false);
         }
+        return Err(e);
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn wait_leader(pgid: u32) -> io::Result<ExitStatus> {
     #[cfg(target_os = "macos")]
-    if let Ok(queue) = super::darwin::exit_queue(pgid)
-        && let Ok(fd) = AsyncFd::with_interest(queue, Interest::READABLE)
-        && peek_exit(pgid)?.is_none()
-    {
-        let _ready = fd.readable().await?;
+    let exit_q = super::darwin::exit_queue(pgid)
+        .ok()
+        .and_then(|q| AsyncFd::with_interest(q, Interest::READABLE).ok());
+    wait_leader_with_detail(
+        pgid,
+        #[cfg(target_os = "macos")]
+        exit_q.as_ref(),
+    )
+    .await
+    .map(|(status, _)| status)
+}
+
+async fn wait_leader_with_detail(
+    pgid: u32,
+    #[cfg(target_os = "macos")] exit_q: Option<&AsyncFd<std::os::fd::OwnedFd>>,
+) -> io::Result<(ExitStatus, bool)> {
+    #[cfg(target_os = "macos")]
+    let mut darwin_exit_memory = false;
+    #[cfg(target_os = "macos")]
+    if let Some(fd) = exit_q {
+        if peek_exit(pgid)?.is_none() {
+            let _ready = fd.readable().await?;
+        }
+        darwin_exit_memory = super::darwin::read_exit_memory_detail(fd.get_ref());
     }
+    #[cfg(not(target_os = "macos"))]
+    let darwin_exit_memory = false;
     #[cfg(target_os = "linux")]
     let afd = open_pidfd(pgid).ok().and_then(|fd| {
         tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE).ok()
     });
     loop {
         if let Some(s) = peek_exit(pgid)? {
-            return Ok(s);
+            return Ok((s, darwin_exit_memory));
         }
         #[cfg(target_os = "linux")]
         if let Some(ref fd) = afd {
             let mut g = fd.readable().await?;
             if let Some(s) = peek_exit(pgid)? {
-                return Ok(s);
+                return Ok((s, darwin_exit_memory));
             }
             g.clear_ready();
             continue;
@@ -813,11 +1326,70 @@ exit 17"#;
     }
 
     #[tokio::test]
-    async fn background_job_ends_when_its_last_group_member_exits() {
+    async fn background_job_ends_immediately_when_main_shell_exits_and_lists_residual_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", "sleep 0.5 &"]).process_group(0);
+        cmd.current_dir(dir.path())
+            .args(["-c", "sleep 30 & echo $! > child.pid; exit 7"])
+            .process_group(0);
         let started = Instant::now();
-        let (pgid, done) = BudgetGroup::spawn_background(
+        let (pgid, done, _) = BudgetGroup::spawn_background(
+            cmd,
+            None,
+            CancellationToken::new(),
+            Some(Duration::from_secs(30)),
+            false,
+        )
+        .unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(5), done)
+            .await
+            .unwrap()
+            .unwrap();
+        let child_pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let cleanup = || {
+            let _ = signal_group(pgid, libc::SIGKILL);
+            unsafe { libc::kill(child_pid as libc::pid_t, libc::SIGKILL) };
+        };
+        assert_eq!(end.exit_code, Some(7));
+        assert_eq!(end.reason, JobEndReason::Exited);
+        assert_eq!(end.signal, None);
+        assert!(!end.oom_killed);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "background job waited for residual descendant: {:?}",
+            started.elapsed()
+        );
+        // Residual child must still be alive on normal exit and listed separately.
+        assert!(
+            end.residual_processes
+                .iter()
+                .any(|p| p.pid == child_pid && p.command.contains("sleep")),
+            "expected residual sleep pid {child_pid} in {:?}",
+            end.residual_processes
+        );
+        assert!(group_live(pgid), "normal exit must not kill residual child");
+        cleanup();
+    }
+
+    #[tokio::test]
+    async fn service_job_strips_owner_and_scope_markers_and_lists_pgid_residual() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let mut cmd = Command::new("sh");
+        cmd.current_dir(dir.path())
+            .env(tool_owner::OWNER_ENV, "1:1:1")
+            .env(tool_owner::CAPTURE_SCOPE_ENV, "1-1")
+            .args([
+                "-c",
+                "test -z \"$HYA_TOOL_OWNER\" && test -z \"$HYA_CAPTURE_SCOPE\" || exit 9; sleep 30 & echo $! > child.pid; exit 0",
+            ])
+            .process_group(0);
+        let (pgid, done, _) = BudgetGroup::spawn_background(
             cmd,
             None,
             CancellationToken::new(),
@@ -825,13 +1397,338 @@ exit 17"#;
             true,
         )
         .unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(5), done)
+            .await
+            .unwrap()
+            .unwrap();
+        let child_pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(end.exit_code, Some(0));
+        assert_eq!(end.reason, JobEndReason::Exited);
+        assert!(
+            end.residual_processes
+                .iter()
+                .any(|p| p.pid == child_pid && p.command.contains("sleep")),
+            "expected pgid residual child {child_pid} in {:?}",
+            end.residual_processes
+        );
+        let _ = signal_group(pgid, libc::SIGKILL);
+        unsafe { libc::kill(child_pid as libc::pid_t, libc::SIGKILL) };
+    }
+
+    #[tokio::test]
+    async fn background_job_lists_and_stops_setsid_residual_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("escaped.pid");
+        let script = r#"python3 -c '
+import os, sys, time
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    with open(sys.argv[1], "w") as f:
+        f.write(str(os.getpid()))
+    time.sleep(30)
+' escaped.pid
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    test -s escaped.pid && break
+    sleep 0.05
+done
+exit 3"#;
+        let mut cmd = Command::new("sh");
+        cmd.current_dir(dir.path())
+            .args(["-c", script])
+            .process_group(0);
+        let stop = CancellationToken::new();
+        let (pgid, done, released) = BudgetGroup::spawn_background(
+            cmd,
+            None,
+            stop.clone(),
+            Some(Duration::from_secs(30)),
+            false,
+        )
+        .unwrap();
         let end = tokio::time::timeout(Duration::from_secs(10), done)
             .await
             .unwrap()
             .unwrap();
-        assert!(matches!(end, (Some(0), JobEndReason::Exited)));
-        assert!(started.elapsed() >= Duration::from_millis(500));
+        let escaped_pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_ne!(escaped_pid, pgid);
+        assert_eq!(end.exit_code, Some(3));
+        assert_eq!(end.reason, JobEndReason::Exited);
+        assert!(!end.oom_killed);
+        assert!(
+            end.residual_processes.iter().any(|p| p.pid == escaped_pid),
+            "expected setsid residual pid {escaped_pid} in {:?}",
+            end.residual_processes
+        );
+        // It stays under supervision until a stop kills it.
+        stop.cancel();
+        let left = tokio::time::timeout(Duration::from_secs(10), released).await;
+        assert_eq!(left.unwrap().unwrap(), Vec::new());
+    }
+
+    #[tokio::test]
+    async fn background_job_stop_kills_group_and_setsid_descendant() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("escaped.pid");
+        let script = r#"python3 -c '
+import os, sys, time
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    with open(sys.argv[1], "w") as f:
+        f.write(str(os.getpid()))
+    time.sleep(30)
+' escaped.pid
+sleep 30"#;
+        let mut cmd = Command::new("sh");
+        cmd.current_dir(dir.path())
+            .args(["-c", script])
+            .process_group(0);
+        let stop = CancellationToken::new();
+        let (pgid, done, _) = BudgetGroup::spawn_background(
+            cmd,
+            None,
+            stop.clone(),
+            Some(Duration::from_secs(30)),
+            false,
+        )
+        .unwrap();
+        let escaped_pid: u32 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(s) = std::fs::read_to_string(&pid_file)
+                    && let Ok(pid) = s.trim().parse::<u32>()
+                {
+                    break pid;
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        })
+        .await
+        .unwrap();
+        stop.cancel();
+        let end = tokio::time::timeout(Duration::from_secs(15), done)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(end.reason, JobEndReason::Stopped);
+        assert!(!end.oom_killed);
+        assert!(
+            end.residual_processes.is_empty(),
+            "{:?}",
+            end.residual_processes
+        );
         assert!(!group_live(pgid));
+        // Escaped setsid process must also be gone (or a zombie waiting on PID 1
+        // in a container without an init reaper).
+        let gone = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                #[cfg(target_os = "linux")]
+                let dead = !ProcStat::read(&proc_path(escaped_pid)).is_some_and(|s| s.live);
+                #[cfg(not(target_os = "linux"))]
+                let dead = unsafe { libc::kill(escaped_pid as libc::pid_t, 0) } != 0;
+                if dead {
+                    break;
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        })
+        .await;
+        if gone.is_err() {
+            unsafe { libc::kill(escaped_pid as libc::pid_t, libc::SIGKILL) };
+            panic!("setsid descendant {escaped_pid} survived explicit stop");
+        }
+    }
+
+    #[tokio::test]
+    async fn background_job_preserves_real_exit_status_when_stop_races_exit() {
+        let child = Command::new("sh")
+            .args(["-c", "sleep 30 & exit 42"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = child.id().unwrap();
+        #[cfg(target_os = "linux")]
+        let leader_start = ProcStat::read(&proc_path(pgid)).map_or(0, |s| s.start);
+        #[cfg(target_os = "macos")]
+        let since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as u64;
+        let g = BudgetGroup(Leader::Tokio(child), pgid, true);
+        // Wait until the leader has exited and sits unreaped (`WNOWAIT`).
+        let status = wait_leader(pgid).await.unwrap();
+        assert_eq!(status.code(), Some(42));
+        // Simulate stop/timeout winning the select branch after the shell already exited.
+        let (end, held) = finish_background(
+            g,
+            pgid,
+            Err(JobEndReason::TimedOut),
+            OomSnapshot::default(),
+            #[cfg(target_os = "linux")]
+            leader_start,
+            #[cfg(target_os = "macos")]
+            since,
+            #[cfg(target_os = "macos")]
+            None,
+            None,
+        )
+        .await;
+        assert!(held.is_none());
+        assert_eq!(end.exit_code, Some(42));
+        assert_eq!(end.reason, JobEndReason::Exited);
+        assert_eq!(end.signal, None);
+        assert!(!end.oom_killed);
+        assert!(
+            !group_live(pgid),
+            "stop/timeout race still cleans up leftover group members"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_job_non_oom_exit_137_and_sigkill_do_not_report_oom() {
+        // Explicit `exit 137` without OOM.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exit 137"]).process_group(0);
+        let (_pgid, done, _) = BudgetGroup::spawn_background(
+            cmd,
+            None,
+            CancellationToken::new(),
+            Some(Duration::from_secs(10)),
+            false,
+        )
+        .unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(5), done)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(end.exit_code, Some(137));
+        assert_eq!(end.signal, None);
+        assert_eq!(end.reason, JobEndReason::Exited);
+        assert!(!end.oom_killed);
+
+        // External manual `kill -9` without OOM.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exec sleep 30"]).process_group(0);
+        let (pgid, done, _) = BudgetGroup::spawn_background(
+            cmd,
+            None,
+            CancellationToken::new(),
+            Some(Duration::from_secs(10)),
+            false,
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        unsafe { libc::kill(pgid as libc::pid_t, libc::SIGKILL) };
+        let end = tokio::time::timeout(Duration::from_secs(5), done)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(end.exit_code, Some(137));
+        assert_eq!(end.signal, Some(libc::SIGKILL));
+        assert_eq!(end.reason, JobEndReason::Exited);
+        assert!(!end.oom_killed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_residual_scan_filters_zombies_and_sorts_by_pid() {
+        let root = tempfile::tempdir().unwrap();
+        let p = root.path();
+        let me = tool_owner::tracked::Identity {
+            owner: tool_owner::tracked::Owner {
+                ns: 1,
+                pid: 9999,
+                start: 10,
+            },
+            uid: unsafe { libc::geteuid() },
+            inherited: None,
+        };
+        let write_proc = |pid: u32,
+                          state: char,
+                          pgrp: u32,
+                          start: u64,
+                          cmdline: &[u8],
+                          comm: &str,
+                          env: &[u8]| {
+            let dir = p.join(pid.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            let filler = "0 ".repeat(16);
+            std::fs::write(
+                dir.join("stat"),
+                format!("{pid} ({comm}) {state} 1 {pgrp} {filler}{start} 0 0\n"),
+            )
+            .unwrap();
+            std::fs::write(dir.join("cmdline"), cmdline).unwrap();
+            std::fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+            std::fs::write(dir.join("environ"), env).unwrap();
+        };
+        // Leader itself (excluded).
+        write_proc(100, 'Z', 100, 500, b"sh\0-c\0foo\0", "sh", b"");
+        // Live member in same pgid with cmdline.
+        write_proc(300, 'S', 100, 510, b"sleep\x0030\0", "sleep", b"");
+        // Live member in same pgid with empty cmdline -> falls back to comm.
+        write_proc(200, 'R', 100, 505, b"", "worker", b"");
+        // Zombie member in same pgid (excluded).
+        write_proc(250, 'Z', 100, 506, b"dead\0", "dead", b"");
+        // Escaped setsid member with matching owner + capture scope.
+        let scope_env = format!(
+            "{}={}\0{}=9999-77\0",
+            tool_owner::OWNER_ENV,
+            me.owner.encode(),
+            tool_owner::CAPTURE_SCOPE_ENV
+        );
+        write_proc(
+            150,
+            'S',
+            150,
+            520,
+            b"python3\0worker.py\0",
+            "python3",
+            scope_env.as_bytes(),
+        );
+        // Unrelated process with different scope (excluded).
+        let other_env = format!(
+            "{}={}\0{}=9999-88\0",
+            tool_owner::OWNER_ENV,
+            me.owner.encode(),
+            tool_owner::CAPTURE_SCOPE_ENV
+        );
+        write_proc(
+            160,
+            'S',
+            160,
+            520,
+            b"sleep\x0099\0",
+            "sleep",
+            other_env.as_bytes(),
+        );
+
+        let found = list_residual_processes_in(p, 100, 500, Some(77), Some(me), None);
+        assert_eq!(
+            found,
+            vec![
+                ResidualProcess {
+                    pid: 150,
+                    command: "python3 worker.py".into(),
+                },
+                ResidualProcess {
+                    pid: 200,
+                    command: "worker".into(),
+                },
+                ResidualProcess {
+                    pid: 300,
+                    command: "sleep 30".into(),
+                },
+            ]
+        );
     }
 
     #[tokio::test]

@@ -1,19 +1,34 @@
 # 4.0.0 (major)
 
 Adds the order of tool providers of a Project to the `hya.v2` protocol and the
-Rust client. The release is major only because generated Rust structs gain
-fields and an enum gains a value. Native ABI v3, `hya-bus`, `hya-bundle-sdk`
-and the TUI SDK are unchanged from 3.1.0, and existing bundles keep loading.
+Rust client, and reports how a background job ended in `hya-domain` and
+`hya.v2`. The release is major only because public Rust structs and an event
+variant gain fields and an enum gains a value. `hya-bus` and `hya-bundle-sdk`
+re-export the changed `hya-domain` types and functions, so they change too.
+Native ABI v3 and the TUI SDK are unchanged from 3.1.0. Built bundles, TUI
+extensions, stored event journals and `hya.v2` wire clients keep working.
 
 Impact: Rust code no longer compiles if it
 
 - builds `SetToolPriorityRequest` (`project`, `directory`) or
-  `ListMountsResponse` (`project`) with a complete struct literal, or
-- matches `BusOrderSetBy` (`Project`) without a wildcard arm.
+  `ListMountsResponse` (`project`) with a complete struct literal,
+- matches `BusOrderSetBy` (`Project`) without a wildcard arm, or
+- builds or matches `hya_domain::domain::JobProjection`,
+  `hya_domain::domain::Event::JobFinished` or `hya_api::pb::BackgroundJob`
+  (`signal`, `oom_killed`, `residual_processes`) without `..`. In a bundle these
+  are `hya_bus::Event`, `hya_bundle_sdk::Event` and `JobProjection`.
 
-Migration: set the new fields or end the literal with `..Default::default()`,
-and add an arm for `BusOrderSetBy::Project`. For `hya-bus` or
-`hya-bundle-sdk`, only change the Cargo requirement from `3` to `4`.
+`bare_model_id` in `hya_bus::context` and `hya_bundle_sdk::context` now also
+removes a pinned `@version` or `@preset/...`: `google/gemini-2.5-pro@001` gives
+`gemini-2.5-pro` instead of `gemini-2.5-pro@001`. `same_model_id` therefore
+treats two pins of one model as the same model. This compiles unchanged, but a
+provider bundle that sends the result would drop the pin.
+
+Migration: set the new fields, end struct literals with
+`..Default::default()` where the type has a default, end patterns with `..`, and
+add an arm for `BusOrderSetBy::Project`. Change the Cargo requirement of
+`hya-bus` or `hya-bundle-sdk` from `3` to `4`. Where a bundle sends a model id to
+a provider, use `wire_model_id` instead of `bare_model_id`.
 
 New in this release:
 
@@ -24,6 +39,14 @@ New in this release:
   Project of the session or directory.
 - `project` in the answer of `Bus.ListMounts` is the Project root that can have
   its own order. It is empty without full trust.
+- `JobFinished`, `JobProjection` and `hya.v2.BackgroundJob` add `signal`, the raw
+  signal that ended the shell, `oom_killed`, set when the system likely killed
+  the job for lack of memory, and `residual_processes`, the processes still
+  running when the shell exited. Journals omit them when empty.
+- `ResidualProcess` (`pid`, `command`) in `hya-domain` and `hya.v2` describes one
+  such process.
+- `context::wire_model_id` gives the id to send to a provider: without the
+  provider path and `#variant`, but with a pinned `@version` or `@preset/...`.
 
 # 3.1.0 (minor)
 

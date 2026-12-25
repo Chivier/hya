@@ -574,6 +574,7 @@ for line in sys.stdin:
             time_ms: 0,
         },
         notices: false,
+        running_jobs: None,
     };
     let NativeToolAfterOutcome::Continue { result } =
         adapter.tool_execute_after(after.clone()).await.unwrap();

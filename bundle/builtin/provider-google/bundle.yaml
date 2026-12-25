@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/provider-google
-  version: "0.2.9"
+  version: "0.2.10"
   publisher: hya
 runtime:
   kind: native

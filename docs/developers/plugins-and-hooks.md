@@ -215,7 +215,7 @@ Register only the hooks your plugin uses so Hya skips unnecessary process round-
 | Hook name | Mode & failure behavior | What it can do |
 | --- | --- | --- |
 | `tool.execute.before` | Guard (fail-closed) or observe | Rewrite tool arguments (`{ outcome: "continue", input }`), block execution (`{ outcome: "veto", reason }`), or issue a turn grant (`{ outcome: "grant", directory? }`). |
-| `tool.execute.after` | Enrich (fail-open) or observe | Inspect or rewrite `{ status, output, time_ms }` via `{ outcome: "continue", result }` before the model sees it. |
+| `tool.execute.after` | Enrich (fail-open) or observe | Inspect or rewrite `{ status, output, time_ms }` via `{ outcome: "continue", result }` before the model sees it. The params include `running_jobs`, the ids of the session's running finite [background jobs](../reference/tools-and-bundles.md#background-jobs). Native hooks do not receive this field. |
 | `tool.visibility` | Enrich (fail-open) | Filter tool visibility before a model round. |
 | `permission.ask` | Chain | Auto-answer permission prompts (`allow_once`, `allow_always`, `reject`, or `defer` to pass to the next handler / user). |
 | `permission.approve` | Mode approver | Handle approvals when the user selects your bundle's custom `permission_modes:` mode. |

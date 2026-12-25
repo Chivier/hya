@@ -144,10 +144,32 @@ struct Function<'a> {
     arguments: String,
 }
 
+/// Chat models that take `reasoning_content` on every assistant message. They get it
+/// from the first request, so later reasoning does not rewrite the cached history.
+fn needs_reasoning_content(model: &str) -> bool {
+    let bare =
+        hya_domain::domain::context::bare_model_id(&hya_domain::domain::ModelRef::new(model))
+            .to_ascii_lowercase();
+    [
+        "deepseek-",
+        "glm-5",
+        "glm-4.7",
+        "glm-z1",
+        "kimi-k2.5",
+        "kimi-k3",
+        "kimi-thinking",
+        "qwq",
+        "minimax-m2",
+        "muse",
+    ]
+    .iter()
+    .any(|p| bare.starts_with(p))
+}
+
 fn default_compat(req: &CompletionRequest) -> &'static ModelCompat {
     static DEFAULT: std::sync::OnceLock<ModelCompat> = std::sync::OnceLock::new();
     crate::provider::registry::embedded_registry()
-        .get("deepseek", req.model.as_str())
+        .get_by_model_id(req.model.as_str())
         .map_or_else(|| DEFAULT.get_or_init(ModelCompat::default), |m| &m.compat)
 }
 
@@ -168,11 +190,17 @@ fn chat_body<'a>(
 ) -> Result<ChatBody<'a>, ProviderError> {
     let images = ToolImages::new(&req.messages, images);
     let replays = |p: &Part| ReasoningReplayPolicy::ReasoningContent.replays(None, 0, p);
-    let thinking = compat.require_reasoning_replay.unwrap_or(false)
-        || req
-            .messages
-            .iter()
-            .any(|m| matches!(m, Message::Assistant { parts, .. } if parts.iter().any(replays)));
+    // Strict endpoints reject unknown fields, so an assistant message without
+    // reasoning gets the empty field only when it is configured, the model is known
+    // to need it, or the history already carries reasoning.
+    let thinking = compat.reasoning_field != Some(ReasoningField::None)
+        && compat.require_reasoning_replay.unwrap_or_else(|| {
+            (req.reasoning != Some(ReasoningEffort::Off)
+                && needs_reasoning_content(req.model.as_str()))
+                || req.messages.iter().any(
+                    |m| matches!(m, Message::Assistant { parts, .. } if parts.iter().any(replays)),
+                )
+        });
     let r_field = if thinking {
         compat
             .reasoning_field

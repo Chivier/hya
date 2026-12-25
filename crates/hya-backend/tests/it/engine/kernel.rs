@@ -3292,6 +3292,171 @@ async fn bash_background_job_wait_returns_on_match() {
     tool_ok!(job, &ctx, json!({"op": "stop", "ids": [id]}));
 }
 
+async fn bash_background_job_finishes_on_shell_exit_lists_residual_and_avoids_false_oom() {
+    let dir = super::support::TestDir::new("bash-bg-residual-exit");
+    let store = SessionStore::connect_memory().await.unwrap();
+    let session = SessionId::new();
+    let mut ctx = tool_ctx(dir.path(), &CancellationToken::new());
+    ctx.session = Some(session);
+    ctx.jobs = Some(Arc::new(StoreJobSink {
+        store: store.clone(),
+        busy: true,
+        wakes: Arc::default(),
+    }));
+    let bash = builtin_tool("bash");
+    let job = builtin_tool("job");
+
+    // 1. Main shell exits with code 7 while a background child keeps running:
+    // the job must finish immediately with exit code 7, log tail, and the child
+    // listed separately under residual processes.
+    let _residual = PidFile(dir.path().join("residual.pid"));
+    let t0 = std::time::Instant::now();
+    let out = tool_ok!(
+        bash,
+        &ctx,
+        json!({
+            "command": "sleep 30 >/dev/null 2>&1 & echo $! > residual.pid; echo done-main; exit 7",
+            "background": true
+        })
+    );
+    let id = out["job_id"].as_str().unwrap().to_owned();
+    let waited = tool_ok!(job, &ctx, json!({"op": "wait", "ids": [id], "timeout": 15}));
+    assert!(
+        t0.elapsed() < Duration::from_secs(10),
+        "job waited for residual child instead of finishing when main shell exited"
+    );
+    let text = tool_result_text(&waited);
+    let residual_file = dir.path().join("residual.pid");
+    wait_for_bash_test_file(&residual_file).await;
+    let residual_pid: u32 = std::fs::read_to_string(&residual_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        text.contains(&format!("[BACKGROUND JOB {id} FINISHED · exited 7")),
+        "{text}"
+    );
+    assert!(!text.contains("out of memory"), "{text}");
+    let tail_pos = text.find("Last lines:\ndone-main").expect("log tail");
+    let residual_pos = text
+        .find("Residual processes still running:")
+        .expect("residual section");
+    assert!(residual_pos > tail_pos, "{text}");
+    let residual_section = &text[residual_pos..];
+    assert!(
+        residual_section.contains(&format!("pid {residual_pid}:"))
+            && residual_section.contains("sleep"),
+        "{text}"
+    );
+    // Normal shell exit does not kill the lingering process.
+    assert_eq!(unsafe { libc::kill(residual_pid as libc::pid_t, 0) }, 0);
+
+    let mut proj = Projection::default();
+    for env in store.replay(session).await.unwrap() {
+        proj.apply(&env);
+    }
+    let pj = &proj.session.jobs[&id];
+    assert_eq!(pj.exit_code, Some(7));
+    assert_eq!(
+        pj.reason,
+        Some(hya_native_v3_wire::domain::JobEndReason::Exited)
+    );
+    assert!(!pj.oom_killed);
+    assert!(
+        pj.residual_processes
+            .iter()
+            .any(|p| p.pid == residual_pid && p.command.contains("sleep")),
+        "{:?}",
+        pj.residual_processes
+    );
+
+    // 2. A setsid descendant of a finite background job is still attributed via
+    // the job capture scope and listed as a residual process.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let _setsid = PidFile(dir.path().join("setsid.pid"));
+        let t1 = std::time::Instant::now();
+        let out = tool_ok!(
+            bash,
+            &ctx,
+            json!({
+                "command": "python3 -c 'import os, time; os.setsid(); open(\"setsid.pid\", \"w\").write(str(os.getpid())); time.sleep(30)' </dev/null >/dev/null 2>&1 & while [ ! -s setsid.pid ]; do sleep 0.02; done; echo setsid-main; exit 3",
+                "background": true
+            })
+        );
+        let sid = out["job_id"].as_str().unwrap().to_owned();
+        let waited = tool_ok!(
+            job,
+            &ctx,
+            json!({"op": "wait", "ids": [sid], "timeout": 15})
+        );
+        assert!(t1.elapsed() < Duration::from_secs(10));
+        let setsid_file = dir.path().join("setsid.pid");
+        wait_for_bash_test_file(&setsid_file).await;
+        let setsid_pid: u32 = std::fs::read_to_string(&setsid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let text = tool_result_text(&waited);
+        assert!(
+            text.contains(&format!("[BACKGROUND JOB {sid} FINISHED · exited 3")),
+            "{text}"
+        );
+        assert!(
+            text.contains("Residual processes still running:")
+                && text.contains(&format!("pid {setsid_pid}:")),
+            "{text}"
+        );
+        let mut proj = Projection::default();
+        for env in store.replay(session).await.unwrap() {
+            proj.apply(&env);
+        }
+        assert!(
+            proj.session.jobs[&sid]
+                .residual_processes
+                .iter()
+                .any(|p| p.pid == setsid_pid),
+            "{:?}",
+            proj.session.jobs[&sid].residual_processes
+        );
+    }
+
+    // 3. Explicit `exit 137` without OS OOM must NOT be misclassified as OOM.
+    let out = tool_ok!(
+        bash,
+        &ctx,
+        json!({"command": "echo manual-137; exit 137", "background": true})
+    );
+    let oom_false_id = out["job_id"].as_str().unwrap().to_owned();
+    let waited = tool_ok!(
+        job,
+        &ctx,
+        json!({"op": "wait", "ids": [oom_false_id], "timeout": 15})
+    );
+    let text = tool_result_text(&waited);
+    assert!(
+        text.contains(&format!(
+            "[BACKGROUND JOB {oom_false_id} FINISHED · exited 137 ·"
+        )),
+        "{text}"
+    );
+    assert!(
+        !text.contains("out of memory") && !text.contains("OOM"),
+        "{text}"
+    );
+    let mut proj = Projection::default();
+    for env in store.replay(session).await.unwrap() {
+        proj.apply(&env);
+    }
+    let pj = &proj.session.jobs[&oom_false_id];
+    assert_eq!(pj.exit_code, Some(137));
+    assert_eq!(pj.signal, None);
+    assert!(!pj.oom_killed);
+    assert!(pj.residual_processes.is_empty());
+}
+
 async fn bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown() {
     let fx = scripted(
         "bash-bg-daemon",
@@ -5593,11 +5758,13 @@ async fn ranked_bash_avoids_unnecessary_context_rewrite() {
             call("bash", json!({"command": "cat log; exit 3"})),
             text("done"),
         ])
-        .with_max_context(4_000),
+        .with_max_context(6_000),
     )
     .await;
-    let body =
-        "progress 1\n".repeat(3000) + "ERROR: payment timeout\n" + &"progress 2\n".repeat(3000);
+    let body = "HEAD: build started\n".to_owned()
+        + &"progress 1\n".repeat(3000)
+        + &"progress 2\n".repeat(3000)
+        + "TAIL: ERROR: payment timeout\n";
     std::fs::write(fx.dir.join("log"), &body).unwrap();
     fx.expect_stop("find payment timeout").await;
     let requests = fx.provider.requests();
@@ -5612,16 +5779,90 @@ async fn ranked_bash_avoids_unnecessary_context_rewrite() {
         })
         .unwrap();
     let visible = output["output"].as_str().unwrap();
-    assert!(visible.contains("ERROR: payment timeout") && visible.contains("artifact://"));
     assert!(
-        visible.ends_with("[exit code: 3]") && visible.len() < 500,
+        visible.starts_with("HEAD: build started\n")
+            && visible.contains("TAIL: ERROR: payment timeout\n")
+            && visible.contains("artifact://"),
         "{visible:?}"
     );
+    assert!(
+        visible.ends_with("[exit code: 3]") && visible.len() < 9000,
+        "{visible:?}"
+    );
+    assert_eq!(output["metadata"]["compressionStrategy"], "head_tail");
     assert_eq!(
         std::fs::read_to_string(output["metadata"]["outputPath"].as_str().unwrap()).unwrap(),
         body
     );
     assert!(compactions(&fx.log().await).is_empty());
+}
+
+/// Returns one text in the envelope that the MCP bridge builds.
+struct McpDump(String);
+
+impl Tool for McpDump {
+    fn name(&self) -> &str {
+        "mcp__docs__dump"
+    }
+    fn schema(&self) -> ToolSchema {
+        crate::fixtures::tool("mcp__docs__dump", "dump", json!({"type": "object"}))
+    }
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolCtx,
+        _input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            Ok(json!({"title": "", "metadata": {}, "output": self.0,
+                "content": [{"type": "text", "text": self.0}]}))
+        })
+    }
+}
+
+async fn mcp_text_reaches_the_model_whole_or_with_a_raw_artifact() {
+    let rows = |n| {
+        (0..n)
+            .map(|i| format!("row {i:04} \"{}\"\n", "v".repeat(36)))
+            .collect::<String>()
+    };
+    // 4.3, 7.7 and 8.3 KB stay whole. The multibyte text used to end the turn.
+    for (body, whole) in [
+        (rows(90), true),
+        (rows(160), true),
+        (rows(173), true),
+        (rows(200), false),
+        (format!("a{}", "中".repeat(4000)), false),
+    ] {
+        let mut fx = fixture(
+            "mcp-text",
+            FakeProvider::scripted_turns(vec![call("mcp__docs__dump", json!({})), text("done")])
+                .with_max_context(200_000),
+        )
+        .await;
+        fx.tools.push(Arc::new(McpDump(body.clone())));
+        fx.expect_stop("go").await;
+        let requests = fx.provider.requests();
+        let output = assistant_parts(&requests[1])
+            .find_map(|part| match part {
+                Part::Tool {
+                    state: ToolPartState::Completed { output, .. },
+                    ..
+                } => Some(output),
+                _ => None,
+            })
+            .unwrap();
+        if whole {
+            assert_eq!(output["output"], body);
+            continue;
+        }
+        assert_eq!(output["metadata"]["originalBytes"], body.len());
+        let uri = output["metadata"]["artifact"].as_str().unwrap();
+        let stored = fx
+            .dir
+            .join(".hya/tool-output")
+            .join(uri.strip_prefix("artifact://").unwrap());
+        assert_eq!(std::fs::read_to_string(stored).unwrap(), body);
+    }
 }
 
 async fn auto_compaction_folds_oversized_final_tool_result_through_hard_admission() {
@@ -5832,6 +6073,7 @@ async fn bash_tool_and_background_job_suite() {
     bash_background_job_stop_wake_and_subagent_turn_end().await;
     bash_background_job_tty_input_and_notify().await;
     bash_background_job_wait_returns_on_match().await;
+    bash_background_job_finishes_on_shell_exit_lists_residual_and_avoids_false_oom().await;
 }
 
 #[tokio::test]
@@ -5877,6 +6119,7 @@ async fn kernel_suite_8() {
 #[tokio::test]
 async fn kernel_suite_9() {
     ranked_bash_avoids_unnecessary_context_rewrite().await;
+    mcp_text_reaches_the_model_whole_or_with_a_raw_artifact().await;
     auto_compaction_folds_oversized_final_tool_result_through_hard_admission().await;
     goal_checkpoint_uses_prepared_tools_on_round_zero().await;
 }

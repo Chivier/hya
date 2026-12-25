@@ -494,7 +494,7 @@ impl HttpProvider {
     pub fn capabilities(&self, model: &ModelRef) -> Option<RouteCapabilities> {
         self.models
             .iter()
-            .any(|name| name == hya_bus::context::bare_model_id(model))
+            .any(|name| name == hya_bus::context::wire_model_id(model))
             .then_some(RouteCapabilities {
                 prompt_caching: self.cache,
             })
@@ -504,7 +504,7 @@ impl HttpProvider {
         &self,
         mut request: CompletionRequest,
     ) -> Result<(Value, BTreeMap<String, String>), ProviderError> {
-        let model = hya_bus::context::bare_model_id(&request.model);
+        let model = hya_bus::context::wire_model_id(&request.model);
         let limit = self
             .limits
             .get(model)
@@ -567,7 +567,7 @@ impl HttpProvider {
         session: SessionId,
         message: MessageId,
     ) -> Result<impl futures::Stream<Item = Result<Event, ProviderError>>, ProviderError> {
-        let model = hya_bus::context::bare_model_id(&request.model).to_owned();
+        let model = hya_bus::context::wire_model_id(&request.model).to_owned();
         let reasoning = request.reasoning;
         let (body, headers) = self.encode(request)?;
         let response = self
@@ -630,7 +630,7 @@ impl HttpProvider {
         let Some(compact) = self.protocol.compaction() else {
             return Ok(None);
         };
-        let model = hya_bus::context::bare_model_id(model);
+        let model = hya_bus::context::wire_model_id(model);
         let body = compact.encode(
             messages,
             system,

@@ -92,11 +92,13 @@ batch already runs as many calls at once as the configured
 Nested calls from one Code Mode program or native tool call follow the same dependency rules.
 
 A background job can continue after its shell call returns. If a post-write
-normalizer rewrites an existing file while a job is running in that session,
+normalizer rewrites an existing file while a job is running in that session, or
+while processes that a finished job left behind are still alive,
 Hya cannot tell which writer produced the final contents. In this case
 `/undo` reports the file as skipped and leaves it unchanged, even if the
-same undo also covers an earlier edit to that file. Wait for the job to
-finish before editing to avoid that ambiguity.
+same undo also covers an earlier edit to that file. To avoid that ambiguity,
+wait for the job and its processes to end before editing, or end them with the
+`stop` operation of the `job` tool.
 
 `/undo` records structured file edits. Files changed only by foreground or background
 shell commands stay as they are when you undo a turn. Workspace watches can report
@@ -149,20 +151,23 @@ processes with `background: true, service: true`.
 The headless [run time budget](../advanced/automation.md#1-one-shot-scripting--ci-hya-exec-and-hya--p)
 can shorten the effective timeout.
 
-### Ranked tool results and artifact search
+### Long tool results and artifact search
 
-When the model has the standard `read` tool, Hya can shorten direct foreground
-`bash` results and text-only MCP results larger than 4,096 bytes, up to 16 MiB.
-The model receives selected excerpts in source order, the original byte count,
-and an `artifact://` handle. Bash keeps the exit status or timeout notice.
-If the capture limit stops a command, only the captured bytes are available.
+When the model has the standard `read` tool, Hya shortens direct foreground
+`bash` results and text-only MCP results larger than 8 KiB (8,192 bytes), up to
+16 MiB. The model receives up to the first 3 KiB and the last 5 KiB, cut at line
+breaks where possible. A marker between them gives the number of bytes and lines
+left out and an `artifact://` handle for the full text. If shortening would leave
+out less than 512 bytes, the model receives the whole text instead. Bash keeps
+the exit status or timeout notice. If the capture limit stops a command, only
+the captured bytes are available.
 
-Hya ranks lines using words from the current user request, common diagnostic
-markers, and unusual lines in repeated logs. For a JSON array of objects up to
-2 MiB and 10,000 records, it can select rows with rare field values. Line and
-row numbers start at 1. A row number refers to an array position, independent
-of how the original JSON was formatted. A preview may omit important lines.
-Use `read` for exact text or `?q=.271.status` for a zero-based JSON path.
+The preview does not look at the content, so an important line in the middle is
+not shown. Search the artifact, use `read` with `offset` and `limit` for exact
+text, or add `?q=.271.status` for a zero-based JSON path. Search ranks matching
+lines. For a JSON array of objects up to 2 MiB and 10,000 records, it ranks rows
+instead. Line and row numbers start at 1. A row number refers to an array
+position, independent of how the original JSON was formatted.
 
 | Example `read` path | Result |
 |---|---|
@@ -178,17 +183,18 @@ source in the current worktree. It never scans the output directory for
 other sessions. Multi-source and recent searches are features of the built-in
 `read` tool. If history was compacted, use the explicit ID when available.
 
-The excerpt budget uses one eighth of the estimated remaining model window,
-clamped to 800–2,000 estimated tokens for Bash and 800–1,500 for MCP. Handles
-and status notices are additional. Search shares 2,000 estimated tokens across
-the requested sources. Search runs on demand and needs no separate index.
-Bash reuses its expiring capture file. MCP saves the normalized text in the
-worktree's artifact store. The result metadata includes `artifact`,
-`originalBytes`, `returnedBytes` and `compressionStrategy` (`ranked`).
+Search shares 2,000 estimated tokens across the requested sources. It runs on
+demand and needs no separate index. Bash reuses its expiring capture file. MCP
+saves the raw text in the worktree's artifact store. The metadata of a shortened
+result includes `artifact`, `originalBytes`, `returnedBytes` and
+`compressionStrategy` (`head_tail`). Sessions recorded by older versions may
+contain `ranked` instead.
 
 Small results, explicit file reads, direct user shell commands, Code Mode's
 internal calls and the Actions view keep their existing behavior. If storage
-is unavailable or the output exceeds 16 MiB, the usual output limits apply.
+is unavailable, the output exceeds 16 MiB or the model has no `read` tool, the
+usual output limits apply. A text-only MCP result below the preview limit always
+reaches the model whole.
 
 ### Background jobs
 
@@ -202,25 +208,41 @@ owner-only (`0700` directory, `0600` file) temporary file in the OS temporary di
 which Bash does not remove, and `metadata.logPath` points there.
 The environment variable `HYA_JOB_ID` holds the job id.
 
-- **Finite jobs.** A finite job stops when it exits, the model stops it, its explicit
-  `timeout` passes, or the run's time budget expires. A finite job started by a subagent
+- **Finite jobs.** A finite job finishes as soon as its main shell exits, without waiting
+  for background descendants to exit. It also stops when the model stops it, its explicit
+  `timeout` passes, or the run's time budget expires; if the shell already exited as a
+  stop or timeout raced, the real exit status is preserved. A finite job started by a subagent
   stops when that subagent's turn ends. After the lead's last turn, `hya exec` waits for its
   finite jobs and delivers completion notices as new turns. With `--time-budget` it stops
   waiting when the final window begins and stops any remaining finite jobs at exit.
+  On normal main-shell exit, lingering descendants are not killed immediately; instead they
+  are captured as residual processes (matching the job's process group or per-job capture
+  scope marker on Linux and macOS, excluding zombies) and reported separately.
+- **Processes left behind.** After the shell exits, Hya keeps control of what it left
+  running, for services too, until the last of those processes exits. `job` op `stop`, the
+  job's `timeout`, the time budget, a subagent's turn end, session archive or deletion, and
+  shutdown end them as they would end the job itself, and `notify` keeps matching their
+  output. The job is already finished, so stopping them sends no second completion notice.
+  The exception is a service's child that starts its own session, for example with
+  `setsid`: stop it yourself. `hya exec` does not wait for processes a finished job left
+  behind, so do not put `&` inside a background command whose result you need.
+  For example, after `npm run dev & echo started` reports `exited 0`, stopping that job id
+  stops the server.
 - **Services.** Use `{"command":"npm run dev","background":true,"service":true}` for a
   server or watcher that must stay running after `hya exec` exits. A service starts in
-  its own process session, can survive a subagent's turn, and is exempt from the run's
-  time budget and headless exit cleanup. `service: true` requires `background: true`
-  and rejects `tty: true` and `timeout`. Bash reports the flag as `metadata.service`.
-  Check readiness in a separate foreground call, for example by curling the server's port.
-- **Managed jobs.** A session can have up to 16 running jobs. Session archive and
+  its own process session without ownership or capture scope markers, can survive a
+  subagent's turn, and is exempt from the run's time budget and headless exit cleanup.
+  `service: true` requires `background: true` and rejects `tty: true` and `timeout`. Bash
+  reports the flag as `metadata.service`. Check readiness in a separate foreground call,
+  for example by curling the server's port.
+- **Managed jobs.** A session can have up to 16 jobs with live processes. Session archive and
   graceful `hya server` shutdown stop all tracked jobs, including services.
   When you delete a session, the server stops tracked jobs in that session and
   its children and waits for their final event writes before removing the sessions.
   While hya supervises a service, `job` can list, wait for, and stop it.
 - **Output notices (`notify`).** `{"command":"npm run dev","background":true,"notify":"ready|error"}`
-  watches the job's output while it runs. Each output line that matches the regex
-  ([Rust `regex` syntax](https://docs.rs/regex/latest/regex/#syntax)) is delivered to the model
+  watches the job's output while any of its processes runs. Each output line that matches
+  the regex ([Rust `regex` syntax](https://docs.rs/regex/latest/regex/#syntax)) is delivered to the model
   as a notice, the same way as a completion notice: appended to the next tool result during a
   turn, or as the prompt of a new turn when the main session is idle. Matches that arrive
   close together are delivered in one notice. A notice holds at most 50 lines, each cut to
@@ -230,18 +252,36 @@ The environment variable `HYA_JOB_ID` holds the job id.
   stdin, stdout, stderr, and controlling terminal, and its output, including the echo of
   typed input, goes to the job's output file. Without `tty`, a job's stdin is empty.
 - **Completion notice.** When a job ends on its own, the model gets one notice with the
-  job id, the exit code, the runtime, the output file, and the last 20 lines of output. If the
-  session is in a turn, the notice is appended to the next tool result. If the session is idle,
-  Hya starts a turn with the notice as its prompt, for the main session only. A job that was
-  stopped on request sends no notice.
-- **`job` tool.** `{"op":"list"}` shows every job of the session with its status, runtime,
-  service tag, and output file. `{"op":"wait","ids":["j1a2b3c"],"timeout":600}` blocks until
+  job id, the exit code, the runtime, the output file, and the last 20 lines of output.
+  When the OS out-of-memory (OOM) killer likely terminated the job or a child process
+  belonging to it, the notice includes `Cause: likely the OS out-of-memory (OOM) killer`
+  and marks the status `(likely out of memory)` while keeping the shell's exit code (for
+  example `137`). On Linux, Hya snapshots the job's deepest readable cgroup v2
+  (`memory.events` `oom_kill`) or cgroup v1 (`memory.oom_control` `oom_kill`) counter at
+  spawn (walking upward only when no deeper counter file is readable, avoiding
+  sibling-cgroup false positives) and re-checks it only when the shell exits with
+  `SIGKILL` (9) or code `137`, with a non-blocking `/dev/kmsg` fallback when readable.
+  Jobs share Hya's cgroup, so the counter also rises when the kernel kills another process
+  there: a job that was killed for a different reason in the same period is marked too. On
+  macOS, Hya checks `kqueue` `NOTE_EXIT_MEMORY` exit detail and preserves raw terminating
+  signals without misclassifying plain `kill -9` or `exit 137` as OOM. When live
+  processes belonging to the job remain after the main shell exits, the notice lists
+  them separately after `Last lines:` under `Residual processes still running:` with each
+  PID and command; `job` op `stop` ends them. If the session is in a turn, the notice is
+  appended to the next tool result. If the session is idle, Hya starts a turn with the
+  notice as its prompt, for the main session only. A job that was stopped on request sends
+  no notice.
+- **`job` tool.** `{"op":"list"}` shows every job of the session with its status
+  (including OOM indication), runtime, service tag, output file, and any processes left
+  running when its shell exited. `{"op":"wait","ids":["j1a2b3c"],"timeout":600}` blocks until
   one of the jobs finishes or the timeout elapses. Without `ids` it watches running finite
-  jobs, running services with a `notify` pattern, and jobs with pending notices. Explicit
+  jobs, running services with a `notify` pattern, finished jobs with a `notify` pattern that
+  left processes behind, and jobs with pending notices. Explicit
   ids can include any of the session's jobs. The default wait is 300 seconds (at most
   3,600), and the run's time budget can shorten it.
-  `{"op":"stop","ids":["j1a2b3c"]}` kills the jobs' process groups. `wait` also returns
-  when a watched job prints a line that matches its `notify` regex.
+  `{"op":"stop","ids":["j1a2b3c"]}` kills the jobs' process groups, including processes
+  left behind by a finished job. `wait` also returns when a watched job prints a line that
+  matches its `notify` regex.
   `{"op":"input","ids":["j1a2b3c"],"text":"print(1 + 1)\n"}` writes `text` to the terminal
   of one running `tty` job; include `\n` to press Enter and `\u0003` to send Ctrl-C. It
   returns the output that follows, once the output has been quiet for 0.5 seconds or after
@@ -253,12 +293,17 @@ The environment variable `HYA_JOB_ID` holds the job id.
   them, and the session stream sends a `jobUpdated` event for each change. A job's exit
   `status` is `exited`, `stopped`, `timed_out`, `budget`, `shutdown`, or `lost`.
   `BackgroundJob.tty`, `BackgroundJob.notify`, and `BackgroundJob.service` record how the
-  job was started. For a service that survives headless exit the final event can be
+  job was started. On completion, `BackgroundJob.oom_killed`, `BackgroundJob.signal`, and
+  `BackgroundJob.residual_processes` (each with `pid` and `command`) record OOM detection,
+  raw terminating signal, and lingering processes captured when the main shell exited.
+  The same additive fields are recorded on `job_finished` events so replay reproduces the
+  projection exactly. For a service that survives headless exit the final event can be
   `job_started`. If another hya process resumes the session, it marks previously running
   jobs `lost`, meaning the process that supervised them is gone.
 - **TUI.** The default status bar shows how many background jobs are running (the `jobs`
   segment), and `/jobs` lists the session's jobs, tagging services, terminal jobs, and
-  `notify` patterns.
+  `notify` patterns, marking OOM-killed jobs, and listing residual processes with PID and
+  command.
 - **ACP.** Under `hya acp`, `session/prompt` stays open while a finite job runs and ends
   after the turn that reports it; cancelling the prompt stops the job. See
   [Background work in editors](../guide/editor-integration.md#background-work-and-the-end-of-a-prompt).

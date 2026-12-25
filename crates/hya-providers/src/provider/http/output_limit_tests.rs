@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use hya_domain::domain::ModelRef;
+use hya_domain::domain::{AgentName, Message, MessageId, ModelRef, Part, PartId};
 use serde_json::Value;
 
 use std::sync::Arc;
@@ -141,4 +141,36 @@ fn bulk_route_matches_column_overrides_and_preserves_exact_ids() {
     let reset = bulk.with_model_reasoning_defaults([(UNLIMITED.into(), Some(effort))]);
     assert_eq!(reset.reasoning_default(&model), None);
     assert!(reset.capabilities(&ModelRef::new(UNLIMITED)).is_none());
+}
+
+#[test]
+fn empty_reasoning_content_goes_only_to_models_that_take_it() {
+    let sent = |id: &str| {
+        let route = HttpProvider::new_openai_chat("gw", "https://example.com", None, [id.into()])
+            .unwrap()
+            .with_model_reasoning_declared([(id.into(), true)]);
+        let mut req = request(id, None, Some(ReasoningEffort::High));
+        req.messages = vec![Message::Assistant {
+            id: MessageId::new(),
+            agent: AgentName::new("build"),
+            model: ModelRef::new(id),
+            parts: vec![Part::Text {
+                id: PartId::new(),
+                text: "ok".into(),
+            }],
+            finish: None,
+            tokens: None,
+            last_round: None,
+            last_step_start: None,
+        }];
+        body(&route, req)["messages"][0]
+            .get("reasoning_content")
+            .cloned()
+    };
+    for id in ["magistral-medium-latest", "ft:o4-mini:org::id", "azure-o4"] {
+        assert_eq!(sent(id), None, "{id}");
+    }
+    for id in ["glm-5.3", "moonshotai/kimi-k3", "deepseek-flash"] {
+        assert_eq!(sent(id), Some("".into()), "{id}");
+    }
 }

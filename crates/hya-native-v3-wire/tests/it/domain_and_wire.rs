@@ -13,7 +13,7 @@ use hya_native_v3_wire::domain::bundle::{
 use hya_native_v3_wire::domain::context::{
     COMPACT_CONTEXT_MARKER, GOOGLE_TEXT_SIGNATURE_TYPE, GOOGLE_THOUGHT_TYPE, ReasoningReplayPolicy,
     bare_model_id, current_turn_start, is_harness_transient_notice_text, marker_criteria,
-    same_model_id, without_marker_criteria,
+    same_model_id, wire_model_id, without_marker_criteria,
 };
 use hya_native_v3_wire::domain::context_tokens::{
     TokenAccounting, TokenAccountingMode, TokenSource,
@@ -31,9 +31,48 @@ use serde_json::json;
 #[test]
 fn context_replay_policies_and_marker_criteria() {
     assert_eq!(bare_model_id(&ModelRef::new("openai/gpt-5#high")), "gpt-5");
+    assert_eq!(
+        bare_model_id(&ModelRef::new(
+            "deepseek/deepseek-v4.1-flash-1017@preset/dpsk-pin"
+        )),
+        "deepseek-v4.1-flash-1017"
+    );
+    assert_eq!(
+        bare_model_id(&ModelRef::new(
+            "harbor/deepseek/deepseek-v4.1-flash-1017@preset/dpsk-pin#max"
+        )),
+        "deepseek-v4.1-flash-1017"
+    );
+    // The id sent to a provider keeps what pins the model.
+    for (model, wire, bare) in [
+        ("openai/gpt-5#high", "gpt-5", "gpt-5"),
+        (
+            "google/gemini-2.5-pro@001#low",
+            "gemini-2.5-pro@001",
+            "gemini-2.5-pro",
+        ),
+        ("a/b/model@preset/pin#max", "model@preset/pin", "model"),
+        ("workers-ai/@cf/qwen/qwq-32b", "qwq-32b", "qwq-32b"),
+        ("@cf/qwen/qwq-32b@v1", "qwq-32b@v1", "qwq-32b"),
+        ("@local", "@local", "@local"),
+    ] {
+        let model = ModelRef::new(model);
+        assert_eq!(wire_model_id(&model), wire);
+        assert_eq!(bare_model_id(&model), bare);
+    }
+    let cf = ModelRef::new("workers-ai/@cf/qwen/qwq-32b");
+    assert_eq!(bare_model_id(&cf), "qwq-32b");
+    assert!(!same_model_id(
+        &cf,
+        &ModelRef::new("workers-ai/@cf/meta/llama-4")
+    ));
     assert!(same_model_id(
         &ModelRef::new("anthropic/claude-4#max"),
         &ModelRef::new("claude-4")
+    ));
+    assert!(same_model_id(
+        &ModelRef::new("harbor/deepseek/deepseek-v4.1-flash-1017@preset/dpsk-pin#max"),
+        &ModelRef::new("deepseek/deepseek-v4.1-flash-1017@preset/dpsk-pin")
     ));
 
     let user = |text: &str| Message::User {

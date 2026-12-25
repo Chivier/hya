@@ -46,6 +46,34 @@ def check_step(old, new, kind):
         raise ValueError(f'{kind} after {old} requires {".".join(map(str, expected))}, got {new}')
 
 
+def check_newest(client, sdk, sha):
+    """An untagged version can grow over several main commits. Publish only the last state."""
+    main = client.get('git/ref/heads/main')['object']['sha']
+    if main == sha:
+        return
+    def reader(ref):
+        def read(path):
+            text = client.get(f'contents/{path}?ref={ref}', mode='text', allow_404=True)
+            if text is None:
+                raise FileNotFoundError(path)
+            return text
+        return read
+    def files(ref):
+        tree = client.get(f'git/trees/{ref}?recursive=1')
+        if tree['truncated']:
+            raise ValueError(f'cannot list all files of {ref}')
+        return {(e['path'], e['mode'], e['sha']) for e in tree['tree'] if e['type'] != 'tree'}
+    tagged_files, main_files = reader(sha), reader(main)
+    if tomllib.loads(main_files(SDK))['package']['version'] != sdk:
+        # The gate keeps the last entry of a superseded version, and every SDK change extends its entry.
+        if not main_files(LOG).endswith('\n' + tagged_files(LOG)):
+            raise ValueError(f'main completed SDK {sdk} after this commit; tag the last commit of that version instead')
+        return
+    changed = {path for path, _, _ in files(sha) ^ files(main)}
+    if relevant := sdk_changes(tagged_files, main_files, changed):
+        raise ValueError(f'main has a newer SDK {sdk}; tag its latest commit instead: {sorted(relevant)[:5]}')
+
+
 def check_publish(client, tag, sha):
     verify_live_tag_sha(client, tag, sha)
     if client.get(f'compare/{sha}...main?per_page=1')['status'] not in ('ahead', 'identical'):
@@ -60,6 +88,7 @@ def check_publish(client, tag, sha):
         other = release['tag_name']
         if other.startswith('sdk-v') and version(other[5:]) >= version(tag[5:]):
             raise ValueError(f'{other} already exists (including drafts); never replace or downgrade an SDK')
+    check_newest(client, tag[5:], sha)
 
 
 def metadata(read):
@@ -136,26 +165,65 @@ def check_interfaces(old, new, kind):
             raise ValueError(f"{row['name']}: keep the existing API through this SDK major")
 
 
-def gate(base, current, changed):
-    sdk, kind, _, history = metadata(current)
-    previous = tomllib.loads(base(SDK))['package']['version']
+def sdk_changes(base, current, changed):
     relevant = {f for f in changed if f.startswith(INPUTS) or f in FILES}
     if not relevant and changed & {'Cargo.toml', 'Cargo.lock'}:
         if dependencies(base) != dependencies(current):
             relevant.add('workspace dependencies')
+    return relevant
+
+
+def blocks(notes):
+    """The paragraphs and list items of an entry, each on one line."""
+    return [' '.join(block.split()) for block in re.split(r'\n\s*\n|\n(?=- )', notes) if block.strip()]
+
+
+def items(notes):
+    return [block for block in blocks(notes) if block.startswith('- ')]
+
+
+def check_amended(sdk, notes, old_notes, relevant):
+    if ' '.join(notes.split()) == ' '.join(old_notes.split()):
+        raise ValueError(f'describe the change in the {sdk} entry of {LOG}: {sorted(relevant)[:5]}')
+    lost = len(items(old_notes)) - len(items(notes))
+    if lost > 0:
+        raise ValueError(f'the {sdk} entry of {LOG} lost {lost} list item(s) of earlier changes; '
+                         'if you revert a change, keep its item and say that it was reverted')
+    after = blocks(notes)
+    for block in blocks(old_notes):
+        if block not in after:
+            print(f'::warning file={LOG}::Unreleased SDK {sdk} note changed or removed: {block}')
+
+
+def tagged(sdk):
+    """Ask origin: a shallow or stale clone may lack the tag."""
+    return bool(git('ls-remote', '--tags', 'origin', f'refs/tags/sdk-v{sdk}').strip())
+
+
+def gate(base, current, changed, released=lambda sdk: True):
+    sdk, kind, notes, history = metadata(current)
+    previous = tomllib.loads(base(SDK))['package']['version']
+    relevant = sdk_changes(base, current, changed)
     if not relevant and previous == sdk:
         return 'unchanged'
     if previous == sdk:
-        raise ValueError(f'SDK changes require a new version and changelog: {sorted(relevant)[:5]}')
-    check_step(previous, sdk, kind)
-    try:
-        old_log = base(LOG)
-    except FileNotFoundError:
-        if (previous, sdk) != ('0.1.0', '1.0.0'):
-            raise ValueError('missing previous SDK changelog') from None
-        old_log = ''
-    if history != old_log:
-        raise ValueError('prepend exactly one SDK entry; preserve released history')
+        if released(sdk):
+            raise ValueError(f'SDK changes require a new version and changelog: {sorted(relevant)[:5]}')
+        # Nobody can depend on a version without a tag, so it can take more changes.
+        _, old_kind, old_notes, old_history = metadata(base)
+        if (kind, history) != (old_kind, old_history):
+            raise ValueError(f'keep the level of unreleased SDK {sdk} and all earlier entries')
+        check_amended(sdk, notes, old_notes, relevant)
+    else:
+        check_step(previous, sdk, kind)
+        try:
+            old_log = base(LOG)
+        except FileNotFoundError:
+            if (previous, sdk) != ('0.1.0', '1.0.0'):
+                raise ValueError('missing previous SDK changelog') from None
+            old_log = ''
+        if history != old_log:
+            raise ValueError('prepend exactly one SDK entry; preserve released history')
     if kind != 'major':
         if LEDGER in relevant:
             check_interfaces(json.loads(base(LEDGER)), json.loads(current(LEDGER)), kind)
@@ -200,7 +268,7 @@ def check_base(ref):
         return git('show', f'{commit}:{path}').decode()
     changed = set(git('diff', '--no-renames', '--name-only', '-z', commit, '--').decode().split('\0'))
     changed.update(git('ls-files', '-z', '--others', '--exclude-standard').decode().split('\0'))
-    return gate(prior, lambda path: (ROOT / path).read_text(), changed)
+    return gate(prior, lambda path: (ROOT / path).read_text(), changed, tagged)
 
 
 def assets(sdk):

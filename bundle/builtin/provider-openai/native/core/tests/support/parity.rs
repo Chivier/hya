@@ -11,6 +11,69 @@ use serde_json::Value;
 
 mod scenario;
 
+/// A pinned `@version` selects the model, so every request has to keep it.
+async fn assert_pinned_model<B>(bundle: &B, host: &TestHost, input: &p::EncodeInput, compact: bool)
+where
+    B: BundleAuthor + for<'ctx> Handler<hya_bus::CallContext<'ctx>, AttachmentData>,
+{
+    let context = host.context();
+    let mut input = input.clone();
+    input.model = "fixture-model@001".into();
+    input.reasoning_effort = None;
+    let check = |wire: &p::EncodedRequest, body: &[u8]| {
+        let sent = format!(
+            "{} {} {}",
+            wire.url,
+            headers(wire),
+            String::from_utf8_lossy(body)
+        );
+        assert!(sent.contains("fixture-model"), "{sent}");
+        assert_eq!(
+            sent.matches("fixture-model").count(),
+            sent.matches("fixture-model@001").count(),
+            "{sent}"
+        );
+    };
+    let reply = Handler::encode(
+        bundle,
+        &context,
+        Packet::new(p::EncodeRequest {
+            input: Some(input.clone()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let wire = reply.message.request.as_ref().unwrap();
+    let mut body = Vec::new();
+    for slice in &wire.body_slices {
+        if let Some(p::body_slice::Source::Bytes(reference)) = &slice.source {
+            body.extend_from_slice(&reply.attachment(reference).unwrap().bytes);
+        }
+    }
+    check(wire, &body);
+    bundle
+        .release_encoder(
+            &context,
+            Packet::new(p::ReleaseEncoderRequest {
+                encoder: reply.message.encoder,
+            }),
+        )
+        .await
+        .unwrap();
+    if compact {
+        input.authority.as_mut().unwrap().purpose = p::RequestPurpose::Compaction as i32;
+        let request = Packet::new(p::CompactEncodeRequest {
+            input: Some(input),
+            ..Default::default()
+        });
+        let reply = bundle.compact_request(&context, request).await.unwrap();
+        let wire = reply.message.request.as_ref().unwrap();
+        let body = reply.attachment(wire.json_body.as_ref().unwrap()).unwrap();
+        check(wire, &body.bytes);
+    }
+}
+
 pub async fn assert_parity<B>(kind: &str, handle: u64, expected: &str)
 where
     B: BundleAuthor + for<'ctx> Handler<hya_bus::CallContext<'ctx>, AttachmentData>,
@@ -46,6 +109,7 @@ where
         prompt_cache: true,
         ..Default::default()
     };
+    assert_pinned_model(&bundle, &host, &input, expected["compact"].is_object()).await;
     let mut previous = Vec::<Vec<u8>>::new();
     let mut encoder = None;
     for (index, (unchanged, messages)) in scenario::transcript(kind).into_iter().enumerate() {

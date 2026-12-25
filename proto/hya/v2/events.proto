@@ -251,7 +251,8 @@ message StreamEvent {
 message SessionCostChanged {}
 
 // A background job changed. A start carries every field of the job; an end
-// carries `id`, `status`, `exit_code`, and `finished_at`; a delivered notice
+// carries `id`, `status`, `exit_code`, `finished_at`, and when applicable
+// `oom_killed`, `signal`, and `residual_processes`; a delivered notice
 // carries `id` and `notified`. Fields left unset did not change.
 message JobUpdated {
   // The changed fields of the job.

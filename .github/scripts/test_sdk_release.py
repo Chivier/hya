@@ -47,6 +47,52 @@ class SdkGate(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sdk.metadata((after | {file: read(file)}).__getitem__)
 
+    def test_unreleased_version_takes_more_changes(self):
+        path = 'crates/hya-bus/src/lib.rs'
+        history = '# 1.2.2 (patch)\n\nOlder notes.\n'
+        before = self.base | snapshot('1.2.3', 'minor', history)
+        def check(after, released=False):
+            return sdk.gate(before.__getitem__, after.__getitem__, {path, sdk.LOG}, lambda _: released)
+        more = before | {sdk.LOG: before[sdk.LOG].replace('notes.', 'notes. More.', 1)}
+        self.assertEqual(check(more), 'minor')
+        with self.assertRaisesRegex(ValueError, 'require a new version'):
+            check(more, released=True)
+        spaced = before | {sdk.LOG: before[sdk.LOG].replace('Change and', 'Change\n  and', 1)}
+        for same in (before, spaced):
+            with self.assertRaisesRegex(ValueError, 'describe the change'):
+                check(same)
+        for old, new in [('(minor)', '(major)'), ('Older', 'Changed')]:
+            with self.assertRaisesRegex(ValueError, 'keep the level'):
+                check(more | {sdk.LOG: more[sdk.LOG].replace(old, new)})
+        # The level still limits what an unreleased version can take.
+        proto = 'proto/hya/v2/rpc.proto'
+        before[proto] = more[proto] = 'message M {\n  string foo = 1;\n}\n'
+        more[proto] = 'message M {\n}\n'
+        with self.assertRaisesRegex(ValueError, 'incompatible minor'):
+            sdk.gate(before.__getitem__, more.__getitem__, {proto}, lambda _: False)
+
+    def test_amended_entry_keeps_the_notes_of_earlier_changes(self):
+        old = 'Intro.\n\n- first\n  item\n- second item'
+        self.assertEqual(sdk.items(old), ['- first item', '- second item'])
+        def warnings(notes):
+            with patch('builtins.print') as out:
+                sdk.check_amended('1.2.3', notes, old, {'x'})
+            return [c.args[0] for c in out.call_args_list]
+        self.assertEqual(warnings('Intro.\n\n- first item\n- second\n  item\n- third'), [])
+        self.assertRegex(''.join(warnings('- first item\n- second item\n- third')), '::warning .*removed: Intro')
+        self.assertRegex(''.join(warnings('Intro.\n\n- first item\n- reworded')), '::warning .*- second item')
+        for lost in ('x', 'Intro.\n\n- first item\n\nMore text.'):
+            with self.assertRaisesRegex(ValueError, 'lost'):
+                sdk.check_amended('1.2.3', lost, old, {'x'})
+
+    @patch('sdk_release.git')
+    def test_tag_lookup_asks_origin(self, git):
+        git.return_value = b'abc\trefs/tags/sdk-v1.2.3\n'
+        self.assertTrue(sdk.tagged('1.2.3'))
+        git.assert_called_once_with('ls-remote', '--tags', 'origin', 'refs/tags/sdk-v1.2.3')
+        git.return_value = b''
+        self.assertFalse(sdk.tagged('1.2.3'))
+
     def test_code_comments_stay_in_the_entry(self):
         notes = 'Migration:\n\n```toml\n# Cargo.toml\nhya-bus = "1.3"\n```'
         after = self.base | snapshot('1.3.0', 'minor', self.base[sdk.LOG])
@@ -122,8 +168,36 @@ class SdkGate(unittest.TestCase):
             after = snapshot('1.3.0', 'minor', before[sdk.LOG]) | {path: f'message M {{\n  string foo = 1 [{options}];\n}}\n'}
             self.assertEqual(sdk.gate(before.__getitem__, after.__getitem__, {path}), 'minor')
 
+    def test_publish_only_the_newest_state_of_a_version(self):
+        def check(main, tagged):
+            def get(path, **_):
+                if path == 'git/ref/heads/main':
+                    return {'object': {'sha': 'new'}}
+                if path.startswith('git/trees/'):
+                    tree = main if '/new?' in path else tagged
+                    return {'truncated': False, 'tree': [
+                        dict(path=p, mode='100644', type='blob', sha=hashlib.sha1(t.encode()).hexdigest())
+                        for p, t in tree.items()]}
+                path, _, ref = path.removeprefix('contents/').partition('?ref=')
+                return (main if ref == 'new' else tagged).get(path)
+            sdk.check_newest(Mock(get=get), '1.2.3', 'old')
+        old = self.base
+        sdk.check_newest(Mock(get=lambda path: {'object': {'sha': 'old'}}), '1.2.3', 'old')
+        check(old, old)
+        check(old | {'README.md': 'host only'}, old)
+        next_version = snapshot('1.3.0', history=old[sdk.LOG])
+        check(next_version, old)
+        with self.assertRaisesRegex(ValueError, 'main completed SDK 1.2.3 after this commit'):
+            check(next_version, old | {sdk.LOG: old[sdk.LOG].replace('notes.', 'notes', 1)})
+        for path in ('proto/hya/v2/message.proto', 'crates/hya-domain/src/lib.rs'):
+            with self.assertRaisesRegex(ValueError, 'main has a newer SDK 1.2.3'):
+                check(old | {path: 'added later'}, old)
+            with self.assertRaisesRegex(ValueError, 'main has a newer SDK 1.2.3'):
+                check(old, old | {path: 'removed later'})
+
+    @patch('sdk_release.check_newest')
     @patch('sdk_release.verify_live_tag_sha')
-    def test_immutable_independent_tag(self, verify):
+    def test_immutable_independent_tag(self, verify, newest):
         client = Mock()
         def check(releases, status='success'):
             client.get.side_effect = [{'status': 'identical'}, {'workflow_runs': [{'id': 1, 'conclusion': 'success'}]},
@@ -131,6 +205,7 @@ class SdkGate(unittest.TestCase):
             sdk.check_publish(client, 'sdk-v1.0.0', 'abc')
         check([{'tag_name': 'v99.0.0'}])
         verify.assert_called_once_with(client, 'sdk-v1.0.0', 'abc')
+        newest.assert_called_once_with(client, '1.0.0', 'abc')
         for tag in ('sdk-v1.0.0', 'sdk-v1.1.0'):
             with self.assertRaises(ValueError):
                 check([{'tag_name': tag}])

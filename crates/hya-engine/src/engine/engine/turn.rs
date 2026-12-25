@@ -776,6 +776,9 @@ impl SessionEngine {
                 id: j.id.clone(),
                 exit_code: None,
                 reason: hya_domain::domain::JobEndReason::Lost,
+                signal: None,
+                oom_killed: false,
+                residual_processes: Vec::new(),
             })
             .collect();
         if !lost.is_empty() {

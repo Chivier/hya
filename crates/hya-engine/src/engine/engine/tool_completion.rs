@@ -82,6 +82,7 @@ pub(super) struct ToolHookContext<'a> {
     pub(super) call: ToolCallId,
     pub(super) tool: &'a str,
     pub(super) effect: Option<EffectClass>,
+    pub(super) job_hub: &'a crate::tool::jobs::JobHub,
 }
 
 impl ToolHookContext<'_> {
@@ -136,6 +137,7 @@ impl ToolHookContext<'_> {
             input,
             result: original,
             notices,
+            running_jobs: Some(self.job_hub.running_finite_ids(self.session)),
         };
         let d = h.dispatch_tool_after(req, self.effect);
         let next = tokio::select! {

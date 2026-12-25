@@ -11,6 +11,7 @@ use hya_bus::{
     AttachmentData, BundleAuthor, CallContext, CallError, Message, MessageId, ModelRef,
     NegotiateContext, Packet, Router, SessionId, ToolName, ToolSchema,
     conduit::{ConduitBatch, ConduitConfig, ConduitRecord},
+    context::wire_model_id,
     conversion,
     dispatch::provider::protocol,
     status::*,
@@ -593,7 +594,7 @@ impl Encoder {
         let mut reply = Packet::new(p::EncodedRequest {
             url: codec.endpoint_url(
                 input.base_url.trim_end_matches('/'),
-                bare_model(&fields.model),
+                wire_model_id(&fields.model),
             ),
             ..Default::default()
         });
@@ -601,7 +602,7 @@ impl Encoder {
             &mut reply.message,
             codec,
             required(input.authority.as_ref())?,
-            Some(bare_model(&fields.model)),
+            Some(wire_model_id(&fields.model)),
         );
         reply
             .message
@@ -671,10 +672,6 @@ impl Encoder {
         self.body = next;
         Ok(reply)
     }
-}
-
-fn bare_model(model: &ModelRef) -> &str {
-    hya_bus::context::bare_model_id(model)
 }
 
 struct DecodeSession {
@@ -1076,7 +1073,12 @@ impl<P: Providers> protocol::Handler<CallContext<'_>, AttachmentData> for Provid
         )?;
         let model = ModelRef::new(&input.model);
         let body = compact
-            .encode(&window, system.as_deref(), bare_model(&model), input.images)
+            .encode(
+                &window,
+                system.as_deref(),
+                wire_model_id(&model),
+                input.images,
+            )
             .map_err(provider_error)?;
         let mut encoded = p::EncodedRequest {
             url: compact.endpoint(input.base_url.trim_end_matches('/')),
@@ -1086,7 +1088,7 @@ impl<P: Providers> protocol::Handler<CallContext<'_>, AttachmentData> for Provid
             &mut encoded,
             codec.as_ref(),
             required(input.authority.as_ref())?,
-            Some(bare_model(&model)),
+            Some(wire_model_id(&model)),
         );
         let mut reply = Packet::new(p::CompactEncodeResponse::default());
         encoded.json_body = Some(conversion::json(&mut reply, &body)?);
