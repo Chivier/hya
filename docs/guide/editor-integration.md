@@ -150,7 +150,7 @@ resolved when the usage was recorded, not a provider invoice. See
 
 - **Streaming and replay.** Each assistant text or thought block has a stable `messageId` across streaming and `session/load`. Append chunks with the same ID to that block and display new blocks in arrival order so progress reports stay beside the relevant tool calls. User input and its attachments share one `messageId`.
 - **Unused chats leave zero clutter:** Opening the Agent panel without sending a message creates a temporary placeholder that disappears automatically when closed.
-- **Closing a tab is safe:** Closing an editor tab cancels any active turn and stops session-scoped stdio MCP servers, while leaving your background server and saved conversation intact.
+- **Closing a tab.** A clean close cancels the turn that editor started and stops its session-scoped stdio MCP servers. If the editor process dies abruptly, the daemon can keep running the turn. See [Stopping a turn after reconnecting](#stopping-a-turn-after-reconnecting).
 - **Concurrent prompts wait cleanly:** If you send a message from Zed while the same session is finishing a turn in your terminal, `hya acp` waits a moment and runs your prompt next in line.
 - **Survives `hya update` and `hya server restart`:** Both replace the background daemon with one on a new port. A running `hya acp` follows it on the next request (or starts a daemon, as at launch, if none is running), open sessions keep receiving updates, and the next prompt reattaches the session's editor MCP servers—no editor or orchestrator restart needed. A prompt that was running when the daemon stopped ends with an error; send the next one to continue. The `hya acp` process itself keeps the version it started with until the editor relaunches it.
 
@@ -240,6 +240,30 @@ reports counts for that turn, not the whole conversation: `inputTokens`,
 `totalTokens` is `inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens`.
 Unstable ACP interfaces may change upstream.
 
+### Stopping a turn after reconnecting
+
+If your editor exits abruptly during a long tool call, reopen the session with
+`session/load` and check the replayed work. If a new message is waiting for
+that turn, **Stop** (`session/cancel`) cancels only your wait. The prompt
+returns `stopReason: "cancelled"`. Hya has not submitted your message and
+will not resend it automatically.
+
+Before returning, Hya sends a `notice` to clients that support notices, or an
+`agent_message_chunk` otherwise. When the daemon confirms a running turn from
+the transcript, the update includes its ID and a command. Another client may
+still be using that turn. If you want to stop it, send the exact command as a
+new text-only `session/prompt` in the same editor session, for example
+`/hya-stop-turn U1`. This requests the same cancellation as Stop in the
+original editor, including the finite jobs and subagent work the turn awaits.
+Resend your message to continue after the command replies.
+
+The command accepts only the latest ID offered in this open session, once.
+Missing, mismatched or reused IDs return `-32602`. If the turn ends before
+the command arrives, the daemon leaves any later turn alone. The command
+itself never starts a model turn. If Hya cannot verify a target, for example
+after `session/resume` without replay, reload the transcript with `session/load`
+and check the session again.
+
 ### Provider errors and retries
 
 When the model provider rejects a request (for example HTTP 400 for
@@ -284,8 +308,8 @@ all done:
   prompt stays open for about half a second after the last turn or message in
   the session's subagent tree when it created or ran subagents. A wake-up
   turn that starts later than that is not part of the prompt.
-- `session/cancel` ends the prompt with `cancelled`, even if the model has
-  already replied and only background work remains. It stops the session's
+- Once this editor's prompt has started, `session/cancel` ends it with
+  `cancelled`, even if only background work remains. It stops the session's
   finite jobs, which then send no completion notice, stops subagent turns, and
   cancels session service work such as title generation.
 - As in the TUI, the next prompt resumes the subagent work a cancel stopped.

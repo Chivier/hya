@@ -49,6 +49,8 @@ use pb::{
     respond_interaction_request::Response as R, stream_event::Payload as P,
 };
 
+mod recovery;
+
 type Editor = ConnectionTo<Client>;
 type Live<'a> = BoxStream<'a, std::result::Result<pb::StreamFrame, SdkError>>;
 type SdkRes<T> = std::result::Result<T, SdkError>;
@@ -637,6 +639,7 @@ enum SteerTarget {
 struct ActivePrompt {
     cancel: CancellationToken,
     stopping: AtomicBool,
+    waiting: AtomicBool,
     steerable: bool,
     target: tokio::sync::watch::Sender<SteerTarget>,
 }
@@ -646,11 +649,13 @@ impl ActivePrompt {
         Arc::new(Self {
             cancel,
             stopping: AtomicBool::default(),
+            waiting: AtomicBool::default(),
             steerable,
             target,
         })
     }
     fn bind(&self, turn: &str) {
+        self.waiting.store(false, Relaxed);
         if !turn.is_empty() {
             self.target
                 .send_replace(SteerTarget::Bound(turn.to_owned()));
@@ -716,6 +721,8 @@ struct Session {
     peers: Option<Peers>,
     config: Mutex<Config>,
     commands: Vec<String>,
+    /// Offered after cancelling a wait, scoped to this open ACP session.
+    stop_target: Mutex<Option<String>>,
     _watch: DropGuard,
 }
 impl Session {
@@ -1138,6 +1145,11 @@ impl Agent {
         self.work.spawn(async move {
             let rc = rp.cancellation();
             let run = async {
+                if let pb::create_turn_request::Kind::Command(cmd) = &kind
+                    && cmd.command == recovery::COMMAND
+                {
+                    return recovery::stop(&s, &c, &cmd.arguments, &cancel).await;
+                }
                 // Reattaching editor MCP servers waits for the daemon to start them.
                 tokio::select! {
                     biased;
@@ -1150,6 +1162,14 @@ impl Agent {
             let r = tokio::select! { r = &mut run => r, () = rc.cancelled() => { cancel.cancel(); run.await } };
             if r.as_ref().is_err_and(is_auth_required) {
                 agent.refresh_auth(&c).await;
+            }
+            if prompt.waiting.load(Relaxed)
+                && prompt.stopping.load(Relaxed)
+                && r.is_ok()
+                && !agent.shutdown.is_cancelled()
+                && !s.is_closed()
+            {
+                recovery::cancelled_wait(&s, &c, wants).await;
             }
             let mut a = lock(&s.active);
             let _ = rp.respond_with_result(r);
@@ -1380,7 +1400,9 @@ impl Agent {
             .await?;
             let (mut cmds, mut names) = (Vec::new(), Vec::new());
             for c in raw {
-                if c.scope == "builtin" && TUI_COMMANDS.contains(&c.name.as_str()) {
+                if c.name == recovery::COMMAND
+                    || c.scope == "builtin" && TUI_COMMANDS.contains(&c.name.as_str())
+                {
                     continue;
                 }
                 let i = ne(&c.argument_hint)
@@ -1392,6 +1414,8 @@ impl Agent {
                 names.push("compact".into());
                 cmds.push(AvailableCommand::new("compact", "Compact the context"));
             }
+            names.push(recovery::COMMAND.into());
+            cmds.push(recovery::command());
             let workdir = PathBuf::from(&info.workdir);
             let mut replay = Vec::new();
             let mut u = Updates(workdir.clone(), HashMap::new(), HashMap::new());
@@ -1507,6 +1531,7 @@ impl Agent {
                 stopping: AtomicBool::default(),
                 peers,
                 commands: names,
+                stop_target: Mutex::default(),
                 config: Mutex::new(cfg),
                 _watch: stop.clone().drop_guard(),
             });
@@ -2314,6 +2339,7 @@ async fn run_turn(
             match create_turn(session, &sdk, kind.clone(), None).await {
                 Ok(t) => break 'admit t,
                 Err(SdkError::Api { code, .. }) if code == "session_busy" => {
+                    prompt.waiting.store(true, Relaxed);
                     // Only the admitted prompt drives interactions. Check on each
                     // retry since the running turn can ask after we start waiting.
                     let pending = tokio::select! {
@@ -4345,6 +4371,7 @@ mod tests {
                 peers: None,
                 config: Mutex::default(),
                 commands: Vec::new(),
+                stop_target: Mutex::default(),
                 _watch: CancellationToken::new().drop_guard(),
             }),
         );
@@ -4724,6 +4751,7 @@ mod tests {
             peers: None,
             config: Mutex::default(),
             commands: Vec::new(),
+            stop_target: Mutex::default(),
             _watch: CancellationToken::new().drop_guard(),
         })
     }
@@ -5764,6 +5792,7 @@ mod tests {
             peers: None,
             config: Mutex::default(),
             commands: Vec::new(),
+            stop_target: Mutex::default(),
             _watch: CancellationToken::new().drop_guard(),
         };
         let mut out = Output::new(&session, editor, "U1".into(), 0, 0);

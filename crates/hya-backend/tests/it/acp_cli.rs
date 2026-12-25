@@ -2637,6 +2637,168 @@ return { local, localAgain: local, a, b };
         Ok(())
     }
 
+    fn recovery_session(background: bool) -> ConvResult<(Env, String, u64, String)> {
+        let model = ModelServer::start(move |request, responder| {
+            if request.is_title() {
+                responder.text("Recovery", None);
+            } else if request.has_user_text("RETRY") {
+                responder.text("Continued", None);
+            } else if request.has_user_text("SUCCESSOR") && request.tool_results("next").is_empty()
+            {
+                responder.tool_call(
+                    "next",
+                    "bash",
+                    &json!({"command": gate_command("next", "NEXT")}),
+                    None,
+                );
+            } else if request.tool_results("first").is_empty() {
+                responder.tool_call(
+                    "first",
+                    "bash",
+                    &json!({
+                        "command": gate_command("first", "FIRST"), "background": background
+                    }),
+                    None,
+                );
+            } else {
+                responder.text("Gate started", None);
+            }
+        })?;
+        let mut env = Env::start("hya-acp-recovery", model, None)?;
+        let session = env.session(json!([]))?;
+        let prompt = env.conv.request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_blocks("FIRST")}),
+        )?;
+        wait_file(&env.work.join("first.starts"), Duration::from_secs(30))?;
+        let turn = wait_user_message_id(&env.url, &session, Duration::from_secs(10))?;
+        Ok((env, session, prompt, turn))
+    }
+
+    fn cancel_wait(env: &Env, session: &str, turn: &str) -> ConvResult<Conversation> {
+        let mut other = Conversation::start(&env._scratch, &env._scratch.0.join("acp.sqlite"))?;
+        let loaded = other.request(
+            "session/load",
+            json!({"sessionId": session, "cwd": env.work, "mcpServers": []}),
+        )?;
+        let response = other.wait_response(loaded, Duration::from_secs(20))?;
+        assert!(response.get("result").is_some(), "{response}");
+        // Replay exposes the ID, but loading a session alone grants no stop action.
+        let command = format!("/hya-stop-turn {turn}");
+        let early = other.acp.prompt(session, &command, None)?;
+        assert_eq!(
+            early.response["error"]["code"], -32602,
+            "{}",
+            early.response
+        );
+        let prompt = other.request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_blocks("WAITING")}),
+        )?;
+        other.drain_for(Duration::from_millis(500))?;
+        assert!(!other.responses.contains_key(&prompt));
+        let start = other.frames.len();
+        other.notify("session/cancel", json!({"sessionId": session}))?;
+        let response = other.wait_response(prompt, Duration::from_secs(5))?;
+        assert_eq!(response["result"]["stopReason"], "cancelled", "{response}");
+        let text = agent_text(&other.frames[start..], session);
+        assert!(
+            text.contains("not submitted")
+                && text.contains("still running")
+                && text.contains(&format!("/hya-stop-turn {turn}")),
+            "{text}"
+        );
+        assert_eq!(response_count(&other.frames, prompt), 1);
+        Ok(other)
+    }
+
+    #[test]
+    fn acp_recovery_stops_only_the_offered_turn_after_process_loss() -> crate::common::TestResult {
+        let (mut env, session, _, turn) = recovery_session(false)?;
+        env.conv.acp.child.kill()?;
+        env.conv.acp.child.wait()?;
+        let mut other = cancel_wait(&env, &session, &turn)?;
+        let command = format!("/hya-stop-turn {turn}");
+        other.notify("session/cancel", json!({"sessionId": session}))?;
+        for invalid in ["/hya-stop-turn", "/hya-stop-turn wrong"] {
+            let reply = other.acp.prompt(&session, invalid, None)?;
+            assert_eq!(
+                reply.response["error"]["code"], -32602,
+                "{}",
+                reply.response
+            );
+        }
+        let steer = other.request(
+            "_session/steering",
+            steer_text_params(&session, &command, None, None, None),
+        )?;
+        let response = other.wait_response(steer, Duration::from_secs(5))?;
+        assert_eq!(steer_reason(&response).as_deref(), Some("notSteerable"));
+        let (_, info) = http_json(&env.url, "GET", &format!("/v2/sessions/{session}"), None)?;
+        assert_eq!(info["busy"], true, "{info}");
+        let stopped = other.acp.prompt(&session, &command, None)?;
+        assert_eq!(stopped.response["result"]["stopReason"], "end_turn");
+        assert!(
+            stopped.text.contains("Cancellation requested"),
+            "{}",
+            stopped.text
+        );
+        let retry = other.request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_blocks("RETRY")}),
+        )?;
+        let response = other.wait_response(retry, Duration::from_secs(10))?;
+        assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+        assert!(agent_text(&other.frames, &session).contains("Continued"));
+        let events = session_events(&env.url, &session)?;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["messageStarted"]["role"] == "ROLE_USER")
+                .count(),
+            2,
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["messageFinished"]["finish"] == "FINISH_REASON_CANCELLED"),
+            "{events:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn acp_recovery_wait_cancel_spares_live_background_work_and_stale_stop_spares_successor()
+    -> crate::common::TestResult {
+        let (mut env, session, prompt, turn) = recovery_session(true)?;
+        let timeout = Duration::from_secs(20);
+        env.conv.wait_frame("background reply", timeout, |f| {
+            is_agent_text(f, &session, "Gate started")
+        })?;
+        let mut other = cancel_wait(&env, &session, &turn)?;
+        std::fs::write(env.work.join("first.release"), "open")?;
+        let finished = env.conv.wait_response(prompt, timeout)?;
+        assert_eq!(finished["result"]["stopReason"], "end_turn", "{finished}");
+        assert!(env.work.join("first.done").exists());
+
+        let next = env.conv.request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_blocks("SUCCESSOR")}),
+        )?;
+        wait_file(&env.work.join("next.starts"), timeout)?;
+        let command = format!("/hya-stop-turn {turn}");
+        let stale = other.acp.prompt(&session, &command, None)?;
+        assert!(stale.text.contains("no longer current"), "{}", stale.text);
+        let duplicate = other.acp.prompt(&session, &command, None)?;
+        assert_eq!(duplicate.response["error"]["code"], -32602);
+        std::fs::write(env.work.join("next.release"), "open")?;
+        let finished = env.conv.wait_response(next, timeout)?;
+        assert_eq!(finished["result"]["stopReason"], "end_turn", "{finished}");
+        assert!(env.work.join("next.done").exists());
+        Ok(())
+    }
+
     #[test]
     fn acp_steer_new_turn_reattaches_editor_mcp_after_daemon_restart() -> crate::common::TestResult
     {
