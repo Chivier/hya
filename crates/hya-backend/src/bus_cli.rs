@@ -428,6 +428,12 @@ pub(crate) fn format_mount_inspect(resp: &pb::InspectMountResponse) -> String {
             let _ = writeln!(out, "  ! [{}] {}", status_label(c.status), c.reason);
         }
     }
+    if !resp.diagnostics.is_empty() {
+        let _ = writeln!(out, "\nDiagnostics:");
+        for d in &resp.diagnostics {
+            let _ = writeln!(out, "  ! [{}] {}", d.code, d.message);
+        }
+    }
     out
 }
 
@@ -877,11 +883,22 @@ mod tests {
 
         let inspect = format_mount_inspect(&pb::InspectMountResponse {
             mount: Some(entry("hya.tool/read")),
+            diagnostics: vec![pb::BusDiagnostic {
+                point: "hya.tool/read".into(),
+                code: "source_isolated".into(),
+                message: "source `acme/bad` isolated: protected tool `read` cannot be masked"
+                    .into(),
+                providers: vec!["acme/bad".into()],
+            }],
             ..Default::default()
         });
         assert!(inspect.contains(&format!("Order:    {order}")), "{inspect}");
         assert!(
             inspect.contains("[candidate, project, scoped, static, unavailable]"),
+            "{inspect}"
+        );
+        assert!(
+            inspect.contains("[source_isolated] source `acme/bad` isolated"),
             "{inspect}"
         );
     }

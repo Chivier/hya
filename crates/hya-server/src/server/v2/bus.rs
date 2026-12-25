@@ -277,6 +277,18 @@ pub fn diagnostics_to_pb(
                     providers: vec![skipped_provider.clone()],
                 });
             }
+            MountDiagnostic::SourceIsolated {
+                provider_id,
+                point,
+                reason,
+            } => {
+                notes.push(pb::BusDiagnostic {
+                    point: point.clone(),
+                    code: "source_isolated".into(),
+                    message: format!("source `{provider_id}` isolated: {reason}"),
+                    providers: vec![provider_id.clone()],
+                });
+            }
         }
     }
     conflicts.sort_by(|a, b| a.point.cmp(&b.point));
@@ -1235,5 +1247,22 @@ mod tests {
         );
         // Without any available provider, the highest one is still tried.
         assert_eq!(shown([false; 3]).0, "acme/peek");
+    }
+
+    #[test]
+    fn source_isolated_diagnostic_maps_to_pb_bus_diagnostic() {
+        let table = BusMountTable::build(vec![api_node("hya/files")], &BTreeMap::new())
+            .with_extra_diagnostics(vec![MountDiagnostic::SourceIsolated {
+                provider_id: "acme/bad".into(),
+                point: "hya.tool/read".into(),
+                reason: "source bundle:acme/bad: protected tool `read` cannot be masked".into(),
+            }]);
+        let (conflicts, diags) = diagnostics_to_pb(table.diagnostics(), &table);
+        assert!(conflicts.is_empty());
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].code, "source_isolated");
+        assert_eq!(diags[0].point, "hya.tool/read");
+        assert_eq!(diags[0].providers, vec!["acme/bad"]);
+        assert!(diags[0].message.contains("protected tool `read`"));
     }
 }

@@ -306,13 +306,36 @@ impl RuntimeReconciler {
             Ok(src) => {
                 let digest = src.declaration_digest();
                 let before = self.registry.effective_manifest().generation;
-                self.registry
+                let provider_id = src.provider_label();
+                let res = self
+                    .registry
                     .refresh(|c| c.upsert_sources(vec![src]))
                     .map(|g| {
                         published = (g != before).then_some(g);
                         Some(digest)
                     })
-                    .map_err(ReconcileError::Runtime)
+                    .map_err(ReconcileError::Runtime);
+                if let Err(err) = &res
+                    && id.kind() == RuntimeSourceKind::Plugin
+                {
+                    let iso = crate::engine::IsolatedSource {
+                        id: id.clone(),
+                        provider_id: provider_id.clone(),
+                        point: format!("source/{provider_id}"),
+                        reason: err.to_string(),
+                    };
+                    tracing::warn!(
+                        source = %iso.id,
+                        provider = %iso.provider_id,
+                        reason = %iso.reason,
+                        "isolated invalid plugin source"
+                    );
+                    let _ = self.registry.refresh(|c| {
+                        c.record_isolated_source(iso);
+                        Ok(())
+                    });
+                }
+                res
             }
         };
         state.attempt.remove(&id);

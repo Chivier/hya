@@ -13,17 +13,17 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::plugin::bus_stream::{
-    BUS_STREAM_RECORD_BYTES, BusReverseHandler, BusStreamHandle, BusStreams, METHOD_BUS_DISCOVER,
-    METHOD_BUS_INVOKE, METHOD_BUS_INVOKE_NEXT, METHOD_BUS_STREAM_CLOSE, METHOD_BUS_STREAM_CREDIT,
-    METHOD_BUS_STREAM_FRAME, METHOD_BUS_STREAM_OPEN, OVERSIZED_RECORD, decode_frame, fail_stream,
-    frame_line_bytes, register_stream,
+    BUS_STREAM_RECORD_BYTES, BusCallScope, BusScopeLease, BusScopes, BusStreamHandle, BusStreams,
+    METHOD_BUS_DISCOVER, METHOD_BUS_INVOKE, METHOD_BUS_INVOKE_NEXT, METHOD_BUS_STREAM_CLOSE,
+    METHOD_BUS_STREAM_CREDIT, METHOD_BUS_STREAM_FRAME, METHOD_BUS_STREAM_OPEN, OVERSIZED_RECORD,
+    decode_frame, fail_stream, frame_line_bytes, register_stream,
 };
 use crate::plugin::child_io::codec::{FrameError, MAX_LINE_BYTES};
 use crate::plugin::child_io::rpc::scope_reverse_rpc;
 use crate::plugin::child_io::writer::WriterLane;
 use crate::plugin::child_io::{ChildReaper, SpawnedHandler, StdioTransport, lock, spawn_child};
 use crate::plugin::messages::{
-    ActivationMetadata, ApiRequestParams, ApiRequestResult, BusStreamOpenParams,
+    ActivationMetadata, ApiRequestParams, ApiRequestResult, BusInvokeParams, BusStreamOpenParams,
     BusStreamOpenResult, FULL_HISTORY_FRAME_BYTES, HostCapabilityParams, HostInfo,
     InitializeParams, InitializeResult, METHOD_API_REQUEST, METHOD_HOST_CAPABILITY,
     METHOD_INITIALIZE, METHOD_PROVIDER_MODELS, METHOD_PROVIDER_OAUTH_EXCHANGE,
@@ -45,6 +45,18 @@ use hya_plugin_wire::PluginError;
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Reverse handler attached to a [`PluginClient`] for JS -> host `bus/*` requests.
+#[async_trait]
+pub trait BusReverseHandler: Send + Sync {
+    async fn handle_bus(
+        &self,
+        method: &str,
+        params: Value,
+        scope: Option<BusCallScope>,
+        client: &PluginClient,
+    ) -> Result<Value, JsonRpcError>;
+}
 
 /// The child's reader must not wait for the child's input pipe.
 fn notify_later(writer: &WriterLane, notice: JsonRpcNotification) -> Option<SpawnedHandler> {
@@ -222,6 +234,7 @@ impl Drop for CapabilityLease {
 pub struct PluginClient {
     io: Arc<StdioTransport<PluginError>>,
     capabilities: Capabilities,
+    bus_scopes: BusScopes,
     provider_streams: ProviderStreams,
     bus_streams: BusStreams,
     bus_handler: Arc<StdMutex<Option<Arc<dyn BusReverseHandler>>>>,
@@ -358,6 +371,9 @@ impl PluginClient {
     ) -> Self {
         let capabilities: Capabilities = Arc::default();
         let caps = capabilities.clone();
+        let bus_scopes: BusScopes = Arc::default();
+        let bscopes = bus_scopes.clone();
+        let close_bscopes = bus_scopes.clone();
         let provider_streams: ProviderStreams = Arc::new(StdMutex::new(Some(HashMap::new())));
         let streams = provider_streams.clone();
         let close_streams = provider_streams.clone();
@@ -370,7 +386,7 @@ impl PluginClient {
         let io = StdioTransport::new_with_hooks(
             r,
             w,
-            move |bytes, pri, closer| {
+            move |bytes, pri, closer, weak_io| {
                 let line =
                     std::str::from_utf8(bytes).map_err(|e| PluginError::Json(e.to_string()))?;
                 if line.is_empty() {
@@ -449,11 +465,17 @@ impl PluginClient {
                             .as_u64()
                             .and_then(|v| u32::try_from(v).ok())
                             .ok_or_else(|| PluginError::Json("invalid bus stream credit".into()))?;
-                        if credit > 0
+                        let byte_credit = match n.params.get("byte_credit") {
+                            None | Some(Value::Null) => None,
+                            Some(v) => Some(v.as_u64().ok_or_else(|| {
+                                PluginError::Json("invalid bus stream byte_credit".into())
+                            })?),
+                        };
+                        if (credit > 0 || byte_credit.is_some_and(|b| b > 0))
                             && let Some(map) = lock(&bstreams).as_mut()
                             && let Some(stream) = map.get(stream_id)
                         {
-                            stream.grant_send_credits(credit);
+                            stream.grant_send_credits(credit, byte_credit);
                         }
                         return Ok(None);
                     }
@@ -483,15 +505,99 @@ impl PluginClient {
                                 | METHOD_BUS_STREAM_OPEN
                         ) =>
                     {
-                        let (pri, bhandler, closer) =
-                            (pri.clone(), bhandler.clone(), closer.clone());
+                        let (
+                            pri,
+                            bhandler,
+                            closer,
+                            bscopes,
+                            caps_ref,
+                            pstreams_ref,
+                            bstreams_ref,
+                            weak_io,
+                        ) = (
+                            pri.clone(),
+                            bhandler.clone(),
+                            closer.clone(),
+                            bscopes.clone(),
+                            caps.clone(),
+                            streams.clone(),
+                            bstreams.clone(),
+                            weak_io.clone(),
+                        );
                         return Ok(Some(Box::pin(async move {
                             let handler = lock(&bhandler).clone();
                             let resp = match handler {
-                                Some(h) => match h.handle_bus(&r.method, r.params).await {
-                                    Ok(val) => JsonRpcResponse::ok(r.id, val),
-                                    Err(err) => JsonRpcResponse::err(r.id, err.code, err.message),
-                                },
+                                Some(h) => {
+                                    let token = r
+                                        .params
+                                        .get("host_capability")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty());
+                                    let resolved_scope = match token {
+                                        Some(tok) => match lock(&bscopes).get(tok).cloned() {
+                                            Some(scope) if scope.cancel.is_cancelled() => {
+                                                Err(JsonRpcError {
+                                                    code: -32004,
+                                                    message: "bus call cancelled".into(),
+                                                    data: Some(json!({
+                                                        "bus_status": 1,
+                                                        "status_name": "CANCELLED",
+                                                    })),
+                                                })
+                                            }
+                                            Some(scope) => Ok(Some(scope)),
+                                            None => Err(JsonRpcError {
+                                                code: codes::PERMISSION_DENIED,
+                                                message: "invalid or expired host_capability token"
+                                                    .into(),
+                                                data: Some(json!({
+                                                    "bus_status": 7,
+                                                    "status_name": "PERMISSION_DENIED",
+                                                })),
+                                            }),
+                                        },
+                                        None => Ok(None),
+                                    };
+                                    match resolved_scope {
+                                        Err(err) => JsonRpcResponse::from_error(r.id, err),
+                                        Ok(scope) => match weak_io.upgrade() {
+                                            None => JsonRpcResponse::from_error(
+                                                r.id,
+                                                JsonRpcError {
+                                                    code: -32014,
+                                                    message: "plugin connection closed".into(),
+                                                    data: Some(json!({
+                                                        "bus_status": 14,
+                                                        "status_name": "UNAVAILABLE",
+                                                    })),
+                                                },
+                                            ),
+                                            Some(io) => {
+                                                let bus_client = PluginClient {
+                                                    io,
+                                                    capabilities: caps_ref,
+                                                    bus_scopes: bscopes,
+                                                    provider_streams: pstreams_ref,
+                                                    bus_streams: bstreams_ref,
+                                                    bus_handler: bhandler,
+                                                };
+                                                match scope_reverse_rpc(h.handle_bus(
+                                                    &r.method,
+                                                    r.params,
+                                                    scope,
+                                                    &bus_client,
+                                                ))
+                                                .await
+                                                {
+                                                    Ok(val) => JsonRpcResponse::ok(r.id, val),
+                                                    Err(err) => {
+                                                        JsonRpcResponse::from_error(r.id, err)
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    }
+                                }
                                 None => JsonRpcResponse::err(
                                     r.id,
                                     codes::METHOD_NOT_FOUND,
@@ -524,6 +630,9 @@ impl PluginClient {
             },
             move |err| {
                 let reason = err.to_string();
+                for (_, scope) in lock(&close_bscopes).drain() {
+                    scope.cancel.cancel();
+                }
                 for (_, tx) in lock(&close_streams).take().into_iter().flatten() {
                     tx.finish(ProviderStreamFrame::Closed(reason.clone()));
                 }
@@ -535,6 +644,7 @@ impl PluginClient {
         Self {
             io,
             capabilities,
+            bus_scopes,
             provider_streams,
             bus_streams,
             bus_handler,
@@ -617,32 +727,72 @@ impl PluginClient {
         capability: Option<Arc<dyn HostCapabilityHandler>>,
         timeout: Duration,
     ) -> Result<ToolCallReply, PluginError> {
+        self.call_tool_scoped(tool, session, call, input, capability, None, timeout)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_tool_scoped(
+        &self,
+        tool: &str,
+        session: SessionId,
+        call: ToolCallId,
+        input: Value,
+        capability: Option<Arc<dyn HostCapabilityHandler>>,
+        bus_scope: Option<BusCallScope>,
+        timeout: Duration,
+    ) -> Result<ToolCallReply, PluginError> {
         let lease = capability
             .map(|h| self.register_capability(Some(session), call, h))
             .transpose()?;
+        let bus_lease = match (lease.as_ref(), bus_scope) {
+            (Some(cap_lease), Some(scope)) => {
+                Some(self.bind_bus_scope(cap_lease.1.clone(), scope, true))
+            }
+            (None, Some(scope)) => Some(self.register_bus_scope(scope)?),
+            (_, None) => None,
+        };
+        let token = lease
+            .as_ref()
+            .map(|l| l.1.clone())
+            .or_else(|| bus_lease.as_ref().map(|l| l.token().to_owned()));
         let params = to_json(ToolCallParams {
             tool: tool.into(),
             session,
             call,
             input,
-            host_capability: lease.as_ref().map(|l| l.1.clone()),
+            host_capability: token,
         })?;
         let val = self.call(METHOD_TOOL_CALL, params, timeout).await;
+        drop(bus_lease);
         drop(lease);
         from_json(val?)
     }
 
     pub async fn request_api(
         &self,
-        mut params: ApiRequestParams,
+        params: ApiRequestParams,
         handler: Arc<dyn HostCapabilityHandler>,
         timeout: Duration,
     ) -> Result<ApiRequestResult, PluginError> {
+        self.request_api_scoped(params, handler, None, timeout)
+            .await
+    }
+
+    pub async fn request_api_scoped(
+        &self,
+        mut params: ApiRequestParams,
+        handler: Arc<dyn HostCapabilityHandler>,
+        bus_scope: Option<BusCallScope>,
+        timeout: Duration,
+    ) -> Result<ApiRequestResult, PluginError> {
         let lease = self.register_capability(params.session, params.call, handler)?;
+        let bus_lease = bus_scope.map(|scope| self.bind_bus_scope(lease.1.clone(), scope, true));
         params.host_capability = lease.1.clone();
         let res = self
             .call(METHOD_API_REQUEST, to_json(params)?, timeout)
             .await;
+        drop(bus_lease);
         drop(lease);
         from_json(res?)
     }
@@ -657,12 +807,14 @@ impl PluginClient {
             return Err(PluginError::Closed);
         }
         let mut caps = lock(&self.capabilities);
+        let bscopes = lock(&self.bus_scopes);
         let token = loop {
             let c = ToolCallId::new().to_string();
-            if !caps.contains_key(&c) {
+            if !caps.contains_key(&c) && !bscopes.contains_key(&c) {
                 break c;
             }
         };
+        drop(bscopes);
         caps.insert(
             token.clone(),
             RegisteredCapability {
@@ -675,6 +827,37 @@ impl PluginClient {
         Ok(CapabilityLease(self.capabilities.clone(), token))
     }
 
+    /// Mint a fresh single-call scoped `host_capability` token bound to `scope`.
+    pub fn register_bus_scope(&self, scope: BusCallScope) -> Result<BusScopeLease, PluginError> {
+        if self.is_closed() {
+            return Err(PluginError::Closed);
+        }
+        let caps = lock(&self.capabilities);
+        let mut bscopes = lock(&self.bus_scopes);
+        let token = loop {
+            let c = ToolCallId::new().to_string();
+            if !caps.contains_key(&c) && !bscopes.contains_key(&c) {
+                break c;
+            }
+        };
+        bscopes.insert(token.clone(), scope);
+        Ok(BusScopeLease::new(
+            Arc::clone(&self.bus_scopes),
+            token,
+            true,
+        ))
+    }
+
+    fn bind_bus_scope(
+        &self,
+        token: String,
+        scope: BusCallScope,
+        cancel_on_drop: bool,
+    ) -> BusScopeLease {
+        lock(&self.bus_scopes).insert(token.clone(), scope);
+        BusScopeLease::new(Arc::clone(&self.bus_scopes), token, cancel_on_drop)
+    }
+
     pub async fn notify(&self, m: &str, p: Value) -> Result<(), PluginError> {
         self.io.notify(m, p).await
     }
@@ -684,9 +867,31 @@ impl PluginClient {
         *lock(&self.bus_handler) = Some(handler);
     }
 
+    #[must_use]
+    pub fn has_bus_handler(&self) -> bool {
+        lock(&self.bus_handler).is_some()
+    }
+
     /// Invoke a mount point on this JS `ProcessBus` v2 child.
     pub async fn bus_invoke(&self, params: Value, timeout: Duration) -> Result<Value, PluginError> {
         self.call(METHOD_BUS_INVOKE, params, timeout).await
+    }
+
+    /// Invoke a mount point on this JS `ProcessBus` v2 child with a scoped
+    /// `host_capability` token bound for the duration of the call.
+    pub async fn bus_invoke_scoped(
+        &self,
+        mut params: BusInvokeParams,
+        scope: BusCallScope,
+        timeout: Duration,
+    ) -> Result<Value, PluginError> {
+        let lease = self.register_bus_scope(scope)?;
+        params.host_capability = Some(lease.token().to_owned());
+        let res = self
+            .call(METHOD_BUS_INVOKE, to_json(params)?, timeout)
+            .await;
+        drop(lease);
+        res
     }
 
     /// Open a credit-windowed bidirectional bus stream with this JS child.
@@ -698,6 +903,22 @@ impl PluginClient {
         record_bytes: usize,
         timeout: Duration,
     ) -> Result<BusStreamHandle, PluginError> {
+        let byte_window = params.initial_byte_credit;
+        self.open_bus_stream_scoped(params, None, record_bytes, byte_window, timeout)
+            .await
+    }
+
+    /// Open a credit-windowed bidirectional bus stream with optional scoped
+    /// `host_capability` token (kept alive for the full stream lifetime) and
+    /// dual frame + byte flow control.
+    pub async fn open_bus_stream_scoped(
+        &self,
+        mut params: BusStreamOpenParams,
+        scope: Option<BusCallScope>,
+        record_bytes: usize,
+        byte_window: Option<u64>,
+        timeout: Duration,
+    ) -> Result<BusStreamHandle, PluginError> {
         let record_bytes = record_bytes.min(BUS_STREAM_RECORD_BYTES);
         self.io
             .raise_notification_limit(frame_line_bytes(record_bytes));
@@ -706,12 +927,18 @@ impl PluginClient {
             .stream_id
             .clone()
             .ok_or_else(|| PluginError::Json("missing bus stream_id".into()))?;
+        let lease = scope.map(|s| self.register_bus_scope(s)).transpose()?;
+        if let Some(ref l) = lease {
+            params.host_capability = Some(l.token().to_owned());
+        }
         let (handle, active) = BusStreamHandle::new(
             stream_id.clone(),
             Arc::clone(&self.io),
             Arc::clone(&self.bus_streams),
             window,
+            byte_window,
             record_bytes,
+            lease,
         );
         register_stream(&self.bus_streams, stream_id.clone(), active)?;
         let res = self
@@ -721,7 +948,7 @@ impl PluginClient {
                 let reply: BusStreamOpenResult = serde_json::from_value(reply)
                     .map_err(|e| PluginError::Json(format!("invalid bus stream reply: {e}")))?;
                 if reply.stream_id == stream_id {
-                    Ok(reply.initial_credit)
+                    Ok((reply.initial_credit, reply.initial_byte_credit))
                 } else {
                     Err(PluginError::Json(
                         "bus stream reply names another stream".into(),
@@ -729,7 +956,47 @@ impl PluginClient {
                 }
             });
         // Dropping the handle on failure removes the stream and tells the child.
-        handle.grant_initial_send_credit(res?);
+        let (peer_credit, peer_byte_credit) = res?;
+        handle.grant_initial_send_credit(peer_credit, peer_byte_credit);
+        Ok(handle)
+    }
+
+    /// Check whether a bus stream with `stream_id` is already active on this client.
+    pub fn has_bus_stream(&self, stream_id: &str) -> bool {
+        let guard = self
+            .bus_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()
+            .is_some_and(|map| map.contains_key(stream_id))
+    }
+
+    /// Register a caller-initiated `bus/stream_open` stream on this JS child
+    /// before replying with `BusStreamOpenResult`.
+    pub fn accept_incoming_bus_stream(
+        &self,
+        stream_id: String,
+        host_frame_window: u32,
+        host_byte_window: Option<u64>,
+        peer_frame_credit: u32,
+        peer_byte_credit: Option<u64>,
+        record_bytes: usize,
+    ) -> Result<BusStreamHandle, PluginError> {
+        let record_bytes = record_bytes.min(BUS_STREAM_RECORD_BYTES);
+        self.io
+            .raise_notification_limit(frame_line_bytes(record_bytes));
+        let (handle, active) = BusStreamHandle::new(
+            stream_id.clone(),
+            Arc::clone(&self.io),
+            Arc::clone(&self.bus_streams),
+            host_frame_window,
+            host_byte_window,
+            record_bytes,
+            None,
+        );
+        register_stream(&self.bus_streams, stream_id, active)?;
+        handle.grant_initial_send_credit(peer_frame_credit, peer_byte_credit);
         Ok(handle)
     }
 
@@ -1096,6 +1363,7 @@ mod tests {
                         exact: None,
                         preferred_provider: None,
                         initial_credit: 2,
+                        initial_byte_credit: None,
                         metadata: json!({ "tag": "m" }),
                         session: None,
                         host_capability: None,
@@ -1156,6 +1424,7 @@ mod tests {
             exact: None,
             preferred_provider: None,
             initial_credit: 2,
+            initial_byte_credit: None,
             metadata: Value::Null,
             session: None,
             host_capability: None,
@@ -1256,6 +1525,7 @@ mod tests {
             exact: None,
             preferred_provider: None,
             initial_credit: credit,
+            initial_byte_credit: None,
             metadata: serde_json::Value::Null,
             session: None,
             host_capability: None,
@@ -1477,6 +1747,145 @@ mod tests {
             Some(BusStreamEvent::Data(bus_frame(1, 1)))
         );
         assert!(!client.is_closed());
+    }
+
+    #[tokio::test]
+    async fn bus_stream_end_drains_blocked_send_and_aborts_on_close() {
+        let (client, mut child) = Child::connect();
+
+        // (a) Concurrent `end()` waits for an already-admitted `send()` blocked
+        // on credit, rejects any later `send()`, and emits data before `end`.
+        let (sender, _receiver) = child.open(&client, "drain", 1, 1024).await.split();
+        sender.send(&bus_frame(1, 1)).await.unwrap();
+        assert_eq!(child.next().await["params"]["seq"], 1);
+
+        let frame2 = bus_frame(2, 1);
+        let send2 = sender.send(&frame2);
+        tokio::pin!(send2);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut send2)
+                .await
+                .is_err(),
+            "send(seq=2) must block when frame credit is exhausted"
+        );
+
+        let end3 = sender.end(3);
+        tokio::pin!(end3);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut end3)
+                .await
+                .is_err(),
+            "end(3) must wait for in-flight send(seq=2) to finish"
+        );
+
+        assert!(
+            matches!(
+                sender.send(&bus_frame(4, 1)).await,
+                Err(PluginError::Closed)
+            ),
+            "send(seq=4) after end(3) must fail immediately"
+        );
+
+        child
+            .write(
+                r#"{"jsonrpc":"2.0","method":"bus/stream_credit","params":{"stream_id":"drain","credit":1}}"#,
+            )
+            .await;
+
+        let (send2_res, end3_res) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send2, end3) })
+                .await
+                .expect("granting credit must complete both send(seq=2) and end(3)");
+        send2_res.expect("blocked send(seq=2) must succeed once credit arrives");
+        end3_res.expect("end(3) must succeed after send(seq=2) flushes");
+
+        let first = child.next().await;
+        assert_eq!(first["method"], "bus/stream_frame");
+        assert_eq!(first["params"]["stream_id"], "drain");
+        assert_eq!(first["params"]["seq"], 2);
+        assert_eq!(first["params"]["payload_base64"], "eA==");
+        assert!(first["params"].get("end").is_none());
+
+        let second = child.next().await;
+        assert_eq!(second["method"], "bus/stream_frame");
+        assert_eq!(
+            second["params"],
+            json!({ "stream_id": "drain", "seq": 3, "end": true })
+        );
+
+        // (b) Local `close()` aborts both a blocked `send()` and waiting `end()`
+        // promptly without granting credit or emitting `end: true`.
+        let (sender_b, _receiver_b) = child.open(&client, "abort", 1, 1024).await.split();
+        sender_b.send(&bus_frame(1, 1)).await.unwrap();
+        assert_eq!(child.next().await["params"]["seq"], 1);
+
+        let frame_b2 = bus_frame(2, 1);
+        let send_b2 = sender_b.send(&frame_b2);
+        tokio::pin!(send_b2);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut send_b2)
+                .await
+                .is_err()
+        );
+
+        let end_b3 = sender_b.end(3);
+        tokio::pin!(end_b3);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut end_b3)
+                .await
+                .is_err()
+        );
+
+        sender_b.close(0, None);
+        let (send_b2_res, end_b3_res) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(send_b2, end_b3)
+        })
+        .await
+        .expect("close() must abort blocked send() and waiting end() promptly");
+        assert!(matches!(send_b2_res, Err(PluginError::Closed)));
+        assert!(matches!(end_b3_res, Err(PluginError::Closed)));
+
+        let close_note = child.next().await;
+        assert_eq!(close_note["method"], "bus/stream_close");
+        assert_eq!(close_note["params"]["stream_id"], "abort");
+
+        // (c) Peer `bus/stream_close` (dropping ActiveBusStream) also aborts
+        // both blocked `send()` and waiting `end()` promptly.
+        let (sender_c, _receiver_c) = child.open(&client, "peer-abort", 1, 1024).await.split();
+        sender_c.send(&bus_frame(1, 1)).await.unwrap();
+        assert_eq!(child.next().await["params"]["seq"], 1);
+
+        let frame_c2 = bus_frame(2, 1);
+        let send_c2 = sender_c.send(&frame_c2);
+        tokio::pin!(send_c2);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut send_c2)
+                .await
+                .is_err()
+        );
+
+        let end_c3 = sender_c.end(3);
+        tokio::pin!(end_c3);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut end_c3)
+                .await
+                .is_err()
+        );
+
+        child
+            .write(
+                r#"{"jsonrpc":"2.0","method":"bus/stream_close","params":{"stream_id":"peer-abort","code":0}}"#,
+            )
+            .await;
+        let (send_c2_res, end_c3_res) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(send_c2, end_c3)
+        })
+        .await
+        .expect("peer close must abort blocked send() and waiting end() promptly");
+        assert!(matches!(send_c2_res, Err(PluginError::Closed)));
+        assert!(matches!(end_c3_res, Err(PluginError::Closed)));
+
+        client.shutdown().await;
     }
 
     async fn shutdown_joins_child_host_capability_requests() {
@@ -2432,6 +2841,473 @@ for line in sys.stdin:
             "transport must close on unroutable oversized notification"
         );
         server.await.unwrap();
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reverse_bus_requests_accept_string_ids_and_preserve_error_data() {
+        use crate::plugin::bus_stream::BusCallScope;
+        use crate::plugin::client::BusReverseHandler;
+        use crate::plugin::protocol::{JsonRpcError, JsonRpcResponse};
+        use crate::tool::call_chain::CallChain;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        struct EchoBus;
+        #[async_trait::async_trait]
+        impl BusReverseHandler for EchoBus {
+            async fn handle_bus(
+                &self,
+                method: &str,
+                params: serde_json::Value,
+                scope: Option<BusCallScope>,
+                _client: &PluginClient,
+            ) -> Result<serde_json::Value, JsonRpcError> {
+                if params.get("fail").is_some() {
+                    return Err(JsonRpcError {
+                        code: -32002,
+                        message: "denied".into(),
+                        data: Some(json!({ "bus_status": 7, "status_name": "PERMISSION_DENIED" })),
+                    });
+                }
+                Ok(json!({
+                    "method": method,
+                    "echo": params,
+                    "has_scope": scope.is_some(),
+                    "bound_session": scope.and_then(|s| s.session),
+                }))
+            }
+        }
+
+        let (client_io, server_io) = duplex(8192);
+        let (read, write) = tokio::io::split(client_io);
+        let client = PluginClient::new(read, write);
+        client.set_bus_handler(Arc::new(EchoBus));
+        let (peer_read, mut peer_write) = tokio::io::split(server_io);
+        let mut lines = BufReader::new(peer_read).lines();
+
+        let session = hya_domain::domain::SessionId::new();
+        let lease = client
+            .register_bus_scope(BusCallScope {
+                session: Some(session),
+                call_chain: CallChain::new(),
+                layer: None,
+                deadline_mono_ns: 0,
+                cancel: CancellationToken::new(),
+            })
+            .unwrap();
+        let token = lease.token().to_owned();
+
+        let requests = format!(
+            "{}\n{}\n{}\n",
+            json!({"jsonrpc":"2.0","id":"bus:1","method":"bus/invoke","params":{"ok":true,"host_capability":token}}),
+            json!({"jsonrpc":"2.0","id":"bus:2","method":"bus/discover","params":{"fail":true}}),
+            json!({"jsonrpc":"2.0","id":"bus:3","method":"bus/invoke","params":{"host_capability":"forged-token"}}),
+        );
+        peer_write.write_all(requests.as_bytes()).await.unwrap();
+        peer_write.flush().await.unwrap();
+
+        let mut replies = std::collections::HashMap::new();
+        for _ in 0..3 {
+            let line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let resp: JsonRpcResponse = serde_json::from_str(&line).unwrap();
+            replies.insert(resp.id.as_str().unwrap().to_owned(), resp);
+        }
+        assert_eq!(replies["bus:1"].result.as_ref().unwrap()["has_scope"], true);
+        assert_eq!(
+            replies["bus:1"].result.as_ref().unwrap()["bound_session"],
+            json!(session)
+        );
+        let err = replies["bus:2"].error.as_ref().unwrap();
+        assert_eq!(err.code, -32002);
+        assert_eq!(
+            err.data,
+            Some(json!({ "bus_status": 7, "status_name": "PERMISSION_DENIED" }))
+        );
+        let forged = replies["bus:3"].error.as_ref().unwrap();
+        assert_eq!(forged.code, -32002);
+        assert_eq!(forged.data.as_ref().unwrap()["bus_status"], 7);
+
+        // Once the lease drops, the same token must be rejected.
+        drop(lease);
+        let expired_req = format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":"bus:4","method":"bus/invoke","params":{"host_capability":token}})
+        );
+        peer_write.write_all(expired_req.as_bytes()).await.unwrap();
+        peer_write.flush().await.unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let resp: JsonRpcResponse = serde_json::from_str(&line).unwrap();
+        assert_eq!(resp.id, "bus:4");
+        assert_eq!(resp.error.as_ref().unwrap().code, -32002);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dual_byte_and_frame_credit_allows_64_small_frames_and_bounds_large_bytes() {
+        use crate::plugin::bus_stream::{BUS_STREAM_CREDIT_WINDOW, BusStreamEvent, BusStreamFrame};
+        use crate::plugin::messages::BusStreamOpenParams;
+        use serde_json::Value;
+        use std::time::Duration;
+
+        let (client_io, server_io) = duplex(256 * 1024);
+        let (read, write) = tokio::io::split(client_io);
+        let client = PluginClient::new(read, write);
+        let (peer_read, mut peer) = tokio::io::split(server_io);
+        let mut lines = BufReader::new(peer_read).lines();
+
+        // Host offers 64 frames / 2048 bytes; child offers 64 frames / 2048 bytes.
+        let params = BusStreamOpenParams {
+            stream_id: Some("dual".into()),
+            mount_point: Some("demo.eval/verify".parse().unwrap()),
+            exact: None,
+            preferred_provider: None,
+            initial_credit: BUS_STREAM_CREDIT_WINDOW,
+            initial_byte_credit: Some(2048),
+            metadata: Value::Null,
+            session: None,
+            host_capability: None,
+        };
+        let (stream, ()) = tokio::join!(
+            client.open_bus_stream_scoped(params, None, 1024, Some(2048), Duration::from_secs(5),),
+            async {
+                let open: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(open["params"]["initial_credit"], 64);
+                assert_eq!(open["params"]["initial_byte_credit"], 2048);
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": open["id"],
+                    "result": {
+                        "stream_id": "dual",
+                        "initial_credit": 64,
+                        "initial_byte_credit": 2048
+                    }
+                });
+                peer.write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        );
+        let mut stream = stream.unwrap();
+
+        // 1) All 64 small (8-byte) frames send without waiting for any credit replenish.
+        for seq in 1..=64u64 {
+            let note = json!({
+                "jsonrpc": "2.0",
+                "method": "bus/stream_frame",
+                "params": { "stream_id": "dual", "seq": seq, "payload_base64": "MTIzNDU2Nzg=" }
+            });
+            peer.write_all(format!("{note}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        peer.flush().await.unwrap();
+        for seq in 1..=64u64 {
+            let ev = stream.recv().await;
+            assert_eq!(
+                ev,
+                Some(BusStreamEvent::Data(BusStreamFrame {
+                    seq,
+                    flags: 0,
+                    payload: b"12345678".to_vec(),
+                }))
+            );
+        }
+
+        // 2) Host -> child sending 2 x 1024-byte frames succeeds immediately,
+        //    and the 3rd blocks on byte credit even though 62 frame credits remain!
+        let large = |seq| BusStreamFrame {
+            seq,
+            flags: 0,
+            payload: vec![b'a'; 1024],
+        };
+        stream.send(&large(1)).await.unwrap();
+        stream.send(&large(2)).await.unwrap();
+        let blocked = tokio::time::timeout(Duration::from_millis(60), stream.send(&large(3))).await;
+        assert!(
+            blocked.is_err(),
+            "3rd 1024-byte frame must wait on 2048 byte window"
+        );
+
+        // Granting byte_credit unblocks the 3rd large frame.
+        let grant = json!({
+            "jsonrpc": "2.0",
+            "method": "bus/stream_credit",
+            "params": { "stream_id": "dual", "credit": 1, "byte_credit": 1024 }
+        });
+        peer.write_all(format!("{grant}\n").as_bytes())
+            .await
+            .unwrap();
+        peer.flush().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), stream.send(&large(3)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(client.has_bus_stream("dual"));
+        stream.close(0, None);
+        assert!(!client.has_bus_stream("dual"));
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bus_stream_flushes_sub_threshold_byte_credit_before_parking_on_empty_queue() {
+        use crate::plugin::bus_stream::{BUS_STREAM_CREDIT_WINDOW, BusStreamEvent};
+        use hya_plugin_wire::messages::BusStreamOpenParams;
+        use serde_json::Value;
+
+        let (client_io, server_io) = duplex(256 * 1024);
+        let (read, write) = tokio::io::split(client_io);
+        let client = PluginClient::new(read, write);
+        let (peer_read, mut peer) = tokio::io::split(server_io);
+        let mut lines = BufReader::new(peer_read).lines();
+
+        let params = BusStreamOpenParams {
+            stream_id: Some("var-byte".into()),
+            mount_point: Some("demo.eval/verify".parse().unwrap()),
+            exact: None,
+            preferred_provider: None,
+            initial_credit: BUS_STREAM_CREDIT_WINDOW,
+            initial_byte_credit: Some(4096),
+            metadata: Value::Null,
+            session: None,
+            host_capability: None,
+        };
+        let (stream, ()) = tokio::join!(
+            client.open_bus_stream_scoped(params, None, 4096, Some(4096), Duration::from_secs(5)),
+            async {
+                let open: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": open["id"],
+                    "result": {
+                        "stream_id": "var-byte",
+                        "initial_credit": 64,
+                        "initial_byte_credit": 4096
+                    }
+                });
+                peer.write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+                peer.flush().await.unwrap();
+            }
+        );
+        let mut stream = stream.unwrap();
+
+        // Send a 900-byte Frame 1 (< 4096 / 4 = 1024 threshold).
+        let b1 = "A".repeat(1200); // 1200 base64 chars == 900 raw bytes.
+        let note1 = json!({
+            "jsonrpc": "2.0",
+            "method": "bus/stream_frame",
+            "params": { "stream_id": "var-byte", "seq": 1, "payload_base64": b1 }
+        });
+        peer.write_all(format!("{note1}\n").as_bytes())
+            .await
+            .unwrap();
+        peer.flush().await.unwrap();
+
+        let ev1 = stream.recv().await.unwrap();
+        assert!(matches!(ev1, BusStreamEvent::Data(ref f) if f.payload.len() == 900));
+
+        // Now recv() for Frame 2 while the inbound queue is empty: it MUST flush
+        // credit for the 900 consumed bytes so Frame 2 (3500 bytes <= 4096) can be sent.
+        let (ev2, ()) = tokio::join!(stream.recv(), async {
+            let line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                .await
+                .expect("receiver must flush pending byte credit before parking")
+                .unwrap()
+                .unwrap();
+            let credit: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(credit["method"], "bus/stream_credit");
+            assert_eq!(credit["params"]["stream_id"], "var-byte");
+            assert_eq!(credit["params"]["credit"], 1);
+            assert_eq!(credit["params"]["byte_credit"], 900);
+
+            // 3500 bytes (1166 * 3 + 2 -> 4667 base64 chars + 1 '=' pad = 4668).
+            let b2 = format!("{}=", "Q".repeat(4667));
+            let note2 = json!({
+                "jsonrpc": "2.0",
+                "method": "bus/stream_frame",
+                "params": { "stream_id": "var-byte", "seq": 2, "payload_base64": b2 }
+            });
+            peer.write_all(format!("{note2}\n").as_bytes())
+                .await
+                .unwrap();
+            peer.flush().await.unwrap();
+        });
+        assert!(matches!(ev2, Some(BusStreamEvent::Data(ref f)) if f.payload.len() == 3500));
+
+        stream.close(0, None);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn call_tool_scoped_cancels_detached_reverse_bus_call_on_completion() {
+        use crate::plugin::bus_stream::BusCallScope;
+        use crate::plugin::client::{BusReverseHandler, HostCapabilityHandler};
+        use crate::plugin::protocol::{JsonRpcError, JsonRpcResponse};
+        use crate::tool::call_chain::CallChain;
+        use async_trait::async_trait;
+        use hya_domain::domain::{SessionId, ToolCallId};
+        use serde_json::Value;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+        use tokio::sync::Notify;
+        use tokio_util::sync::CancellationToken;
+
+        struct NoopCap;
+        #[async_trait]
+        impl HostCapabilityHandler for NoopCap {
+            async fn handle(&self, _method: &str, _params: Value) -> Result<Value, JsonRpcError> {
+                Ok(Value::Null)
+            }
+        }
+
+        struct SlowReverseBus {
+            started: Arc<Notify>,
+            cancelled: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl BusReverseHandler for SlowReverseBus {
+            async fn handle_bus(
+                &self,
+                _method: &str,
+                _params: Value,
+                scope: Option<BusCallScope>,
+                _client: &PluginClient,
+            ) -> Result<Value, JsonRpcError> {
+                let scope = scope.expect("tool reverse bus call must carry scope");
+                self.started.notify_one();
+                scope.cancel.cancelled().await;
+                self.cancelled.store(true, Ordering::SeqCst);
+                Err(JsonRpcError {
+                    code: -32004,
+                    message: "bus call cancelled".into(),
+                    data: Some(json!({ "bus_status": 1, "status_name": "CANCELLED" })),
+                })
+            }
+        }
+
+        let (client_io, server_io) = duplex(64 * 1024);
+        let (read, write) = tokio::io::split(client_io);
+        let client = PluginClient::new(read, write);
+        let started = Arc::new(Notify::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        client.set_bus_handler(Arc::new(SlowReverseBus {
+            started: Arc::clone(&started),
+            cancelled: Arc::clone(&cancelled),
+        }));
+
+        let (peer_read, mut peer_write) = tokio::io::split(server_io);
+        let mut lines = BufReader::new(peer_read).lines();
+
+        let session = SessionId::new();
+        let call_id = ToolCallId::new();
+        let parent_cancel = CancellationToken::new();
+        let scope = BusCallScope {
+            session: Some(session),
+            call_chain: CallChain::new(),
+            layer: None,
+            deadline_mono_ns: 0,
+            cancel: parent_cancel.child_token(),
+        };
+
+        let (tool_res, reverse_resp) = tokio::join!(
+            client.call_tool_scoped(
+                "detached_tool",
+                session,
+                call_id,
+                json!({}),
+                Some(Arc::new(NoopCap)),
+                Some(scope),
+                Duration::from_secs(5),
+            ),
+            async {
+                let req_line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let req: Value = serde_json::from_str(&req_line).unwrap();
+                assert_eq!(req["method"], "tool/call");
+                let token = req["params"]["host_capability"]
+                    .as_str()
+                    .expect("tool/call must include host_capability")
+                    .to_owned();
+
+                // Launch a detached reverse bus/invoke with the tool's scoped token.
+                let bus_req = json!({
+                    "jsonrpc": "2.0",
+                    "id": "detached:1",
+                    "method": "bus/invoke",
+                    "params": {
+                        "mount_point": "demo.js/slow",
+                        "host_capability": token,
+                    }
+                });
+                peer_write
+                    .write_all(format!("{bus_req}\n").as_bytes())
+                    .await
+                    .unwrap();
+                peer_write.flush().await.unwrap();
+
+                // Wait until the host accepts the reverse call before finishing tool/call.
+                tokio::time::timeout(Duration::from_secs(2), started.notified())
+                    .await
+                    .expect("reverse bus call should enter handler");
+
+                // Complete tool/call normally while the detached reverse call is still running.
+                let tool_reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": { "ok": true, "output": { "finished": true } }
+                });
+                peer_write
+                    .write_all(format!("{tool_reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+                peer_write.flush().await.unwrap();
+
+                // The detached reverse bus call must be cancelled promptly on tool completion.
+                let bus_reply_line =
+                    tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                        .await
+                        .expect("detached reverse bus call must terminate on tool/call completion")
+                        .unwrap()
+                        .unwrap();
+                serde_json::from_str::<JsonRpcResponse>(&bus_reply_line).unwrap()
+            }
+        );
+
+        let reply = tool_res.expect("tool/call must succeed");
+        assert!(reply.ok);
+        assert!(
+            !parent_cancel.is_cancelled(),
+            "parent token must stay uncancelled when only the per-call child token drops"
+        );
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "detached reverse bus call scope must be cancelled on tool/call completion"
+        );
+        assert_eq!(reverse_resp.id, "detached:1");
+        let err = reverse_resp
+            .error
+            .expect("detached reverse bus call must fail with CANCELLED");
+        assert_eq!(err.code, -32004);
+        assert_eq!(err.data.as_ref().unwrap()["bus_status"], 1);
         client.shutdown().await;
     }
 }

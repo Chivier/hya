@@ -488,3 +488,152 @@ for line in sys.stdin:
     drop(refresh);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn installed_bundles_with_bad_alias_or_incomplete_mounts_are_isolated_with_diagnostics() {
+    use hya_backend::engine::mount_table::MountDiagnostic;
+
+    let root = temp_path("isolated-bundles-root");
+    std::fs::create_dir_all(&root).unwrap();
+    let registry_path = root.join("registry.db");
+    let registry = BundleRegistry::connect(registry_path.to_str().unwrap())
+        .await
+        .unwrap();
+
+    // 1. Install a healthy bundle alongside two bundles whose persisted SQLite rows are mutated
+    //    to simulate pre-existing on-disk rows with `aliases: [read]` and incomplete explicit mounts.
+    install(
+        &registry,
+        bundle_source!("healthy-peer",
+            "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/healthy-peer, version: 1.0.0, publisher: acme }\nresources:\n  skills: [{ id: helper, path: skills/helper/SKILL.md }]\nmounts:\n  exports:\n    - { point: hya.skill/helper, topology: exclusive, mode: pure }\n",
+            "skills/helper/SKILL.md" => "---\nname: helper\ndescription: Healthy skill\n---\nBody\n",
+        ),
+        0x81,
+    )
+    .await;
+
+    let alias_prep = prepare_package(bundle_source!("legacy-read-alias",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/legacy-read-alias, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }\nassets: [{ id: runtime, path: runtime.py }]\nresources:\n  tools: [{ id: custom, path: tool.json, aliases: [custom_alias] }]\n",
+        "tool.json" => "{}",
+        "runtime.py" => "import sys\nfor _ in sys.stdin: pass\n",
+    ))
+    .unwrap();
+    registry
+        .install(
+            &[],
+            NamespaceInstallPolicy::DenyConflicts,
+            BundleInstallCandidate {
+                source_digest: [0x82; 32],
+                prepared_digest: alias_prep.digest().to_owned(),
+                prepared_bytes: alias_prep.bytes().to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let incomplete_prep = prepare_package(bundle_source!("legacy-incomplete-mounts",
+        "bundle.yaml" => "kind: Bundle\nschema_version: 2\nidentity: { id: acme/legacy-incomplete-mounts, version: 1.0.0, publisher: acme }\nresources:\n  skills: [{ id: secret, path: skills/secret/SKILL.md }]\nmounts:\n  exports:\n    - { point: hya.skill/secret, topology: exclusive, mode: pure }\n",
+        "skills/secret/SKILL.md" => "---\nname: secret\ndescription: Secret\n---\nBody\n",
+    ))
+    .unwrap();
+    registry
+        .install(
+            &[],
+            NamespaceInstallPolicy::DenyConflicts,
+            BundleInstallCandidate {
+                source_digest: [0x83; 32],
+                prepared_digest: incomplete_prep.digest().to_owned(),
+                prepared_bytes: incomplete_prep.bytes().to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Mutate persisted SQLite rows to inject `aliases: ["read"]` and drop the explicit mount export.
+    let mut alias_json: serde_json::Value = serde_json::from_slice(alias_prep.bytes()).unwrap();
+    alias_json["tools"][0]["aliases"] = serde_json::json!(["read"]);
+    let alias_bytes = serde_json::to_vec(&alias_json).unwrap();
+    let alias_digest: String = Sha256::digest(&alias_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let mut inc_json: serde_json::Value = serde_json::from_slice(incomplete_prep.bytes()).unwrap();
+    inc_json["mounts"]["exports"] = serde_json::json!([]);
+    let inc_bytes = serde_json::to_vec(&inc_json).unwrap();
+    let inc_digest: String = Sha256::digest(&inc_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let mut conn = sqlx::SqliteConnection::connect(registry_path.to_str().unwrap())
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE installed_bundle SET prepared_bytes = ?, prepared_digest = ? WHERE bundle_id = ?",
+    )
+    .bind(&alias_bytes)
+    .bind(&alias_digest)
+    .bind("acme/legacy-read-alias")
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE installed_bundle SET prepared_bytes = ?, prepared_digest = ? WHERE bundle_id = ?",
+    )
+    .bind(&inc_bytes)
+    .bind(&inc_digest)
+    .bind("acme/legacy-incomplete-mounts")
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+
+    let runtime = Arc::new(RuntimeRegistry::new(
+        hya_backend::app::bare_tool_registry(),
+        hya_backend::app::builtin_agent_catalog().unwrap(),
+    ));
+    let refresh = hya_backend::app::installed_bundle_refresh(registry_path);
+    let err = refresh.refresh_if_changed(&runtime).await.unwrap_err();
+    assert!(
+        matches!(err, hya_backend::core_kernel::CoreError::BundleRefresh(ref errs) if errs.len() == 2),
+        "expected BundleRefresh with 2 isolated bundles, got {err:?}"
+    );
+
+    // Healthy peer stays active; offending bundles are excluded and reported via MountDiagnostic::SourceIsolated.
+    let binding = runtime.bind_turn(&root).unwrap();
+    assert!(
+        binding
+            .bundle_catalog()
+            .bundles()
+            .iter()
+            .any(|b| b.identity().id == "acme/healthy-peer")
+    );
+    assert!(
+        !binding
+            .bundle_catalog()
+            .bundles()
+            .iter()
+            .any(|b| b.identity().id == "acme/legacy-read-alias")
+    );
+    assert!(
+        !binding
+            .bundle_catalog()
+            .bundles()
+            .iter()
+            .any(|b| b.identity().id == "acme/legacy-incomplete-mounts")
+    );
+    let diags = binding.mount_table().diagnostics();
+    for bad in ["acme/legacy-read-alias", "acme/legacy-incomplete-mounts"] {
+        assert!(
+            diags.iter().any(|d| matches!(
+                d,
+                MountDiagnostic::SourceIsolated { provider_id, .. } if provider_id == bad
+            )),
+            "expected SourceIsolated diagnostic for {bad}, got {diags:?}"
+        );
+    }
+
+    drop(refresh);
+    let _ = std::fs::remove_dir_all(&root);
+}

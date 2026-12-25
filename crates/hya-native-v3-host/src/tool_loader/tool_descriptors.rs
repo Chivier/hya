@@ -175,12 +175,13 @@ pub(crate) fn register_native_tools(
             }
         }
     }
+    let snapshot = registry.snapshot();
     let mut claimed: BTreeSet<_> = kept.iter().map(|t| t.name.clone()).collect();
     for tool in &mut kept {
         for (alias, _) in &tool.aliases {
-            if crate::tool::is_reserved_kernel_tool(alias) || !claimed.insert(alias.clone()) {
+            if snapshot.is_protected(alias) || !claimed.insert(alias.clone()) {
                 return Err(format!(
-                    "{identity}: alias `{alias}` is reserved or declared twice"
+                    "{identity}: alias `{alias}` is protected or declared twice"
                 ));
             }
         }

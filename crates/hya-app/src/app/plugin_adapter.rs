@@ -581,8 +581,32 @@ pub(crate) fn prepared_plugin_host(host: PluginHost) -> Result<RuntimeSource, Re
         })
         .collect();
     let d: [u8; 32] = digest.finalize().into();
+    let mount_nodes: Vec<crate::engine::mount_table::MountNode> = contribs
+        .mounts
+        .iter()
+        .map(|offer| {
+            let topology = offer
+                .topology
+                .unwrap_or_else(|| offer.point.default_topology());
+            let mode = offer.mode.unwrap_or_else(|| offer.point.default_mode());
+            let mut node = crate::engine::mount_table::MountNode::new(
+                offer.point.canonical(),
+                format!("plugin:{}", plugin.id()),
+                topology,
+                mode,
+                crate::engine::mount_table::ScopeTier::Global,
+            );
+            node.replaces = offer.replaces.clone();
+            node.before = offer.before.clone();
+            node.after = offer.after.clone();
+            node.mutable = topology == crate::engine::mount_table::MountTopology::OrderedPipeline;
+            node.supports_stream = offer.supports_stream;
+            node
+        })
+        .collect();
     let src = RuntimeSource::new(SourceId::plugin(plugin.id()), d, owner.clone(), exports)
-        .with_skills(skills);
+        .with_skills(skills)
+        .with_mount_nodes(mount_nodes);
     Ok(if contribs.hooks.is_empty() {
         src
     } else {

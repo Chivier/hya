@@ -8,7 +8,7 @@ import { startupInput } from "../app/sessionActions"
 import { foldAttachments, foldedAttachments, formatBytes } from "../composer/input"
 import { extensionManager, type HookCard, type ToolCallInput } from "../extensions/manager"
 import { hooked } from "../extensions/renderTree"
-import { pageStep, parsedToolCardArgs, parseSkillBlock, reasoningExpanded, reasoningLabel, reasoningPreview, sameRun, ScrollFollow, speakerLabel, skillBlockLabel, toolExpanded, transcriptViews, type Block, type MessageView, type Tone, type ToolStatus, mainContent, startupLines, type LineTone } from "../state/store"
+import { pageStep, parsedToolCardArgs, parseSkillBlock, reasoningExpanded, reasoningLabel, reasoningPreview, ScrollFollow, speakerLabel, skillBlockLabel, toolExpanded, transcriptWindow, type Block, type MessageView, type Tone, type ToolStatus, type TranscriptWindow, mainContent, startupLines, type LineTone } from "../state/store"
 import { colors, currentTheme, diffColors, syntaxColors, syntaxStylesFor, themeName, toolColors } from "../theme"
 import { useSpinner } from "./spinner"
 
@@ -139,7 +139,7 @@ function RichMarkdown(props: { text: string; streaming: boolean; tone?: "muted" 
   return <markdown ref={(el: MarkdownRenderable) => (view = el)} syntaxStyle={markdownSyntaxStyle()} fg={base().fg} conceal renderNode={renderNode} tableOptions={tableOptions()} internalBlockMode="top-level" width="100%" />
 }
 
-export function KeyedFor<T extends { id: string }>(props: { each: T[]; children: (item: () => T, index: () => number) => JSX.Element }) {
+export function KeyedFor<T extends { id: string }>(props: { each: readonly T[]; children: (item: () => T, index: () => number) => JSX.Element }) {
   const ids = createMemo(() => props.each.map((i) => i.id), [], { equals: (a, b) => a.length === b.length && a.every((id, i) => id === b[i]) }), byId = createMemo(() => new Map(props.each.map((i) => [i.id, i])))
   return <For each={ids()}>{(id, index) => { const item = createMemo((last: T | undefined) => byId().get(id) ?? last, undefined); return props.children(() => item()!, index) }}</For>
 }
@@ -291,21 +291,21 @@ export function StartupBlock() {
   return <Show when={lines().length > 0}><box ref={(el: BoxRenderable) => (box = el)} width="100%" flexDirection="column" flexShrink={0} paddingBottom={1} onSizeChange={() => { if (box && box.width > 0) setWidth(box.width) }}><For each={lines()}>{(l) => <text width="100%" wrapMode="word" fg={startupTone(l.tone)}><Show when={l.label && l.text.startsWith(l.label)} fallback={l.text}><span style={{ fg: colors.heading }}>{l.label}</span>{l.text.slice(l.label!.length)}</Show></text>}</For></box></Show>
 }
 export function Transcript(props: { secondary?: boolean; scroller?: (scroller: TranscriptScroller, mounted: boolean) => void; loadOlderMessages?: () => Promise<void> | void; scrollRef?: (el: ScrollBoxRenderable) => void } = {}) {
-  const { store, controller, ui } = useApp(), renderer = useRenderer(), allViews = createMemo(() => transcriptViews(store.state)), empty = createMemo(() => mainContent(store.state))
+  const { store, controller, ui } = useApp(), renderer = useRenderer(), empty = createMemo(() => mainContent(store.state))
   const [windowSize, setWindowSize] = createSignal(maxMountedMessagesWindow)
-  const views = createMemo(() => { const all = allViews(), cap = windowSize(); return all.length <= cap ? all : all.slice(all.length - cap) })
-  const hiddenMessages = createMemo(() => Math.max(0, allViews().length - views().length))
+  const win = createMemo<TranscriptWindow>((prev) => transcriptWindow(store.state, windowSize(), prev?.entries))
+  const hiddenMessages = createMemo(() => win().hidden)
   const canLoadOlder = () => store.state.hasOlderMessages && (!props.secondary || Boolean(props.loadOlderMessages))
   const loadOlder = () => props.loadOlderMessages ? props.loadOlderMessages() : (!props.secondary ? controller.loadOlderMessages() : undefined)
   const [unseen, setUnseen] = createSignal(false), follow = new ScrollFollow(); let scroll: ScrollBoxRenderable | undefined
   const revealEarlier = () => {
-    if (hiddenMessages() > 0) setWindowSize((n) => Math.min(allViews().length, n + maxMountedMessagesWindow))
+    if (hiddenMessages() > 0) setWindowSize((n) => Math.min(win().total, n + maxMountedMessagesWindow))
     else if (canLoadOlder()) {
-      const sid = store.state.selected?.id, before = allViews().length
+      const sid = store.state.selected?.id, before = win().total
       void Promise.resolve(loadOlder()).then(() => {
         if (store.state.selected?.id !== sid) return
-        const added = allViews().length - before
-        if (added > 0) setWindowSize((n) => Math.max(n, Math.min(allViews().length, n + added)))
+        const added = win().total - before
+        if (added > 0) setWindowSize((n) => Math.max(n, Math.min(win().total, n + added)))
       })
     }
   }
@@ -322,7 +322,7 @@ export function Transcript(props: { secondary?: boolean; scroller?: (scroller: T
         <Show when={!props.secondary}><StartupBlock /></Show>
         <Show when={empty()}><text width="100%" fg={colors.muted}>{empty()}</text></Show>
         <Show when={hiddenMessages() > 0 || canLoadOlder()}><text width="100%" fg={colors.muted}>{hiddenMessages() > 0 ? `↑ Scroll up for ${hiddenMessages()} earlier message${hiddenMessages() === 1 ? "" : "s"}` : "↑ Scroll up for earlier messages"}</text></Show>
-        <KeyedFor each={views()}>{(view, index) => <MessageItem view={view()} gap={index() > 0 && !sameRun(views()[index() - 1]!, view())} footer={!views()[index() + 1] || !sameRun(view(), views()[index() + 1]!)} />}</KeyedFor>
+        <KeyedFor each={win().entries}>{(entry) => <MessageItem view={entry().view} gap={entry().gap} footer={entry().footer} />}</KeyedFor>
       </scrollbox>
       <Show when={unseen()}><box position="absolute" bottom={0} right={2} height={1} backgroundColor={colors.panel} paddingX={1}><text fg={colors.muted} wrapMode="none">↓ New messages below · End jumps</text></box></Show>
     </box>

@@ -427,7 +427,7 @@ async fn compose_with_options(
     defer_cached_services: bool,
 ) -> Result<Composition, CoreError> {
     #[cfg(not(all(unix, feature = "native-v3")))]
-    let _ = (host_runtime, defer_cached_services);
+    let _ = defer_cached_services;
     fn is_en<'a>(c: &'a PreparedCatalog, disabled: &BTreeSet<String>) -> Option<&'a Bundle> {
         c.bundles()
             .first()
@@ -505,7 +505,6 @@ async fn compose_with_options(
                     let startup = cache.startup_providers.as_ref();
                     BundleRuntimeParts {
                         reads,
-                        #[cfg(all(unix, feature = "native-v3"))]
                         host_runtime,
                         official,
                         #[cfg(all(unix, feature = "native-v3"))]
@@ -1195,13 +1194,13 @@ impl InstalledBundleRefresh {
         errors.extend(unsat);
         let bundles =
             Arc::new(BundleCatalog::from_verified_catalogs(&enabled).map_err(CoreError::bundle)?);
-        let composition = Composition {
+        let mut composition = Composition {
             bundles,
             sources,
             watched,
         };
         #[cfg(all(unix, feature = "native-v3"))]
-        let retired_native: Vec<_> = previous_native
+        let mut retired_native: Vec<_> = previous_native
             .values()
             .filter(|old| {
                 !composition
@@ -1230,19 +1229,47 @@ impl InstalledBundleRefresh {
             None => None,
         };
         let mut routes_published = false;
+        let runtime_isolated = std::cell::RefCell::new(Vec::<crate::engine::IsolatedSource>::new());
+        let isolated_ids = std::cell::RefCell::new(BTreeSet::<String>::new());
+        let pre_isolated: Vec<crate::engine::IsolatedSource> = errors
+            .iter()
+            .map(|(id, err)| crate::engine::IsolatedSource {
+                id: crate::engine::RuntimeSourceId::bundle(id),
+                provider_id: id.clone(),
+                point: format!("source/{id}"),
+                reason: err.clone(),
+            })
+            .collect();
         runtime
             .refresh_prepared(
                 |cand| {
                     cand.replace_catalog(Arc::clone(&agent_catalog));
-                    cand.replace_sources_of_kind(RuntimeSourceKind::Bundle, static_sources)
+                    let iso = cand.replace_sources_of_kind_isolating(
+                        RuntimeSourceKind::Bundle,
+                        static_sources,
+                    );
+                    let ids: BTreeSet<String> = iso
+                        .iter()
+                        .filter(|entry| entry.id.kind() == RuntimeSourceKind::Bundle)
+                        .map(|entry| entry.id.configured_id().to_owned())
+                        .collect();
+                    cand.prune_isolated_bundles(&ids);
+                    *runtime_isolated.borrow_mut() = iso;
+                    *isolated_ids.borrow_mut() = ids;
+                    for entry in pre_isolated {
+                        cand.record_isolated_source(entry);
+                    }
+                    Ok(())
                 },
                 || {
+                    let isolated_ids = isolated_ids.borrow();
                     #[cfg(all(unix, feature = "native-v3"))]
                     if let (Some(engine), Some(host)) = (&engine, self.host_runtime()) {
                         let gens: Vec<_> = composition
                             .sources
-                            .values()
-                            .filter_map(|s| s.native.as_ref())
+                            .iter()
+                            .filter(|((id, ..), _)| !isolated_ids.contains(id))
+                            .filter_map(|(_, s)| s.native.as_ref())
                             .collect();
                         let reducers: Vec<_> =
                             gens.iter().filter_map(|n| n.reducer.clone()).collect();
@@ -1263,14 +1290,36 @@ impl InstalledBundleRefresh {
                         for g in retired_native.iter().filter_map(|n| n.governor.as_ref()) {
                             g.retire();
                         }
+                        for ((id, ..), s) in &composition.sources {
+                            if isolated_ids.contains(id)
+                                && let Some(n) = &s.native
+                            {
+                                if let Some(g) = &n.governor {
+                                    g.retire();
+                                }
+                                n.retire();
+                            }
+                        }
+                        let active_bundles = if isolated_ids.is_empty() {
+                            Arc::clone(&composition.bundles)
+                        } else {
+                            let kept: Vec<_> = composition
+                                .bundles
+                                .entries()
+                                .filter(|e| !isolated_ids.contains(&e.bundle().identity().id))
+                                .collect();
+                            Arc::new(BundleCatalog::from_entries(kept).map_err(|e| pub_err(&e))?)
+                        };
                         host.governor()
-                            .retain_owner(&composition.bundles)
+                            .retain_owner(&active_bundles)
                             .map_err(|e| pub_err(&e))?;
                         for g in gens.iter().filter_map(|n| n.governor.as_ref()) {
                             host.governor().publish(g).map_err(|e| pub_err(&e))?;
                         }
                     }
-                    if let Some(p) = &provider_pub {
+                    if isolated_ids.is_empty()
+                        && let Some(p) = &provider_pub
+                    {
                         p.publish();
                         routes_published = true;
                     }
@@ -1284,6 +1333,37 @@ impl InstalledBundleRefresh {
                 },
             )
             .map_err(CoreError::runtime_refresh)?;
+        let isolated_ids = isolated_ids.into_inner();
+        let runtime_isolated = runtime_isolated.into_inner();
+        if !isolated_ids.is_empty() {
+            #[cfg(all(unix, feature = "native-v3"))]
+            for ((id, ..), s) in &composition.sources {
+                if isolated_ids.contains(id)
+                    && let Some(n) = &s.native
+                {
+                    n.retire();
+                    retired_native.push(Arc::clone(n));
+                }
+            }
+            composition
+                .sources
+                .retain(|(id, ..), _| !isolated_ids.contains(id));
+            published.retain(|c| !isolated_ids.contains(&c.bundle().identity().id));
+            for iso in runtime_isolated {
+                errors.push((iso.provider_id, iso.reason));
+            }
+            if let Some(providers) = &providers {
+                let bundles: BTreeMap<String, Arc<BundleKinds>> = composition
+                    .sources
+                    .iter()
+                    .filter_map(|((id, ..), s)| Some((id.clone(), s.providers.clone()?)))
+                    .collect();
+                if let Some(pub_upd) = providers.prepare_bundle_publication(bundles).await? {
+                    pub_upd.publish();
+                    routes_published = true;
+                }
+            }
+        }
         #[cfg(all(unix, feature = "native-v3"))]
         for n in &retired_native {
             n.retire();

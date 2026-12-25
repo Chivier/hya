@@ -99,10 +99,10 @@ mounts:
     - point: hya.hook/message.user.before
       topology: pipeline
       mode: scoped
-    - point: hya.hook/session.close
+    - point: hya.hook/session.close.before
       topology: pipeline
       mode: scoped
-    - point: hya.hook/headless.run
+    - point: hya.hook/run.headless
       topology: pipeline
       mode: scoped
     - point: hya.hook/session.restore

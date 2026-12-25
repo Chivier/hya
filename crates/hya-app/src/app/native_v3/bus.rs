@@ -6,7 +6,6 @@ mod drivers;
 mod process;
 mod provider;
 mod stream;
-pub(crate) use process::streams as process_streams;
 pub(crate) use provider::{Generation, offers};
 
 use std::collections::BTreeMap;
@@ -533,12 +532,30 @@ impl Directory {
         match &binding {
             Some(b) if b.mount_handler(&layer.provider, point).is_some() => {
                 let provider = Some(layer.provider.as_str());
-                self.invoke_point(ctx, port, caller, point, provider, payload)
+                let fallback_js_api =
+                    crate::app::process_bus::is_process_bus_instance(layer.instance)
+                        && b.bundle_apis(&layer.provider).is_some();
+                match self
+                    .invoke_point(ctx, port, caller, point, provider, payload.clone())
                     .await
+                {
+                    Ok(reply) => Ok(reply),
+                    Err(err) if fallback_js_api && err.code == STATUS_UNIMPLEMENTED => {
+                        self.call_api(ctx, port, caller, point, layer, payload)
+                            .await
+                    }
+                    Err(err) => Err(err),
+                }
             }
             None if engine
                 .runtime_registry()
-                .handles_mount(&layer.provider, point) =>
+                .handles_mount(&layer.provider, point)
+                && !(crate::app::process_bus::is_process_bus_instance(layer.instance)
+                    && engine
+                        .runtime_registry()
+                        .published_bundle_apis()
+                        .iter()
+                        .any(|p| p.bundle == layer.provider)) =>
             {
                 Err(refused(
                     STATUS_FAILED_PRECONDITION,
@@ -616,7 +633,20 @@ impl Directory {
             query: req_json.query,
             body: req_json.body,
         };
-        let work = frame.scope(self.host.invoke_selected_api(inv, below));
+        let process_frame = crate::plugin::ProcessBusFrame {
+            call_chain: frame.call_chain.clone(),
+            api_layer: Some((
+                provider.clone(),
+                crate::plugin::BusCallLayer::Mount {
+                    point: point.to_owned(),
+                    cursor: cursor as u32,
+                    exact: None,
+                },
+            )),
+            session: frame.session,
+            deadline_mono_ns: frame.deadline_mono_ns,
+        };
+        let work = process_frame.scope(frame.scope(self.host.invoke_selected_api(inv, below)));
         let (res, offered) = Self::bounded(ctx, caller, work).await?.map_err(|e| {
             use crate::tool::host_runtime::HostError;
             let code = match e {
@@ -690,10 +720,17 @@ impl Directory {
             session: None,
             deadline_mono_ns: ctx.deadline_mono_ns,
         };
-        let work = frame.scope(
-            self.host
-                .invoke_hook(target_session, hook_point, req_json.input),
-        );
+        let process_frame = crate::plugin::ProcessBusFrame {
+            call_chain: frame.call_chain.clone(),
+            api_layer: None,
+            session: target_session,
+            deadline_mono_ns: frame.deadline_mono_ns,
+        };
+        let work = process_frame.scope(frame.scope(self.host.invoke_hook(
+            target_session,
+            hook_point,
+            req_json.input,
+        )));
         let out = Self::bounded(ctx, caller, work)
             .await?
             .map_err(|e| CallError {
@@ -874,8 +911,40 @@ impl BusHost for Directory {
             call.stack_cursor = layer.cursor as usize;
             let engine = self.host.engine().map_err(|_| status(Error::Unavailable))?;
             let cancel = call.cancel.clone();
-            let work = engine.invoke_bus_next(call, &point, exact.as_ref(), req.payload);
-            let reply = Self::until_retired(&caller, &cancel, work).await?;
+            let work = engine.invoke_bus_next(call, &point, exact.as_ref(), req.payload.clone());
+            let reply = match Self::until_retired(&caller, &cancel, work).await {
+                Ok(reply) => reply,
+                Err(err) if err.code == STATUS_UNIMPLEMENTED && point.starts_with("hya.api/") => {
+                    let binding = engine
+                        .acquire_session_catalog(session)
+                        .await
+                        .map_err(|_| status(Error::Unavailable))?;
+                    let (next_cursor, node) = binding
+                        .resolve_mount_next(
+                            &caller.description.bundle_id,
+                            caller.bus.id(),
+                            &point,
+                            layer.cursor as usize,
+                        )
+                        .map_err(status)?;
+                    if !crate::app::process_bus::is_process_bus_instance(node.instance_id) {
+                        return Err(err);
+                    }
+                    let Some(apis) = binding.bundle_apis(&node.provider_id) else {
+                        return Err(err);
+                    };
+                    let api_layer = ApiLayer {
+                        provider: node.provider_id.clone(),
+                        instance: node.instance_id,
+                        cursor: next_cursor,
+                        below: Some((session, apis)),
+                    };
+                    return self
+                        .call_api(&ctx, port.as_ref(), &caller, &point, api_layer, req.payload)
+                        .await;
+                }
+                Err(err) => return Err(err),
+            };
             ctx.check()?;
             match reply {
                 LayerReply::Served {
