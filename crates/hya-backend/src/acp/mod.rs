@@ -2055,7 +2055,8 @@ async fn drive_new_turn(
     let sdk = s.sdk();
     let wm = s.wm();
     let res: Result<()> = async {
-        let live = ok(read_during_turn(|| sdk.stream_session(&s.id, wm)).await)?;
+        let live =
+            ok(read_during_turn(|| sdk.stream_session_with_descendants(&s.id, wm, true)).await)?;
         let mut out = Output::new(&s, client, turn.clone(), wm, wants);
         out.16 = !s.backend.no_follow.load(Relaxed);
         out.replay_before_turn().await?;
@@ -2474,7 +2475,7 @@ async fn reattach(
     } = restored;
     let (sdk, sid) = (session.sdk(), &session.id);
     prompt.bind(&turn);
-    let live = ok(read_during_turn(|| sdk.stream_session(sid, wm)).await)?;
+    let live = ok(read_during_turn(|| sdk.stream_session_with_descendants(sid, wm, true)).await)?;
     let mut out = Output::new(session, client, turn, wm, wants);
     if streamed {
         out.3 = Phase::Active;
@@ -2543,7 +2544,8 @@ async fn run_turn(
     if matches!(&kind, pb::create_turn_request::Kind::Command(c) if c.command == "compact") {
         return run_compact(session, client, wants, cancel).await;
     }
-    let mut live = ok(read_during_turn(|| sdk.stream_session(sid, wm)).await)?;
+    let mut live =
+        ok(read_during_turn(|| sdk.stream_session_with_descendants(sid, wm, true)).await)?;
     let mut waited = false;
     let mut needs_replay = true;
     let (mut seen, mut not_ans, mut backoff) = (wm, HashSet::new(), BUSY_MS.as_slice());
@@ -2651,7 +2653,10 @@ async fn run_turn(
                         () = cancel.cancelled() => return cancelled(),
                         error = &mut timeout => return Err(error),
                         result = async {
-                            let stream = ok(read_during_turn(|| sdk.stream_session(sid, seen)).await)?;
+                            let stream = ok(read_during_turn(|| {
+                                sdk.stream_session_with_descendants(sid, seen, true)
+                            })
+                            .await)?;
                             (&mut poll).await;
                             Ok::<_, Error>(stream)
                         } => live = result?,
@@ -3067,7 +3072,13 @@ impl<'a> Output<'a> {
                     info = &mut wait => break ok(info)?,
                     f = live.next(), if !reconn => match f.and_then(|r| r.ok()).map(ev_of) {
                         Some(Some(e)) => self.event(e).await?,
-                        Some(None) => { self.resync(); self.replay().await?; }
+                        Some(None) => {
+                            self.resync();
+                            self.replay().await?;
+                            if self.3 == Phase::Active && !cancelling {
+                                self.reconcile_interactions(&sdk, &sid, &turn).await?;
+                            }
+                        }
                         None => { self.resync(); reconn = true; }
                     },
                     r = poll_fn(|cx| {
@@ -3118,32 +3129,50 @@ impl<'a> Output<'a> {
                 });
             }
             if reconn {
-                live = ok(read_during_turn(|| sdk.stream_session(&sid, self.4.last_seq)).await)?;
+                live = ok(read_during_turn(|| {
+                    sdk.stream_session_with_descendants(&sid, self.4.last_seq, true)
+                })
+                .await)?;
                 self.replay().await?;
             }
             if self.3 == Phase::Active && !cancelling {
-                let mut pending = Vec::new();
-                for a in ok(read_during_turn(|| sdk.list_interactions()).await)? {
-                    if self.9.belongs(&sdk, &a.session).await {
-                        pending.push(a);
-                    }
-                }
-                // A later turn could have started between WaitTurn and the list.
-                // Validate a restored turn *after* taking the snapshot before asking.
-                if self.18 && !pending.is_empty() {
-                    let state = ok(read_during_turn(|| {
-                        sdk.wait_turn(&sid, &turn, Duration::from_millis(1))
-                    })
-                    .await)?;
-                    if state.state() != TurnState::Running {
-                        continue;
-                    }
-                }
-                for a in pending {
-                    self.ask(a);
-                }
+                self.reconcile_interactions(&sdk, &sid, &turn).await?;
             }
         }
+    }
+    async fn reconcile_interactions(&mut self, sdk: &Sdk, sid: &str, turn: &str) -> Result<()> {
+        let Ok(all) = read_during_turn(|| sdk.list_all_interactions()).await else {
+            return Ok(());
+        };
+        let mut live_ids = HashSet::with_capacity(all.len());
+        let mut pending = Vec::new();
+        for a in all {
+            live_ids.insert(a.id.clone());
+            if self.9.belongs(sdk, &a.session).await {
+                pending.push(a);
+            }
+        }
+        self.8.retain(|id, _| {
+            if live_ids.contains(id) {
+                true
+            } else {
+                self.7.insert(id.clone());
+                false
+            }
+        });
+        // A later turn could have started between WaitTurn and the list.
+        // Validate a restored turn *after* taking the snapshot before asking.
+        if self.18 && !pending.is_empty() {
+            let state =
+                ok(read_during_turn(|| sdk.wait_turn(sid, turn, Duration::from_millis(1))).await)?;
+            if state.state() != TurnState::Running {
+                return Ok(());
+            }
+        }
+        for a in pending {
+            self.ask(a);
+        }
+        Ok(())
     }
     fn resync(&mut self) {
         let f = pb::stream_frame::Frame::Resync(pb::ResyncFrame {
@@ -3180,7 +3209,21 @@ impl<'a> Output<'a> {
         }
         let own = ev.session.is_empty() || ev.session == self.0.id;
         let manual = self.2.is_empty();
-        if self.13 && !manual && own {
+        if self.13
+            && !manual
+            && own
+            && !matches!(
+                &ev.payload,
+                Some(
+                    P::SessionCostChanged(_)
+                        | P::PermissionRequested(_)
+                        | P::QuestionRequested(_)
+                        | P::InteractionResolved(_)
+                        | P::SessionGrantChanged(_)
+                        | P::SessionGenerationChanged(_)
+                )
+            )
+        {
             // The turn went on, so there was nothing to fold. After an error
             // report the rewrite failed, and the end of the turn says how.
             self.13 = false;
@@ -3278,6 +3321,9 @@ impl<'a> Output<'a> {
         }
         if let Some(P::ServerStopping(s)) = &ev.payload {
             self.0.stop_notice(&self.1, self.6, s)?;
+        }
+        if !own {
+            return Ok(());
         }
         if !manual && self.3 != Phase::Active {
             self.4.last_seq = self.4.last_seq.max(ev.seq);
@@ -6666,6 +6712,481 @@ mod tests {
             }
         }
         assert_eq!(statuses, ["in_progress", "completed"]);
+    }
+
+    fn permission_interaction(id: &str, session: &str) -> pb::Interaction {
+        pb::Interaction {
+            id: id.into(),
+            session: session.into(),
+            r#type: InteractionType::Permission as i32,
+            title: format!("Allow {id}"),
+            ..Default::default()
+        }
+    }
+
+    async fn capture_editor_and_session(url: &str) -> (Editor, Channel, Session) {
+        let (client, peer) = Channel::duplex();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _agent = tokio::spawn(async move {
+            agent_client_protocol::Agent
+                .v1()
+                .name("capture-editor")
+                .on_receive_request(
+                    async move |_: InitializeRequest, rp, cx| {
+                        let _ = tx.send(cx.clone());
+                        rp.respond(InitializeResponse::new(ProtocolVersion::V1))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(client)
+                .await
+        });
+        rpc_send(&peer, Some(1), "initialize", json!({"protocolVersion":1}));
+        let editor: Editor = rx.recv().await.unwrap();
+        let backend = Arc::new(Backend {
+            spec: None,
+            url: Mutex::new(url.into()),
+            no_follow: AtomicBool::new(true),
+        });
+        let sdk = Arc::new(Sdk::for_local_daemon(url, "").unwrap());
+        let session = Session {
+            backend,
+            sdk: Mutex::new((url.into(), sdk)),
+            id: "S".into(),
+            workdir: "/w".into(),
+            observed: Mutex::new((
+                SessionMirror::default(),
+                Updates("/w".into(), HashMap::new(), HashMap::new()),
+            )),
+            active: Mutex::default(),
+            interrupted: Mutex::default(),
+            closed: AtomicBool::default(),
+            steer_order: Mutex::default(),
+            steer_wake: Notify::new(),
+            idle: Arc::default(),
+            seen: AtomicU64::default(),
+            plan_operations: false,
+            stopping: AtomicBool::default(),
+            peers: None,
+            config: Mutex::default(),
+            commands: Vec::new(),
+            stop_target: Mutex::default(),
+            _watch: CancellationToken::new().drop_guard(),
+        };
+        (editor, peer, session)
+    }
+
+    async fn next_rpc(peer: &mut Channel, method: &str) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let TransportFrame::Single(frame) = tokio::time::timeout_at(deadline, peer.rx.next())
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {method}"))
+                .unwrap_or_else(|| panic!("channel closed waiting for {method}"))
+            else {
+                continue;
+            };
+            let wire = serde_json::to_value(frame).unwrap();
+            if wire.get("method").and_then(Value::as_str) == Some(method) {
+                return wire;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn live_subagent_interaction_resolved_cancels_editor_dialog_immediately() {
+        use axum::{Json, Router, routing::get};
+
+        let app = Router::new()
+            .route("/v2/sessions/S/events", get(|| async { Json(json!({})) }))
+            .route("/v2/interactions", get(|| async { Json(json!({})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (editor, mut peer, session) = capture_editor_and_session(&url).await;
+        let mut out = Output::new(&session, editor, "U1".into(), 0, 0);
+        out.3 = Phase::Active;
+
+        let sub_ask = permission_interaction("perm-sub-1", "sub1");
+        out.event(pb::StreamEvent {
+            seq: 0,
+            session: "sub1".into(),
+            payload: Some(P::PermissionRequested(pb::PermissionRequested {
+                request: sub_ask.id.clone(),
+                interaction: Some(sub_ask),
+            })),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(out.8.contains_key("perm-sub-1"));
+
+        // Poll the spawned ask future once so it transmits `session/request_permission`.
+        let _ = poll_fn(|cx| {
+            let _ = out.8.get_mut("perm-sub-1").unwrap().as_mut().poll(cx);
+            Poll::Ready(())
+        })
+        .await;
+        let req = next_rpc(&mut peer, "session/request_permission").await;
+        let req_id = req["id"].clone();
+
+        // Delivering the live descendant resolution drops the future and emits $/cancel_request.
+        out.event(pb::StreamEvent {
+            seq: 0,
+            session: "sub1".into(),
+            payload: Some(P::InteractionResolved(pb::InteractionResolved {
+                request: "perm-sub-1".into(),
+            })),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(!out.8.contains_key("perm-sub-1"));
+        assert!(out.7.contains("perm-sub-1"));
+
+        let cancel = next_rpc(&mut peer, "$/cancel_request").await;
+        assert_eq!(cancel["params"]["requestId"], req_id);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn post_reconnect_reconciliation_cancels_missed_resolution_and_subscribes_descendants() {
+        use axum::{
+            Json, Router,
+            http::Uri,
+            routing::{get, post},
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        let stream_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let wait_calls = Arc::new(AtomicUsize::new(0));
+        let wait_release = Arc::new(Notify::new());
+        let finish_turn = Arc::new(AtomicBool::new(false));
+        let reconciled = Arc::new(Notify::new());
+
+        let sq = stream_queries.clone();
+        let wc = wait_calls.clone();
+        let wr = wait_release.clone();
+        let ft = finish_turn.clone();
+        let rec = reconciled.clone();
+        let app = Router::new()
+            .route(
+                "/v2/sessions/S/events/stream",
+                get(move |uri: Uri| {
+                    let sq = sq.clone();
+                    async move {
+                        lock(&sq).push(uri.query().unwrap_or_default().to_owned());
+                        // Keep the reconnected stream open until the turn ends.
+                        let (_tx, rx) = tokio::sync::mpsc::channel::<
+                            std::result::Result<axum::body::Bytes, std::io::Error>,
+                        >(1);
+                        let body = axum::body::Body::from_stream(
+                            tokio_stream::wrappers::ReceiverStream::new(rx),
+                        );
+                        axum::response::Response::builder()
+                            .header("content-type", "text/event-stream")
+                            .body(body)
+                            .unwrap()
+                    }
+                }),
+            )
+            .route("/v2/sessions/S/events", get(|| async { Json(json!({})) }))
+            .route(
+                "/v2/interactions",
+                get(move || {
+                    let rec = rec.clone();
+                    async move {
+                        rec.notify_one();
+                        // Empty snapshot: `perm-missed` was resolved during the disconnect.
+                        Json(pb::ListInteractionsResponse {
+                            interactions: Vec::new(),
+                            page: Some(pb::PageInfo {
+                                next_cursor: String::new(),
+                                has_more: false,
+                            }),
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/v2/sessions/S/turns/U1/wait",
+                post(move || {
+                    let wc = wc.clone();
+                    let wr = wr.clone();
+                    let ft = ft.clone();
+                    async move {
+                        let n = wc.fetch_add(1, Relaxed);
+                        if n == 0 {
+                            wr.notified().await;
+                            return Json(
+                                json!({"session":"S","id":"U1","state":"TURN_STATE_RUNNING"}),
+                            );
+                        }
+                        if !ft.load(Relaxed) {
+                            wr.notified().await;
+                        }
+                        Json(
+                            json!({"session":"S","id":"U1","state":"TURN_STATE_FINISHED","finish":"FINISH_REASON_STOP"}),
+                        )
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (editor, mut peer, session) = capture_editor_and_session(&url).await;
+        let cancel = CancellationToken::new();
+        let mut out = Output::new(&session, editor, "U1".into(), 0, 0);
+        out.3 = Phase::Active;
+        out.ask(permission_interaction("perm-missed", "S"));
+
+        // Start with a stream that immediately drops (EOF) to simulate a network drop.
+        let reason = {
+            let dropped_stream: Live<'static> = futures::stream::empty().boxed();
+            let drive_fut = out.drive(dropped_stream, &cancel);
+            tokio::pin!(drive_fut);
+
+            // Drive until `session/request_permission` is sent to the editor.
+            let req = tokio::select! {
+                r = next_rpc(&mut peer, "session/request_permission") => r,
+                res = &mut drive_fut => panic!("drive exited early: {res:?}"),
+            };
+            let req_id = req["id"].clone();
+
+            // Release the first wait_turn poll so Output::drive reconnects and reconciles.
+            wait_release.notify_one();
+
+            let cancel_msg = tokio::select! {
+                c = next_rpc(&mut peer, "$/cancel_request") => c,
+                res = &mut drive_fut => panic!("drive exited before cancel: {res:?}"),
+            };
+            assert_eq!(cancel_msg["params"]["requestId"], req_id);
+
+            // Finish the turn cleanly and inspect Output state and reconnect query.
+            finish_turn.store(true, Relaxed);
+            wait_release.notify_one();
+            drive_fut.await.unwrap()
+        };
+        assert_eq!(reason, StopReason::EndTurn);
+        assert!(out.7.contains("perm-missed"));
+        assert!(out.8.is_empty());
+        assert!(
+            lock(&stream_queries)
+                .iter()
+                .any(|q| q.contains("includeDescendants=true")),
+            "reconnect stream must pass includeDescendants=true: {:?}",
+            *lock(&stream_queries)
+        );
+
+        // Late frame for the already-reconciled ID must not reopen the dialog.
+        out.ask(permission_interaction("perm-missed", "S"));
+        assert!(out.8.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn multi_page_snapshot_preserves_later_page_prompts_and_skips_pruning_on_error() {
+        use axum::{Json, Router, extract::Query, http::StatusCode, routing::get};
+        use hya_api::cursor::paginate as cursor_paginate;
+        use std::sync::atomic::AtomicUsize;
+
+        let fail_second_page = Arc::new(AtomicBool::new(false));
+        let page_calls = Arc::new(AtomicUsize::new(0));
+        let mut items: Vec<pb::Interaction> = (0..55)
+            .map(|i| permission_interaction(&format!("other-{i:03}"), "other-session"))
+            .collect();
+        items.push(permission_interaction("perm-page2", "S"));
+        let items = Arc::new(items);
+
+        let fail_flag = fail_second_page.clone();
+        let calls = page_calls.clone();
+        let items_ref = items.clone();
+        let app = Router::new()
+            .route(
+                "/v2/interactions",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let fail_flag = fail_flag.clone();
+                    let calls = calls.clone();
+                    let items_ref = items_ref.clone();
+                    async move {
+                        let cursor = q.get("page.cursor").cloned().unwrap_or_default();
+                        let limit = q
+                            .get("page.limit")
+                            .and_then(|v| v.parse::<u32>().ok())
+                            .unwrap_or(0);
+                        calls.fetch_add(1, Relaxed);
+                        if !cursor.is_empty() && fail_flag.load(Relaxed) {
+                            return Err((StatusCode::INTERNAL_SERVER_ERROR, "transient failure"));
+                        }
+                        let (interactions, page) = cursor_paginate(
+                            (*items_ref).clone(),
+                            &Some(pb::PageRequest { cursor, limit }),
+                        )
+                        .unwrap();
+                        Ok(Json(pb::ListInteractionsResponse {
+                            interactions,
+                            page: Some(page),
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v2/sessions/{id}",
+                get(|| async { Json(json!({"id": "other-session"})) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (editor, mut peer, session) = capture_editor_and_session(&url).await;
+        let sdk = session.sdk();
+        let mut out = Output::new(&session, editor, "U1".into(), 0, 0);
+        out.3 = Phase::Active;
+        out.ask(permission_interaction("perm-page2", "S"));
+        let _ = poll_fn(|cx| {
+            let _ = out.8.get_mut("perm-page2").unwrap().as_mut().poll(cx);
+            Poll::Ready(())
+        })
+        .await;
+        let _ = next_rpc(&mut peer, "session/request_permission").await;
+
+        // Multi-page reconciliation (>50 items) must keep the page-2 prompt open.
+        out.reconcile_interactions(&sdk, "S", "U1").await.unwrap();
+        assert!(out.8.contains_key("perm-page2"));
+        assert!(page_calls.load(Relaxed) >= 2);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.rx.next())
+                .await
+                .is_err(),
+            "prompt on page 2 must not be cancelled"
+        );
+
+        // A failed page fetch during polling must leave active prompts untouched.
+        fail_second_page.store(true, Relaxed);
+        out.reconcile_interactions(&sdk, "S", "U1").await.unwrap();
+        assert!(out.8.contains_key("perm-page2"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.rx.next())
+                .await
+                .is_err(),
+            "failed page fetch must not cancel active prompt"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn descendant_compaction_and_cost_notices_do_not_alter_root_state() {
+        let (editor, mut peer, session) = capture_editor_and_session("http://127.0.0.1:1").await;
+        let mut out = Output::new(&session, editor, "U1".into(), 0, 2);
+        out.3 = Phase::Active;
+
+        let progress = |active| {
+            P::CompactionProgress(pb::CompactionProgress {
+                active,
+                ..Default::default()
+            })
+        };
+        let events = [
+            // Root compaction starts.
+            pb::StreamEvent {
+                seq: 0,
+                session: "S".into(),
+                payload: Some(progress(true)),
+                ..Default::default()
+            },
+            // Descendant compaction, message, and cost notices must not alter root state.
+            pb::StreamEvent {
+                seq: 0,
+                session: "sub1".into(),
+                payload: Some(progress(false)),
+                ..Default::default()
+            },
+            pb::StreamEvent {
+                seq: 99,
+                session: "sub1".into(),
+                payload: Some(P::MessageStarted(pb::MessageStarted {
+                    message: "sub-msg".into(),
+                    role: Role::Assistant as i32,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            pb::StreamEvent {
+                seq: 0,
+                session: "S".into(),
+                payload: Some(P::SessionCostChanged(pb::SessionCostChanged {})),
+                ..Default::default()
+            },
+            // Root CompactionApplied completes the compaction, followed by progress(false).
+            pb::StreamEvent {
+                seq: 5,
+                session: "S".into(),
+                payload: Some(P::CompactionApplied(pb::CompactionApplied {
+                    message: "C".into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            pb::StreamEvent {
+                seq: 0,
+                session: "S".into(),
+                payload: Some(progress(false)),
+                ..Default::default()
+            },
+        ];
+        for ev in events {
+            out.event(ev).await.unwrap();
+        }
+        assert_eq!(out.4.last_seq, 5);
+        assert!(out.4.message("sub-msg").is_none());
+
+        // Also verify SessionCostChanged does not prematurely cancel an open compaction
+        // after progress(false) when waiting for the next turn event.
+        out.event(pb::StreamEvent {
+            seq: 0,
+            session: "S".into(),
+            payload: Some(progress(true)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        out.event(pb::StreamEvent {
+            seq: 0,
+            session: "S".into(),
+            payload: Some(progress(false)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        out.event(pb::StreamEvent {
+            seq: 0,
+            session: "S".into(),
+            payload: Some(P::SessionCostChanged(pb::SessionCostChanged {})),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(
+            out.12.is_some() && out.13,
+            "SessionCostChanged must not cancel pending compaction"
+        );
+
+        let mut statuses = Vec::new();
+        while let Ok(Some(message)) =
+            tokio::time::timeout(Duration::from_millis(200), peer.rx.next()).await
+        {
+            let wire = format!("{message:?}");
+            for status in ["in_progress", "completed", "cancelled"] {
+                if wire.contains("compaction_update") && wire.contains(status) {
+                    statuses.push(status);
+                }
+            }
+        }
+        assert_eq!(statuses, ["in_progress", "completed", "in_progress"]);
     }
 }
 

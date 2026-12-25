@@ -557,12 +557,53 @@ impl Sdk {
     }
 
     pub async fn stream_session(&self, id: &str, since: u64) -> SRes<FrameStream> {
+        self.stream_session_with_descendants(id, since, false).await
+    }
+
+    pub async fn stream_session_with_descendants(
+        &self,
+        id: &str,
+        since: u64,
+        include_descendants: bool,
+    ) -> SRes<FrameStream> {
         let base = &self.1.0;
-        let u = format!(
-            "{base}/v2/sessions/{}/events/stream?sinceSeq={since}",
-            enc(id)
-        );
+        let u = if include_descendants {
+            format!(
+                "{base}/v2/sessions/{}/events/stream?sinceSeq={since}&includeDescendants=true",
+                enc(id)
+            )
+        } else {
+            format!(
+                "{base}/v2/sessions/{}/events/stream?sinceSeq={since}",
+                enc(id)
+            )
+        };
         self.stream_url(u).await
+    }
+
+    /// Fetch every pending interaction across all pages of `/v2/interactions`.
+    pub async fn list_all_interactions(&self) -> SRes<Vec<pb::Interaction>> {
+        let mut out = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            let page = self
+                .list_interactions_page(&pb::PageRequest {
+                    cursor: cursor.clone(),
+                    limit: 0,
+                })
+                .await?;
+            out.extend(page.interactions);
+            let Some(info) = page
+                .page
+                .filter(|p| p.has_more && !p.next_cursor.is_empty())
+            else {
+                return Ok(out);
+            };
+            if info.next_cursor == cursor {
+                return Ok(out);
+            }
+            cursor = info.next_cursor;
+        }
     }
 
     /// Subscribe to the same target (and credential) as unary calls.
@@ -622,6 +663,7 @@ impl Sdk {
         cancel_turn(id: &str, turn: &str) -> pb::TurnInfo : POST format!("/v2/sessions/{}/turns/{}/cancel", enc(id), enc(turn));
         cancel_matching_turn(id: &str, turn: &str) -> pb::TurnInfo : POST format!("/v2/sessions/{}/turns/{}/cancel", enc(id), enc(turn)), b = &serde_json::json!({"onlyIfCurrent": true});
         list_interactions() -> Vec<pb::Interaction> : GET "/v2/interactions" => pb::ListInteractionsResponse, field.interactions;
+        list_interactions_page(p: &pb::PageRequest) -> pb::ListInteractionsResponse : GET "/v2/interactions", q = Some(pq(p));
         list_interaction_members(id: &str, p: &pb::PageRequest) -> pb::ListInteractionMembersResponse : GET format!("/v2/interactions/{}/members", enc(id)), q = Some(pq(p));
         list_session_grants(id: &str, p: &pb::PageRequest) -> pb::ListSessionGrantsResponse : GET "/v2/permissions/grants", q = Some(format!("session={}&{}", enc(id), pq(p)));
         revoke_session_grant(id: &str, g: &str) -> bool : DELETE format!("/v2/permissions/grants/{}", enc(g)), q = Some(format!("session={}", enc(id))) => pb::RevokeSessionGrantResponse, field.revoked;

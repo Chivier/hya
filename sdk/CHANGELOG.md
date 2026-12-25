@@ -1,3 +1,22 @@
+# 4.1.0 (minor)
+
+Adds descendant-scoped session streaming and paginated interaction listing to
+the `hya-api` Rust client SDK (`Sdk`). Existing methods, `hya.v2` wire schemas,
+Native ABI v3, `hya-bus`, `hya-bundle-sdk`, and the TUI SDK are unchanged.
+
+- `Sdk::stream_session_with_descendants` subscribes to
+  `/v2/sessions/{id}/events/stream` with optional `includeDescendants=true`,
+  while `Sdk::stream_session` retains its existing signature and behavior.
+- `Sdk::list_interactions_page` fetches a single cursor-paginated page from
+  `/v2/interactions`.
+- `Sdk::list_all_interactions` follows `PageInfo.next_cursor` until `has_more`
+  is `false` and returns the complete pending interaction list (or propagates an
+  error if any page request fails).
+
+Impact: additive only; existing `hya-api` callers compile and behave unchanged.
+
+Migration: none.
+
 # 4.0.1 (patch)
 
 Corrects how the host treats bundles that answer approvals. No Rust declaration,

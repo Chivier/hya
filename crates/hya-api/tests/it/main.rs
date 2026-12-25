@@ -926,3 +926,99 @@ fn binding_objects_preserve_nested_json_and_default_non_objects() {
         assert_eq!(from_struct(&to_struct(scalar)), json!({}));
     }
 }
+
+#[tokio::test]
+async fn stream_session_descendants_query_and_paginated_interactions() {
+    use axum::extract::Query;
+    use hya_api::cursor::paginate;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let fail_second_page = Arc::new(AtomicBool::new(false));
+    let page_requests = Arc::new(AtomicUsize::new(0));
+    let all_items: Arc<Vec<pb::Interaction>> = Arc::new(
+        (0..65)
+            .map(|i| pb::Interaction {
+                id: format!("int-{i:03}"),
+                session: format!("sess-{}", i % 3),
+                ..Default::default()
+            })
+            .collect(),
+    );
+
+    let fail_flag = fail_second_page.clone();
+    let req_count = page_requests.clone();
+    let items_ref = all_items.clone();
+    let app = Router::new()
+        .route(
+            "/v2/sessions/{id}/events/stream",
+            axum::routing::get(move |uri: Uri| {
+                tx.send(uri.query().unwrap_or_default().to_owned()).unwrap();
+                async { "" }
+            }),
+        )
+        .route(
+            "/v2/interactions",
+            axum::routing::get(move |Query(q): Query<HashMap<String, String>>| {
+                let fail_flag = fail_flag.clone();
+                let req_count = req_count.clone();
+                let items_ref = items_ref.clone();
+                async move {
+                    let n = req_count.fetch_add(1, Ordering::SeqCst);
+                    if n > 0 && fail_flag.load(Ordering::SeqCst) {
+                        return Err((StatusCode::SERVICE_UNAVAILABLE, "page failed"));
+                    }
+                    let cursor = q.get("page.cursor").cloned().unwrap_or_default();
+                    let limit = q
+                        .get("page.limit")
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(0);
+                    let (interactions, page) = paginate(
+                        (*items_ref).clone(),
+                        &Some(pb::PageRequest { cursor, limit }),
+                    )
+                    .unwrap();
+                    Ok(axum::Json(pb::ListInteractionsResponse {
+                        interactions,
+                        page: Some(page),
+                    }))
+                }
+            }),
+        );
+
+    let (base, server) = serve_router(app).await;
+    let sdk = Sdk::new(&base, "");
+
+    let _ = sdk.stream_session("s1", 7).await.unwrap();
+    assert_eq!(rx.recv().await.unwrap(), "sinceSeq=7");
+
+    let _ = sdk
+        .stream_session_with_descendants("s1", 7, false)
+        .await
+        .unwrap();
+    assert_eq!(rx.recv().await.unwrap(), "sinceSeq=7");
+
+    let _ = sdk
+        .stream_session_with_descendants("s1", 7, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        "sinceSeq=7&includeDescendants=true"
+    );
+
+    let fetched = sdk.list_all_interactions().await.unwrap();
+    assert_eq!(fetched.len(), 65);
+    assert_eq!(fetched.first().unwrap().id, "int-000");
+    assert_eq!(fetched.last().unwrap().id, "int-064");
+    assert_eq!(page_requests.load(Ordering::SeqCst), 2);
+
+    page_requests.store(0, Ordering::SeqCst);
+    fail_second_page.store(true, Ordering::SeqCst);
+    let err = sdk.list_all_interactions().await.unwrap_err();
+    assert!(matches!(err, SdkError::Api { code, .. } if code == "503"));
+    assert_eq!(page_requests.load(Ordering::SeqCst), 2);
+
+    server.abort();
+}
