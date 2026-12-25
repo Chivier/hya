@@ -64,6 +64,22 @@ Desktop orchestrators connect via `hya acp` the same way, and often open short-l
 
 The built-in `/help`, `/model`, `/clear`, and `/sessions` commands work only in the TUI. ACP hides them from the slash menu and rejects them before sending a prompt to the model. Use the editor's model and session menus instead. Project and user commands with the same names still work.
 
+### Seeing progress while a prompt waits
+
+If the editor exits during a tool call, the daemon can keep working. Reopen
+with `session/load` and send your next `session/prompt` once. If it has to
+wait, Hya sends **Waiting for the previous turn to finish** once through
+`session/update`. Clients that advertise `session.notices` get an informational
+`notice`. Other clients get an `agent_thought_chunk` so the status stays
+separate from the answer.
+
+While you wait, `tool_call_update` reports status changes under the
+`toolCallId` from the replay. A `tool_call` first seen during the wait is
+labelled **Previous turn tool**. These updates omit tool inputs and results.
+Hya keeps the earlier reply, reasoning, permission requests and questions
+out of your new prompt. When the session becomes available, the prompt
+starts automatically.
+
 ### Context compaction
 
 Hya compacts context automatically as it fills up. Run `/compact` to request it

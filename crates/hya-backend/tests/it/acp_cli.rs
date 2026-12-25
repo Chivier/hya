@@ -26,6 +26,14 @@ impl Acp {
         scratch: &Scratch,
         db: &std::path::Path,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::start_with_capabilities(scratch, db, json!({}))
+    }
+
+    pub(super) fn start_with_capabilities(
+        scratch: &Scratch,
+        db: &std::path::Path,
+        capabilities: Value,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut child = scratch
             .hya_with_runtime()
             .args(["acp", "--db"])
@@ -53,7 +61,7 @@ impl Acp {
         };
         acp.init = acp.call(
             "initialize",
-            json!({"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "it", "version": "0"}}),
+            json!({"protocolVersion": 1, "clientCapabilities": capabilities, "clientInfo": {"name": "it", "version": "0"}}),
         )?;
         Ok(acp)
     }
@@ -707,6 +715,159 @@ mod steering_tests {
                 .to_owned();
             self.conv.new_session(&cwd, mcp, Duration::from_secs(60))
         }
+    }
+
+    fn prompt_after_kill(
+        env: &mut Env,
+        session: &str,
+        capabilities: Value,
+    ) -> ConvResult<(Conversation, u64)> {
+        // SIGKILL the editor process only. The foreground daemon still owns the turn.
+        env.conv.acp.child.kill()?;
+        env.conv.acp.child.wait()?;
+        let db = env._scratch.0.join("acp.sqlite");
+        let mut second = Conversation {
+            acp: Acp::start_with_capabilities(&env._scratch, &db, capabilities)?,
+            frames: Vec::new(),
+            responses: HashMap::new(),
+            sent: Vec::new(),
+        };
+        let load = second.request(
+            "session/load",
+            json!({"sessionId": session, "cwd": env.work, "mcpServers": []}),
+        )?;
+        let loaded = second.wait_response(load, Duration::from_secs(30))?;
+        assert!(loaded.get("result").is_some(), "{loaded}");
+        let prompt = second.request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_blocks("BUSY-VISIBILITY-SECOND")}),
+        )?;
+        Ok((second, prompt))
+    }
+
+    #[test]
+    fn acp_busy_visibility_after_kill_tracks_the_replayed_tool_before_admission()
+    -> crate::common::TestResult {
+        let finish = Gate::new();
+        let held = finish.clone();
+        let model = ModelServer::start(move |request, responder| {
+            if request.is_title() {
+                responder.text("Busy visibility test", None);
+            } else if request.has_user_text("BUSY-VISIBILITY-SECOND") {
+                responder.text("NEW-REPLY", None);
+            } else if request.tool_results("call_busy").is_empty() {
+                responder.tool_call(
+                    "call_busy",
+                    "bash",
+                    &json!({"command": gate_command("busy", "OLD-TOOL-DONE"), "background": false}),
+                    None,
+                );
+            } else {
+                let _ = held.wait(Duration::from_secs(30));
+                responder.text("OLD-REPLY", None);
+            }
+        })?;
+        let mut env = Env::start("hya-acp-busy-visibility", model, None)?;
+        let session = env.session(json!([]))?;
+        env.conv.request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_blocks("FIRST")}),
+        )?;
+        wait_file(&env.work.join("busy.starts"), Duration::from_secs(30))?;
+        let (mut second, prompt) =
+            prompt_after_kill(&mut env, &session, json!({"session": {"notices": {}}}))?;
+        let replay = std::mem::take(&mut second.frames);
+        let call = replay
+            .iter()
+            .map(|f| &f["params"]["update"])
+            .find(|u| u["sessionUpdate"] == "tool_call" && u["status"] == "in_progress")
+            .ok_or("load did not replay the running tool")?;
+        let notice = |f: &Value| f["params"]["update"]["sessionUpdate"] == "notice";
+        let wait = second.wait_frame("waiting notice", Duration::from_secs(5), notice)?;
+        assert_eq!(
+            wait["params"]["update"]["title"],
+            "Waiting for the previous turn to finish"
+        );
+        std::fs::write(env.work.join("busy.release"), "open")?;
+        let completed = |f: &Value| {
+            let u = &f["params"]["update"];
+            u["sessionUpdate"] == "tool_call_update"
+                && u["toolCallId"] == call["toolCallId"]
+                && u["status"] == "completed"
+        };
+        // The first model reply is gated until the second editor sees completion.
+        second.wait_frame("previous tool completed", Duration::from_secs(5), completed)?;
+        assert!(!second.responses.contains_key(&prompt));
+        finish.open();
+        let response = second.wait_response(prompt, Duration::from_secs(30))?;
+        assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+        assert_eq!(response_count(&second.frames, prompt), 1);
+        assert_eq!(second.frames.iter().filter(|f| notice(f)).count(), 1);
+        assert_eq!(second.frames.iter().filter(|f| completed(f)).count(), 1);
+        assert_eq!(agent_text(&second.frames, &session), "NEW-REPLY");
+        assert!(!json!(second.frames).to_string().contains("OLD-"));
+        Ok(())
+    }
+
+    #[test]
+    fn acp_busy_visibility_without_notices_keeps_previous_permissions_private()
+    -> crate::common::TestResult {
+        let release = Gate::new();
+        let held = release.clone();
+        let model = ModelServer::start(move |request, responder| {
+            if request.is_title() {
+                responder.text("Busy permission test", None);
+            } else if request.tool_results("call_private").is_empty() {
+                let _ = held.wait(Duration::from_secs(30));
+                responder.tool_call(
+                    "call_private",
+                    "bash",
+                    &json!({"command": "echo PRIVATE-COMMAND"}),
+                    None,
+                );
+            } else {
+                responder.text("UNEXPECTED-REPLY", None);
+            }
+        })?;
+        let mut env = Env::start("hya-acp-busy-permission", model, None)?;
+        let session = env.session(json!([]))?;
+        let mode = env.conv.acp.call(
+            "session/set_mode",
+            json!({"sessionId": session, "modeId": "default"}),
+        )?;
+        assert!(mode.get("result").is_some(), "{mode}");
+        env.conv.request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_blocks("FIRST")}),
+        )?;
+        env._model
+            .log
+            .wait_scenario("first model request", Duration::from_secs(30), |r| {
+                r.has_user_text("FIRST")
+            })?;
+        let (mut second, prompt) = prompt_after_kill(&mut env, &session, json!({}))?;
+        second.frames.clear();
+        let waiting = |f: &Value| f["params"]["update"]["sessionUpdate"] == "agent_thought_chunk";
+        let wait = second.wait_frame("waiting status", Duration::from_secs(5), waiting)?;
+        assert!(
+            wait.to_string()
+                .contains("Waiting for the previous turn to finish")
+        );
+        release.open();
+        let response = second.wait_response(prompt, Duration::from_secs(15))?;
+        assert_eq!(response["error"]["code"], -32010, "{response}");
+        assert_eq!(second.frames.iter().filter(|f| waiting(f)).count(), 1);
+        assert!(agent_text(&second.frames, &session).is_empty());
+        assert!(!json!(second.frames).to_string().contains("PRIVATE-COMMAND"));
+        assert!(
+            second
+                .frames
+                .iter()
+                .all(|f| f["params"]["update"]["sessionUpdate"] != "notice"
+                    && f["method"] != "session/request_permission"
+                    && f["method"] != "elicitation/create")
+        );
+        Ok(())
     }
 
     fn text_blocks(text: &str) -> Vec<Value> {
