@@ -74,6 +74,7 @@ fn is_root_list_candidate(env: &Envelope) -> bool {
                 | Event::SessionTitled { .. }
                 | Event::AgentSwitched { .. }
                 | Event::ModelSwitched { .. }
+                | Event::ModelCleared { .. }
                 | Event::SessionPermissionModeSet { .. }
                 | Event::SessionArchived { .. }
                 | Event::SessionUnarchived { .. }

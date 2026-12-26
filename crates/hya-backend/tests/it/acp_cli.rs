@@ -3609,4 +3609,310 @@ return { local, localAgain: local, a, b };
         assert_eq!(users, 1, "a retried key must not deliver its input again");
         Ok(())
     }
+
+    fn get_session_json(url: &str, session: &str) -> ConvResult<Value> {
+        let (status, value) = http_json(url, "GET", &format!("/v2/sessions/{session}"), None)?;
+        if status != 200 {
+            return Err(box_err(format!("GET session failed ({status}): {value}")));
+        }
+        Ok(value)
+    }
+
+    fn mcp_tool_model() -> ConvResult<ModelServer> {
+        ModelServer::start(|request, responder| {
+            if request.is_title() {
+                responder.text("MCP lease test", None);
+            } else {
+                let messages = request.messages();
+                let prompt_tag = messages
+                    .iter()
+                    .rev()
+                    .find(|m| m["role"] == "user")
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("mcp");
+                let call_id = format!("call_mcp_{prompt_tag}");
+                if request.tool_results(&call_id).is_empty() {
+                    responder.tool_call(&call_id, "mcp__gate__gated", &json!({}), None);
+                } else {
+                    responder.text("MCP-TOOL-OK", None);
+                }
+            }
+        })
+    }
+
+    fn assert_live_mcp_prompt(
+        env: &mut Env,
+        log: &crate::acp_cli::steer_fixture::ModelLog,
+        session: &str,
+        tag: &str,
+    ) -> ConvResult<()> {
+        let prompt_id = env.conv.request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_blocks(tag)}),
+        )?;
+        let resp = env.conv.wait_response(prompt_id, Duration::from_secs(30))?;
+        assert_eq!(resp["result"]["stopReason"], "end_turn", "{tag}: {resp}");
+        let req = log.wait_scenario(
+            &format!("model request for {tag}"),
+            Duration::from_secs(10),
+            |r| r.has_user_text(tag),
+        )?;
+        assert!(
+            req.raw.contains("mcp__gate__gated"),
+            "{tag}: live MCP tool missing from model request"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn acp_failed_load_and_resume_keep_live_mcp_tools() -> crate::common::TestResult {
+        let model = mcp_tool_model()?;
+        let log = model.log.clone();
+        let mut env = Env::start("hya-acp-failed-load-mcp", model, None)?;
+        std::fs::write(env.work.join("mcp.release"), "open")?;
+        let mcp = McpFixture::start(&env.work)?;
+        let peer = json!({
+            "type": "http",
+            "name": "gate",
+            "url": mcp.url(),
+            "headers": []
+        });
+        let session = env.session(json!([peer.clone()]))?;
+        let cwd = env.work.to_str().ok_or("utf-8 workdir")?.to_owned();
+        let missing_root = env._scratch.0.join("does-not-exist");
+
+        for (i, (method, servers)) in [
+            ("session/load", json!([peer.clone()])),
+            ("session/resume", json!([peer.clone()])),
+            ("session/load", json!([])),
+            ("session/resume", json!([])),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = env.conv.request(
+                method,
+                json!({
+                    "sessionId": session,
+                    "cwd": cwd,
+                    "additionalDirectories": [missing_root],
+                    "mcpServers": servers,
+                }),
+            )?;
+            let resp = env.conv.wait_response(id, Duration::from_secs(30))?;
+            assert_eq!(
+                resp["error"]["code"], -32602,
+                "{method} #{i} should fail on invalid additionalDirectories: {resp}"
+            );
+            assert_live_mcp_prompt(&mut env, &log, &session, &format!("CHECK-MCP-{i}"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn acp_failed_mcp_prevalidation_leaves_session_state_and_tools_intact()
+    -> crate::common::TestResult {
+        let model = mcp_tool_model()?;
+        let log = model.log.clone();
+        let mut env = Env::start("hya-acp-mcp-preval", model, None)?;
+        std::fs::write(env.work.join("mcp.release"), "open")?;
+        let extra1 = env._scratch.0.join("extra1");
+        let extra2 = env._scratch.0.join("extra2");
+        std::fs::create_dir_all(&extra1)?;
+        std::fs::create_dir_all(&extra2)?;
+        let extra1_canon = std::fs::canonicalize(&extra1)?;
+        let extra2_canon = std::fs::canonicalize(&extra2)?;
+        let cfg_dir = env._scratch.0.join("config/hya");
+        std::fs::write(
+            cfg_dir.join("permissions.toml"),
+            format!(
+                "schema_version = 1\ndefault_mode = 'bypass'\n\
+                 [projects.{:?}]\ntrust = 'all'\n\
+                 [projects.{:?}]\ntrust = 'all'\n\
+                 [projects.{:?}]\ntrust = 'all'\n",
+                env.work, extra1_canon, extra2_canon
+            ),
+        )?;
+        let mcp = McpFixture::start(&env.work)?;
+        let peer = json!({
+            "type": "http",
+            "name": "gate",
+            "url": mcp.url(),
+            "headers": []
+        });
+        let cwd = env.work.to_str().ok_or("utf-8 workdir")?.to_owned();
+        let new_id = env.conv.request(
+            "session/new",
+            json!({
+                "cwd": cwd,
+                "additionalDirectories": [extra1_canon],
+                "mcpServers": [peer],
+                "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": "ORIGINAL-INSTRUCTIONS"}]},
+            }),
+        )?;
+        let new_resp = env.conv.wait_response(new_id, Duration::from_secs(60))?;
+        let session = new_resp["result"]["sessionId"]
+            .as_str()
+            .ok_or("no sessionId")?
+            .to_owned();
+        let before = get_session_json(&env.url, &session)?;
+
+        for (i, method) in ["session/load", "session/resume"].into_iter().enumerate() {
+            let before_events = session_events(&env.url, &session)?.len();
+            let id = env.conv.request(
+                method,
+                json!({
+                    "sessionId": session,
+                    "cwd": cwd,
+                    "additionalDirectories": [extra2_canon],
+                    "configOptions": [{"configId": "mode", "value": "plan"}],
+                    "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": "MUTATED-INSTRUCTIONS"}]},
+                    "mcpServers": [{"name": "relative", "command": "true", "args": [], "env": []}],
+                }),
+            )?;
+            let resp = env.conv.wait_response(id, Duration::from_secs(30))?;
+            assert_eq!(resp["error"]["code"], -32602, "{method}: {resp}");
+
+            let after = get_session_json(&env.url, &session)?;
+            assert_eq!(
+                after["additionalRoots"], before["additionalRoots"],
+                "{method}"
+            );
+            assert_eq!(
+                after["permissionMode"], before["permissionMode"],
+                "{method}"
+            );
+            assert_eq!(after["model"], before["model"], "{method}");
+            assert_eq!(after["instructions"], before["instructions"], "{method}");
+            let after_events = session_events(&env.url, &session)?.len();
+            assert_eq!(
+                after_events, before_events,
+                "{method}: pre-validation failure must not emit session update events"
+            );
+            assert_live_mcp_prompt(&mut env, &log, &session, &format!("PREVAL-{i}"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn acp_failed_mcp_startup_rolls_back_session_updates_and_keeps_live_tools()
+    -> crate::common::TestResult {
+        let model = mcp_tool_model()?;
+        let log = model.log.clone();
+        let mut env = Env::start("hya-acp-mcp-rollback", model, None)?;
+        std::fs::write(env.work.join("mcp.release"), "open")?;
+        let extra1 = env._scratch.0.join("extra1");
+        let extra2 = env._scratch.0.join("extra2");
+        std::fs::create_dir_all(&extra1)?;
+        std::fs::create_dir_all(&extra2)?;
+        let extra1_canon = std::fs::canonicalize(&extra1)?;
+        let extra2_canon = std::fs::canonicalize(&extra2)?;
+        let cfg_dir = env._scratch.0.join("config/hya");
+        std::fs::write(
+            cfg_dir.join("permissions.toml"),
+            format!(
+                "schema_version = 1\ndefault_mode = 'bypass'\n\
+                 [projects.{:?}]\ntrust = 'all'\n\
+                 [projects.{:?}]\ntrust = 'all'\n\
+                 [projects.{:?}]\ntrust = 'all'\n",
+                env.work, extra1_canon, extra2_canon
+            ),
+        )?;
+        let mcp = McpFixture::start(&env.work)?;
+        let peer = json!({
+            "type": "http",
+            "name": "gate",
+            "url": mcp.url(),
+            "headers": []
+        });
+        let dead = json!({
+            "type": "http",
+            "name": "dead",
+            "url": "http://127.0.0.1:1/mcp",
+            "headers": []
+        });
+        let cwd = env.work.to_str().ok_or("utf-8 workdir")?.to_owned();
+
+        // Case 1: session starts with non-empty instructions, roots, and bypass mode.
+        let new_id = env.conv.request(
+            "session/new",
+            json!({
+                "cwd": cwd,
+                "additionalDirectories": [extra1_canon],
+                "mcpServers": [peer.clone()],
+                "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": "ORIGINAL-INSTRUCTIONS"}]},
+            }),
+        )?;
+        let new_resp = env.conv.wait_response(new_id, Duration::from_secs(60))?;
+        let session = new_resp["result"]["sessionId"]
+            .as_str()
+            .ok_or("no sessionId")?
+            .to_owned();
+        let before = get_session_json(&env.url, &session)?;
+
+        for (i, method) in ["session/load", "session/resume"].into_iter().enumerate() {
+            let id = env.conv.request(
+                method,
+                json!({
+                    "sessionId": session,
+                    "cwd": cwd,
+                    "additionalDirectories": [extra2_canon],
+                    "configOptions": [{"configId": "mode", "value": "plan"}],
+                    "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": "MUTATED-INSTRUCTIONS"}]},
+                    "mcpServers": [dead.clone()],
+                }),
+            )?;
+            let resp = env.conv.wait_response(id, Duration::from_secs(30))?;
+            assert_eq!(resp["error"]["code"], -32012, "{method}: {resp}");
+
+            let after = get_session_json(&env.url, &session)?;
+            assert_eq!(
+                after["additionalRoots"], before["additionalRoots"],
+                "{method}"
+            );
+            assert_eq!(
+                after["permissionMode"], before["permissionMode"],
+                "{method}"
+            );
+            assert_eq!(after["instructions"], before["instructions"], "{method}");
+            assert_live_mcp_prompt(&mut env, &log, &session, &format!("ROLLBACK-{i}"))?;
+        }
+
+        // Case 2: session starts without instructions; failed MCP startup clears them back to unset.
+        let session_no_instr = env.session(json!([peer]))?;
+        let before_no_instr = get_session_json(&env.url, &session_no_instr)?;
+        assert!(
+            before_no_instr["instructions"].is_null(),
+            "{before_no_instr}"
+        );
+        let id = env.conv.request(
+            "session/resume",
+            json!({
+                "sessionId": session_no_instr,
+                "cwd": cwd,
+                "additionalDirectories": [extra2_canon],
+                "configOptions": [{"configId": "mode", "value": "plan"}],
+                "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": "SHOULD-CLEAR"}]},
+                "mcpServers": [dead],
+            }),
+        )?;
+        let resp = env.conv.wait_response(id, Duration::from_secs(30))?;
+        assert_eq!(resp["error"]["code"], -32012, "{resp}");
+        let after_no_instr = get_session_json(&env.url, &session_no_instr)?;
+        assert_eq!(
+            after_no_instr["additionalRoots"],
+            before_no_instr["additionalRoots"]
+        );
+        assert_eq!(
+            after_no_instr["permissionMode"],
+            before_no_instr["permissionMode"]
+        );
+        assert!(
+            after_no_instr["instructions"].is_null(),
+            "instructions should be cleared on rollback: {after_no_instr}"
+        );
+        assert_eq!(after_no_instr["model"], before_no_instr["model"]);
+        assert_live_mcp_prompt(&mut env, &log, &session_no_instr, "ROLLBACK-CLEAR")?;
+        Ok(())
+    }
 }

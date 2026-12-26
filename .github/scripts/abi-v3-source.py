@@ -7,7 +7,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import tomllib
 
 FIXTURE = Path(__file__).resolve().parents[2] / "crates/hya-backend/tests/fixtures/cli-driver-example"
 
@@ -17,7 +19,7 @@ def write_json(path, data):
     path.write_text(json.dumps(data) + "\n")
 
 
-def registry(root, entry):
+def registry(root, entry, sdk_major):
     source = root / "source"
     shutil.copytree(FIXTURE / "native/src", source / "native/src")
     suffix = "dylib" if sys.platform == "darwin" else "so"
@@ -35,7 +37,7 @@ edition = "2024"
 [lib]
 crate-type = ["cdylib"]
 [dependencies]
-hya-bundle-sdk = {{ package = "{entry}", version = "4" }}
+hya-bundle-sdk = {{ package = "{entry}", version = "{sdk_major}" }}
 """)
 
     def git(*args):
@@ -66,7 +68,13 @@ hya-bundle-sdk = {{ package = "{entry}", version = "4" }}
 
 
 def check(root, host, sdk, mode, entry):
-    reg = registry(root, entry)
+    with tarfile.open(sdk) as archive:
+        manifest = archive.extractfile(f"crates/{entry}/Cargo.toml")
+        if manifest is None:
+            raise RuntimeError(f"SDK archive is missing crates/{entry}/Cargo.toml")
+        sdk_version = tomllib.loads(manifest.read().decode())["package"]["version"]
+    sdk_major = sdk_version.split(".", 1)[0]
+    reg = registry(root, entry, sdk_major)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HYA_", "XDG_"))}
     env.setdefault("CARGO_HOME", str(Path.home() / ".cargo"))
     if "RUSTUP_HOME" not in env and shutil.which("rustup"):

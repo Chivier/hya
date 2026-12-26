@@ -1,23 +1,18 @@
-# 4.0.3 (patch)
+# 5.0.0 (major)
 
-Fixes duplicate text/reasoning delta replay in `hya_api::sdk::SessionMirror`.
-No Rust declaration, protocol message, hook payload, manifest field, or stored
-event format changes.
+Adds explicit session model clearing to the `hya.v2` update contract and the
+canonical event stream. The public `Event` enum gains `ModelCleared`, and the
+Rust SDK's `SessionMirror` now consumes seeded replay prefixes correctly. This
+release is major for Rust SDK consumers with exhaustive event matches.
 
-Impact: `hya-api` clients using `SessionMirror::from_messages` followed by
-`apply_event` catch-up no longer duplicate text for parts that already had
-non-empty text in the seeded snapshot; no Rust SDK, Native ABI v3, or TUI SDK
-declarations change.
+Impact: bundles and clients that match `hya_bundle_sdk::Event` or `hya_bus::Event`
+must handle `ModelCleared`. Clients using `SessionMirror::from_messages` followed
+by `apply_event` no longer duplicate replayed text or reasoning, and failed ACP
+session setup restores an originally unset model.
 
-Migration: none. Bundles and clients built with SDK 4.0.0, 4.0.1, or 4.0.2 need
-no rebuild.
-
-- `SessionMirror::from_messages` now tracks seeded non-empty `Text` and
-  `Reasoning` part prefixes so replayed durable `PartAppended` deltas matching
-  the seeded prefix are skipped instead of duplicating text during session load
-  catch-up, while clearing the marker once the seeded prefix is consumed or
-  upon a new non-matching delta, `PartCompleted`, `PartReplaced`, or
-  `PartDeleted` so subsequent real durable deltas still append normally.
+Migration: add a `ModelCleared` arm to exhaustive `Event` matches. No changes
+are required for wildcard matches or clients that do not consume session model
+events. Existing `SessionMirror` clients require no API changes.
 
 # 4.0.2 (patch)
 
