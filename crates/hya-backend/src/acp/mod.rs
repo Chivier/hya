@@ -376,6 +376,10 @@ impl Config {
     fn cur(&self) -> Option<&pb::ModelSummary> {
         self.1.iter().find(|m| m.id == self.3)
     }
+    fn model_ref(&self) -> Option<String> {
+        (!self.3.is_empty())
+            .then(|| ne(&self.4).map_or_else(|| self.3.clone(), |e| format!("{}#{e}", self.3)))
+    }
     fn views(&self) -> (SessionModeState, Vec<SessionConfigOption>) {
         use SessionConfigOption as O;
         use SessionConfigOptionCategory as C;
@@ -452,6 +456,67 @@ impl Config {
     }
 }
 
+struct SessionSnapshot {
+    additional_roots: Vec<String>,
+    permission_mode: String,
+    model: Option<String>,
+    instructions: Option<String>,
+}
+
+impl SessionSnapshot {
+    fn capture(info: &pb::SessionInfo, cfg: &Config) -> Self {
+        Self {
+            additional_roots: info.additional_roots.clone(),
+            permission_mode: cfg.2.clone(),
+            model: cfg.model_ref(),
+            instructions: info.instructions.clone(),
+        }
+    }
+
+    async fn restore(self, sdk: &Sdk, id: &str, info: &pb::SessionInfo, cfg: &Config) {
+        if info.additional_roots != self.additional_roots {
+            let _ = sdk
+                .update_session(pb::UpdateSessionRequest {
+                    session: id.into(),
+                    additional_roots: Some(pb::AdditionalRoots {
+                        roots: self.additional_roots,
+                    }),
+                    ..Default::default()
+                })
+                .await;
+        }
+        if cfg.2 != self.permission_mode && !self.permission_mode.is_empty() {
+            let _ = sdk
+                .update_session(pb::UpdateSessionRequest {
+                    session: id.into(),
+                    permission_mode: Some(self.permission_mode),
+                    ..Default::default()
+                })
+                .await;
+        }
+        if cfg.model_ref() != self.model {
+            let _ = sdk
+                .update_session(pb::UpdateSessionRequest {
+                    session: id.into(),
+                    model: Some(self.model.unwrap_or_default()),
+                    ..Default::default()
+                })
+                .await;
+        }
+        if info.instructions != self.instructions {
+            let _ = sdk
+                .update_session(pb::UpdateSessionRequest {
+                    session: id.into(),
+                    instructions: Some(pb::SessionInstructionsPatch {
+                        text: self.instructions.unwrap_or_default(),
+                    }),
+                    ..Default::default()
+                })
+                .await;
+        }
+    }
+}
+
 async fn bridge_mcp(
     lis: UnixListener,
     s: McpServerStdio,
@@ -486,6 +551,21 @@ async fn bridge_mcp(
     ch.kill_group()?;
     ch.wait().await?;
     copied?;
+    Ok(())
+}
+
+fn validate_peers(servers: &[McpServer]) -> Result<()> {
+    for srv in servers {
+        match srv {
+            McpServer::Stdio(s) => {
+                if !s.command.is_absolute() {
+                    return Err(inv("MCP command must be an absolute path"));
+                }
+            }
+            McpServer::Http(_) | McpServer::Sse(_) => {}
+            _ => return Err(inv("unsupported MCP server transport")),
+        }
+    }
     Ok(())
 }
 
@@ -1405,6 +1485,7 @@ impl Agent {
             if !created && Path::new(&info.workdir) != canon {
                 return Err(inv("cwd must match the session workdir"));
             }
+            validate_peers(&servers)?;
             let mut cfg = Config::read(&sdk, &info).await?;
             let stream = ok(sdk.stream_session(&id, info.last_seq).await)?;
             let (sr, ir) = (sdk.as_ref(), id.as_str());
@@ -1475,60 +1556,73 @@ impl Agent {
                     replay.push(plan(&todo.items, &id, plan_operations));
                 }
             }
-            let has_p = !servers.is_empty();
-            let peers = if replace || has_p {
-                let model = self.model.clone().unwrap_or_default();
-                let (g, d) =
-                    open_peers(&url, &canon, model.clone(), servers.clone(), &id, self.temp)
-                        .await
-                        .map_err(|e| peers(&e))?;
-                has_p.then(|| Peers {
-                    cwd: canon.clone(),
-                    model,
-                    servers,
-                    temp: self.temp,
-                    lease: Mutex::new((url.clone(), g, d)),
-                })
-            } else {
-                None
-            };
-            // Load and resume supply the full list, even when it is empty. The roots are stored
-            // after the other setup steps and before the options: a request that fails changes
-            // no root, and a rejected root changes no option.
-            if !created {
-                info = roots_session_result(
-                    &id,
-                    sdk.update_session(pb::UpdateSessionRequest {
-                        session: id.clone(),
-                        additional_roots: Some(pb::AdditionalRoots {
-                            roots: additional_roots,
-                        }),
-                        ..Default::default()
-                    })
-                    .await,
-                )?;
-            }
-            // Keep this after every fallible setup step: a request that fails changes no option.
-            for option in initial {
-                if let Ok(req) = cfg.update(&id, &option.config_id.0, &option.value) {
-                    info = ok(sdk.update_session(req).await)?;
-                    cfg.follow(&info);
+            let snapshot = (!created).then(|| SessionSnapshot::capture(&info, &cfg));
+            let peers = async {
+                // Load and resume supply the full list, even when it is empty. The roots are stored
+                // after the other setup steps and before the options: a request that fails changes
+                // no root, and a rejected root changes no option.
+                if !created {
+                    info = roots_session_result(
+                        &id,
+                        sdk.update_session(pb::UpdateSessionRequest {
+                            session: id.clone(),
+                            additional_roots: Some(pb::AdditionalRoots {
+                                roots: additional_roots,
+                            }),
+                            ..Default::default()
+                        })
+                        .await,
+                    )?;
+                }
+                // Keep this after every fallible setup step: a request that fails changes no option.
+                for option in initial {
+                    if let Ok(req) = cfg.update(&id, &option.config_id.0, &option.value) {
+                        info = ok(sdk.update_session(req).await)?;
+                        cfg.follow(&info);
+                    }
+                }
+                // The last update step before leasing MCP peers: the daemon can still reject an
+                // option, but not instructions that passed `session_instructions`.
+                if let Some(text) = instructions
+                    && info.instructions.as_deref() != Some(text.as_str())
+                {
+                    info = ok(sdk
+                        .update_session(pb::UpdateSessionRequest {
+                            session: id.clone(),
+                            instructions: Some(pb::SessionInstructionsPatch { text }),
+                            ..Default::default()
+                        })
+                        .await)?;
+                }
+                let has_p = !servers.is_empty();
+                if replace || has_p {
+                    let model = self.model.clone().unwrap_or_default();
+                    let (g, d) =
+                        open_peers(&url, &canon, model.clone(), servers.clone(), &id, self.temp)
+                            .await
+                            .map_err(|e| peers(&e))?;
+                    Ok(has_p.then(|| Peers {
+                        cwd: canon.clone(),
+                        model,
+                        servers,
+                        temp: self.temp,
+                        lease: Mutex::new((url.clone(), g, d)),
+                    }))
+                } else {
+                    Ok(None)
                 }
             }
+            .await;
+            let peers = match peers {
+                Ok(peers) => peers,
+                Err(err) => {
+                    if let Some(prev) = snapshot {
+                        prev.restore(&sdk, &id, &info, &cfg).await;
+                    }
+                    return Err(err);
+                }
+            };
             let (modes, opts) = cfg.views();
-            // The last step that can fail, after the options: the daemon can still reject an
-            // option, but not instructions that passed `session_instructions`.
-            if let Some(text) = instructions
-                && info.instructions.as_deref() != Some(text.as_str())
-            {
-                ok(sdk
-                    .update_session(pb::UpdateSessionRequest {
-                        session: id.clone(),
-                        instructions: Some(pb::SessionInstructionsPatch { text }),
-                        ..Default::default()
-                    })
-                    .await)?;
-            }
             let stop = self.shutdown.child_token();
             let sess = Arc::new(Session {
                 workdir,

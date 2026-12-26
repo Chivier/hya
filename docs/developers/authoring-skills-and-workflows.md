@@ -230,4 +230,4 @@ For `hya loop`, you can customize the evaluation in two ways.
    | `hya/loop:planner` | `{ target, history, last, planner_notes }` | `{ directive, continuity_brief, planner_notes, strategy_change, change_note }` |
    | `hya/loop:should_stop` | `{ target, transcript }` | `{ stop: boolean, reason: string }` (`stop: true` ends the loop immediately) |
 
-Need dynamic, runtime-generated agent graphs instead of static `flowchart TD` stages? Check out the optional [`hya-extra/orchestrator`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/extra/orchestrator) bundle, which lets an orchestrator write short async JavaScript coordination scripts across cached read-only scout, editor, and shell workers.
+Need dynamic, runtime-generated agent graphs instead of static `flowchart TD` stages? Check out the optional [`hya-extra/orchestrator`](https://github.com/chrono-foundry/hya/tree/main/bundle/extra/orchestrator) bundle, which lets an orchestrator write short async JavaScript coordination scripts across cached read-only scout, editor, and shell workers.

@@ -551,6 +551,149 @@ fn mirror_folds_lifecycle_parts_tool_calls_resync_and_revert() {
     );
 }
 
+#[test]
+fn mirror_skips_replayed_durable_deltas_on_seeded_text_parts() {
+    let mut m = SessionMirror::from_messages(
+        vec![pb::MessageInfo {
+            id: "m".into(),
+            role: pb::Role::User as i32,
+            parts: vec![
+                pb::PartInfo {
+                    id: "seeded_text".into(),
+                    kind: Some(PK::Text(pb::TextPart {
+                        text: "hello".into(),
+                    })),
+                },
+                pb::PartInfo {
+                    id: "seeded_chunks".into(),
+                    kind: Some(PK::Text(pb::TextPart {
+                        text: "hello".into(),
+                    })),
+                },
+                pb::PartInfo {
+                    id: "seeded_live_only".into(),
+                    kind: Some(PK::Text(pb::TextPart {
+                        text: "hello".into(),
+                    })),
+                },
+                pb::PartInfo {
+                    id: "seeded_completed".into(),
+                    kind: Some(PK::Text(pb::TextPart {
+                        text: "hello".into(),
+                    })),
+                },
+                pb::PartInfo {
+                    id: "seeded_reasoning".into(),
+                    kind: Some(PK::Reasoning(pb::ReasoningPart {
+                        text: "think".into(),
+                        ..Default::default()
+                    })),
+                },
+                pb::PartInfo {
+                    id: "seeded_empty".into(),
+                    kind: Some(PK::Text(pb::TextPart {
+                        text: String::new(),
+                    })),
+                },
+                pb::PartInfo {
+                    id: "replaced".into(),
+                    kind: Some(PK::Text(pb::TextPart { text: "old".into() })),
+                },
+                pb::PartInfo {
+                    id: "deleted".into(),
+                    kind: Some(PK::Text(pb::TextPart {
+                        text: "gone".into(),
+                    })),
+                },
+            ],
+            ..Default::default()
+        }],
+        1,
+    );
+
+    // Replayed durable prefix matching seeded text is skipped, while subsequent
+    // real durable deltas still append; ephemeral deltas remain ignored.
+    m.apply(&frame(2, appended("seeded_text", "hello")));
+    m.apply(&frame(0, appended("seeded_text", "ephemeral")));
+    m.apply(&frame(3, appended("seeded_text", " world")));
+
+    // Multi-chunk replayed durable prefix is consumed before appending new deltas.
+    m.apply(&frame(4, appended("seeded_chunks", "hel")));
+    m.apply(&frame(5, appended("seeded_chunks", "lo")));
+    m.apply(&frame(6, appended("seeded_chunks", " world")));
+
+    // A non-matching durable delta without replay appends immediately and clears seeded state.
+    m.apply(&frame(7, appended("seeded_live_only", " world")));
+
+    // PartCompleted clears seeded state even if a later delta matches the old prefix.
+    m.apply(&frame(
+        8,
+        P::PartCompleted(pb::PartCompleted {
+            message: "m".into(),
+            part: "seeded_completed".into(),
+        }),
+    ));
+    m.apply(&frame(9, appended("seeded_completed", "hello")));
+
+    m.apply(&frame(10, appended("seeded_reasoning", "think")));
+    m.apply(&frame(11, appended("seeded_reasoning", " more")));
+
+    // Durable deltas on seeded empty parts and newly started parts still apply.
+    m.apply(&frame(12, appended("seeded_empty", "arrived")));
+    m.apply(&frame(13, started("fresh")));
+    m.apply(&frame(14, appended("fresh", "new text")));
+
+    // PartReplaced and PartDeleted clear the seeded marker.
+    m.apply(&frame(
+        15,
+        P::PartReplaced(pb::PartReplaced {
+            message: "m".into(),
+            part: "replaced".into(),
+            text: "reset".into(),
+        }),
+    ));
+    m.apply(&frame(16, appended("replaced", "+more")));
+
+    m.apply(&frame(
+        17,
+        P::PartDeleted(pb::PartDeleted {
+            message: "m".into(),
+            part: "deleted".into(),
+        }),
+    ));
+    m.apply(&frame(18, started("deleted")));
+    m.apply(&frame(19, appended("deleted", "reborn")));
+
+    let parts: Vec<(String, String)> = m
+        .message("m")
+        .unwrap()
+        .parts
+        .iter()
+        .map(|p| {
+            let text = match &p.kind {
+                Some(PK::Text(t)) => t.text.clone(),
+                Some(PK::Reasoning(r)) => r.text.clone(),
+                _ => String::new(),
+            };
+            (p.id.clone(), text)
+        })
+        .collect();
+    assert_eq!(
+        parts,
+        vec![
+            ("seeded_text".into(), "hello world".into()),
+            ("seeded_chunks".into(), "hello world".into()),
+            ("seeded_live_only".into(), "hello world".into()),
+            ("seeded_completed".into(), "hellohello".into()),
+            ("seeded_reasoning".into(), "think more".into()),
+            ("seeded_empty".into(), "arrived".into()),
+            ("replaced".into(), "reset+more".into()),
+            ("fresh".into(), "new text".into()),
+            ("deleted".into(), "reborn".into()),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn daemon_timeouts_leave_turn_waits_and_streams_unbounded() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

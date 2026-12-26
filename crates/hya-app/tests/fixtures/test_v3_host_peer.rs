@@ -481,6 +481,9 @@ async fn serve(
             if observer.fail_next_start.swap(false, Ordering::Relaxed) {
                 return Response::status(STATUS_FAILED_PRECONDITION);
             }
+            if let Err(error) = recover_claims(&req).await {
+                return Response::from(Err(error));
+            }
             if !observer.governor_granted.load(Ordering::Relaxed) {
                 return Response::ok(Vec::new());
             }
@@ -1176,6 +1179,38 @@ impl ReducerFixture {
             _ => Response::status(STATUS_UNIMPLEMENTED),
         }
     }
+}
+
+/// Like a supervisor after a crash: read the folded state of every session
+/// that a claim of this bundle names. Raw events instead of a fold fail START.
+async fn recover_claims(req: &Request<'_>) -> Result<(), CallError> {
+    let claims = req
+        .call_host_typed(
+            bundle_storage::LIST_CLAIMS,
+            Packet::new(h::ListClaimsRequest {
+                bundle: ID.into(),
+                ..Default::default()
+            }),
+        )
+        .await?;
+    for lease in claims.message.leases {
+        let state = req
+            .call_host_typed(
+                session_store::READ_EXTENSION_STATE,
+                Packet::new(h::ReadExtensionStateRequest {
+                    session: lease.resource_key,
+                    bundle: ID.into(),
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        let value = state.attachment(state.message.value.as_ref().unwrap())?;
+        let value: serde_json::Value = serde_json::from_slice(&value.bytes).unwrap();
+        if value["count"] != 1 {
+            return Err(STATUS_FAILED_PRECONDITION.into());
+        }
+    }
+    Ok(())
 }
 
 fn hook_registration() -> hs::Registration {
