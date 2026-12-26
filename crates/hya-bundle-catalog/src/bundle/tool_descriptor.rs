@@ -24,6 +24,29 @@ pub fn tool_descriptor_value(resource: &PreparedResource) -> Result<Value, Strin
     Ok(value)
 }
 
+/// Read the alias names declared by a tool descriptor in a prepared bundle.
+pub fn tool_descriptor_aliases(resource: &PreparedResource) -> Result<Vec<String>, String> {
+    let path = resource.source_path.as_str();
+    if !(path.ends_with(".json") || path.ends_with(".yaml") || path.ends_with(".yml")) {
+        return Ok(Vec::new());
+    }
+    let val = tool_descriptor_value(resource)?;
+    Ok(extract_descriptor_aliases(&val))
+}
+
+pub(crate) fn extract_descriptor_aliases(value: &Value) -> Vec<String> {
+    let Some(arr) = value.get("aliases").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            item.as_str()
+                .or_else(|| item.get("name").and_then(Value::as_str))
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
 /// Read the effects declared by a tool descriptor in a prepared bundle.
 pub fn tool_effect_selector(resource: &PreparedResource) -> Result<Option<EffectSelector>, String> {
     let path = resource.source_path.as_str();
@@ -73,6 +96,22 @@ mod tests {
         );
         assert!(tool_effect_selector(&resource("tools.yml", "tools: []")).is_err());
         assert!(tool_effect_selector(&resource("bad.json", r#"{"effects":{}}"#)).is_err());
+        let json_aliases = resource(
+            "read.json",
+            r#"{"name":"read","aliases":["r",{"name":"inspect","visibility":"hidden"}]}"#,
+        );
+        assert_eq!(
+            tool_descriptor_aliases(&json_aliases)?,
+            vec!["r".to_owned(), "inspect".to_owned()]
+        );
+        let yaml_aliases = resource(
+            "tools.yaml",
+            "tools:\n  - name: read\n    aliases:\n      - name: cat\n",
+        );
+        assert_eq!(
+            tool_descriptor_aliases(&yaml_aliases)?,
+            vec!["cat".to_owned()]
+        );
         Ok(())
     }
 }

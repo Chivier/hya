@@ -66,9 +66,10 @@ pub use {
     prompt::context_file_entries,
     runtime_registry::{
         AgentModelConfiguration, AgentResourcePolicy, BundleCommandTemplate, CatalogPublisher,
-        RuntimeCandidate, RuntimeEffectiveManifest, RuntimeInput, RuntimeRefreshError,
-        RuntimeRegistry, RuntimeSnapshot, RuntimeSource, RuntimeSourceExport, RuntimeSourceId,
-        RuntimeSourceKind, RuntimeSourceManifest, ScopeOverlay, SourceSchema, TurnBinding,
+        IsolatedSource, RuntimeCandidate, RuntimeEffectiveManifest, RuntimeInput,
+        RuntimeRefreshError, RuntimeRegistry, RuntimeSnapshot, RuntimeSource, RuntimeSourceExport,
+        RuntimeSourceId, RuntimeSourceKind, RuntimeSourceManifest, ScopeOverlay, SourceSchema,
+        TurnBinding,
     },
     sidecar::{
         BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,

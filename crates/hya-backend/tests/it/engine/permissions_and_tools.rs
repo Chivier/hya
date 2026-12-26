@@ -1599,7 +1599,10 @@ async fn check_parallel_edit(case: EditCase, nested: bool) {
                     .with_native_integrations(
                         vec![],
                         vec![],
-                        vec![Arc::new(RestoreOriginal { background, prior })],
+                        vec![(
+                            "restore".into(),
+                            Arc::new(RestoreOriginal { background, prior }),
+                        )],
                         vec![],
                     ),
                 ])

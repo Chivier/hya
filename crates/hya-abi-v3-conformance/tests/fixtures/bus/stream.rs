@@ -131,6 +131,36 @@ async fn serve(ctx: &CallContext<'_>, stats: &Stats, job: Job) -> Result<(), Cal
             }
             let _ = send.close();
         }
+        // Read upload records until input EOF (`STATUS_CLOSED`), then send a
+        // post-EOF summary reply batch and record any push error to `marker`.
+        Some("collect") => {
+            let mut seen = 0u64;
+            while let Ok(batch) = recv.read(0, 8).await {
+                let n = batch.len() as u64;
+                seen += n;
+                stats.received.fetch_add(n, Ordering::SeqCst);
+            }
+            if let Some(ms) = job.args["delay_ms"].as_u64() {
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            }
+            let reply_args = json!({
+                "count": job.args["reply_count"].as_u64().unwrap_or(1),
+                "size": job.args["reply_size"].as_u64().unwrap_or(4),
+            });
+            let mut out = records(job.stream, &reply_args);
+            let reply_error = send.push(&mut out).await.err().map(|e| e.code);
+            let _ = send.close();
+            if let Some(marker) = job.args["marker"].as_str() {
+                let report = json!({
+                    "received": seen,
+                    "reply_error": reply_error,
+                });
+                let tmp = format!("{marker}.tmp");
+                if std::fs::write(&tmp, report.to_string()).is_ok() {
+                    let _ = std::fs::rename(&tmp, marker);
+                }
+            }
+        }
         Some("duplex") => {
             let mut out = records(job.stream, &job.args);
             let _ = tokio::join!(send.push(&mut out), async {

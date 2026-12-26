@@ -998,6 +998,16 @@ impl ProjectScopeRefresh {
             );
             (cat, b_srcs, pb_dirs, srcs)
         };
+        let scope_isolated: Vec<crate::engine::IsolatedSource> = errors
+            .iter()
+            .filter(|(id, _)| id != &key.to_string())
+            .map(|(id, err)| crate::engine::IsolatedSource {
+                id: crate::engine::RuntimeSourceId::bundle(id),
+                provider_id: id.clone(),
+                point: format!("source/{id}"),
+                reason: err.clone(),
+            })
+            .collect();
         let overlay = ScopeOverlay {
             catalog,
             bundle_sources,
@@ -1013,6 +1023,8 @@ impl ProjectScopeRefresh {
                     .iter()
                     .filter_map(|root| state.tool_priority.get(root)),
             ),
+            isolate_invalid_sources: true,
+            isolated_sources: scope_isolated,
         };
         if !has_proj {
             runtime.publish_scope_inheriting_base(key.clone(), overlay)

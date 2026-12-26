@@ -6,8 +6,10 @@ import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import {
   BusRpcError,
+  BusStatus,
   type BusStream,
   type BusStreamOpenParams,
+  DEFAULT_STREAM_CREDIT,
   ProcessBus,
   declareMounts,
   mountOffer,
@@ -378,3 +380,190 @@ async function exerciseUpload(): Promise<void> {
 }
 
 await exerciseUpload();
+
+// Exercise AsyncLocalStorage multi-session context binding, inbound bus/invoke,
+// BusRpcError busStatus 1..16 fidelity, and dual byte+frame stream flow control.
+async function exerciseContextInvokeAndDualCredit(): Promise<void> {
+  // 1) BusRpcError busStatus 1..16 round-trip.
+  for (let code = 1; code <= 16; code += 1) {
+    const err = BusRpcError.fromBusStatus(code, `status-${code}`);
+    assert.equal(err.busStatus, code);
+    assert.equal(err.message, `status-${code}`);
+  }
+  assert.equal(BusRpcError.fromBusStatus(BusStatus.UNIMPLEMENTED, "x").code, -32601);
+  assert.equal(BusRpcError.fromBusStatus(BusStatus.INVALID_ARGUMENT, "x").code, -32602);
+  assert.equal(BusRpcError.fromBusStatus(BusStatus.PERMISSION_DENIED, "x").code, -32002);
+  assert.equal(new BusRpcError(-32000, "plain").busStatus, undefined);
+  assert.equal(new BusRpcError(-32002, "from-data", { bus_status: 7 }).busStatus, 7);
+
+  // 2) Inbound bus/invoke: unhandled returns -32601; handled runs non-blocking with AsyncLocalStorage.
+  const sent: Record<string, any>[] = [];
+  const bus = new ProcessBus({
+    write: (frame) => { sent.push(frame as Record<string, any>); },
+    flush: async (frame) => { sent.push(frame as Record<string, any>); },
+    defaultStreamCredit: DEFAULT_STREAM_CREDIT,
+    defaultStreamByteCredit: 2048,
+  });
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(
+    bus.dispatchBusFrame(
+      { jsonrpc: "2.0", id: 10, method: "bus/invoke", params: { mount_point: "hya.api/demo" } },
+      {},
+    ),
+    true,
+  );
+  assert.deepEqual(sent.splice(0), [
+    { jsonrpc: "2.0", id: 10, error: { code: -32601, message: "Method not found: bus/invoke" } },
+  ]);
+
+  // Two concurrent inbound invokes with distinct tokens/sessions must preserve their own
+  // AsyncLocalStorage context across awaits, while allowing explicit overrides.
+  const invoke = async (params: { payload?: unknown }) => {
+    const tag = (params.payload as { tag: string; override?: string }).tag;
+    const override = (params.payload as { override?: string }).override;
+    await settled();
+    const next = await bus.invokeNext({
+      payload: { from: tag },
+      ...(override ? { host_capability: override } : {}),
+    });
+    return { payload: { tag, lower: next.payload } };
+  };
+  bus.dispatchBusFrame(
+    {
+      jsonrpc: "2.0",
+      id: 11,
+      method: "bus/invoke",
+      params: { host_capability: "tok-A", session: "sess-A", payload: { tag: "A" } },
+    },
+    { invoke },
+  );
+  bus.dispatchBusFrame(
+    {
+      jsonrpc: "2.0",
+      id: 12,
+      method: "bus/invoke",
+      params: { host_capability: "tok-B", session: "sess-B", payload: { tag: "B", override: "tok-custom" } },
+    },
+    { invoke },
+  );
+  await settled();
+  await settled();
+  const reverseCalls = sent.splice(0);
+  assert.equal(reverseCalls.length, 2);
+  const callA = reverseCalls.find((f) => f.params.payload.from === "A")!;
+  const callB = reverseCalls.find((f) => f.params.payload.from === "B")!;
+  assert.equal(callA.params.host_capability, "tok-A");
+  assert.equal(callA.params.session, "sess-A");
+  assert.equal(callB.params.host_capability, "tok-custom");
+  assert.equal(callB.params.session, "sess-B");
+  bus.dispatchBusFrame({
+    jsonrpc: "2.0",
+    id: callA.id,
+    result: { served_by: { provider: "lower" }, payload: "ok-A" },
+  });
+  bus.dispatchBusFrame({
+    jsonrpc: "2.0",
+    id: callB.id,
+    result: { served_by: { provider: "lower" }, payload: "ok-B" },
+  });
+  await settled();
+  await settled();
+  const replies = sent.splice(0);
+  assert.deepEqual(replies.find((r) => r.id === 11), {
+    jsonrpc: "2.0",
+    id: 11,
+    result: { payload: { tag: "A", lower: "ok-A" } },
+  });
+  assert.deepEqual(replies.find((r) => r.id === 12), {
+    jsonrpc: "2.0",
+    id: 12,
+    result: { payload: { tag: "B", lower: "ok-B" } },
+  });
+
+  // Handler throwing BusRpcError.fromBusStatus propagates bus_status in error.data.
+  bus.dispatchBusFrame(
+    { jsonrpc: "2.0", id: 13, method: "bus/invoke", params: {} },
+    { invoke: () => { throw BusRpcError.fromBusStatus(BusStatus.ABORTED, "conflict"); } },
+  );
+  await settled();
+  const errReply = sent.splice(0)[0];
+  assert.equal(errReply.id, 13);
+  assert.equal(errReply.error.data.bus_status, BusStatus.ABORTED);
+
+  // 3) Dual byte + 64-frame stream flow control: 64 small frames send without stall,
+  //    while large frames respect peer initial_byte_credit backpressure.
+  const openP = bus.openStream({ mount_point: "test/dual", initial_credit: 64, initial_byte_credit: 2048 });
+  const openReq = sent.shift()!;
+  assert.equal(openReq.params.initial_credit, 64);
+  assert.equal(openReq.params.initial_byte_credit, 2048);
+  const sid = openReq.params.stream_id as string;
+  bus.dispatchBusFrame({
+    jsonrpc: "2.0",
+    id: openReq.id,
+    result: { stream_id: sid, initial_credit: 64, initial_byte_credit: 2048 },
+  });
+  const dual = await openP;
+  // Send 64 small 8-byte frames (= 512 bytes) without any credit replenish!
+  for (let i = 0; i < 64; i += 1) {
+    await dual.sendFrame(undefined, { payload_base64: Buffer.alloc(8, 65).toString("base64") });
+  }
+  assert.equal(sent.splice(0).length, 64);
+  assert.equal(dual.peerCredit, 0);
+  assert.equal(dual.peerByteCredit, 2048 - 512);
+  // Restore 64 frames and 512 bytes, then send 2 x 1024-byte frames; 3rd must block on bytes!
+  bus.dispatchBusFrame(streamCredit(sid, 64, 512));
+  assert.equal(dual.peerCredit, 64);
+  assert.equal(dual.peerByteCredit, 2048);
+  const big = Buffer.alloc(1024, 66).toString("base64");
+  await dual.sendFrame(undefined, { payload_base64: big });
+  await dual.sendFrame(undefined, { payload_base64: big });
+  assert.equal(sent.splice(0).length, 2);
+  assert.equal(dual.peerCredit, 62);
+  assert.equal(dual.peerByteCredit, 0);
+  let thirdDone = false;
+  const third = dual.sendFrame(undefined, { payload_base64: big }).then(() => { thirdDone = true; });
+  await settled();
+  assert.equal(thirdDone, false, "3rd 1024-byte frame must block on byte credit despite 62 frame credits");
+  bus.dispatchBusFrame(streamCredit(sid, 1, 1024));
+  await third;
+  assert.equal(thirdDone, true);
+  assert.equal(sent.splice(0).length, 1);
+
+  // 4) Variable-size byte-credit deadlock regression: on a 4096-byte window,
+  //    consuming a 900-byte frame (< 4096/4 = 1024) and parking on an empty
+  //    inbound queue must flush pending byte credit so a 3500-byte Frame 2
+  //    never deadlocks waiting for credit.
+  const varOpenP = bus.openStream({ mount_point: "test/var-byte", initial_credit: 64, initial_byte_credit: 4096 });
+  const varOpenReq = sent.shift()!;
+  const varSid = varOpenReq.params.stream_id as string;
+  bus.dispatchBusFrame({
+    jsonrpc: "2.0",
+    id: varOpenReq.id,
+    result: { stream_id: varSid, initial_credit: 64, initial_byte_credit: 4096 },
+  });
+  const varStream = await varOpenP;
+  const iter = varStream[Symbol.asyncIterator]();
+  const f1 = Buffer.alloc(900, 0x41).toString("base64");
+  bus.dispatchBusFrame(streamFrame(varSid, 1, undefined, { payload_base64: f1 }));
+  const got1 = await iter.next();
+  assert.equal(got1.done, false);
+  // Queue is now empty, 900 < 1024 so nothing flushed on consume alone.
+  assert.equal(sent.length, 0);
+  // Calling next() while queue is empty parks the receiver and MUST flush credit for the 900 bytes.
+  const next2P = iter.next();
+  const flushed = sent.splice(0);
+  assert.deepEqual(flushed, [streamCredit(varSid, 1, 900)]);
+  const f2 = Buffer.alloc(3500, 0x42).toString("base64");
+  bus.dispatchBusFrame(streamFrame(varSid, 2, undefined, { payload_base64: f2 }));
+  const got2 = await next2P;
+  assert.equal(got2.done, false);
+  assert.equal(Buffer.from(got2.value.payload_base64 ?? "", "base64").length, 3500);
+  // Replenished 1 frame / 3500 bytes (> 1024 threshold) immediately on consume.
+  assert.deepEqual(sent.splice(0), [streamCredit(varSid, 1, 3500)]);
+
+  bus.close();
+  console.log("ProcessBus v2 ALS/invoke/error/dual-credit PASS");
+}
+
+await exerciseContextInvokeAndDualCredit();

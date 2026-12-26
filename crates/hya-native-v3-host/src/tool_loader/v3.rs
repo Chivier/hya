@@ -49,7 +49,7 @@ pub use bus::{BUS_INTERFACE, BusCallPort, BusContext, BusFrame, BusHost};
 #[cfg(unix)]
 pub use completions::ToolBatchMetrics;
 #[cfg(unix)]
-pub use conduit::{Conduit, ConduitEnd, ConduitItem};
+pub use conduit::{Conduit, ConduitEnd, ConduitItem, Conduits, raw as conduit_raw};
 #[cfg(unix)]
 pub use exports::{
     NativeTools, prepare_v3_tools, prepare_v3_tools_lazy, stateful_reducer_lazy,
@@ -70,7 +70,7 @@ pub use host_services::{decode_v3_message, wire_actor_claim};
 pub use host_services::{event_kind as v3_event_kind, wire_finish_cause};
 pub use payload::Payload;
 #[cfg(unix)]
-pub use payload::{Attachment, Slab};
+pub use payload::{Attachment, Slab, Slabs};
 #[cfg(unix)]
 pub use rpc::directory::with_bus;
 #[cfg(unix)]

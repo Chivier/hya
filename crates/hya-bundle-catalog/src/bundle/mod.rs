@@ -16,11 +16,11 @@ mod native_payload;
 mod tool_descriptor;
 pub use hya_domain::domain::bundle::*;
 pub use mounts::{
-    BUILTIN_MOUNT_PEER, MountValidationError, RESERVED_OVERRIDE_TOOLS, auto_project_mounts,
-    effective_mounts,
+    BUILTIN_MOUNT_PEER, MountValidationError, PROTECTED_TOOL_ALIASES, RESERVED_OVERRIDE_TOOLS,
+    auto_project_mounts, effective_mounts, validate_explicit_mounts_completeness,
 };
 #[cfg(feature = "tool-descriptors")]
-pub use tool_descriptor::{tool_descriptor_value, tool_effect_selector};
+pub use tool_descriptor::{tool_descriptor_aliases, tool_descriptor_value, tool_effect_selector};
 
 #[doc(hidden)]
 #[macro_export]
@@ -60,12 +60,13 @@ macro_rules! bundle_lookup {
 #[doc(hidden)]
 pub mod validation {
     pub use super::{
-        PREPARED_FORMAT_VERSION, RESERVED_OVERRIDE_TOOLS, digest_bytes, is_bundle_identity,
-        is_strictly_sorted, native_v3_hooks, normalize_js_entry, normalize_source_path,
-        resource_order, set_bundle_digest, validate_apis, validate_cli, validate_hook_local_id,
-        validate_identity, validate_mounts, validate_override_target, validate_overrides,
-        validate_permission_modes, validate_process, validate_relations, validate_resource_views,
-        validate_schemas, validate_tui,
+        PREPARED_FORMAT_VERSION, PROTECTED_TOOL_ALIASES, RESERVED_OVERRIDE_TOOLS, digest_bytes,
+        is_bundle_identity, is_strictly_sorted, native_v3_hooks, normalize_js_entry,
+        normalize_source_path, resource_order, set_bundle_digest, validate_apis,
+        validate_bundle_mounts, validate_cli, validate_hook_local_id, validate_identity,
+        validate_mounts, validate_override_target, validate_overrides, validate_permission_modes,
+        validate_process, validate_relations, validate_resource_views, validate_schemas,
+        validate_tui,
     };
 }
 
@@ -196,7 +197,7 @@ pub enum BundleError {
         guidance: String,
     },
     #[error(
-        "bundle `{bundle_id}` cannot override reserved tool `{tool}` (`todo` and `rewrite` are reserved)"
+        "bundle `{bundle_id}` cannot override or alias protected tool `{tool}` (`todo` and `rewrite` are reserved; `read` may only be overridden as canonical `read` with `overrides: hya/bare`)"
     )]
     ReservedToolOverride { bundle_id: String, tool: String },
     #[error("bundle `{bundle_id}` has invalid overrides `{target}`: {detail}")]
@@ -1257,6 +1258,58 @@ pub fn validate_mounts(
     })
 }
 
+pub fn validate_bundle_mounts(bundle: &Bundle) -> Res<()> {
+    let bid = bundle.identity().id.as_str();
+    mounts::validate_explicit_mounts_completeness(bundle).map_err(|err| match err {
+        MountValidationError::ReservedTool { tool } => BundleError::ReservedToolOverride {
+            bundle_id: bid.into(),
+            tool,
+        },
+        MountValidationError::Invalid(detail) => invalid_manifest(bid, detail),
+    })
+}
+
+fn descriptor_aliases_for_override_check(resource: &PreparedResource) -> Vec<String> {
+    #[cfg(feature = "tool-descriptors")]
+    {
+        tool_descriptor::tool_descriptor_aliases(resource).unwrap_or_default()
+    }
+    #[cfg(not(feature = "tool-descriptors"))]
+    {
+        if !resource.source_path.ends_with(".json") {
+            return Vec::new();
+        }
+        let Ok(mut value) =
+            serde_json::from_slice::<serde_json::Value>(resource.content.as_bytes())
+        else {
+            return Vec::new();
+        };
+        let entry = if let Some(tools) = value.get_mut("tools").and_then(|v| v.as_array_mut()) {
+            let Some(found) = tools.iter_mut().find(|v| {
+                v.get("name").and_then(serde_json::Value::as_str) == Some(&resource.local_id)
+            }) else {
+                return Vec::new();
+            };
+            found.take()
+        } else {
+            value
+        };
+        entry
+            .get("aliases")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        item.as_str()
+                            .or_else(|| item.get("name").and_then(serde_json::Value::as_str))
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
 pub fn validate_overrides(bid: &str, ov: Option<&str>, tools: &[PreparedResource]) -> Res<()> {
     if let Some(t) = ov {
         validate_override_target(bid, t)?;
@@ -1265,17 +1318,25 @@ pub fn validate_overrides(bid: &str, ov: Option<&str>, tools: &[PreparedResource
         if let Some(target) = t.overrides.as_deref() {
             validate_override_target(bid, target)?;
         }
-        if t.overrides.is_some() || ov.is_some() {
-            for c in
-                std::iter::once(t.local_id.as_str()).chain(t.aliases.iter().map(String::as_str))
-            {
-                if RESERVED_OVERRIDE_TOOLS.contains(&c) {
-                    return Err(BundleError::ReservedToolOverride {
-                        bundle_id: bid.into(),
-                        tool: c.into(),
-                    });
-                }
+        for a in t.aliases.iter().map(String::as_str).chain(
+            descriptor_aliases_for_override_check(t)
+                .iter()
+                .map(String::as_str),
+        ) {
+            if PROTECTED_TOOL_ALIASES.contains(&a) {
+                return Err(BundleError::ReservedToolOverride {
+                    bundle_id: bid.into(),
+                    tool: a.into(),
+                });
             }
+        }
+        if (t.overrides.is_some() || ov.is_some())
+            && RESERVED_OVERRIDE_TOOLS.contains(&t.local_id.as_str())
+        {
+            return Err(BundleError::ReservedToolOverride {
+                bundle_id: bid.into(),
+                tool: t.local_id.clone(),
+            });
         }
     }
     Ok(())
@@ -2127,10 +2188,11 @@ fn validate_decoded_catalog(
             return Err(BundleError::NonCanonicalPreparedCatalog);
         }
     }
-    if let Some(m) = b.mounts()
-        && validate_mounts(id, m)? != *m
-    {
-        return Err(BundleError::NonCanonicalPreparedCatalog);
+    if let Some(m) = b.mounts() {
+        if validate_mounts(id, m)? != *m {
+            return Err(BundleError::NonCanonicalPreparedCatalog);
+        }
+        validate_bundle_mounts(b)?;
     }
     let actual = match streamed {
         Some(digests) => digests.bundle,

@@ -17,8 +17,8 @@ pub use v3::{
 };
 #[cfg(unix)]
 pub use v3::{
-    Attachment, BUS_INTERFACE, BusCallPort, BusContext, BusFrame, BusHost, BusLayer,
-    ToolBatchMetrics, with_bus,
+    Attachment, BUS_INTERFACE, BusCallPort, BusContext, BusFrame, BusHost, BusLayer, Conduits,
+    Slabs, ToolBatchMetrics, conduit_raw, with_bus,
 };
 #[cfg(unix)]
 pub use v3::{TEARDOWN_DEADLINE, v3_event_kind, wire_finish_cause};

@@ -45,7 +45,7 @@ use crate::tool::{ResolvedTool, ToolError, rewrite::RewriteCtx};
 use futures::future::BoxFuture;
 use hya_domain::domain::context::ReasoningReplayPolicy;
 use hya_domain::domain::{
-    AgentName, ConfigGeneration, Event, EventSeq, FinishReason, MessageId, ModelRef,
+    AgentName, ConfigGeneration, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
     PartProjection, Projection, Role, SessionId, TokenUsage, ToolCallId, ToolSchema,
 };
 use std::{
@@ -467,6 +467,7 @@ struct HarnessState {
     transcript: RenderedTranscriptCache,
     request_bodies: RequestBodyCache,
     request_edits: ChatParamsEdits,
+    feedback_tail: Option<(usize, Message)>,
     tool_state: ToolState,
     root_session: Option<SessionId>,
     rounds: u32,
@@ -1528,13 +1529,13 @@ impl Harness for EngineHarness<'_> {
                 self.s.transcript.take_messages(),
                 effort,
             );
-            if let Some(route) = self.routes.resolve(&self.model) {
+            self.s.feedback_tail = self.routes.resolve(&self.model).and_then(|route| {
                 kernel::request::fit_tool_feedback(
                     &mut req,
                     view.projection,
                     rewrite_host::resolved_window(&route, 0),
-                );
-            }
+                )
+            });
             if let Some(hooks) = self
                 .engine
                 .active_hook_dispatcher(self.session)
@@ -1555,7 +1556,16 @@ impl Harness for EngineHarness<'_> {
             }
             let tracked = !self.s.request_edits.untracked && self.s.request_edits.tools.is_none();
             let same_prompt = tracked && req.system.as_deref() == Some(self.prompt.system.as_str());
-            let unchanged = self.s.request_edits.unchanged_messages(req.messages.len());
+            let unchanged = self
+                .s
+                .request_edits
+                .unchanged_messages(req.messages.len())
+                .map(|u| {
+                    self.s
+                        .feedback_tail
+                        .as_ref()
+                        .map_or(u, |(idx, _)| u.min(*idx))
+                });
             self.s.request_tokens = self.s.transcript.request_tokens(
                 &req,
                 unchanged,
@@ -1586,18 +1596,31 @@ impl Harness for EngineHarness<'_> {
 
     fn request_sha256(&mut self, req: &CompletionRequest) -> Result<String, CoreError> {
         let e = &self.s.request_edits;
+        let unchanged = e
+            .unchanged_messages(req.messages.len())
+            .map(|u| {
+                self.s
+                    .feedback_tail
+                    .as_ref()
+                    .map_or(u, |(idx, _)| u.min(*idx))
+            })
+            .unwrap_or(0);
         self.s.transcript.request_sha256(
             req,
             (!e.untracked && e.tools.is_none()).then_some(self.s.prompt_rev),
-            e.unchanged_messages(req.messages.len()).unwrap_or(0),
+            unchanged,
         )
     }
 
     fn reclaim_request(&mut self, req: CompletionRequest) {
+        let feedback_tail = self.s.feedback_tail.take();
         let mut edits = std::mem::take(&mut self.s.request_edits);
-        self.s
-            .request_bodies
-            .invalidate_from(edits.unchanged_messages(req.messages.len()).unwrap_or(0));
+        let req_tokens = std::mem::take(&mut self.s.request_tokens);
+        let unchanged = edits
+            .unchanged_messages(req.messages.len())
+            .map(|u| feedback_tail.as_ref().map_or(u, |(idx, _)| u.min(*idx)))
+            .unwrap_or(0);
+        self.s.request_bodies.invalidate_from(unchanged);
         self.prompt.tools = edits.tools.take();
         if edits.untracked {
             self.s.transcript = RenderedTranscriptCache::default();
@@ -1611,9 +1634,13 @@ impl Harness for EngineHarness<'_> {
                 );
             }
         } else {
-            self.s
-                .transcript
-                .reclaim_messages(edits.restore_messages(req.messages));
+            let mut msgs = edits.restore_messages(req.messages);
+            if let Some((idx, orig)) = feedback_tail {
+                msgs.truncate(idx);
+                msgs.push(orig);
+            }
+            self.s.transcript.reclaim_messages(msgs);
+            self.s.transcript.reclaim_tokens(req_tokens);
         }
         self.s.offered = req.tools;
     }

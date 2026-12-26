@@ -214,6 +214,7 @@ export type Event = ({ readonly type: "session_created" } & SessionFields & {
 ({ readonly type: "model_switched" } & SessionFields & {
   readonly model: ModelRef
 }) |
+({ readonly type: "model_cleared" } & SessionFields) |
 ({ readonly type: "command_executed" } & SessionFields & {
   readonly command: string
   readonly arguments: string
@@ -1142,6 +1143,7 @@ export function isEvent(value: unknown): value is Event {
     (isRecord(value) && value["type"] === "session_roots_set" && hasSessionFields(value) && ("roots" in value && (Array.isArray(value["roots"]) && value["roots"].every((item: unknown) => typeof item === "string")))) ||
     (isRecord(value) && value["type"] === "agent_switched" && hasSessionFields(value) && ("agent" in value && isAgentName(value["agent"]))) ||
     (isRecord(value) && value["type"] === "model_switched" && hasSessionFields(value) && ("model" in value && isModelRef(value["model"]))) ||
+    (isRecord(value) && value["type"] === "model_cleared" && hasSessionFields(value)) ||
     (isRecord(value) && value["type"] === "command_executed" && hasSessionFields(value) && ("command" in value && typeof value["command"] === "string") && ("arguments" in value && typeof value["arguments"] === "string") && ("message" in value && isMessageId(value["message"]))) ||
     (isRecord(value) && value["type"] === "message_started" && hasMessageFields(value) && ("role" in value && isRole(value["role"])) && (value["agent"] === undefined || (value["agent"] === null || isAgentName(value["agent"]))) && (value["model"] === undefined || (value["model"] === null || isModelRef(value["model"])))) ||
     (isRecord(value) && value["type"] === "turn_binding_recorded" && hasMessageFields(value) && ("generation" in value && isConfigGeneration(value["generation"])) && (value["system_sha256"] === undefined || typeof value["system_sha256"] === "string") && (value["tools_sha256"] === undefined || typeof value["tools_sha256"] === "string")) ||

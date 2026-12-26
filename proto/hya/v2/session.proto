@@ -349,7 +349,7 @@ message UpdateSessionRequest {
   string session = 1;
   // New title when set.
   optional string title = 2;
-  // New model reference string when set.
+  // New model reference string when set. An explicitly empty value clears the session override.
   optional string model = 3;
   // New agent name when set.
   optional string agent = 4;

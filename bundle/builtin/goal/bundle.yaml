@@ -87,6 +87,9 @@ mounts:
     - point: hya.skill/guided-goal
       topology: exclusive
       mode: pure
+    - point: hya.skill/evaluator-prompt
+      topology: exclusive
+      mode: pure
     - point: hya.agent/hya-goal-guide
       topology: exclusive
       mode: pure

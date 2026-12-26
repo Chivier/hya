@@ -351,7 +351,8 @@ fn affected_bytes(projection: &Projection, event: &Event, message: Option<Messag
             | Event::SessionPermissionModeSet { .. }
             | Event::SessionTitled { .. }
             | Event::AgentSwitched { .. }
-            | Event::ModelSwitched { .. } => binding_bytes(session),
+            | Event::ModelSwitched { .. }
+            | Event::ModelCleared { .. } => binding_bytes(session),
             Event::SessionRootsSet { .. } => vec_bytes(&session.additional_roots, String::capacity),
             Event::SessionMetadataSet { .. } | Event::InteractionStarterRecorded { .. } => {
                 optional_json(&session.metadata)

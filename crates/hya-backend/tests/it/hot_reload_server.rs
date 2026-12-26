@@ -2699,10 +2699,34 @@ fn bus_priority_without_a_daemon_shows_what_a_daemon_uses() -> TestResult {
     let scratch = Scratch::new("hya-hr-bus-offline")?;
     let mut daemons = Daemons(Vec::new());
     configure_mock(&scratch, "http://127.0.0.1:9/v1")?;
-    for (name, aliases) in [("a", "grep"), ("sh", "shell"), ("rd", "read")] {
+    for (name, aliases) in [("a", "grep"), ("sh", "shell")] {
         let pkg = pack_find(&scratch, name, aliases)?;
         bundle(&scratch, &["install", "-y", &pkg.to_string_lossy()])?;
     }
+    // Aliasing the protected `read` tool is rejected statically at pack time.
+    let bad_src = scratch.0.join("src/rd");
+    std::fs::create_dir_all(&bad_src)?;
+    std::fs::write(
+        bad_src.join("bundle.yaml"),
+        "kind: Bundle\nschema_version: 2\nidentity: { id: acme/rd, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/run.py'] }\nassets: [{ id: run, path: run.py }]\nresources:\n  tools: [{ id: find, path: tool.json, aliases: [read] }]\n",
+    )?;
+    std::fs::write(bad_src.join("tool.json"), "{}")?;
+    std::fs::write(bad_src.join("run.py"), "raise SystemExit\n")?;
+    let pack_bad = run(
+        &scratch,
+        &scratch.db(),
+        &[
+            "bundle",
+            "pack",
+            &bad_src.to_string_lossy(),
+            "-o",
+            &scratch.0.join("rd.hyabundle").to_string_lossy(),
+        ],
+    )?;
+    assert!(
+        !pack_bad.status.success(),
+        "expected packing `aliases: [read]` to fail"
+    );
     let show = || -> Result<Vec<_>, Box<dyn std::error::Error>> {
         let tools = ["grep", "read", "shell", "bash", "find"];
         let mut shown = Vec::new();
@@ -2714,15 +2738,11 @@ fn bus_priority_without_a_daemon_shows_what_a_daemon_uses() -> TestResult {
         shown.push(("conflicts", ok, out));
         Ok(shown)
     };
-    let protected = show()?;
+    let before = show()?;
     assert_eq!(
-        protected[1].2,
+        before[1].2,
         "read  set_by=auto  active=builtin\n  1. builtin (active)\n"
     );
-    // A daemon does not start with a bundle that claims a protected tool.
-    bundle(&scratch, &["disable", "acme/rd"])?;
-    let before = show()?;
-    assert_eq!(before, protected);
     let set = ["bus", "priority", "shell", "builtin"];
     let (ok, out, err) = bus_priority(&scratch, &scratch.0, &set)?;
     assert!(ok, "{err}");
