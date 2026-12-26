@@ -274,6 +274,7 @@ pub(crate) fn stream_event(env: &Envelope) -> Option<pb::StreamEvent> {
         Event::SessionTitled { title, .. } => supd!(title: title.clone()),
         Event::AgentSwitched { agent, .. } => supd!(agent: agent.to_string()),
         Event::ModelSwitched { model, .. } => supd!(model: model.to_string()),
+        Event::ModelCleared { .. } => supd!(model: String::new()),
         Event::SessionPermissionModeSet { mode, .. } => supd!(permission_mode: mode.clone()),
         Event::SessionArchived { .. } | Event::SessionUnarchived { .. } => {
             supd!(archived: matches!(env.event, Event::SessionArchived { .. }))
@@ -803,6 +804,7 @@ fn bus_event_allowed_sync(
                 | Event::SessionTitled { session, .. }
                 | Event::AgentSwitched { session, .. }
                 | Event::ModelSwitched { session, .. }
+                | Event::ModelCleared { session, .. }
                 | Event::SessionPermissionModeSet { session, .. }
                 | Event::SessionArchived { session, .. }
                 | Event::SessionUnarchived { session, .. } => st
@@ -1274,6 +1276,7 @@ async fn is_root_list_event(st: &ServerState, ev: &Event) -> bool {
         | Event::SessionTitled { session, .. }
         | Event::AgentSwitched { session, .. }
         | Event::ModelSwitched { session, .. }
+        | Event::ModelCleared { session, .. }
         | Event::SessionPermissionModeSet { session, .. }
         | Event::SessionArchived { session, .. }
         | Event::SessionUnarchived { session, .. } => {

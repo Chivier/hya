@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://hyagent.ai/docs/"><img src="https://img.shields.io/badge/Docs-hyagent.ai-1f6feb?style=flat-square" alt="Documentation"></a>
   <a href="https://github.com/chrono-foundry/hya/releases"><img src="https://img.shields.io/github/v/release/chrono-foundry/hya?style=flat-square&label=release" alt="GitHub Release"></a>
-  <a href="https://github.com/chrono-foundry/hya-bundles"><img src="https://img.shields.io/badge/Bundles-hya--bundles-6e40c9?style=flat-square" alt="Official Bundles"></a>
+  <a href="https://github.com/chrono-foundry/hya/tree/main/bundle"><img src="https://img.shields.io/badge/Bundles-in--repo-6e40c9?style=flat-square" alt="Official Bundles"></a>
 </p>
 
 <p align="center">
@@ -96,7 +96,7 @@ curl -fsSL https://get.hyagent.ai/install.sh | sh -s -- --bare
 > **Windows (WSL 2):** Run the Linux one-liner inside Ubuntu/Debian on WSL 2 and open `http://localhost:3250` in your Windows browser. See **[Installation — Windows (WSL 2)](docs/getting-started/installation.md#install-on-windows-wsl-2)** and **[Offline Mirrors & Source Builds](docs/advanced/offline-and-source.md)** for setup tips, offline mirrors (`hya bundle mirror`), version pinning, and source installs.
 
 [Hya registry]: https://github.com/chrono-foundry/hya-registry
-[Hya bundles repository]: https://github.com/chrono-foundry/hya-bundles
+[Hya bundles repository]: https://github.com/chrono-foundry/hya/tree/main/bundle
 
 ---
 
@@ -242,8 +242,9 @@ The CLI assembles the runtime. Embedders can use the engine, application or serv
 | **[`packages/hya-tui`](packages/hya-tui)** | Interactive Bun/OpenTUI terminal frontend (`hya.v2` client + modular panes) |
 | **[`packages/hya-tui-web`](packages/hya-tui-web)** | Real-PTY + xterm.js WebUI host rendering the identical TUI in the browser |
 | **[`packages/hya-tui-sdk`](packages/hya-tui-sdk)** | `@hya/tui-sdk` v2 package and sandboxed extension runner for custom TUI panels |
+| **[`bundle`](bundle)** | Official first-party, extra, and example bundles (Native ABI v3, JS `ProcessBus` v2, and declarative) |
 
-See **[Architecture & Contributing](docs/developers/contributing.md)** for the full workspace layout. Official first-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/chrono-foundry/hya-bundles).
+See **[Architecture & Contributing](docs/developers/contributing.md)** for the full workspace layout. Official first-party, extra, and example bundles live in [`bundle/`](bundle).
 
 ---
 

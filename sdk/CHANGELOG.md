@@ -1,17 +1,22 @@
-# 4.1.0 (minor)
+# 5.0.0 (major)
 
-Adds tail-paginated session message listing to the Rust `hya-api` client.
-Native ABI v3, `hya-bus`, `hya-bundle-sdk`, the `hya.v2` wire protocol, and the
-TUI SDK are unchanged from 4.0.2.
+Adds explicit session model clearing to the `hya.v2` update contract and the
+canonical event stream. The public `Event` enum gains `ModelCleared`, and the
+Rust SDK's `SessionMirror` now consumes seeded replay prefixes correctly. This
+release is major for Rust SDK consumers with exhaustive event matches.
+
+Impact: bundles and clients that match `hya_bundle_sdk::Event` or `hya_bus::Event`
+must handle `ModelCleared`. Clients using `SessionMirror::from_messages` followed
+by `apply_event` no longer duplicate replayed text or reasoning, and failed ACP
+session setup restores an originally unset model.
+
+Migration: add a `ModelCleared` arm to exhaustive `Event` matches. No changes
+are required for wildcard matches or clients that do not consume session model
+events. Existing `SessionMirror` clients require no API changes.
 
 - `hya_api::sdk::Sdk::list_messages_tail(id, tail, before)` queries the
   existing `GET /v2/sessions/{id}/messages` endpoint with `tail` and optional
   `before` cursor parameters.
-
-Impact: additive Rust API in `hya-api`. Existing callers, built bundles, TUI
-extensions, and wire clients continue to work unchanged.
-
-Migration: none.
 
 # 4.0.2 (patch)
 
