@@ -521,7 +521,7 @@ impl HttpProvider {
         }
         let mut body = self.protocol.encode_for_model(&request, limit, images)?;
         self.protocol
-            .post_encode(&mut body, &mut request.headers, self.cache);
+            .post_encode(&mut body, &mut request.headers, None, self.cache);
         Ok((body, request.headers))
     }
 
