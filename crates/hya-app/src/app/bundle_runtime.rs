@@ -120,7 +120,6 @@ struct BundleOwner {
 
 pub(crate) struct BundleRuntimeParts<'a> {
     pub(crate) reads: Option<&'a Arc<dyn crate::engine::HostSessionReads>>,
-    #[cfg(all(unix, feature = "native-v3"))]
     pub(crate) host_runtime: Option<&'a Arc<crate::app::host_runtime::AppHostRuntime>>,
     pub(crate) official: bool,
     #[cfg(all(unix, feature = "native-v3"))]
@@ -791,6 +790,7 @@ pub(crate) async fn prepare_source(
     let mut hooks = None;
     let mut api_provider = None;
     let mut process_host = None;
+    let mut process_bus_instance: Option<u64> = None;
     let mut decl = Sha256::new();
     decl.update(fp);
     if process.is_some() || !bundle.mcp().is_empty() {
@@ -865,6 +865,16 @@ pub(crate) async fn prepare_source(
                 h
             };
             process_host = Some(Arc::downgrade(&host));
+            let bus_inst = crate::app::process_bus::next_process_bus_instance();
+            process_bus_instance = Some(bus_inst);
+            if let Some(host_runtime) = parts.host_runtime {
+                let handler = Arc::new(crate::app::process_bus::ProcessBusReverseHandler::new(
+                    Arc::clone(host_runtime),
+                    id.clone(),
+                    bus_inst,
+                ));
+                host.set_bus_handler(id, handler);
+            }
             let declared_providers = host.declared_providers();
             if declares_providers {
                 ensure_inv!(
@@ -1049,6 +1059,7 @@ pub(crate) async fn prepare_source(
             owner._root = root_guard;
         }
     }
+    let explicit_mounts = bundle.mounts().is_some();
     let mut mount_nodes: Vec<crate::engine::mount_table::MountNode> = eff_mounts
         .exports
         .iter()
@@ -1083,10 +1094,28 @@ pub(crate) async fn prepare_source(
         for conn in plugin.plugins() {
             for offer in &conn.contributions().mounts {
                 let point = offer.point.canonical();
+                let offer_digest = offer
+                    .contract
+                    .as_ref()
+                    .and_then(|c| c.schema_sha256.as_deref())
+                    .and_then(|hex_sha| {
+                        let mut d = [0u8; 32];
+                        hex::decode_to_slice(hex_sha, &mut d).ok().map(|()| d)
+                    });
                 if let Some(existing) = mount_nodes.iter_mut().find(|n| n.point == point) {
                     existing.supports_stream |= offer.supports_stream;
+                    if let Some(m) = offer.mode {
+                        existing.mode = m;
+                    }
+                    if existing.contract_digest.is_none() {
+                        existing.contract_digest = offer_digest;
+                    }
                     continue;
                 }
+                ensure_inv!(
+                    !explicit_mounts,
+                    "bundle `{id}` process offered undeclared mount `{point}` not listed in explicit `mounts.exports`"
+                );
                 let topology = offer
                     .topology
                     .unwrap_or_else(|| offer.point.default_topology());
@@ -1104,21 +1133,28 @@ pub(crate) async fn prepare_source(
                 node.mutable =
                     topology == crate::engine::mount_table::MountTopology::OrderedPipeline;
                 node.supports_stream = offer.supports_stream;
+                node.contract_digest = offer_digest;
                 mount_nodes.push(node);
             }
         }
     }
-    #[cfg(all(unix, feature = "native-v3"))]
-    let mut stream_handlers = match &owner.plugin {
-        Some(plugin) => plugin
-            .plugins()
-            .iter()
-            .flat_map(|conn| {
-                crate::app::native_v3::bus::process_streams(conn, &eff_mounts.exports, &mount_nodes)
-            })
-            .collect(),
-        None => Vec::new(),
-    };
+    if let Some(inst) = process_bus_instance {
+        for node in &mut mount_nodes {
+            node.instance_id = inst;
+        }
+    }
+    let mut bus_offers = Vec::new();
+    let mut mount_handlers = Vec::new();
+    let mut stream_handlers = Vec::new();
+    if let Some(plugin) = &owner.plugin {
+        for conn in plugin.plugins() {
+            let offers =
+                crate::app::process_bus::process_endpoints(conn, &eff_mounts.exports, &mount_nodes);
+            bus_offers.extend(offers.contracts);
+            mount_handlers.extend(offers.mounts);
+            stream_handlers.extend(offers.streams);
+        }
+    }
     #[cfg(all(unix, feature = "native-v3"))]
     if let Some(n) = &native {
         let inst = n.loaded.bus.id();
@@ -1137,6 +1173,11 @@ pub(crate) async fn prepare_source(
                 existing.mode = mode;
                 continue;
             }
+            ensure_inv!(
+                !explicit_mounts,
+                "bundle `{id}` native runtime offered undeclared mount `{}` not listed in explicit `mounts.exports`",
+                offer.point
+            );
             let mut node = crate::engine::mount_table::MountNode::new(
                 offer.point.clone(),
                 id,
@@ -1172,12 +1213,16 @@ pub(crate) async fn prepare_source(
     .with_schemas(claims)
     .with_stateful(stateful)
     .with_commands(commands)
-    .with_mount_nodes(mount_nodes);
+    .with_mount_nodes(mount_nodes)
+    .with_explicit_mounts(explicit_mounts);
     let publishes_modes = hooks.is_some();
     #[cfg(all(unix, feature = "native-v3"))]
     let publishes_modes = publishes_modes || !native_hooks.is_empty();
     if let Some(h) = hooks {
         source = source.with_hooks(h);
+    }
+    if let Some(inst) = process_bus_instance {
+        source = source.with_bus_instance(inst);
     }
     #[cfg(all(unix, feature = "native-v3"))]
     {
@@ -1196,17 +1241,24 @@ pub(crate) async fn prepare_source(
                     .into_iter()
                     .filter(|s| streaming.contains(&s.point)),
             );
-            source = source
-                .with_bus(offers.contracts)
-                .with_mount_handlers(offers.mounts);
+            bus_offers.extend(offers.contracts);
+            mount_handlers.extend(offers.mounts);
         }
-        source = source.with_stream_handlers(stream_handlers);
         source = source.with_native_integrations(
             native_hooks,
             regs.rewriters,
             regs.post_write_normalizers,
             regs.uri_handlers,
         );
+    }
+    if !bus_offers.is_empty() {
+        source = source.with_bus(bus_offers);
+    }
+    if !mount_handlers.is_empty() {
+        source = source.with_mount_handlers(mount_handlers);
+    }
+    if !stream_handlers.is_empty() {
+        source = source.with_stream_handlers(stream_handlers);
     }
     if publishes_modes {
         let modes = permission_modes

@@ -1175,7 +1175,10 @@ async fn direct_shell_skips_context_rewriters_and_does_not_spill_to_tool_output_
                 )
                 .with_native_integrations(
                     Vec::new(),
-                    vec![Arc::new(CountingRewriter(Arc::clone(&calls)))],
+                    vec![(
+                        "counting".into(),
+                        Arc::new(CountingRewriter(Arc::clone(&calls))),
+                    )],
                     Vec::new(),
                     Vec::new(),
                 ),

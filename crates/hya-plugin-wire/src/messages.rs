@@ -40,6 +40,7 @@ pub const METHOD_BUS_STREAM_FRAME: &str = "bus/stream_frame";
 pub const METHOD_BUS_STREAM_CREDIT: &str = "bus/stream_credit";
 pub const METHOD_BUS_STREAM_CLOSE: &str = "bus/stream_close";
 pub const DEFAULT_BUS_STREAM_CREDIT_WINDOW: u32 = 64;
+pub const DEFAULT_BUS_STREAM_BYTE_CREDIT: u64 = 2 * 1024 * 1024;
 pub const HOOK_METHOD_PREFIX: &str = "hook/";
 pub const MAX_SKILL_ID_BYTES: usize = 256;
 pub const MAX_SKILL_CONTENT_BYTES: usize = 256 * 1024;
@@ -606,6 +607,9 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> Result<Option<Option<T>>, D::Error> {
     Option::deserialize(d).map(Some)
+}
+fn present_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -1450,8 +1454,12 @@ pub struct BusInvokeParams {
     pub exact: Option<BusSpecWire>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_provider: Option<String>,
-    #[serde(default)]
-    pub payload: Value,
+    #[serde(
+        default,
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub payload: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_base64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1469,8 +1477,12 @@ pub struct BusInvokeParams {
 pub struct BusInvokeNextParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount_point: Option<MountPoint>,
-    #[serde(default)]
-    pub payload: Value,
+    #[serde(
+        default,
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub payload: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_base64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1483,8 +1495,28 @@ pub struct BusInvokeNextParams {
 #[serde(deny_unknown_fields)]
 pub struct BusInvokeResult {
     pub served_by: BusMatchWire,
-    #[serde(default)]
-    pub payload: Value,
+    #[serde(
+        default,
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub payload: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_base64: Option<String>,
+}
+
+/// Reply returned by a JS `ProcessBus` v2 provider from an inbound `bus/invoke`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusInvokeReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_by: Option<BusMatchWire>,
+    #[serde(
+        default,
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub payload: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_base64: Option<String>,
 }
@@ -1502,6 +1534,8 @@ pub struct BusStreamOpenParams {
     pub preferred_provider: Option<String>,
     #[serde(default = "default_bus_stream_credit_window")]
     pub initial_credit: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_byte_credit: Option<u64>,
     #[serde(default)]
     pub metadata: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1518,6 +1552,8 @@ pub struct BusStreamOpenResult {
     pub served_by: Option<BusMatchWire>,
     #[serde(default = "default_bus_stream_credit_window")]
     pub initial_credit: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_byte_credit: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1544,6 +1580,8 @@ pub struct BusStreamFrameParams {
 pub struct BusStreamCreditParams {
     pub stream_id: String,
     pub credit: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_credit: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1810,6 +1848,7 @@ mod tests {
             exact: None,
             preferred_provider: None,
             initial_credit: DEFAULT_BUS_STREAM_CREDIT_WINDOW,
+            initial_byte_credit: Some(DEFAULT_BUS_STREAM_BYTE_CREDIT),
             metadata: serde_json::json!({"codec": "json"}),
             session: None,
             host_capability: None,
@@ -1819,6 +1858,18 @@ mod tests {
             serde_json::from_str::<BusStreamOpenParams>(&encoded).unwrap(),
             open
         );
+
+        let absent_payload: BusInvokeParams = serde_json::from_value(serde_json::json!({
+            "mount_point": "hya.api/demo-service"
+        }))
+        .unwrap();
+        assert_eq!(absent_payload.payload, None);
+        let null_payload: BusInvokeParams = serde_json::from_value(serde_json::json!({
+            "mount_point": "hya.api/demo-service",
+            "payload": null
+        }))
+        .unwrap();
+        assert_eq!(null_payload.payload, Some(Value::Null));
 
         let frame = BusStreamFrameParams {
             stream_id: "s-1".into(),
@@ -1849,6 +1900,12 @@ mod tests {
         let credit: BusStreamCreditParams =
             serde_json::from_value(serde_json::json!({"stream_id": "s-1", "credit": 32})).unwrap();
         assert_eq!(credit.credit, 32);
+        assert_eq!(credit.byte_credit, None);
+        let byte_credit: BusStreamCreditParams = serde_json::from_value(
+            serde_json::json!({"stream_id": "s-1", "credit": 4, "byte_credit": 4096}),
+        )
+        .unwrap();
+        assert_eq!(byte_credit.byte_credit, Some(4096));
         let close: BusStreamCloseParams = serde_json::from_value(
             serde_json::json!({"stream_id": "s-1", "code": -32603, "reason": "handler failed"}),
         )

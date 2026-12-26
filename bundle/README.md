@@ -1,7 +1,11 @@
 # Hya bundles
 
 This workspace builds the first-party, extra, and example bundles in Hya.
-The bundled sources follow [hya-bundles at 08cb3ea](https://github.com/chrono-foundry/hya-bundles/commit/08cb3ea8056e1296d84789be3618723972bed10f).
+`bundle/` in `chrono-foundry/hya` is the canonical source for Hya's
+first-party, extra, and example bundles, superseding the archived
+[`chrono-foundry/hya-bundles`](https://github.com/chrono-foundry/hya-bundles)
+repository (whose historical releases remain preserved for Registry v2
+provenance).
 Keep `shared/bus-build.rs` relative to this nested workspace. When updating
 the sources, check the runtime versions against published history and use the
 matching host support for child sessions and tool permissions.
@@ -23,7 +27,7 @@ Choose the interface that corresponds to the bundle manifest.
   on the wire crate for media constants, decoding and the service model stream.
   Ordinary host calls and broadcast hooks do not need a capability directory.
 - JavaScript processes use [ProcessBus](shared/hya-bus-process/README.md)
-  over the host's process v1 JSON-RPC protocol. Source packages carry a copy
+  over the host's ProcessBus v2 JSON-RPC protocol. Source packages carry a copy
   of the adapter as an asset. The Anthropic build inlines it.
 - Resource, agent, command, TUI and MCP-only bundles use the declarative
   manifest. These have no backend entry to register or extra process to start.

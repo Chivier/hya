@@ -69,6 +69,7 @@ event_enum! {
         SessionRootsSet { roots: Vec<String> },
         AgentSwitched { agent: AgentName },
         ModelSwitched { model: ModelRef },
+        ModelCleared {},
         CommandExecuted { command: String, arguments: String, message: MessageId },
         MessageStarted {
             message: MessageId, role: Role,

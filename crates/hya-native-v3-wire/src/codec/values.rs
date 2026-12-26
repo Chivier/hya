@@ -787,7 +787,7 @@ macro_rules! event_codec {
 }
 event_codec! {
     empty: [InitialContextInvalidated, SessionUnarchived];
-    attached: [SessionInstructionsSet => "session_instructions_set", InteractionStarterRecorded => "interaction_starter_recorded", PermissionBatchDecided => "permission_batch_decided", PermissionGrantIssued => "permission_grant_issued", PermissionGrantBudgetChanged => "permission_grant_budget_changed", PermissionGrantRevoked => "permission_grant_revoked", JobStarted => "job_started", JobFinished => "job_finished", JobNotified => "job_notified"];
+    attached: [SessionInstructionsSet => "session_instructions_set", InteractionStarterRecorded => "interaction_starter_recorded", PermissionBatchDecided => "permission_batch_decided", PermissionGrantIssued => "permission_grant_issued", PermissionGrantBudgetChanged => "permission_grant_budget_changed", PermissionGrantRevoked => "permission_grant_revoked", JobStarted => "job_started", JobFinished => "job_finished", JobNotified => "job_notified", ModelCleared => "model_cleared"];
     structs: [
         SessionCreated: [parent, agent, model, workdir, project, kind],
         InitialContextRecorded: [text],

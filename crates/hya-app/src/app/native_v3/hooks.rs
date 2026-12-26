@@ -527,15 +527,6 @@ impl Hook {
                 hook.points.push(hp);
             }
         }
-        if hook.points.iter().any(|p| {
-            matches!(
-                p,
-                HookPoint::PermissionAsk | HookPoint::PermissionApprove | HookPoint::ToolVisibility
-            )
-        }) && !hook.points.contains(&HookPoint::SessionEnd)
-        {
-            hook.points.push(HookPoint::SessionEnd);
-        }
         Ok(hook)
     }
 
@@ -915,6 +906,9 @@ impl NativeHook for Hook {
     fn permission_identity(&self) -> Option<[u8; 32]> {
         self.permission_identity
     }
+    fn evict_session(&self, session: SessionId) {
+        lock(&self.decisions).remove(&session);
+    }
 
     hook_fn! { self;
         permission_ask(session: Option<SessionId>, action: Action, resource: &'a Resource) -> Option<Decision> {
@@ -1097,7 +1091,7 @@ impl NativeHook for Hook {
         compaction_after(i: NativeCompactionAfterInput) -> () { self.selected(HookPoint::CompactionAfter, Some(i.session), None, &i); Ok(()) }
         session_start(i: NativeSessionLifecycleInput) -> () { self.selected(HookPoint::SessionStart, Some(i.session), None, &json!({"session": i.session})); Ok(()) }
         session_end(i: NativeSessionLifecycleInput) -> () {
-            lock(&self.decisions).remove(&i.session);
+            self.evict_session(i.session);
             self.selected(HookPoint::SessionEnd, Some(i.session), None, &json!({"session": i.session}));
             Ok(())
         }

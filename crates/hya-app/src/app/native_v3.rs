@@ -633,17 +633,21 @@ fn collect_exports(
                 leases: Arc::downgrade(leases),
                 lifecycle: tokio::sync::Mutex::new(false),
             })),
-            rewriter::ID => regs.rewriters.push(Arc::new(rewrite::NativeRewriter {
-                peer: peer.clone(),
-                handle: exp.handle,
-                scopes: Arc::clone(rewrites),
-            })),
-            post_write::ID => regs
-                .post_write_normalizers
-                .push(Arc::new(rewrite::Normalizer {
+            rewriter::ID => regs.rewriters.push((
+                exp.name.clone(),
+                Arc::new(rewrite::NativeRewriter {
                     peer: peer.clone(),
                     handle: exp.handle,
-                })),
+                    scopes: Arc::clone(rewrites),
+                }),
+            )),
+            post_write::ID => regs.post_write_normalizers.push((
+                exp.name.clone(),
+                Arc::new(rewrite::Normalizer {
+                    peer: peer.clone(),
+                    handle: exp.handle,
+                }),
+            )),
             _ => regs.drivers.push(Arc::new(Driver {
                 directory: directory.cloned(),
                 peer: peer.clone(),
@@ -671,8 +675,8 @@ fn collect_exports(
 #[derive(Default)]
 pub(crate) struct Registrations {
     pub governor: Option<Arc<governor::Instance>>,
-    pub rewriters: Vec<Arc<dyn crate::tool::rewrite::Rewriter>>,
-    pub post_write_normalizers: Vec<Arc<dyn crate::tool::PostWriteNormalizer>>,
+    pub rewriters: Vec<(String, Arc<dyn crate::tool::rewrite::Rewriter>)>,
+    pub post_write_normalizers: Vec<(String, Arc<dyn crate::tool::PostWriteNormalizer>)>,
     pub uri_handlers: Vec<(String, Arc<dyn DynamicUriHandler>)>,
     pub drivers: Vec<Arc<dyn NativeDriver>>,
 }

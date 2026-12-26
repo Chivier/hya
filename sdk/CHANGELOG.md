@@ -1,3 +1,50 @@
+# 5.0.0 (major)
+
+Adds explicit session model clearing to the `hya.v2` update contract and the
+canonical event stream. The public `Event` enum gains `ModelCleared`, and the
+Rust SDK's `SessionMirror` now consumes seeded replay prefixes correctly. This
+release is major for Rust SDK consumers with exhaustive event matches.
+
+Impact: bundles and clients that match `hya_bundle_sdk::Event` or `hya_bus::Event`
+must handle `ModelCleared`. Clients using `SessionMirror::from_messages` followed
+by `apply_event` no longer duplicate replayed text or reasoning, and failed ACP
+session setup restores an originally unset model.
+
+Migration: add a `ModelCleared` arm to exhaustive `Event` matches. No changes
+are required for wildcard matches or clients that do not consume session model
+events. Existing `SessionMirror` clients require no API changes.
+
+# 4.0.2 (patch)
+
+Updates host `hya-bus` runtime behavior and documentation. No Rust declaration,
+protocol message, hook payload, manifest field, or stored event format changes.
+
+Impact: host-side `hya-bus` behavior and documentation updates only; no Rust
+SDK, Native ABI v3, or TUI SDK declarations change.
+
+Migration: none. Bundles built with SDK 4.0.0 or 4.0.1 need no rebuild.
+
+- Native-to-native `hya-bus` streams now keep discarding replies written by a
+  native provider after reading input EOF (`STATUS_CLOSED`) during half-close
+  and the 2-second drain window, until the provider closes its send conduit or
+  the stream lifetime ends.
+- Protected tools (`todo`, `rewrite`, `read`, and `protected: true` tools) can
+  no longer be aliased; bundles with explicit `mounts` must list every declared
+  capability without implicit fallback; invalid runtime sources are isolated as
+  a whole with `source_isolated` diagnostics instead of failing startup or
+  reload.
+- `OrderedPipeline` dispatch now executes intercept hooks (`hya.hook/<point>`),
+  named context rewriters (`hya.rewriter/<id>`), and named post-write
+  normalizers (`hya.post_write/<id>`) in resolved `ScopeTier` and topological
+  `before`/`after` order, skips cyclic pipeline members while running acyclic
+  peers, and orders distinct named points lexicographically without synthetic
+  default IDs.
+- JS `mode: process` bundles now support full bidirectional `ProcessBus` v2 over
+  stdio JSON-RPC (per-call scoped `host_capability` tokens with
+  `AsyncLocalStorage`, inbound `bus/invoke` and `bus/stream_open`, symmetric
+  `bus/invoke_next`, provider error fidelity `1..16`, and dual byte + frame
+  stream flow control).
+
 # 4.0.1 (patch)
 
 Corrects how the host treats bundles that answer approvals. No Rust declaration,

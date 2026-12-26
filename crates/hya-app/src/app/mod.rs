@@ -19,7 +19,6 @@ pub mod bundle_config;
 pub mod bundle_control;
 pub mod bundle_runtime;
 pub mod bundle_view;
-#[cfg(all(unix, feature = "native-v3"))]
 mod bus_bridge;
 /// Core Code Mode runtime promoted into `hya-bare` (ADR-0039).
 #[cfg(feature = "code-mode")]
@@ -38,6 +37,7 @@ mod headless_run;
 mod host_controls;
 mod host_runtime;
 pub mod installed_source;
+mod process_bus;
 pub use host_controls::HostControls;
 pub mod installed_bundle_refresh;
 mod job_sink;

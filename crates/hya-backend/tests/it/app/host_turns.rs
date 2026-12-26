@@ -32,6 +32,7 @@ struct Fixture {
     host: Arc<dyn HostRuntime>,
     root: SessionId,
     child: SessionId,
+    _workdir: tempfile::TempDir,
 }
 
 async fn fixture() -> Fixture {
@@ -39,9 +40,10 @@ async fn fixture() -> Fixture {
 }
 
 async fn fixture_with(router: ProviderRouter) -> Fixture {
+    let workdir = tempfile::tempdir().unwrap();
     let mut agent = agent_with_model("hya/offline", None);
     agent.name = AgentName::new(hya_backend::engine::BARE_AGENT_ID);
-    agent.workdir = std::env::temp_dir();
+    agent.workdir = workdir.path().to_path_buf();
     let built = build_session_engine(
         open_store("").await.unwrap(),
         router,
@@ -72,6 +74,7 @@ async fn fixture_with(router: ProviderRouter) -> Fixture {
         host,
         root,
         child,
+        _workdir: workdir,
     }
 }
 
@@ -385,9 +388,10 @@ async fn a_bundle_append_reaches_the_event_hooks_once_per_committed_envelope() {
 async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
     // A bundle-driven `run_turn` calling `bash` MUST hit the permission Ask
     // channel (never `approving_own_call()`).
+    let workdir = tempfile::tempdir().unwrap();
     let mut agent = agent_with_model("fake/model", None);
     agent.name = AgentName::new(hya_backend::engine::BARE_AGENT_ID);
-    agent.workdir = std::env::temp_dir();
+    agent.workdir = workdir.path().to_path_buf();
     let provider = crate::provider_test_support::FakeProvider::scripted_turns(vec![
         vec![
             crate::provider_test_support::FakeStep::ToolCall {
@@ -667,6 +671,7 @@ struct AdmitPrompt {
     engine: Arc<SessionEngine>,
     claim: ActorClaim,
     root: SessionId,
+    workdir: std::path::PathBuf,
 }
 
 impl TurnAdmission for AdmitPrompt {
@@ -679,7 +684,7 @@ impl TurnAdmission for AdmitPrompt {
             let bare = hya_backend::engine::BARE_AGENT_ID;
             let binding = self
                 .engine
-                .bind_session_runtime(self.root, &std::env::temp_dir())
+                .bind_session_runtime(self.root, &self.workdir)
                 .await
                 .unwrap();
             let child = self.claim.actor_id;
@@ -764,6 +769,7 @@ async fn a_steer_is_answered_by_the_host_turn_and_its_target() {
             engine: engine.clone(),
             claim,
             root,
+            workdir: fx._workdir.path().to_path_buf(),
         });
         let answered = match state {
             "continuation" => Some(engine.admit_user_prompt(root, "go".into()).await.unwrap()),

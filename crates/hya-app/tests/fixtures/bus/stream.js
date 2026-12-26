@@ -11,7 +11,7 @@ const note = (method, params) => send({ method, params });
 /** Tell the test how a stream ended. */
 function ended(s, params) {
   if (!s?.meta.marker) return;
-  writeFileSync(s.meta.marker + ".tmp", JSON.stringify({ ...params, seen: s.seen, granted: s.granted, end: s.end }));
+  writeFileSync(s.meta.marker + ".tmp", JSON.stringify({ ...params, seen: s.seen, granted: s.granted, granted_bytes: s.granted_bytes, end: s.end }));
   renameSync(s.meta.marker + ".tmp", s.meta.marker);
 }
 
@@ -40,7 +40,8 @@ function open(id, params) {
   if (meta.mode === "silent") return;
   const key = params.stream_id;
   const granted = params.initial_credit;
-  const s = { credit: granted, granted, queue: [], held: [], seen: 0, consumed: 0, meta };
+  const granted_bytes = params.initial_byte_credit;
+  const s = { credit: granted, granted, granted_bytes, queue: [], held: [], seen: 0, consumed: 0, meta };
   streams.set(key, s);
   send({ id, result: { stream_id: key, initial_credit: WINDOW } });
   for (let seq = 1; seq <= (meta.push ?? 0); seq++) {

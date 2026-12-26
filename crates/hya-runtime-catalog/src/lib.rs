@@ -21,9 +21,9 @@ pub use agent_catalog::{AgentCatalog, AgentDefinition, AgentOrigin};
 pub use builtin_agents::{BARE_AGENT_ID, MAIN_AGENT_ID};
 pub use runtime_registry::{
     AgentModelConfiguration, AgentResourcePolicy, BundleCommandTemplate, CatalogPublisher,
-    RuntimeCandidate, RuntimeEffectiveManifest, RuntimeInput, RuntimeRefreshError, RuntimeRegistry,
-    RuntimeSnapshot, RuntimeSource, RuntimeSourceExport, RuntimeSourceId, RuntimeSourceKind,
-    RuntimeSourceManifest, ScopeOverlay, SourceSchema, ToolOffer, TurnBinding,
+    IsolatedSource, RuntimeCandidate, RuntimeEffectiveManifest, RuntimeInput, RuntimeRefreshError,
+    RuntimeRegistry, RuntimeSnapshot, RuntimeSource, RuntimeSourceExport, RuntimeSourceId,
+    RuntimeSourceKind, RuntimeSourceManifest, ScopeOverlay, SourceSchema, ToolOffer, TurnBinding,
 };
 pub use source::{PushService, RuntimeSourceOwner};
 

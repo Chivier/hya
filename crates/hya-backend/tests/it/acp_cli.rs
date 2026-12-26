@@ -3782,6 +3782,7 @@ return { local, localAgain: local, a, b };
                 after["permissionMode"], before["permissionMode"],
                 "{method}"
             );
+            assert_eq!(after["model"], before["model"], "{method}");
             assert_eq!(after["instructions"], before["instructions"], "{method}");
             let after_events = session_events(&env.url, &session)?.len();
             assert_eq!(
@@ -3910,6 +3911,7 @@ return { local, localAgain: local, a, b };
             after_no_instr["instructions"].is_null(),
             "instructions should be cleared on rollback: {after_no_instr}"
         );
+        assert_eq!(after_no_instr["model"], before_no_instr["model"]);
         assert_live_mcp_prompt(&mut env, &log, &session_no_instr, "ROLLBACK-CLEAR")?;
         Ok(())
     }

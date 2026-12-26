@@ -18,11 +18,11 @@ use serde::{Deserialize, de::IgnoredAny};
 use serde_json::Value;
 
 use crate::bundle::validation::{
-    PREPARED_FORMAT_VERSION, RESERVED_OVERRIDE_TOOLS, digest_bytes, native_v3_hooks,
-    normalize_js_entry, normalize_source_path, resource_order, set_bundle_digest, validate_apis,
-    validate_cli, validate_hook_local_id, validate_identity, validate_mounts,
-    validate_override_target, validate_overrides, validate_permission_modes, validate_process,
-    validate_relations, validate_resource_views, validate_schemas, validate_tui,
+    PREPARED_FORMAT_VERSION, PROTECTED_TOOL_ALIASES, RESERVED_OVERRIDE_TOOLS, digest_bytes,
+    native_v3_hooks, normalize_js_entry, normalize_source_path, resource_order, set_bundle_digest,
+    validate_apis, validate_bundle_mounts, validate_cli, validate_hook_local_id, validate_identity,
+    validate_mounts, validate_override_target, validate_overrides, validate_permission_modes,
+    validate_process, validate_relations, validate_resource_views, validate_schemas, validate_tui,
 };
 use crate::bundle::{
     AgentRole, ApiMethod, ApiScope, Bundle, BundleError, BundleIdentity, BundleSource,
@@ -888,6 +888,7 @@ fn prepare_bundle(
         permission_modes,
         cli: m.cli,
     };
+    validate_bundle_mounts(&bundle)?;
     set_bundle_digest(&mut bundle)?;
     Ok(bundle)
 }
@@ -1246,17 +1247,24 @@ fn validate_tool_descriptor(
     if let Some(t) = d.overrides.as_deref() {
         validate_override_target(bid, t)?;
     }
-    if d.overrides.is_some() || rov.is_some() || mov.is_some() {
-        for n in std::iter::once(d.name.as_str()).chain(d.aliases.iter().map(|a| match a {
+    for a in &d.aliases {
+        let name = match a {
             SourceToolAlias::Name(n) | SourceToolAlias::Detailed { name: n, .. } => n.as_str(),
-        })) {
-            if RESERVED_OVERRIDE_TOOLS.contains(&n) {
-                return Err(BundleError::ReservedToolOverride {
-                    bundle_id: bid.into(),
-                    tool: n.into(),
-                });
-            }
+        };
+        if PROTECTED_TOOL_ALIASES.contains(&name) {
+            return Err(BundleError::ReservedToolOverride {
+                bundle_id: bid.into(),
+                tool: name.into(),
+            });
         }
+    }
+    if (d.overrides.is_some() || rov.is_some() || mov.is_some())
+        && RESERVED_OVERRIDE_TOOLS.contains(&d.name.as_str())
+    {
+        return Err(BundleError::ReservedToolOverride {
+            bundle_id: bid.into(),
+            tool: d.name.clone(),
+        });
     }
     let bad_al = d.aliases.iter().any(|a| match a {
         SourceToolAlias::Name(n) => n.trim().is_empty(),

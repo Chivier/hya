@@ -383,7 +383,7 @@ impl Sessions<'_> {
         if let Some(text) = &instructions {
             SessionEngine::validate_session_instructions(text.as_deref())?;
         }
-        let clear_model = req.model.as_deref().is_some_and(str::is_empty);
+        let clear_model = req.model.as_deref() == Some("");
         let touches_meta = req.model.is_some()
             || req.agent.as_deref().is_some_and(|a| !a.is_empty())
             || req.permission_mode.is_some();
@@ -420,7 +420,7 @@ impl Sessions<'_> {
         if let Some(m) = &model {
             self.engine.switch_model(s, m.clone()).await?;
         } else if clear_model {
-            self.engine.switch_model(s, ModelRef::new("")).await?;
+            self.engine.clear_model(s).await?;
         }
         if let Some(a) = req.agent.filter(|a| !a.is_empty()) {
             self.engine.switch_agent(s, AgentName::new(a)).await?;
