@@ -105,6 +105,8 @@ Use `{reset: true}` as the `code-mode__run` input to clear the in-memory `state`
 for the current session. The reset also discards the session's QuickJS context.
 Session persistence is enabled by default. A caller that needs an isolated
 one-shot VM can select `Persistence::Stateless` in the Rust configuration.
+Idle session actors are reclaimed after five minutes without use. A later call
+for that session starts a fresh context, so its in-memory `state` is empty.
 
 A first line such as `// @options: {"timeout_ms": 60000}` changes the limits of one run:
 

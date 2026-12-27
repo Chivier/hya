@@ -9,8 +9,8 @@ use crate::tool::{
     PermissionPolicy, ToolOperation,
 };
 use async_trait::async_trait;
-use futures::{FutureExt, future::BoxFuture};
-use hya_domain::domain::{SessionId, ToolName};
+use futures::{FutureExt, future::BoxFuture, future::join_all};
+use hya_domain::domain::{SessionId, ToolCallId, ToolName};
 use tempfile::TempDir;
 use tokio::sync::{Notify, oneshot};
 
@@ -248,6 +248,107 @@ async fn actor_cross_call_state_and_reset_isolation() {
         .await
         .unwrap();
     assert!(isolated.as_str().unwrap().contains("\n0\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn actor_serializes_concurrent_calls_for_one_session() {
+    let f = Fixture::persistent();
+    let jobs = (0..16).map(|_| {
+        let tool = f.tool.clone();
+        let mut ctx = f.ctx.clone();
+        ctx.operation = ToolOperation::from_tool_call(ToolCallId::new());
+        async move {
+            tool.execute(
+                &ctx,
+                json!({"script": "state.count = (state.count ?? 0) + 1; return state.count;"}),
+            )
+            .await
+        }
+    });
+    let results = join_all(jobs).await;
+    assert_eq!(results.len(), 16);
+    assert!(results.iter().all(Result::is_ok));
+
+    let final_count = output(f.script("return state.count;").await);
+    assert!(final_count.contains("\n16\n"), "{final_count}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn actors_for_different_sessions_are_concurrent_and_isolated() {
+    let f = Fixture::persistent();
+    let other_session = SessionId::new();
+    let jobs = (0..8).flat_map(|_| {
+        let first_tool = f.tool.clone();
+        let mut first_ctx = f.ctx.clone();
+        first_ctx.operation = ToolOperation::from_tool_call(ToolCallId::new());
+        let second_tool = f.tool.clone();
+        let mut second_ctx = f.ctx.clone();
+        second_ctx.session = Some(other_session);
+        second_ctx.operation = ToolOperation::from_tool_call(ToolCallId::new());
+        [
+            async move {
+                first_tool
+                    .execute(
+                        &first_ctx,
+                        json!({"script": "state.count = (state.count ?? 0) + 1; return state.count;"}),
+                    )
+                    .await
+            }
+            .boxed(),
+            async move {
+                second_tool
+                    .execute(
+                        &second_ctx,
+                        json!({"script": "state.count = (state.count ?? 0) + 1; return state.count;"}),
+                    )
+                    .await
+            }
+            .boxed(),
+        ]
+    });
+    let results = join_all(jobs).await;
+    assert_eq!(results.len(), 16);
+    assert!(results.iter().all(Result::is_ok));
+
+    let first = output(f.script("return state.count;").await);
+    let mut second_ctx = f.ctx.clone();
+    second_ctx.session = Some(other_session);
+    second_ctx.operation = ToolOperation::from_tool_call(ToolCallId::new());
+    let second = output(
+        f.tool
+            .execute(&second_ctx, json!({"script": "return state.count;"}))
+            .await,
+    );
+    assert!(first.contains("\n8\n"), "{first}");
+    assert!(second.contains("\n8\n"), "{second}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_actor_reclamation_drops_state_and_recreates_the_vm() {
+    let f = Fixture::persistent();
+    let _ = f.script("state.count = 11;").await;
+    assert_eq!(f.tool.actor_count(), 1);
+
+    let held_actor = f
+        .tool
+        .actors
+        .lock()
+        .unwrap()
+        .get(&f.ctx.session.unwrap())
+        .unwrap()
+        .actor
+        .clone();
+    f.tool
+        .reap_idle_actors_at(Instant::now() + SESSION_ACTOR_IDLE_TTL + Duration::from_secs(1));
+    assert_eq!(f.tool.actor_count(), 1);
+    drop(held_actor);
+    f.tool
+        .reap_idle_actors_at(Instant::now() + SESSION_ACTOR_IDLE_TTL + Duration::from_secs(1));
+    assert_eq!(f.tool.actor_count(), 0);
+
+    let after_reclaim = output(f.script("return state.count ?? 0;").await);
+    assert!(after_reclaim.contains("\n0\n"), "{after_reclaim}");
+    assert_eq!(f.tool.actor_count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

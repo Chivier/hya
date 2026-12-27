@@ -48,6 +48,7 @@ use contract::{Input, parse_input};
 const FILE: &str = "code-mode-script.js";
 const PFX: &str = "(async function() {";
 const SFX: &str = "\n})()";
+const SESSION_ACTOR_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
 const AGENT_KEYS: &[&str] = &[
     "agent",
     "prompt",
@@ -103,7 +104,7 @@ pub struct CodeModeTool {
     pub(crate) config: CodeModeConfig,
     pub(crate) transport: Arc<dyn JudgeTransport>,
     scripts: Arc<Mutex<()>>,
-    actors: Arc<Mutex<HashMap<hya_domain::domain::SessionId, Arc<SessionActor>>>>,
+    actors: Arc<Mutex<HashMap<hya_domain::domain::SessionId, ActorSlot>>>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 struct Options {
@@ -247,6 +248,11 @@ enum ActorRequest {
 struct SessionActor {
     tx: std_mpsc::SyncSender<ActorRequest>,
     join: Mutex<Option<JoinHandle<()>>>,
+}
+
+struct ActorSlot {
+    actor: Arc<SessionActor>,
+    last_used: Instant,
 }
 
 impl Drop for SessionActor {
@@ -402,6 +408,27 @@ impl CodeModeTool {
         self
     }
 
+    fn reap_idle_actors(&self) {
+        self.reap_idle_actors_at(Instant::now());
+    }
+
+    fn reap_idle_actors_at(&self, now: Instant) {
+        let Ok(mut actors) = self.actors.lock() else {
+            return;
+        };
+        actors.retain(|_, slot| {
+            let idle = now
+                .checked_duration_since(slot.last_used)
+                .is_some_and(|elapsed| elapsed >= SESSION_ACTOR_IDLE_TTL);
+            !(idle && Arc::strong_count(&slot.actor) == 1)
+        });
+    }
+
+    #[cfg(test)]
+    fn actor_count(&self) -> usize {
+        self.actors.lock().map_or(0, |actors| actors.len())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_session(
         &self,
@@ -426,10 +453,12 @@ impl CodeModeTool {
                 &artifact_root,
             );
         };
+        self.reap_idle_actors();
         let actor = match self.actors.lock() {
             Ok(mut actors) => {
-                if let Some(actor) = actors.get(&session) {
-                    actor.clone()
+                if let Some(slot) = actors.get_mut(&session) {
+                    slot.last_used = Instant::now();
+                    slot.actor.clone()
                 } else {
                     let actor = match SessionActor::start(self.config.clone()) {
                         Ok(actor) => actor,
@@ -440,7 +469,13 @@ impl CodeModeTool {
                             };
                         }
                     };
-                    actors.insert(session, actor.clone());
+                    actors.insert(
+                        session,
+                        ActorSlot {
+                            actor: actor.clone(),
+                            last_used: Instant::now(),
+                        },
+                    );
                     actor
                 }
             }
@@ -472,10 +507,18 @@ impl CodeModeTool {
                 log: RunLog::default(),
             };
         }
-        recv.recv().unwrap_or_else(|_| VmRun {
+        let out = recv.recv().unwrap_or_else(|_| VmRun {
             result: Err("Code Mode actor disconnected".into()),
             log: RunLog::default(),
-        })
+        });
+        if let Ok(mut actors) = self.actors.lock()
+            && let Some(slot) = actors.get_mut(&session)
+        {
+            slot.last_used = Instant::now();
+        }
+        drop(actor);
+        self.reap_idle_actors();
+        out
     }
 
     fn reset_session(&self, session: Option<SessionId>) -> Result<(), ToolError> {
@@ -487,7 +530,7 @@ impl CodeModeTool {
             .lock()
             .map_err(|e| ToolError::Other(format!("Code Mode actor registry: {e}")))?
             .get(&session)
-            .cloned();
+            .map(|slot| slot.actor.clone());
         let Some(actor) = actor else { return Ok(()) };
         let (reply, recv) = std_mpsc::sync_channel(1);
         actor
