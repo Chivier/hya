@@ -1309,6 +1309,49 @@ async fn identical_overwrite_does_not_claim_a_background_write() {
 }
 
 #[tokio::test]
+async fn code_mode_variables_outlive_a_turn_but_not_a_session() {
+    let dir = support::TestDir::new("code-mode-repl");
+    let script = |s: &str| {
+        vec![
+            FakeStep::tool_round("code-mode__run", json!({ "script": s })),
+            vec![FakeStep::Finish(FinishReason::Stop)],
+        ]
+    };
+    let provider = FakeProvider::scripted_turns(
+        [
+            script("const found = (await tools.probe({})) ? 'kept' : 'empty';"),
+            script("return `later turn sees ${found}`;"),
+            script("return `other session sees ${typeof found}`;"),
+        ]
+        .concat(),
+    );
+    let tools = nested_tools_with_code_mode(CodeModeConfig {
+        config_dir: dir.path().into(),
+        ..Default::default()
+    });
+    let engine = support::engine_with_router_and_runtime(
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        Arc::new(RuntimeRegistry::new(tools, nested_catalog())),
+        crate::common::bypass(),
+    )
+    .await;
+    let spec = support::agent_spec("nesting-agent", "fake", dir.path());
+    let first = support::create_root_session(&engine, "nesting-agent", "fake", dir.path()).await;
+    let second = support::create_root_session(&engine, "nesting-agent", "fake", dir.path()).await;
+    for session in [first, first, second] {
+        engine.admit_ok(session, "run".into()).await;
+        engine.run_turn_ok(session, &spec).await;
+    }
+    let log = async |session| {
+        let events = engine.replay(session).await.unwrap();
+        serde_json::to_string(&events).unwrap()
+    };
+    let (one, two) = (log(first).await, log(second).await);
+    assert!(one.contains("later turn sees kept"), "{one}");
+    assert!(two.contains("other session sees undefined"), "{two}");
+}
+
+#[tokio::test]
 async fn code_mode_preserves_partial_edit_without_a_shell() {
     struct PartialEdit;
     impl Tool for PartialEdit {

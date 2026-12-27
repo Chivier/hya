@@ -78,7 +78,6 @@ everything else at run time:
 | --- | --- |
 | `await agent({agent, prompt, ...})` or `agents.run(...)` | Run a child agent. Available when the agent has the `task` tool. |
 | `await models.classify({state, questions})` | Ask the [configured classifier](configuration.md#toolscode-and-toolscodejudge). |
-| `state` | A plain object that persists across calls in the same session. It has no file, network, process or timer access. |
 | `await artifact(text, mediaType?)` | Store text in the host-owned artifact store and return `{uri, media_type, bytes}` without granting filesystem access. The body is limited to 2 MiB. |
 | `args`, `text(value)`, `console.log(...)`, `return value` | The call's `args` and the script's output. |
 
@@ -101,19 +100,46 @@ dropped and calls still waiting for a slot never start. The trace marks the firs
 
 </details>
 
-Use `{reset: true}` as the `code-mode__run` input to clear the in-memory `state`
-for the current session. The reset also discards the session's QuickJS context.
-Session persistence is enabled by default. A caller that needs an isolated
-one-shot VM can select `Persistence::Stateless` in the Rust configuration.
-Idle session actors are reclaimed after five minutes without use. A later call
-for that session starts a fresh context, so its in-memory `state` is empty.
+#### Variables between scripts
+
+The scripts of a session share a REPL. Top-level variables, functions and classes of one
+script are available to the next, also after a script fails, times out or is interrupted:
+
+```ts
+// First script
+const log = await tools.bash({ command: "cargo test 2>&1" });
+const failed = () => log.output.split("\n").filter((l) => l.endsWith("FAILED"));
+return failed().length;
+
+// A later script reads the same output without another run
+return failed().slice(0, 5);
+```
+
+- A name can be declared again, also when it was a `const`. Variables inside a block or a
+  function end with it. `var` belongs to the whole script.
+- Names of the script API and of JavaScript built-ins, such as `text`, `args` or `Map`, last
+  for one script. The result lists them.
+- A call that is still running when its script ends is stopped. A promise or a handle kept
+  from it cannot be awaited later: that script fails at once.
+- `{reset: true}` as the input of `code-mode__run` clears the REPL.
+
+The variables live in the memory of the Hya process and hold no file, network or process
+access. They are not part of the session history: a restart or a fork starts empty, and
+`/undo` does not change them. Hya also drops them after 30 minutes without a script, when
+32 other sessions used a REPL more recently, or when they take more than 90% of the 128 MiB
+limit. The first result afterwards says `REPL: started empty`.
+
+While a script of the session is still running, for example after a steering message moved it
+to the background, a new script runs in an empty REPL of its own and its result says so.
+Embedders can select `Persistence::Stateless` in `CodeModeConfig` to start every script
+empty.
 
 A first line such as `// @options: {"timeout_ms": 60000}` changes the limits of one run:
 
 | Option | Default | Maximum | Limit |
 | --- | --- | --- | --- |
 | `timeout_ms` | `1800000` | `3000000` | Run time of the script. |
-| `max_output_chars` | `3000` | `3600` | Output returned to the model. Longer output keeps its start and end. |
+| `max_output_chars` | `3000` | `3600` | Output returned to the model. Longer output keeps its start and end, and up to 2 MiB of it is stored under the `artifact://` URI in the result. |
 | `max_concurrency` | `32` | `256` | Calls running at once. Further calls wait for a free slot. |
 
 A script can have up to 10,000 unfinished calls. One more throws an error, because it
