@@ -1,5 +1,7 @@
 # 5.0.0 (major)
 
+- Reorganize the protocol, hya-bus, Native ABI and TUI extension guides. No API changes or migration required for this documentation update.
+
 Adds explicit session model clearing to the `hya.v2` update contract and the
 canonical event stream. The public `Event` enum gains `ModelCleared`, and the
 Rust SDK's `SessionMirror` now consumes seeded replay prefixes correctly. This
