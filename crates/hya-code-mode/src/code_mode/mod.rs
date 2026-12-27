@@ -62,7 +62,8 @@ pub fn register(
             .with_nested_execution()
             .with_effects(fx),
         &[],
-        None,
+        // Without an identity the runtime has no fingerprint, and bundles cannot resolve it.
+        Some(*b"hya.builtin.code-mode.run.v1.001"),
     )
 }
 
