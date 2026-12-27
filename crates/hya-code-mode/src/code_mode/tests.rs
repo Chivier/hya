@@ -143,6 +143,7 @@ impl Fixture {
         let cfg = dir.path().to_owned();
         let tool = CodeModeTool::new(CodeModeConfig {
             config_dir: cfg.clone(),
+            persistence: Persistence::Stateless,
             ..Default::default()
         });
         let mut ctx = ToolCtx::new(
@@ -154,6 +155,29 @@ impl Fixture {
             can_agent: agent_run,
             ..host
         });
+        ctx.nested = NestedToolPlane::new(host.clone());
+        ctx.session = Some(SessionId::new());
+        Self {
+            dir,
+            host,
+            tool,
+            ctx,
+        }
+    }
+    fn persistent() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().to_owned();
+        let tool = CodeModeTool::new(CodeModeConfig {
+            config_dir: cfg.clone(),
+            persistence: Persistence::Session,
+            ..Default::default()
+        });
+        let mut ctx = ToolCtx::new(
+            cfg,
+            PermissionPlane::new(PermissionPolicy::default()).0,
+            CancellationToken::new(),
+        );
+        let host = Arc::new(Host::default());
         ctx.nested = NestedToolPlane::new(host.clone());
         ctx.session = Some(SessionId::new());
         Self {
@@ -198,6 +222,83 @@ impl Fixture {
     fn new_call(&mut self) {
         self.ctx.operation = ToolOperation::from_tool_call(hya_domain::domain::ToolCallId::new());
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn actor_cross_call_state_and_reset_isolation() {
+    let f = Fixture::persistent();
+    let first = output(
+        f.script("state.count = (state.count ?? 0) + 1; return state.count;")
+            .await,
+    );
+    let second = output(f.script("return state.count;").await);
+    assert!(first.contains("\n1\n"), "{first}");
+    assert!(second.contains("\n1\n"), "{second}");
+
+    let reset = f.input(json!({"reset": true})).await.unwrap();
+    assert_eq!(reset.as_str(), Some("Code Mode session state reset"));
+    let after_reset = output(f.script("return state.count ?? 0;").await);
+    assert!(after_reset.contains("\n0\n"), "{after_reset}");
+
+    let mut other = f.ctx.clone();
+    other.session = Some(SessionId::new());
+    let isolated = f
+        .tool
+        .execute(&other, json!({"script":"return state.count ?? 0;"}))
+        .await
+        .unwrap();
+    assert!(isolated.as_str().unwrap().contains("\n0\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn actor_timeout_discards_the_interrupted_context() {
+    let f = Fixture::persistent();
+    let failed = failure(
+        f.script("// @options: {\"timeout_ms\":100}\nstate.count = 9; while (true) {}")
+            .await,
+    );
+    contains(&failed, "timed out after 100 ms");
+    let after_timeout = output(f.script("return state.count ?? 0;").await);
+    assert!(after_timeout.contains("\n0\n"), "{after_timeout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stateless_mode_remains_isolated_between_calls() {
+    let f = Fixture::new(false);
+    let first = output(f.script("state.count = 7; return state.count;").await);
+    let second = output(f.script("return state.count ?? 0;").await);
+    assert!(first.contains("\n7\n"), "{first}");
+    assert!(second.contains("\n0\n"), "{second}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn artifact_output_is_host_owned_and_bounded() {
+    let f = Fixture::new(false);
+    let result = output(
+        f.script("return await artifact('hello artifact', 'text/plain');")
+            .await,
+    );
+    assert!(result.contains("artifact://"), "{result}");
+    assert!(result.contains("text/plain"), "{result}");
+
+    let root = f.dir.path().join(".hya/tool-output");
+    let files: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_none())
+        .collect();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&files[0]).unwrap(),
+        "hello artifact"
+    );
+
+    let huge = "x".repeat(crate::tool::MAX_CODING_ATTACHMENT_BYTES + 1);
+    let failure = failure(f.script(&format!("return await artifact({huge:?});")).await);
+    contains(&failure, "artifact body exceeds");
+
+    let spilled = output(f.script("text('y'.repeat(5000));").await);
+    contains(&spilled, "output artifact: artifact://");
 }
 
 fn output(r: Result<Value, ToolError>) -> String {

@@ -2,21 +2,23 @@
 
 use std::{
     cell::RefCell,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt::Write as _,
     io::{BufWriter, ErrorKind, Write},
     path::{Path, PathBuf},
     rc::Rc,
+    sync::mpsc as std_mpsc,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
+    thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
-use hya_domain::domain::ToolSchema;
+use hya_domain::domain::{SessionId, ToolSchema};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
@@ -35,8 +37,8 @@ use tokio::{sync::mpsc, task::LocalSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::tool::{
-    NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, Tool, ToolCtx, ToolError,
-    deadline::RunContext, declaration::identifier as tool_id,
+    ArtifactStore, NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, Tool, ToolCtx,
+    ToolError, deadline::RunContext, declaration::identifier as tool_id,
 };
 
 mod contract;
@@ -88,12 +90,20 @@ pub struct CodeModeConfig {
     pub judge: JudgeSource,
     pub memory_limit_bytes: usize,
     pub max_stack_bytes: usize,
+    pub persistence: Persistence,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Persistence {
+    #[default]
+    Session,
+    Stateless,
 }
 #[derive(Clone)]
 pub struct CodeModeTool {
     pub(crate) config: CodeModeConfig,
     pub(crate) transport: Arc<dyn JudgeTransport>,
     scripts: Arc<Mutex<()>>,
+    actors: Arc<Mutex<HashMap<hya_domain::domain::SessionId, Arc<SessionActor>>>>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 struct Options {
@@ -112,13 +122,14 @@ struct Metadata {
     #[serde(default)]
     last_error: String,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RunLog {
     overloaded: bool,
     items: Vec<String>,
     logs: Vec<String>,
     entries: Vec<Entry>,
 }
+#[derive(Clone)]
 struct Entry {
     seq: usize,
     line: usize,
@@ -172,6 +183,7 @@ impl Default for CodeModeConfig {
             judge: None,
             memory_limit_bytes: 128 << 20,
             max_stack_bytes: 1 << 20,
+            persistence: Persistence::Session,
         }
     }
 }
@@ -194,11 +206,56 @@ enum Kind {
     Tool,
     Agent,
     Classify,
+    Artifact,
 }
 enum Upd {
     Started(usize),
     State(usize, &'static str, Option<String>),
     Done(usize, Value, Result<Value, ToolError>),
+}
+
+struct VmRun {
+    result: Result<(), String>,
+    log: RunLog,
+}
+
+struct Vm {
+    rt: Runtime,
+    ctx: Context,
+}
+
+struct ActorRun {
+    checked: Checked,
+    args: Value,
+    tool: CodeModeTool,
+    nested: NestedToolPlane,
+    run: RunContext,
+    dl: Deadline,
+    opt: Options,
+    artifact_root: PathBuf,
+    reply: std_mpsc::SyncSender<VmRun>,
+}
+
+enum ActorRequest {
+    Run(Box<ActorRun>),
+    Reset {
+        reply: std_mpsc::SyncSender<Result<(), String>>,
+    },
+    Stop,
+}
+
+struct SessionActor {
+    tx: std_mpsc::SyncSender<ActorRequest>,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for SessionActor {
+    fn drop(&mut self) {
+        let _ = self.tx.send(ActorRequest::Stop);
+        if let Some(join) = self.join.lock().ok().and_then(|mut j| j.take()) {
+            let _ = join.join();
+        }
+    }
 }
 
 #[async_trait]
@@ -261,18 +318,185 @@ pub fn register(
     )
 }
 
+impl SessionActor {
+    fn start(config: CodeModeConfig) -> Result<Arc<Self>, String> {
+        let (tx, rx) = std_mpsc::sync_channel(4);
+        let join = thread::Builder::new()
+            .name("hya-code-mode-session".into())
+            .spawn(move || {
+                let mut vm = None;
+                while let Ok(request) = rx.recv() {
+                    match request {
+                        ActorRequest::Run(request) => {
+                            let ActorRun {
+                                checked,
+                                args,
+                                tool,
+                                nested,
+                                run,
+                                dl,
+                                opt,
+                                artifact_root,
+                                reply,
+                            } = *request;
+                            let log = Rc::new(RefCell::new(RunLog::default()));
+                            let result = (|| {
+                                if vm.is_none() {
+                                    vm = Some(Vm::new(&config)?);
+                                }
+                                let Some(vm) = vm.as_mut() else {
+                                    return Err("Code Mode actor VM unavailable".into());
+                                };
+                                run_vm_on(
+                                    vm,
+                                    &checked,
+                                    &args,
+                                    &tool,
+                                    &nested,
+                                    run,
+                                    &dl,
+                                    &log,
+                                    &opt,
+                                    &artifact_root,
+                                )
+                            })();
+                            if let Some(vm) = vm.as_ref() {
+                                vm.rt.set_interrupt_handler(None);
+                            }
+                            if dl.hit() {
+                                vm = None;
+                            }
+                            let _ = reply.send(VmRun {
+                                result,
+                                log: log.borrow().clone(),
+                            });
+                        }
+                        ActorRequest::Reset { reply } => {
+                            vm = None;
+                            let _ = reply.send(Ok(()));
+                        }
+                        ActorRequest::Stop => break,
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn Code Mode session actor: {e}"))?;
+        Ok(Arc::new(Self {
+            tx,
+            join: Mutex::new(Some(join)),
+        }))
+    }
+}
+
 impl CodeModeTool {
     pub fn new(config: CodeModeConfig) -> Self {
         Self {
             config,
             transport: Arc::new(HttpTransport::default()),
             scripts: Arc::new(Mutex::new(())),
+            actors: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub fn with_judge_transport(mut self, transport: Arc<dyn JudgeTransport>) -> Self {
         self.transport = transport;
         self
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_session(
+        &self,
+        session: Option<SessionId>,
+        checked: Checked,
+        args: Value,
+        nested: NestedToolPlane,
+        run: RunContext,
+        dl: Deadline,
+        opt: Options,
+        artifact_root: PathBuf,
+    ) -> VmRun {
+        let Some(session) = session else {
+            return run_vm(
+                &checked,
+                &args,
+                self,
+                &nested,
+                run,
+                &dl,
+                &opt,
+                &artifact_root,
+            );
+        };
+        let actor = match self.actors.lock() {
+            Ok(mut actors) => {
+                if let Some(actor) = actors.get(&session) {
+                    actor.clone()
+                } else {
+                    let actor = match SessionActor::start(self.config.clone()) {
+                        Ok(actor) => actor,
+                        Err(e) => {
+                            return VmRun {
+                                result: Err(e),
+                                log: RunLog::default(),
+                            };
+                        }
+                    };
+                    actors.insert(session, actor.clone());
+                    actor
+                }
+            }
+            Err(e) => {
+                return VmRun {
+                    result: Err(format!("Code Mode actor registry: {e}")),
+                    log: RunLog::default(),
+                };
+            }
+        };
+        let (reply, recv) = std_mpsc::sync_channel(1);
+        if actor
+            .tx
+            .send(ActorRequest::Run(Box::new(ActorRun {
+                checked,
+                args,
+                tool: self.clone(),
+                nested,
+                run,
+                dl,
+                opt,
+                artifact_root,
+                reply,
+            })))
+            .is_err()
+        {
+            return VmRun {
+                result: Err("Code Mode actor stopped".into()),
+                log: RunLog::default(),
+            };
+        }
+        recv.recv().unwrap_or_else(|_| VmRun {
+            result: Err("Code Mode actor disconnected".into()),
+            log: RunLog::default(),
+        })
+    }
+
+    fn reset_session(&self, session: Option<SessionId>) -> Result<(), ToolError> {
+        let Some(session) = session else {
+            return Ok(());
+        };
+        let actor = self
+            .actors
+            .lock()
+            .map_err(|e| ToolError::Other(format!("Code Mode actor registry: {e}")))?
+            .get(&session)
+            .cloned();
+        let Some(actor) = actor else { return Ok(()) };
+        let (reply, recv) = std_mpsc::sync_channel(1);
+        actor
+            .tx
+            .send(ActorRequest::Reset { reply })
+            .map_err(|_| ToolError::Other("Code Mode actor stopped".into()))?;
+        recv.recv()
+            .map_err(|_| ToolError::Other("Code Mode actor disconnected".into()))?
+            .map_err(ToolError::Other)
     }
 
     fn call(
@@ -287,6 +511,7 @@ impl CodeModeTool {
             Instant::now(),
         );
         let sdir = dir.join("scripts");
+        let artifact_root = ctx.handles().artifacts().root().to_path_buf();
         let agent_run = ctx.nested.can_run_agent();
         let lock = || {
             self.scripts
@@ -294,6 +519,10 @@ impl CodeModeTool {
                 .map_err(|e| ToolError::Other(e.to_string()))
         };
         let (script, args, stored, save_as) = match input {
+            Input::Reset => {
+                self.reset_session(ctx.session)?;
+                return Ok(Value::String("Code Mode session state reset".into()));
+            }
             Input::List => {
                 let _g = lock()?;
                 let rows: Vec<_> = all_meta(&sdir)?.into_iter().map(|m| {
@@ -322,10 +551,22 @@ impl CodeModeTool {
         let (opt, fail, log) = match Options::parse(&script) {
             Ok(opt) => match check_script(&script, || ctx.nested.list(), agent_run) {
                 Ok(c) => {
-                    let log = Rc::new(RefCell::new(RunLog::default()));
                     let dl = Deadline::new(cancel.clone(), opt.timeout_ms);
-                    let r = run_vm(&c, &args, self, &ctx.nested, run, &dl, &log, &opt);
-                    (opt, r.err(), std::mem::take(&mut *log.borrow_mut()))
+                    let r = if self.config.persistence == Persistence::Session {
+                        self.run_session(
+                            ctx.session,
+                            c,
+                            args.clone(),
+                            ctx.nested.clone(),
+                            run,
+                            dl,
+                            opt,
+                            artifact_root.clone(),
+                        )
+                    } else {
+                        run_vm(&c, &args, self, &ctx.nested, run, &dl, &opt, &artifact_root)
+                    };
+                    (opt, r.result.err(), r.log)
                 }
                 Err(ds) => (opt, Some(render_diags(&script, &ds)), RunLog::default()),
             },
@@ -350,6 +591,7 @@ impl CodeModeTool {
             fail.as_deref(),
             started,
             log,
+            &artifact_root,
         );
         if let Some(name) = stored.as_deref().or(save_as.as_deref()) {
             let _g = lock()?;
@@ -585,18 +827,60 @@ fn run_vm(
     nested: &NestedToolPlane,
     run: RunContext,
     dl: &Deadline,
+    opt: &Options,
+    artifact_root: &Path,
+) -> VmRun {
+    let log = Rc::new(RefCell::new(RunLog::default()));
+    let result = (|| {
+        let mut vm = Vm::new(&tool.config)?;
+        run_vm_on(
+            &mut vm,
+            checked,
+            args,
+            tool,
+            nested,
+            run,
+            dl,
+            &log,
+            opt,
+            artifact_root,
+        )
+    })();
+    VmRun {
+        result,
+        log: log.borrow().clone(),
+    }
+}
+
+impl Vm {
+    fn new(config: &CodeModeConfig) -> Result<Self, String> {
+        let rt = Runtime::new().map_err(|e| e.to_string())?;
+        rt.set_memory_limit(config.memory_limit_bytes);
+        rt.set_max_stack_size(config.max_stack_bytes);
+        let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
+        Ok(Self { rt, ctx })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_vm_on(
+    vm: &mut Vm,
+    checked: &Checked,
+    args: &Value,
+    tool: &CodeModeTool,
+    nested: &NestedToolPlane,
+    run: RunContext,
+    dl: &Deadline,
     log: &Rc<RefCell<RunLog>>,
     opt: &Options,
+    artifact_root: &Path,
 ) -> Result<(), String> {
     if dl.hit() {
         return Err(dl.err());
     }
-    let rt = Runtime::new().map_err(|e| e.to_string())?;
-    rt.set_memory_limit(tool.config.memory_limit_bytes);
-    rt.set_max_stack_size(tool.config.max_stack_bytes);
     let d2 = dl.clone();
-    rt.set_interrupt_handler(Some(Box::new(move || d2.hit())));
-    let ctx_wrap = Context::full(&rt).map_err(|e| e.to_string())?;
+    vm.rt
+        .set_interrupt_handler(Some(Box::new(move || d2.hit())));
     let local_rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -608,11 +892,12 @@ fn run_vm(
         mpsc::unbounded_channel(),
         HashSet::new(),
     );
-    let driver = tokio::spawn(run.scope(drive_host(
+    let driver = local_rt.spawn(run.scope(drive_host(
         tool.clone(),
         nested.clone(),
         dl.clone(),
         fin.clone(),
+        artifact_root.to_path_buf(),
         req_rx,
         upd_tx,
         opt.max_concurrency,
@@ -632,12 +917,12 @@ fn run_vm(
         .collect::<Result<_, _>>()?;
     let cat: Vec<_> = schemas.iter().map(|s| json!({"name": s.name, "description": s.description, "input_schema": s.input_schema, "declaration": crate::tool::declaration::signature(s)})).collect();
     let ns_json = json!(nested.namespaces()).to_string();
-    let res = ctx_wrap.with(|ctx| {
+    let res = vm.ctx.with(|ctx| {
         LocalSet::new().block_on(&local_rt, async {
             let (l1, l2) = (Rc::clone(log), Rc::clone(log));
             let setup = || -> rquickjs::Result<JsFn<'_>> {
                 let enq = JsFn::new(ctx.clone(), move |k: String, n: String, line: usize, raw: String| {
-                    let kind = match k.as_str() { "tool" => Kind::Tool, "agent" => Kind::Agent, _ => Kind::Classify };
+                    let kind = match k.as_str() { "tool" => Kind::Tool, "agent" => Kind::Agent, "artifact" => Kind::Artifact, _ => Kind::Classify };
                     let mut l = l1.borrow_mut();
                     let idx = l.entries.len();
                     l.entries.push(Entry::new(idx + 1, line, kind, n.clone(), &raw));
@@ -684,7 +969,7 @@ fn run_vm(
     });
     let hit = dl.hit();
     fin.cancel();
-    drop((ctx_wrap, rt));
+    vm.rt.set_interrupt_handler(None);
     local_rt
         .block_on(driver)
         .map_err(|e| format!("Code Mode host: {e}"))?;
@@ -722,11 +1007,13 @@ fn located(err: CaughtError<'_>) -> String {
     line.map_or(msg.clone(), |l| format!("{msg} (line {l})"))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_host(
     tool: CodeModeTool,
     nested: NestedToolPlane,
     dl: Deadline,
     fin: CancellationToken,
+    artifact_root: PathBuf,
     mut reqs: mpsc::UnboundedReceiver<Req>,
     upds: mpsc::UnboundedSender<Upd>,
     max_concurrency: usize,
@@ -748,11 +1035,30 @@ async fn drive_host(
                 let Some((idx, kind, name, raw)) = req else { return };
                 let _ = upds.send(Upd::Started(idx));
                 let (tool, nested, dl, send) = (&tool, &nested, &dl, &send);
+                let artifact_root = artifact_root.clone();
                 let mut fut = Box::pin(async move {
                     let (inp, res) = match serde_json::from_slice::<Value>(raw.as_bytes()) {
                         Ok(inp) => (inp.clone(), match kind {
                             Kind::Tool if !inp.is_object() => Err(ToolError::Input(format!("tools.{name} expects an argument object"))),
                             Kind::Tool => nested.call(&name, inp).await,
+                            Kind::Artifact => {
+                                match inp["body"].as_str() {
+                                    None => Err(ToolError::Input("artifact body must be a string".into())),
+                                    Some(body) if body.len() > crate::tool::MAX_CODING_ATTACHMENT_BYTES => {
+                                        Err(ToolError::Input(format!(
+                                            "artifact body exceeds {} bytes",
+                                            crate::tool::MAX_CODING_ATTACHMENT_BYTES
+                                        )))
+                                    }
+                                    Some(body) => {
+                                        let media_type = inp["media_type"].as_str().unwrap_or("text/plain");
+                                        ArtifactStore::new(&artifact_root)
+                                            .store("code-mode", media_type, body.as_bytes())
+                                            .map(|meta| json!({"uri": meta.handle(), "media_type": meta.media_type, "bytes": meta.bytes}))
+                                            .map_err(|e| ToolError::Other(e.to_string()))
+                                    }
+                                }
+                            }
                             Kind::Classify => classify(&tool.config.judge, tool.transport.as_ref(), &inp, &dl.cancel).await.map_err(ToolError::Other),
                             Kind::Agent => async {
                                 send(Upd::State(idx, "state_before", nested.workspace_state().await?));
@@ -796,10 +1102,10 @@ impl Entry {
         }
     }
     fn call_name(&self) -> String {
-        if matches!(self.kind, Kind::Tool) {
-            format!("tools.{}", tool_id(&self.name))
-        } else {
-            self.name.clone()
+        match self.kind {
+            Kind::Tool => format!("tools.{}", tool_id(&self.name)),
+            Kind::Artifact => "artifact".into(),
+            _ => self.name.clone(),
         }
     }
     fn render(&mut self, call: &str, sum: &str, secs: f64) {
@@ -851,6 +1157,9 @@ impl Entry {
                             .collect::<Vec<_>>()
                             .join(", ")
                     }),
+                    Kind::Artifact => {
+                        format!("{} bytes", out["bytes"].as_u64().unwrap_or_default())
+                    }
                 }
             }
             Err(e) => {
@@ -873,6 +1182,7 @@ impl Entry {
                 format!(" {input}")
             }),
             Kind::Classify => {}
+            Kind::Artifact => call.push_str(&format!(" {}", truncate(&input.to_string(), 180))),
         }
         self.render(&call, &sum, el.as_secs_f64());
     }
@@ -1157,6 +1467,7 @@ fn write_report(
     fail: Option<&str>,
     started: Instant,
     mut log: RunLog,
+    artifact_root: &Path,
 ) -> Result<String, ToolError> {
     for e in &mut log.entries {
         if !e.done {
@@ -1191,10 +1502,25 @@ fn write_report(
             log.logs.join("\n")
         ));
     }
-    let (body, err, ftr) = (
+    let (body, err) = (
         log.items.join("\n"),
         fail.map_or_else(String::new, |e| format!("\nScript error: {e}")),
-        format!("\n</trace>\ntrace file: {}", path.display()),
+    );
+    let artifact = (body.len() > opt.max_output_chars
+        && body.len() <= crate::tool::MAX_CODING_ATTACHMENT_BYTES)
+        .then(|| {
+            ArtifactStore::new(artifact_root)
+                .store("code-mode", "text/plain", body.as_bytes())
+                .ok()
+        })
+        .flatten();
+    let ftr = format!(
+        "\n</trace>\ntrace file: {}{}",
+        path.display(),
+        artifact.as_ref().map_or_else(String::new, |m| format!(
+            "\noutput artifact: {}",
+            m.handle()
+        ))
     );
     let lines: Vec<_> = log.entries.iter().map(|e| e.rendered.as_str()).collect();
     let full = lines.join("\n");

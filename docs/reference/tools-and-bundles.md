@@ -78,6 +78,8 @@ everything else at run time:
 | --- | --- |
 | `await agent({agent, prompt, ...})` or `agents.run(...)` | Run a child agent. Available when the agent has the `task` tool. |
 | `await models.classify({state, questions})` | Ask the [configured classifier](configuration.md#toolscode-and-toolscodejudge). |
+| `state` | A plain object that persists across calls in the same session. It has no file, network, process or timer access. |
+| `await artifact(text, mediaType?)` | Store text in the host-owned artifact store and return `{uri, media_type, bytes}` without granting filesystem access. The body is limited to 2 MiB. |
 | `args`, `text(value)`, `console.log(...)`, `return value` | The call's `args` and the script's output. |
 
 </div>
@@ -98,6 +100,11 @@ dropped and calls still waiting for a slot never start. The trace marks the firs
 `abandoned` and the second `not started`.
 
 </details>
+
+Use `{reset: true}` as the `code-mode__run` input to clear the in-memory `state`
+for the current session. The reset also discards the session's QuickJS context.
+Session persistence is enabled by default. A caller that needs an isolated
+one-shot VM can select `Persistence::Stateless` in the Rust configuration.
 
 A first line such as `// @options: {"timeout_ms": 60000}` changes the limits of one run:
 

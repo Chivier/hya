@@ -88,8 +88,20 @@
     }
     return asyncCalls.get(handle);
   };
+  const artifact = (body, mediaType = "text/plain") => {
+    if (typeof body !== "string") throw new TypeError("artifact body must be a string");
+    if (typeof mediaType !== "string" || mediaType.trim() === "") {
+      throw new TypeError("artifact media type must be a non-empty string");
+    }
+    return schedule("artifact", "artifact", {body, media_type: mediaType}).promise;
+  };
   const catalog = new Map(schemas.map(({ name, description, declaration }) => [name, { name, description, declaration }]));
   const describeTool = catalog.get.bind(catalog);
+  // `state` is the only cross-call storage exposed by the sandboxed session actor.
+  // It deliberately remains a plain JavaScript object with no host capabilities.
+  const state = globalThis.state && typeof globalThis.state === "object"
+    ? globalThis.state
+    : Object.create(null);
   const searchTools = (query, options) => {
     const { limit = 8, namespace } = options ?? {};
     if (typeof query !== "string" || query.trim() === "") throw new TypeError("searchTools needs a non-empty query string");
@@ -144,6 +156,8 @@
     describeTool,
     searchTools,
     describeNamespace,
+    state,
+    artifact,
     models: { classify: invoke("classify", "models.classify") },
     text: (value) => emit(false, display(value)),
     console: { log: (...values) => emit(true, values.map(display).join(" ")) },

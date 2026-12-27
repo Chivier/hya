@@ -7,7 +7,7 @@ use crate::app::config::{CodeJudgeConfig, EngineSettings, resolve_secret};
 use crate::engine::RuntimeRegistry;
 use crate::tool::Tool;
 use anyhow::Context as _;
-use hya_code_mode::code_mode::{CodeModeConfig, CodeModeTool, JudgeConfig, register};
+use hya_code_mode::code_mode::{CodeModeConfig, CodeModeTool, JudgeConfig, Persistence, register};
 use secrecy::SecretString;
 
 #[must_use]
@@ -19,6 +19,7 @@ fn config_dir(config_file: &Path) -> PathBuf {
 fn build_tool(config_file: &Path, judge: Option<CodeJudgeConfig>) -> Arc<dyn Tool> {
     Arc::new(CodeModeTool::new(CodeModeConfig {
         config_dir: config_dir(config_file),
+        persistence: Persistence::Session,
         judge: judge.map(|j| {
             Arc::new(move || resolve_judge(&j).map(Some).map_err(|e| format!("{e:#}")))
                 as Arc<dyn Fn() -> Result<Option<JudgeConfig>, String> + Send + Sync>
