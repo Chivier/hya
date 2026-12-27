@@ -1,0 +1,93 @@
+---
+import instructions from '../lib/install-instructions';
+---
+
+<template id="install-copy">
+  <button type="button" class="copy-page" data-pagefind-ignore>
+    <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none"
+      stroke="currentColor" stroke-width="1.65" stroke-linejoin="round">
+      <rect x="8" y="3" width="8" height="5" rx="1.5" />
+      <path d="M8 5H6a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/>
+    </svg>
+    <span aria-live="polite">Copy instructions</span>
+  </button>
+  <div id="agent-guide" data-pagefind-ignore hidden>
+    <div class="docs-preview-title">install.md</div>
+    <pre tabindex="0" aria-label="install.md">{instructions}</pre>
+  </div>
+</template>
+
+<script>
+  const target = document.querySelector('.agent-install');
+  const template = document.querySelector<HTMLTemplateElement>('#install-copy');
+  const link = target?.querySelector('a');
+  if (target && template && link) {
+    const button = template.content.querySelector('button')!;
+    const guide = template.content.querySelector<HTMLElement>('#agent-guide')!;
+    const source = guide.querySelector('pre')!;
+    // Keep the static Markdown URL available to crawlers and modified clicks.
+    link.setAttribute('aria-controls', guide.id);
+    link.setAttribute('aria-expanded', 'false');
+    link.addEventListener('click', (event) => {
+      if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+      event.preventDefault();
+      guide.hidden = !guide.hidden;
+      link.setAttribute('aria-expanded', String(!guide.hidden));
+      link.textContent = guide.hidden ? 'Read install.md' : 'Hide install.md';
+    });
+    const label = button.querySelector('span')!;
+    let reset: number;
+    button.addEventListener('click', async () => {
+      window.clearTimeout(reset);
+      try {
+        await navigator.clipboard.writeText(source.textContent!);
+        label.textContent = 'Copied!';
+      } catch {
+        if (guide.hidden) link.click();
+        const range = document.createRange();
+        range.selectNodeContents(source);
+        const selection = window.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+        label.textContent = 'Copy selected text';
+      }
+      reset = window.setTimeout(() => { label.textContent = 'Copy instructions'; }, 2500);
+    });
+    target.append(button, guide);
+  }
+</script>
+
+<style is:global>
+  .sl-markdown-content .agent-install {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem 1rem;
+    padding: 0.75rem 1rem;
+    background: var(--hya-sky);
+    border-radius: 0.875rem;
+    font-size: 0.925rem;
+  }
+  .agent-install .copy-page { margin: 0; min-width: 10.25rem; }
+  .agent-install #agent-guide {
+    flex: 1 0 100%;
+    min-width: 0;
+    margin: 0;
+  }
+  .agent-install #agent-guide pre {
+    margin: 0;
+    border: 0;
+    max-height: 50vh;
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    padding: 1rem;
+    border-radius: 0;
+    background: var(--sl-color-bg);
+    color: var(--sl-color-text);
+    font-size: 0.85rem;
+    line-height: 1.65;
+  }
+  .agent-install #agent-guide[hidden] { display: none; }
+</style>
