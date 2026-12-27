@@ -140,7 +140,7 @@ A first line such as `// @options: {"timeout_ms": 60000}` changes the limits of 
 | Option | Default | Maximum | Limit |
 | --- | --- | --- | --- |
 | `timeout_ms` | `1800000` | `3000000` | Run time of the script. |
-| `max_output_chars` | `3000` | `3600` | Output returned to the model. Longer output keeps its start and end, and up to 2 MiB of it is stored under the `artifact://` URI in the result. |
+| `max_output_chars` | `8000` | `8000` | Output returned to the model. Longer output keeps its start and end, and up to 2 MiB of it is stored under the `artifact://` URI in the result. |
 | `max_concurrency` | `32` | `256` | Calls running at once. Further calls wait for a free slot. |
 
 A script can have up to 10,000 unfinished calls. One more throws an error, because it

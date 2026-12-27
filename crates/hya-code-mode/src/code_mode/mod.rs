@@ -26,6 +26,9 @@ use contract::{Input, parse_input};
 pub use host::{CodeModeConfig, JudgeConfig, JudgeSource, JudgeTransport, Persistence};
 use host::{Deadline, HttpTransport, Options, RunLog, now_ms, opt_payload, truncate, u16_len};
 
+/// The longest result, with the header and the trace.
+const MAX_REPORT_CHARS: usize = 9800;
+
 #[derive(Clone)]
 pub struct CodeModeTool {
     pub(crate) config: CodeModeConfig,
@@ -163,9 +166,10 @@ impl CodeModeTool {
         };
         let repl::VmRun {
             result: fail,
-            log,
+            mut log,
             notes,
         } = out;
+        let images = std::mem::take(&mut log.images);
         let ov = log.overloaded;
         let sess = ctx
             .session
@@ -206,7 +210,11 @@ impl CodeModeTool {
             use hya_domain::domain::tool_error::{FailureKind, ToolFailure};
             Err(ToolFailure::new(FailureKind::Execution, "SCRIPT_FAILED", out).into())
         } else {
-            Ok(Value::String(out))
+            Ok(if images.is_empty() {
+                Value::String(out)
+            } else {
+                json!({"title": "", "output": out, "metadata": {"truncated": false}, "attachments": images})
+            })
         }
     }
 }
@@ -218,6 +226,11 @@ impl Tool for CodeModeTool {
 
     fn schema(&self) -> ToolSchema {
         contract::schema(self.config.persistence == Persistence::Session)
+    }
+
+    // `write_report` bounds the text and `take_images` the images.
+    fn result_policy(&self) -> crate::tool::ToolResultPolicy {
+        crate::tool::ToolResultPolicy::SelfBudgeted
     }
 
     fn execute<'a>(
@@ -433,9 +446,9 @@ fn write_report(
             truncate(&body, opt.max_output_chars),
             truncate(&err, 1600)
         ),
-        4799usize.saturating_sub(u16_len(&ftr) + 400),
+        MAX_REPORT_CHARS.saturating_sub(u16_len(&ftr) + 400),
     );
-    let avail = 4799usize.saturating_sub(u16_len(&pfx) + u16_len(&ftr));
+    let avail = MAX_REPORT_CHARS.saturating_sub(u16_len(&pfx) + u16_len(&ftr));
     let trace = if u16_len(&full) <= avail {
         full
     } else if let [first, .., last] = lines.as_slice() {

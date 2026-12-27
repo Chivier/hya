@@ -28,6 +28,10 @@ use crate::tool::{
 /// The longest command output that a script receives whole.
 pub(super) const MAX_TEXT_BYTES: u64 = 16 << 20;
 
+/// Images of one script that the model gets to see.
+const MAX_IMAGES: usize = 16;
+const MAX_IMAGE_BYTES: usize = 8 << 20;
+
 pub(super) const IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Debug)]
@@ -70,6 +74,7 @@ pub(super) struct RunLog {
     pub(super) overloaded: bool,
     pub(super) items: Vec<String>,
     pub(super) logs: Vec<String>,
+    pub(super) images: Vec<Value>,
     pub(super) entries: Vec<Entry>,
 }
 
@@ -117,7 +122,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             timeout_ms: 1_800_000,
-            max_output_chars: 3000,
+            max_output_chars: 8000,
             max_concurrency: 32,
         }
     }
@@ -203,7 +208,7 @@ impl Options {
             for (k, v) in map.as_object().ok_or("@options must be a JSON object")? {
                 match k.as_str() {
                     "timeout_ms" => opt.timeout_ms = bint(v, 3_000_000, k)?,
-                    "max_output_chars" => opt.max_output_chars = bint(v, 3600, k)? as usize,
+                    "max_output_chars" => opt.max_output_chars = bint(v, 8000, k)? as usize,
                     "max_concurrency" => opt.max_concurrency = bint(v, 256, k)? as usize,
                     _ => return Err(format!("unknown @options key: {k}")),
                 }
@@ -270,6 +275,7 @@ pub(super) fn apply_upd(
         }
         Upd::Done(idx, inp, res) => {
             let ov = matches!(&res, Err(ToolError::Overloaded(_)));
+            let res = res.map(|out| take_images(out, &mut l.images));
             let res = res.map_err(|e| e.failure().value(&l.entries[idx].name));
             l.entries[idx].complete(&inp, &res);
             Some((idx, res, ov))
@@ -347,6 +353,45 @@ pub(super) async fn drive_host(
             }
         }
     }
+}
+
+/// Move the images of a result to the result of the script. A script cannot look at them, and
+/// their encoded bytes would only fill its memory.
+fn take_images(mut out: Value, images: &mut Vec<Value>) -> Value {
+    let size = |v: &Value| v["url"].as_str().map_or(0, str::len);
+    let Some(found) = out.get_mut("attachments").and_then(Value::as_array_mut) else {
+        return out;
+    };
+    let is_image = |v: &Value| v["mime"].as_str().is_some_and(|m| m.starts_with("image/"));
+    let (mut shown, mut dropped) = (0, 0);
+    for mut item in std::mem::take(found) {
+        if !is_image(&item) {
+            found.push(item);
+            continue;
+        }
+        let used: usize = images.iter().map(size).sum();
+        if images.len() < MAX_IMAGES && used + size(&item) <= MAX_IMAGE_BYTES {
+            images.push(item.clone());
+            shown += 1;
+        } else {
+            dropped += 1;
+        }
+        if let Some(fields) = item.as_object_mut() {
+            fields.remove("url");
+        }
+        found.push(item);
+    }
+    if let Some(Value::String(text)) = out.get_mut("output") {
+        if shown > 0 {
+            text.push_str(" You see the image with the result of this script.");
+        }
+        if dropped > 0 {
+            text.push_str(
+                " The image is not shown: this script has read too many. Read it in a later script.",
+            );
+        }
+    }
+    out
 }
 
 /// Add the complete output of a command as `text`. The model reads `output`, which is cut to

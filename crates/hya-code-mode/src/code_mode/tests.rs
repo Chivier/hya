@@ -583,6 +583,38 @@ async fn commands_give_scripts_their_whole_output() {
 }
 
 #[tokio::test]
+async fn images_reach_the_model_with_the_result_of_the_script() {
+    let host = Host {
+        call: Box::new(|_, _| {
+            async {
+                Ok(json!({"title": "a.png", "output": "Image file.", "metadata": {},
+                    "attachments": [{"type": "file", "mime": "image/png", "url": "data:image/png;base64,AAAA"}]}))
+            }
+            .boxed()
+        }),
+        ..Host::default()
+    };
+    let f = Fixture::with_host(false, host);
+    let out = f
+        .script("const r = await tools.echo({value: 'x'}); return [r.output, r.attachments[0].url ?? null];")
+        .await
+        .unwrap();
+    assert_eq!(out["attachments"].as_array().unwrap().len(), 1);
+    assert_eq!(out["attachments"][0]["url"], "data:image/png;base64,AAAA");
+    contains(
+        out["output"].as_str().unwrap(),
+        "You see the image with the result of this script.\",null]",
+    );
+    let many = "for (let i = 0; i < 20; i++) var last = await tools.echo({value: 'x'}); return last.output;";
+    let out = f.script(many).await.unwrap();
+    assert_eq!(out["attachments"].as_array().unwrap().len(), 16);
+    contains(
+        out["output"].as_str().unwrap(),
+        "this script has read too many",
+    );
+}
+
+#[tokio::test]
 async fn stateless_scripts_share_nothing() {
     let f = Fixture::new(false);
     f.script("var x = 7; globalThis.y = 1;").await.unwrap();
@@ -617,7 +649,7 @@ async fn artifact_output_is_host_owned_and_bounded() {
     let failure = failure(f.script(&format!("return await artifact({huge:?});")).await);
     contains(&failure, "artifact body exceeds");
 
-    let spilled = output(f.script("text('y'.repeat(5000));").await);
+    let spilled = output(f.script("text('y'.repeat(9000));").await);
     contains(&spilled, "output artifact: artifact://");
     let large = output(f.script("text('y'.repeat(3 << 20));").await);
     contains(&large, "output not stored: 3145728 bytes");
@@ -681,20 +713,20 @@ async fn options_truncation_and_input_validation() {
             Options::default().timeout_ms,
             Options::default().max_output_chars
         ),
-        (1_800_000, 3000)
+        (1_800_000, 8000)
     );
     assert_eq!(
-        Options::parse("// @options: {\"timeout_ms\":3000000,\"max_output_chars\":3600}").unwrap(),
+        Options::parse("// @options: {\"timeout_ms\":3000000,\"max_output_chars\":8000}").unwrap(),
         Options {
             timeout_ms: 3_000_000,
-            max_output_chars: 3600,
+            max_output_chars: 8000,
             max_concurrency: 32,
         }
     );
     for bad in [
         "// @options: {\"timeout_ms\":0}",
         "// @options: {\"timeout_ms\":3000001}",
-        "// @options: {\"max_output_chars\":3601}",
+        "// @options: {\"max_output_chars\":8001}",
         "// @options: {\"extra\":1}",
         "const a=1;\n// @options: {\"timeout_ms\":10}",
     ] {
