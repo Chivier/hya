@@ -144,47 +144,68 @@ url="file://$PWD/dist/registry.json"
 
 This preview is local, never official. The v1 snapshot embeds a v2 `index`,
 `profiles` keyed by name and `bundles` keyed by ID. Relative artifact URLs
-resolve beside the snapshot. For a signed release, `scripts/catalog.py dist
---tag bundle-vX.Y.Z --commit FULL_SHA` consumes the three native inventories,
-portable inventory, SDKs and detached proofs and updates `bundle/registry.json`.
-HTTPS snapshots and catalogs declaring a release or official packages require a `registry.json.sigstore.json` proof from the Hya
-`release-bundle.yml` tag workflow and a signed advisory feed. The default
-client remains on v2 until a signed catalog has been published.
+resolve beside the snapshot.
 
-## Release gates (not a client cutover)
+## Releasing bundles
 
-The [distribution workflow](../.github/workflows/release-bundle.yml) runs the
-host-native test matrix on PRs and manual dispatch. Neither event publishes.
-Release jobs require the canonical repository, the `release-bundles` environment,
-`BUNDLE_PUBLISH_ENABLED=true`, protected tags and a reviewed main commit. Keep
-the variable unset until publication is explicitly authorized. Configure required
-reviewers and allow Actions to propose PRs before enabling it. A generated PR
-is not an approval: use a manual CI run if GitHub suppresses workflow events
-created by its own token.
+Bump `version` in a bundle's `bundle.yaml` (and its `Cargo.toml`) when you
+change it, then merge to main. The rest follows from that:
 
-* Review `advisory-entries.json` first. A protected `advisories-v<integer>` tag
-  produces an independently signed feed PR. The weekly check warns after 14
-  days; the installer normally rejects feeds older than 30 days. Merge that
-  feed before a bundle release. No host or bundle release is created for it.
-* The initial historical lock is derived from the v2 tree at `0169000` (v0.5.9).
-  Reconcile it with the final pre-cutover inventory, including any later releases.
-  `python3 scripts/archive-history.py --extract /path/to/v2 --out history.lock.json`
-  regenerates it from a local export. It is not a copy of the packages.
-  Supply the original packages and detached proofs under `<old-tag>/<filename>`
-  in a `bundle-history-v1` Actions artifact on this repository, selecting its
-  run with `BUNDLE_HISTORY_RUN_ID`. Original source recipes are not advertised
-  until independently migrated. Only the first catalog needs this artifact.
-* A protected `bundle-vX.Y.Z` tag signs packages and SDKs, checks historical
-  sizes, hashes and signatures, publishes with `--latest=false`, then proposes
-  the signed catalog. Review the PR independently. If publication succeeds but
-  the PR fails, recover the exact signed pair from the existing release, check
-  against main and propose it without recreating the tag or the release.
-* From this directory `python3 scripts/test-snapshot.py "$HYA_BIN" dist` tests
-  the default profile with a temporary test root. Add `--bot /path/to/bot
-  --cache /path/to/.deps` to test the Bot's exact historical pins and cached
-  offline installation. Fixture proofs must never be published.
+1. When CI is green on main, [bundle-release.yml](../.github/workflows/bundle-release.yml)
+   compares the versions with the newest `bundle-v*` tag. If any differ, it tags
+   the commit and starts [release-bundle.yml](../.github/workflows/release-bundle.yml).
+2. After the three-platform tests, the publish job waits for one approval in the
+   `release-bundles` environment. It then signs the archives, publishes a GitHub
+   Release with `--latest=false`, and commits the signed `registry.json` to the
+   `catalog` branch, which clients read at
+   `https://raw.githubusercontent.com/chrono-foundry/hya/catalog/registry.json`.
 
-Before changing any default, verify the actual signed URL on all three targets,
-including existing installs, pinned mirrors, Bot and SDK source builds. A client
-cutover is a separate review. Do not retire the old distribution or lower a
-catalog revision to roll back; publish a new reviewed revision instead.
+Only workflows write to the `catalog` branch. Clients check the signature and
+refuse a lower revision, so never edit or roll back its files. To undo a
+release, publish a newer version.
+
+`scripts/versions.py` stops the two ways to forget a release:
+
+- `versions.py bumped` runs on every PR. It fails when a bundle, or a workspace
+  crate that it is built from, changed after its version was published. Tests
+  and `README.md` files do not count.
+- `versions.py published` runs before a stable host release. It fails while a
+  bundle version on that commit is missing from the catalog.
+
+A version is published once. Later releases keep its signed archive and drop
+the rebuilt one. New versions require at least the host version in the root
+`versions.toml`, because that is the host they were tested on. When a bundle
+needs a host that is not released yet, write that version to
+`bundle/min-host-version`.
+
+If a publish job fails before it creates the GitHub Release, re-run it. If the
+Release exists but the `catalog` branch was not updated, download
+`registry.json` and its proof from the Release and run
+`GITHUB_REF_NAME=<tag> bash bundle/scripts/publish.sh <directory> registry`.
+
+### Security advisories
+
+Add entries to `advisory-entries.json` and merge. The
+[advisory workflow](../.github/workflows/bundle-advisories.yml) tags main as
+`advisories-v<integer>`, signs the feed and commits it to the `catalog` branch.
+It also runs every week, because clients reject a feed older than 30 days. A
+failed run needs attention before that deadline.
+
+### Setup and history
+
+Publication requires the repository variable `BUNDLE_PUBLISH_ENABLED=true` and a
+`release-bundles` environment with required reviewers. Publish the advisory feed
+before the first bundle release.
+
+The first catalog starts from `history.lock.json`, the releases of the former
+registry. Their archives and proofs stay in the releases of the archived
+`chrono-foundry/hya-bundles` repository. Regenerate the file from an export of
+the registry with
+`python3 scripts/archive-history.py /path/to/v2 --out history.lock.json`.
+
+### Test a signed catalog
+
+From this directory `python3 scripts/test-snapshot.py "$HYA_BIN" dist` tests
+the default profile with a temporary test root. Add `--bot /path/to/bot
+--cache /path/to/.deps` to test the Bot's exact historical pins and cached
+offline installation. Fixture proofs must never be published.

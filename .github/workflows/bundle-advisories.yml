@@ -1,40 +1,44 @@
 name: Bundle security advisories
+# Clients reject a feed older than 30 days. A weekly refresh leaves three retries.
 on:
   push:
+    branches: [main]
+    paths: ['bundle/advisory-entries.json']
     tags: ['advisories-v*']
   schedule:
     - cron: '17 3 * * 1'
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  # A pending run in a group is replaced by a newer one: keep the check out of publication.
-  group: ${{ github.event_name == 'schedule' && 'bundle-advisories-freshness' || 'bundle-publication' }}
+  group: bundle-advisories-${{ github.ref_type }}
   cancel-in-progress: false
 jobs:
-  freshness:
-    if: github.event_name == 'schedule' && vars.BUNDLE_PUBLISH_ENABLED == 'true'
+  tag:
+    if: github.ref == 'refs/heads/main' && github.repository == 'chrono-foundry/hya' && vars.BUNDLE_PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          persist-credentials: false
-      - name: Require refresh before the 30-day deadline
+          fetch-depth: 0
+      - name: Tag main and start signing, because clients require a tagged signer
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python3 bundle/scripts/advisories.py --check
-          python3 - <<'PY'
-          import datetime as dt, json
-          ts = dt.datetime.fromisoformat(json.load(open('bundle/advisories.json'))['generated_at'])
-          if dt.datetime.now(dt.timezone.utc) - ts >= dt.timedelta(days=14):
-              raise SystemExit('Refresh signed advisories from a new protected advisories-v tag')
-          PY
+          last=$(git tag --list 'advisories-v*' | sed -nE 's/^advisories-v([0-9]+)$/\1/p' | sort -n | tail -1)
+          tag="advisories-v$((${last:-0} + 1))"
+          git tag "$tag"
+          git push origin "refs/tags/$tag"
+          gh workflow run bundle-advisories.yml --ref "$tag"
   sign:
-    if: github.event_name == 'push' && github.repository == 'chrono-foundry/hya' && vars.BUNDLE_PUBLISH_ENABLED == 'true'
+    if: startsWith(github.ref, 'refs/tags/advisories-v') && github.repository == 'chrono-foundry/hya' && vars.BUNDLE_PUBLISH_ENABLED == 'true'
     runs-on: ubuntu-24.04
-    environment: release-bundles
     permissions:
       contents: write
       attestations: write
-      pull-requests: write
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -43,19 +47,21 @@ jobs:
       - name: Prepare reviewed advisory entries from main
         run: |
           [[ "$GITHUB_REF_NAME" =~ ^advisories-v[0-9]+$ ]]
-          test "$(git rev-parse origin/main)" = "$GITHUB_SHA"
-          python3 bundle/scripts/advisories.py
-          python3 bundle/scripts/advisories.py --check
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          # An older commit must not drop entries that main already has.
+          git diff --quiet "$GITHUB_SHA" origin/main -- bundle/advisory-entries.json
+          mkdir feed
+          python3 bundle/scripts/advisories.py feed/advisories.json
+          python3 bundle/scripts/advisories.py feed/advisories.json --check
       - uses: ./.github/actions/setup-rust
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         id: sign
         with:
-          subject-path: bundle/advisories.json
-      - name: Propose exact signed bytes without a GitHub Release
+          subject-path: feed/advisories.json
+      - name: Verify the signed feed and serve it to clients
         env:
           PROOF: ${{ steps.sign.outputs.bundle-path }}
-          GH_TOKEN: ${{ github.token }}
         run: |
-          cp "$PROOF" bundle/advisories.json.sigstore.json
-          cargo run --locked -p hya-bundle-trust --example verify_distribution -- advisories "$GITHUB_REF_NAME" bundle/advisories.json
-          bash bundle/scripts/propose.sh advisories
+          cp "$PROOF" feed/advisories.json.sigstore.json
+          cargo run --locked -p hya-bundle-trust --example verify_distribution -- advisories "$GITHUB_REF_NAME" feed/advisories.json
+          bash bundle/scripts/publish.sh feed advisories

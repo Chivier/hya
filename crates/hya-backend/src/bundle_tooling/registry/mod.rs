@@ -29,7 +29,7 @@ macro_rules! reg_doc {
 
 mod snapshot;
 const OFFICIAL_CATALOG: &str =
-    "https://raw.githubusercontent.com/chrono-foundry/hya/main/bundle/registry.json";
+    "https://raw.githubusercontent.com/chrono-foundry/hya/catalog/registry.json";
 pub(crate) const OFFICIAL_REGISTRY_URL: &str =
     "https://raw.githubusercontent.com/chrono-foundry/hya-registry/main";
 const METADATA_LIMIT: usize = 8 * 1024 * 1024;
@@ -1981,7 +1981,7 @@ mod tests {
         // any URL spelling. Its label stays the configured name, so it selects it.
         for url in [
             OFFICIAL_CATALOG,
-            "https://raw.githubusercontent.com/chrono-foundry/hya/refs/heads/main/bundle/registry.json",
+            "https://raw.githubusercontent.com/chrono-foundry/hya/refs/heads/catalog/registry.json",
         ] {
             let cfg = RegistryConfig {
                 official_disabled: false,
