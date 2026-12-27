@@ -384,7 +384,7 @@ root_commands! {
         Abi { command: AbiCommand },
         Migrate(MigrateArgs),
         Attach(AttachArgs), Exec(ExecArgs), Acp(AcpArgs), Doctor(JsonFlag),
-        #[command(after_help = "Bundle co-upgrade policy: pass --bundles <profile|compat|all|none> (default: profile) or --no-bundles.")]
+        #[command(after_help = "Bundle co-upgrade policy: pass --bundles <profile|compat|all|none> or --no-bundles. The default, profile, upgrades every installed official bundle.")]
         Update(ReleaseInstallArgs),
     ;
         #[command(hide = true)] UpdatePreflight(UpdatePreflightArgs),
@@ -606,7 +606,7 @@ pub(crate) fn merge_model_effort(
 /// Bundle co-upgrade policy for `hya update --bundles <profile|compat|all|none>`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum UpdateBundlesMode {
-    /// Upgrade ABI-incompatible native bundles plus official profile/first-party bundles.
+    /// Upgrade ABI-incompatible native bundles plus every installed official bundle.
     #[default]
     Profile,
     /// Only replace ABI/host-incompatible native bundles.

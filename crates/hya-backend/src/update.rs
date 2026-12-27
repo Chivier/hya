@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail, ensure};
 use hya_daemon::discovery::{DiscoveredLaunch, ProfileLaunchSource};
 use semver::Version;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use sigstore_types::{Bundle, SignatureContent};
 use tempfile::NamedTempFile;
@@ -29,11 +29,10 @@ use crate::app::bundle_registry::{
     BundleInstallCandidate, BundleInstallProvenance, BundleRegistry, LoadedBundleRegistrySnapshot,
     RollbackApplyOutcome, StagedNativeAbi, UpdateRegistryRollback,
 };
-use crate::bundle::{PreparedRuntimeKind, TrustTier};
+use crate::bundle::PreparedRuntimeKind;
 use crate::bundle_tooling::admin;
 use crate::bundle_tooling::registry::{
-    ArtifactTarget, RegistryConfig, SelectedBundle, find_bundle, install::stage_native_replacement,
-    select as select_bundle, source_build::BuildOptions,
+    ArtifactTarget, RegistryConfig, install::stage_native_replacement, source_build::BuildOptions,
 };
 use crate::bundle_trust::{BundleVerifier, OfficialPolicy};
 use crate::cli_args::{
@@ -43,6 +42,14 @@ use crate::install_layout::{
     self, COMPLETE_MARKER, LEASE_FILE, RELEASE_MANIFEST_FILE, ReleaseManifest, STAGING_PREFIX,
 };
 use crate::release::{UpdateProgressLine, previous_release, versions_differ};
+
+mod co_upgrade;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod co_upgrade_tests;
+mod plan_file;
+
+use plan_file::{PlannedBundleEntry, UpdatePreflightPlan, read_plan};
 
 const INSTALLER: &str = include_str!("../../../scripts/hya-install.sh");
 const PROCEED: u8 = 1;
@@ -1417,22 +1424,6 @@ pub(crate) async fn detached_restart(args: &DetachedRestartArgs) -> Result<()> {
 // Lock-Free Two-Phase Preflight (--plan / --commit / --rollback) & Legacy UDS
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct PlannedBundleEntry {
-    bundle_id: String,
-    version: String,
-    archive_path: PathBuf,
-    sigstore_bundle_json: Option<String>,
-    native_abi_required: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct UpdatePreflightPlan {
-    expected_generation: u64,
-    bundles_mode: String,
-    entries: Vec<PlannedBundleEntry>,
-}
-
 fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -1534,6 +1525,7 @@ async fn preflight_plan(
             expected_generation: 0,
             bundles_mode: mode.as_str().to_owned(),
             entries: Vec::new(),
+            skipped: Vec::new(),
         };
         write_private_json(plan_out, &empty)?;
         return Ok(());
@@ -1572,6 +1564,7 @@ async fn preflight_plan(
             expected_generation: snap.generation,
             bundles_mode: mode.as_str().to_owned(),
             entries: Vec::new(),
+            skipped: Vec::new(),
         };
         write_private_json(plan_out, &empty)?;
         return Ok(());
@@ -1601,7 +1594,6 @@ async fn preflight_plan(
     };
 
     let mut entries = Vec::new();
-    let mut planned_ids = BTreeSet::new();
 
     // Step 2a: mandatory ABI v3 native replacements.
     if !incompatible_native.is_empty() || !snap.unreadable.is_empty() {
@@ -1628,10 +1620,11 @@ async fn preflight_plan(
             .await
             {
                 Ok((_, prov)) => {
-                    planned_ids.insert(l.record.bundle_id.clone());
+                    let public = admin::stage_and_inspect(&fs::read(&out_path)?)?;
                     entries.push(PlannedBundleEntry {
                         bundle_id: l.record.bundle_id.clone(),
-                        version: l.record.version.clone(),
+                        version: public.prepared.bundle().identity().version.clone(),
+                        previous_version: Some(l.record.version.clone()),
                         archive_path: out_path,
                         sigstore_bundle_json: prov.map(|p| p.sigstore_bundle_json().to_owned()),
                         native_abi_required: true,
@@ -1648,146 +1641,39 @@ async fn preflight_plan(
         );
     }
 
-    // Step 2b: `--bundles=profile` (official co-upgrades + manifest min_official_versions) or
-    // `--bundles=all` (all installed bundles).
+    // Step 2b: every installed official bundle, or with `--bundles=all` every installed bundle.
+    let mut skipped = Vec::new();
     if matches!(mode, UpdateBundlesMode::Profile | UpdateBundlesMode::All) {
-        let manifest = args
+        let minimums: BTreeMap<String, Version> = args
             .manifest
             .as_deref()
             .and_then(|p| fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice::<ReleaseManifest>(&b).ok());
-        let min_official: BTreeMap<String, Version> = manifest
-            .as_ref()
-            .map(|m| {
-                m.bundles
-                    .min_official_versions
-                    .iter()
-                    .filter_map(|(k, v)| Version::parse(v).ok().map(|ver| (k.clone(), ver)))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let active_profile =
-            crate::app::config::state_profile().unwrap_or_else(|_| "default".into());
-        let disabled = reg
-            .profile_overrides(&active_profile)
-            .await
-            .map(|o| o.disabled)
-            .unwrap_or_default();
-
-        if let Ok(clients) =
-            RegistryConfig::load().and_then(|c| c.clients(args.registry.as_deref()))
-        {
-            for (idx, l) in snap.bundles.iter().enumerate() {
-                if planned_ids.contains(&l.record.bundle_id)
-                    || disabled.contains(&l.record.bundle_id)
-                {
-                    continue;
-                }
-                let eligible = match mode {
-                    UpdateBundlesMode::Profile => {
-                        l.trust_tier == TrustTier::Official
-                            || min_official.contains_key(&l.record.bundle_id)
-                    }
-                    UpdateBundlesMode::All => true,
-                    UpdateBundlesMode::Compat | UpdateBundlesMode::None => false,
-                };
-                if !eligible {
-                    continue;
-                }
-                let Ok(cur_ver) = Version::parse(&l.record.version) else {
-                    continue;
-                };
-                let mandatory_min = min_official.get(&l.record.bundle_id);
-                let found = match find_bundle(&clients, &l.record.bundle_id).await {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        if mandatory_min.is_some_and(|m| cur_ver < *m) {
-                            return Err(e).with_context(|| {
-                                format!(
-                                    "required official bundle {} >= {} unavailable",
-                                    l.record.bundle_id,
-                                    mandatory_min.map(ToString::to_string).unwrap_or_default()
-                                )
-                            });
-                        }
-                        continue;
-                    }
-                };
-                let (registry, b_manifest) = found;
-                if b_manifest.publisher != l.record.publisher {
-                    continue;
-                }
-                let Ok((sel_ver, sel_art)) = select_bundle(&b_manifest, None, &target) else {
-                    continue;
-                };
-                let Ok(cand_ver) = Version::parse(&sel_ver.version) else {
-                    continue;
-                };
-                if cand_ver <= cur_ver {
-                    continue;
-                }
-                let selected = SelectedBundle {
-                    registry,
-                    manifest: b_manifest,
-                    version: sel_ver,
-                    artifact: Some(sel_art),
-                };
-                let require_official = l.trust_tier == TrustTier::Official;
-                match selected.acquire(&opts, require_official).await {
-                    Ok((bytes, prov)) => {
-                        let public = match admin::stage_and_inspect(&bytes) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                if mandatory_min.is_some_and(|m| cur_ver < *m) {
-                                    return Err(e);
-                                }
-                                continue;
-                            }
-                        };
-                        let repl = public.prepared.bundle();
-                        if selected.check_bundle_identity(repl).is_err() {
-                            continue;
-                        }
-                        if repl
-                            .runtime()
-                            .is_some_and(|r| r.kind == PreparedRuntimeKind::Native)
-                            && crate::tool_loader::check_bundle_v3_compatibility(repl).is_err()
-                        {
-                            continue;
-                        }
-                        let out_path = staging_dir.join(format!("co-{idx}.hyabundle"));
-                        fs::write(&out_path, &bytes)?;
-                        planned_ids.insert(l.record.bundle_id.clone());
-                        entries.push(PlannedBundleEntry {
-                            bundle_id: l.record.bundle_id.clone(),
-                            version: cand_ver.to_string(),
-                            archive_path: out_path,
-                            sigstore_bundle_json: prov.map(|p| p.sigstore_bundle_json().to_owned()),
-                            native_abi_required: false,
-                        });
-                    }
-                    Err(e) => {
-                        if mandatory_min.is_some_and(|m| cur_ver < *m) {
-                            return Err(e).with_context(|| {
-                                format!("acquire required official bundle {}", l.record.bundle_id)
-                            });
-                        }
-                        tracing::debug!(
-                            bundle = %l.record.bundle_id,
-                            %e,
-                            "skipping optional bundle co-upgrade"
-                        );
-                    }
-                }
-            }
-        }
+            .and_then(|b| serde_json::from_slice::<ReleaseManifest>(&b).ok())
+            .map(|m| m.bundles.min_official_versions)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(id, v)| Some((id, v.parse().ok()?)))
+            .collect();
+        let clients = RegistryConfig::load().and_then(|c| c.clients(args.registry.as_deref()));
+        let (upgrades, left_out) = co_upgrade::plan(&co_upgrade::Request {
+            mode,
+            snap: &snap,
+            clients,
+            minimums: &minimums,
+            opts: &opts,
+            staging_dir: &staging_dir,
+            planned: &entries,
+        })
+        .await?;
+        entries.extend(upgrades);
+        skipped = left_out;
     }
 
     let plan = UpdatePreflightPlan {
         expected_generation: snap.generation,
         bundles_mode: mode.as_str().to_owned(),
         entries,
+        skipped,
     };
     write_private_json(plan_out, &plan)?;
     Ok(())
@@ -1800,9 +1686,7 @@ async fn preflight_commit(
     rollback_out: Option<&Path>,
     defer_archive_gc: bool,
 ) -> Result<()> {
-    let raw = fs::read(plan_in).with_context(|| format!("read {}", plan_in.display()))?;
-    let plan: UpdatePreflightPlan =
-        serde_json::from_slice(&raw).with_context(|| format!("parse {}", plan_in.display()))?;
+    let plan = read_plan(plan_in)?;
     if plan.entries.is_empty() {
         return Ok(());
     }
@@ -3045,8 +2929,11 @@ async fn run_upgrade(
             };
             preflight_plan(&pf_args, &plan_path, bundles_mode).await?;
             preflight_commit(&plan_path, None, false).await?;
+            let detail = read_plan(&plan_path)?.report(args.json_progress);
+            progress.complete(&format!("already up to date{detail}"));
+        } else {
+            progress.complete("already up to date");
         }
-        progress.complete("already up to date");
         return Ok(());
     };
     progress.set_version(&staged.version);
@@ -3122,16 +3009,13 @@ async fn run_upgrade(
     // without advancing registry generation or invalidating a prior rollback snapshot.
     validate_activation_targets(&prep.prefix, &staged.release_dir)?;
     let saved_rb = prep.prefix.join(LAST_ROLLBACK_FILE);
-    let plan_has_entries = fs::read(&plan_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<UpdatePreflightPlan>(&b).ok())
-        .is_some_and(|p| !p.entries.is_empty());
+    let plan = read_plan(&plan_path)?;
     if ensure_regular_snapshot_path(
         &saved_rb,
         "cannot replace or remove registry rollback snapshot",
     )?
     .is_some()
-        && plan_has_entries
+        && !plan.entries.is_empty()
     {
         fs::File::open(&saved_rb)
             .with_context(|| format!("read prior rollback snapshot {}", saved_rb.display()))?;
@@ -3288,7 +3172,6 @@ async fn run_upgrade(
             .await;
     }
 
-    progress.complete(&format!("updated to hya {}", staged.version));
     if !args.json_progress {
         println!(
             "Updated hya to {} ({})",
@@ -3296,6 +3179,8 @@ async fn run_upgrade(
             prep.prefix.join("bin/hya").display()
         );
     }
+    let detail = plan.report(args.json_progress);
+    progress.complete(&format!("updated to hya {}{detail}", staged.version));
     Ok(())
 }
 

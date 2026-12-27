@@ -195,13 +195,17 @@ Need to pin a specific release, control coordinated bundle upgrades, roll back t
 
 ```sh
 hya update --version v1.0.0                 # Pin or intentionally downgrade to a signed release
-hya update --bundles=profile                # Default: upgrade ABI-incompatible native & official profile bundles
+hya update --bundles=profile                # Default: also upgrade every installed official bundle
 hya update --bundles=compat                 # Only replace ABI-incompatible native bundles
 hya update --bundles=all                    # Combine host update + `hya bundle upgrade --all` in one transaction
 hya update --no-bundles                     # Core binary + TUI/WebUI only (aborts if native bundles are incompatible)
 hya update --rollback                       # Flip back to `previous` with reverse Tier 2 hot handoff
 hya update --force                          # Reinstall even if the target version matches the running release
 ```
+
+By default, `hya update` also upgrades every installed official bundle to its newest compatible release, even when Hya itself is already up to date. This includes bundles you disabled, which stay disabled. If a new release of a bundle requires another bundle, Hya installs that too. Official bundles you haven't installed are not added. Third-party bundles are upgraded only with `--bundles=all`, or when they are native bundles that the new Hya can't load.
+
+If a bundle can't be upgraded, for example because its download fails, it keeps its installed version while Hya and the other bundles are updated. Hya lists these bundles with the reason. Run `hya update` again to retry. The update stops only if the new Hya can't run with the installed version.
 
 Each release lives in its own immutable directory under `<prefix>/lib/hya/releases/`, with `<prefix>/lib/hya/current` and `<prefix>/lib/hya/previous` symlinks and shared content-addressed runtimes under `<prefix>/lib/hya/runtimes/`. Running daemons and active sessions stay pinned to their old release directory (protected by OS `flock` leases) while new sessions launch immediately on the new release; once draining processes finish and exit, old unreferenced releases are garbage-collected automatically.
 

@@ -235,7 +235,7 @@ Choose the operation you need for an existing installation.
 | Command | Purpose |
 | --- | --- |
 | `hya update --rollback` | Return to the previous installed release. |
-| `hya update --bundles=compat` | Coordinate compatible bundle updates. |
+| `hya update --bundles=compat` | Replace only native bundles that the new Hya can't load. The default also upgrades every installed official bundle. |
 | `hya update --force` | Force the update. |
 | `hya update --registry https://packages.internal.example/hya` | Use your own bundle registry. |
 
