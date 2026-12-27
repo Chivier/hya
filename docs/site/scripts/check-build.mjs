@@ -17,6 +17,17 @@ assert.deepEqual(
   'GitHub Pages must publish the release installer unchanged',
 );
 
+const instructions = readFileSync(path.join(docsOutput, 'install.md'), 'utf8');
+const installer = readFileSync(path.join(repoRoot, 'scripts/hya-install.sh'), 'utf8');
+const documented = new Set(instructions.match(/\bHYA_[A-Z0-9_]+/g));
+for (const variable of new Set(installer.match(/\bHYA_[A-Z0-9_]+/g))) {
+  assert.ok(documented.has(variable), `Agent preflight missing ${variable}`);
+}
+for (const output of [pagesOutput, docsOutput]) {
+  assert.equal(readFileSync(path.join(output, 'install.md'), 'utf8'), instructions,
+    'The site and standalone docs must serve the same agent instructions');
+}
+
 // 1. Verify root landing page local asset & docs entry links
 const landingHtml = readFileSync(path.join(pagesOutput, 'index.html'), 'utf8').replace(/<!--[\s\S]*?-->/g, '');
 const brokenLanding = [];
@@ -46,9 +57,22 @@ JSON.parse(readFileSync(path.join(docsOutput, 'protocol/openapi.json'), 'utf8'))
 
 const brokenDocs = [];
 const docsHome = readFileSync(path.join(docsOutput, 'index.html'), 'utf8');
+assert.ok(docsHome.includes(`href="${docsBase}/install.md"`), 'Missing agent guide on Docs Home');
+const previousSections = {
+  'index.html': ['get-started', 'everyday-guides', 'advanced--operations', 'reference', 'extending--developing'],
+  'getting-started/introduction/index.html': ['local-first-and-private-by-design',
+    'terminal-and-browser-backed-by-one-local-server', 'what-makes-hya-different-in-daily-work'],
+  'getting-started/quickstart/index.html': ['2-connect-a-model'],
+};
+for (const [file, ids] of Object.entries(previousSections)) {
+  const html = readFileSync(path.join(docsOutput, file), 'utf8');
+  for (const id of ids) {
+    assert.equal(html.split(` id="${id}"`).length, 2, `Missing or duplicate legacy anchor: ${file}#${id}`);
+  }
+}
 for (const file of htmlFiles) {
   if (file !== '404.html') {
-    const route = file.replace(/index\.html$/, '');
+    const route = file.split(path.sep).join('/').replace(/index\.html$/, '');
     assert.ok(docsHome.includes(`href="${docsBase}/${route}"`), `Page missing from navigation: ${file}`);
   }
   const html = readFileSync(path.join(docsOutput, file), 'utf8');

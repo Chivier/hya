@@ -1,0 +1,32 @@
+---
+import Header from '@astrojs/starlight/components/Header.astro';
+
+const sections = Astro.locals.starlightRoute.sidebar.map((item) => {
+  const links = item.type === 'group' ? item.entries : [item];
+  const first = links.find((link) => link.type === 'link');
+  const active = links.some((link) => link.type === 'link' && link.isCurrent);
+  return { label: item.label, href: first?.href, active };
+});
+---
+
+<Header />
+<nav class="docs-sections" aria-label="Documentation sections">
+  {sections.map(({ label, href, active }) => href && (
+    <a href={href} data-label={label} aria-current={active ? 'true' : undefined}><span>{label}</span></a>
+  ))}
+</nav>
+
+<script>
+  // Start section navigation with the configured collapsed groups. Sidebar.astro
+  // opens the destination's group after Starlight restores the sidebar.
+  document.querySelector('header')?.addEventListener('click', (event) => {
+    if (event.defaultPrevented || event.button !== 0 ||
+        event.metaKey || event.ctrlKey || event.shiftKey || event.altKey ||
+        !(event.target instanceof Element) || !event.target.closest('a.site-title, .docs-sections a[href]')) return;
+    try {
+      sessionStorage.removeItem('sl-sidebar-state');
+    } catch {
+      // Storage is optional. The default sidebar already starts collapsed.
+    }
+  });
+</script>
