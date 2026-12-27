@@ -19,6 +19,10 @@ pub mod migrate;
 #[cfg(test)]
 #[path = "../../../tests/fixtures/provider_test_support.rs"]
 pub(crate) mod provider_test_support;
+#[cfg(test)]
+#[path = "../../../tests/fixtures/registry.rs"]
+#[allow(clippy::unwrap_used)]
+mod registry_fixture;
 pub mod server;
 #[cfg(test)]
 #[path = "../../../tests/fixtures/sigstore.rs"]
