@@ -417,7 +417,7 @@ As in Claude Code, all commands that match one hook event start at once, so a co
 
 ### Single-file catalogs (`registry.json`)
 
-A `registry.json` catalog combines the registry index, bundle manifests, and distribution profiles. Use these examples with a catalog at `dist/registry.json` in the current directory.
+A `registry.json` catalog combines the registry index, bundle manifests, and distribution profiles. Hya installs official bundles from [its own catalog](https://raw.githubusercontent.com/chrono-foundry/hya/catalog/registry.json) unless you choose another registry. Use these examples with a catalog at `dist/registry.json` in the current directory.
 
 <div class="docs-tabs" data-label="Catalog operation">
 
@@ -456,7 +456,7 @@ A signature is required for HTTPS, the official catalog, the `official` registry
 | `registry.json.sigstore.json` | `release-bundle.yml` at the catalog's `release.tag` |
 | `advisories.json.sigstore.json` | `bundle-advisories.yml` at an `advisories-v*` tag |
 
-Signed catalogs list only official bundles and declare `"advisories_url": "advisories.json"`. Keep both proof files alongside the catalog. See [Sigstore provenance](../developers/bundles.md#sigstore-provenance-advisories--testing-your-registry).
+Signed catalogs list only official bundles and declare `"advisories_url": "advisories.json"`. Keep both proof files alongside the catalog. Hya first looks for a proof at `proofs/<SHA-256 of the signed file>.sigstore.json`, which stays correct while a CDN still caches older files. See [Sigstore provenance](../developers/bundles.md#sigstore-provenance-advisories--testing-your-registry).
 
 Local previews can use an unsigned `file://` or loopback `http://` catalog if it has no release or official entries and is neither the official catalog nor the official registry.
 
@@ -465,7 +465,7 @@ Local previews can use an unsigned `file://` or loopback `http://` catalog if it
 <details class="guide-detail">
 <summary>Troubleshoot catalog verification errors</summary>
 
-Hya caches each signed catalog's revision and SHA-256 digest by registry name. The official catalog and the `official` registry share the `official@catalog` cache key across URLs. This key is separate from Registry v2 and named registries. Commands report the registry name.
+Hya caches each signed catalog's revision and SHA-256 digest by registry name. The official catalog and the `official` registry share the `official@catalog` cache key across URLs. This key is separate from Registry v2 and named registries. Configurations that name the former official registry, `https://raw.githubusercontent.com/chrono-foundry/hya-registry/main`, use the official catalog. Commands report the registry name.
 
 | Error | Cause |
 | --- | --- |

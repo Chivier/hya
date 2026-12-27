@@ -1091,6 +1091,19 @@ async fn signed_bundle_snapshot_install() {
         "{error:#}"
     );
     publish_feed("2026-01-03T00:00:00Z", json!([]), adv);
+    // Just after a release a CDN can pair a file with the proof of another
+    // release. The proof kept under the file's digest still verifies it.
+    for file in ["registry.json", "advisories.json"] {
+        let sidecar = root.join(file.to_owned() + ".sigstore.json");
+        let digest = hex::encode(Sha256::digest(fs::read(root.join(file)).unwrap()));
+        let proof = fs::read(&sidecar).unwrap();
+        write(
+            &sidecar,
+            signer.sign_fixture(b"another release", claims, true),
+        );
+        assert!(cli(&args).await.is_err(), "{file}");
+        write(&root.join(format!("proofs/{digest}.sigstore.json")), proof);
+    }
     cli(&args).await.unwrap();
     cli(&direct).await.unwrap();
     let installed = records().await;

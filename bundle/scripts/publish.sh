@@ -24,6 +24,10 @@ for attempt in 1 2 3 4 5; do
     test -s "$dir/$file"
     git update-index --add --cacheinfo "100644,$(git hash-object -w --no-filters "$dir/$file"),$file"
   done
+  # A CDN can serve the new file beside the old proof for some minutes, so clients
+  # look here first. Old proofs stay, because the old file can be served as well.
+  digest=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$dir/$2.json")
+  git update-index --add --cacheinfo "100644,$(git hash-object -w --no-filters "$dir/$2.json.sigstore.json"),proofs/$digest.sigstore.json"
   commit=$(git commit-tree "$(git write-tree)" ${parent[@]+"${parent[@]}"} -m "publish $2 from ${GITHUB_REF_NAME:?}")
   if git push --quiet origin "$commit:$branch"; then
     echo "published $2 as $commit"
