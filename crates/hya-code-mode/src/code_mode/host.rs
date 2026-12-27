@@ -1,7 +1,8 @@
 //! Runs the calls of a script on the host and records them.
 use std::{
     cell::RefCell,
-    path::PathBuf,
+    io::Read as _,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
         Arc, OnceLock,
@@ -23,6 +24,9 @@ use crate::tool::{
     ArtifactStore, NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, ToolError,
     declaration::identifier as tool_id,
 };
+
+/// The longest command output that a script receives whole.
+pub(super) const MAX_TEXT_BYTES: u64 = 16 << 20;
 
 pub(super) const IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 
@@ -308,7 +312,7 @@ pub(super) async fn drive_host(
                     let (inp, res) = match serde_json::from_slice::<Value>(raw.as_bytes()) {
                         Ok(inp) => (inp.clone(), match kind {
                             Kind::Tool if !inp.is_object() => Err(ToolError::Input(format!("tools.{name} expects an argument object"))),
-                            Kind::Tool => nested.call(&name, inp).await,
+                            Kind::Tool => nested.call(&name, inp).await.map(|out| with_text(out, &artifact_root)),
                             Kind::Artifact => {
                                 match inp["body"].as_str() {
                                     None => Err(ToolError::Input("artifact body must be a string".into())),
@@ -343,6 +347,47 @@ pub(super) async fn drive_host(
             }
         }
     }
+}
+
+/// Add the complete output of a command as `text`. The model reads `output`, which is cut to
+/// spare its context; a script keeps the text in a variable. A cut output is read back from the
+/// file that the shell tool stored in the host's own directory.
+pub(super) fn with_text(mut out: Value, artifact_root: &Path) -> Value {
+    let meta = &out["metadata"];
+    let (Some(shown), true) = (out["output"].as_str(), out.get("exit_code").is_some()) else {
+        return out;
+    };
+    let text = match meta["outputPath"].as_str() {
+        Some(path) => stored_text(Path::new(path), artifact_root),
+        None => {
+            let status = format!("[exit code: {}]", meta["exit"]);
+            let end = shown.rfind(&status).unwrap_or(shown.len());
+            Some(shown[..end].to_owned())
+        }
+    };
+    if let Some(text) = text {
+        out["text"] = Value::String(text);
+    }
+    out
+}
+
+pub(super) fn stored_text(path: &Path, artifact_root: &Path) -> Option<String> {
+    let real = path.canonicalize().ok()?;
+    if real.parent()? != artifact_root.canonicalize().ok()? {
+        return None;
+    }
+    let file = std::fs::File::open(&real).ok()?;
+    let len = file
+        .metadata()
+        .ok()
+        .filter(std::fs::Metadata::is_file)?
+        .len();
+    if len > MAX_TEXT_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_TEXT_BYTES).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 impl Entry {

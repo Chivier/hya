@@ -92,7 +92,8 @@ A tool that is itself named `search`, `call`, `call_async` or `get_result` keeps
 name and hides that helper. `searchTools` and `tools.<name>` still work.
 
 File and shell tools resolve to `{title, output, metadata}`, where `output` is the text
-of a direct call. Before a script runs, Hya checks tool names and literal arguments for
+of a direct call, which is cut when it is long. A foreground `bash` result also has `text`:
+the complete output, up to 16 MiB, without the status line. Before a script runs, Hya checks tool names and literal arguments for
 unknown or missing keys. Each tool validates its other input itself, after
 `tool.execute.before` hooks. When a script ends, fails or times out, its running calls are
 dropped and calls still waiting for a slot never start. The trace marks the first kind
@@ -108,7 +109,7 @@ script are available to the next, also after a script fails, times out or is int
 ```ts
 // First script
 const log = await tools.bash({ command: "cargo test 2>&1" });
-const failed = () => log.output.split("\n").filter((l) => l.endsWith("FAILED"));
+const failed = () => log.text.split("\n").filter((l) => l.endsWith("FAILED"));
 return failed().length;
 
 // A later script reads the same output without another run

@@ -14,8 +14,8 @@ use hya_domain::domain::{SessionId, ToolCallId, ToolName};
 use tempfile::TempDir;
 use tokio::sync::{Notify, oneshot};
 
-use super::check::Diagnostic;
 use super::*;
+use super::{check::Diagnostic, host::MAX_TEXT_BYTES};
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 
@@ -539,6 +539,47 @@ async fn a_changed_tool_catalog_reaches_a_running_repl() {
     }));
     let out = value(&f, "return [await t.later({value: 'x'}), typeof t.echo, ALL_TOOLS.length, tools.search('later').length];").await;
     assert_eq!(out, r#"[{"echoed":{"value":"x"}},"undefined",1,1]"#);
+}
+
+#[tokio::test]
+async fn commands_give_scripts_their_whole_output() {
+    let mut f = Fixture::new(false);
+    let root = f.ctx.handles().artifacts().root().to_path_buf();
+    std::fs::create_dir_all(&root).unwrap();
+    let outside = f.dir.path().join("secret.txt");
+    std::fs::write(&outside, "secret").unwrap();
+    std::fs::write(root.join("tool_1.txt"), "x".repeat(100_000)).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("tool_2.txt")).unwrap();
+    std::fs::File::create(root.join("tool_3.txt"))
+        .unwrap()
+        .set_len(MAX_TEXT_BYTES + 1)
+        .unwrap();
+    let paths = [
+        root.join("tool_1.txt"),
+        root.join("tool_2.txt"),
+        root.join("tool_3.txt"),
+        outside,
+    ];
+    let host = Host {
+        call: Box::new(move |_, input| {
+            let out = match input["value"].as_str().unwrap().parse::<usize>() {
+                Ok(i) => {
+                    json!({"exit_code": 0, "output": "cut\n[exit code: 0]", "metadata": {"exit": 0, "outputPath": paths[i]}})
+                }
+                Err(_) => {
+                    json!({"exit_code": 0, "output": "{\"a\":1}\n[exit code: 0]", "metadata": {"exit": 0}})
+                }
+            };
+            async move { Ok(out) }.boxed()
+        }),
+        ..Host::default()
+    };
+    f.ctx.nested = NestedToolPlane::new(Arc::new(host));
+    let out = output(
+        f.script("const get = async (value) => (await tools.echo({value})).text; const all = []; for (const i of '0123') all.push((await get(i))?.length ?? null); return [JSON.parse(await get('short')).a, ...all];")
+            .await,
+    );
+    contains(&out, "\n[1,100000,null,null,null]\n");
 }
 
 #[tokio::test]
