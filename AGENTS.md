@@ -58,6 +58,24 @@ or removing a crate, update its role, the crate map and affected tests together.
 - Keep TUI state, operations and views free of import cycles, including type
   imports and re-exports. Share sidecar messages through `@hya/plugin-protocol`.
 
+## Official bundles and catalog
+
+This repository is the only source of Hya's official content: the host, the SDK,
+the bundles in `bundle/` and the signed catalog on the `catalog` branch.
+
+- Put a first-party bundle in `bundle/builtin`, an optional one in
+  `bundle/extra` and a reference one in `bundle/examples`.
+- When you change a bundle or a `bundle/` crate that it is built from, bump
+  `version` in each affected `bundle.yaml`, and in its `Cargo.toml` if it has
+  one, in the same change. Check with `git fetch origin catalog` and
+  `python3 bundle/scripts/versions.py bumped`.
+- Never edit the `catalog` branch or push `bundle-v*` and `advisories-v*` tags
+  by hand. Workflows publish them. Security advisories start as entries in
+  `bundle/advisory-entries.json`.
+- A merged version bump starts a bundle release that a maintainer must approve.
+  Say so when you hand over the change. Follow
+  [Releasing bundles](bundle/README.md#releasing-bundles).
+
 ## Finishing a change
 
 - Run `python3 scripts/check-changed.py` against the intended base (use
@@ -101,6 +119,7 @@ or removing a crate, update its role, the crate map and affected tests together.
 - For SDK changes, bump the SDK version and its mirror and prepend a
   `sdk/CHANGELOG.md` entry, or extend the entry of a version that has no tag
   yet, per `docs/developers/contributing.md#sdk-releases`.
+  Bundle versions follow [Official bundles and catalog](#official-bundles-and-catalog).
   Do not bump host versions or edit root `CHANGELOG.md` unless the user asks for a
   release; then follow `docs/developers/contributing.md#releasing`.
 

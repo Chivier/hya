@@ -125,6 +125,9 @@ Start with [the change map](#where-should-my-change-go) if you know what you wan
 | `bundle/extra` | Bundles | Optional first-party bundles, installed individually. |
 | `bundle/examples` | Bundles | Reference bundles for authors. |
 | `bundle/shared`, `bundle/crates` | Bundles | Code shared by several bundles. |
+| `bundle/scripts` | Tooling | Packages and tests bundles, checks their versions, and builds and publishes the signed catalog. |
+| `bundle/advisory-entries.json` | Catalog | Reviewed source of the security advisory feed. |
+| `catalog` branch | Catalog | The signed `registry.json` and `advisories.json` that Hya reads by default. Only workflows write to it. |
 
 </div>
 
@@ -287,7 +290,10 @@ actual filesystem tools.
 | Model selection, metadata, and retry policy for HTTP and process providers | `crates/hya-providers/src/provider/route.rs` |
 | Provider routing, OpenAI-compatible transport, or Code Mode | `crates/hya-model/src/provider`, `crates/hya-providers/src/provider` and `crates/hya-code-mode/src` |
 | `hya bundle` CLI, `.hyabundle` packaging, or Sigstore verification | `crates/hya-bundle-package/src/bundle`, `crates/hya-backend/src/bundle_tooling`, and `crates/hya-bundle-trust/src/bundle_trust` |
-| A first-party bundle's behavior, tools, or TUI panes | `bundle/builtin/<name>` or `bundle/extra/<name>`. Follow [Building the Native ABI v3 workspace](../../bundle/README.md#building-the-native-abi-v3-workspace) to build and test. |
+| A first-party bundle's behavior, tools, or TUI panes | `bundle/builtin/<name>` or `bundle/extra/<name>`. Follow [Building the Native ABI v3 workspace](../../bundle/README.md#building-the-native-abi-v3-workspace) to build and test, and [bump its version](#bundle-releases). |
+| The bundles in the `default` or another official profile | `bundle/profiles.json` |
+| A security advisory for an official bundle | `bundle/advisory-entries.json`. See [Security advisories](../../bundle/README.md#security-advisories). |
+| How bundles are released or the official catalog is built | `bundle/scripts` and `.github/workflows/{bundle-release,release-bundle,bundle-advisories}.yml` |
 | Core TUI layout, slash commands, keybindings, or `@hya/tui-sdk` | `packages/hya-tui` and `packages/hya-tui-sdk` |
 
 <details class="guide-detail">
@@ -472,6 +478,7 @@ cargo tree --workspace -i <crate> --depth 1 -e normal,dev --prefix none
 | What you touched | Command to run |
 | --- | --- |
 | **Crate rings, core/bundle boundary, or repo rules** | `cargo test -p xtask --all-features` and `python3 .github/scripts/check_repo_text.py` |
+| **A bundle in `bundle/`** | `git fetch origin catalog && python3 bundle/scripts/versions.py bumped`, then the [bundle workspace checks](../../bundle/README.md#building-the-native-abi-v3-workspace) |
 | **Single Rust integration module** (one `tests/it/main.rs` binary per crate) | `cargo test -p hya-backend --test it <module_filter>` |
 | **TUI components, keybindings, or overlays** (`testRender` + `FakeBackend`) | `cd packages/hya-tui && bun run typecheck && bun test` (add tests in `packages/hya-tui/test` via `packages/hya-tui/test/support/appHarness.tsx`) |
 | **Terminal PTY, launcher, daemon, or transport seams** | Put real-PTY specs in `packages/hya-tui-web/e2e` and run `HYA_BIN="$PWD/../../target/debug/hya" bun run test:tui-exp:parity -- e2e/<spec>.ts` from `packages/hya-tui-web` |
@@ -582,6 +589,16 @@ See [Native SDK installation](native-abi.md#1-get-hya-bundle-sdk).
 
 </details>
 
+## Bundle releases
+
+Official bundles and their catalog are developed and released from this repository.
+
+1. **Bump the version with the change.** Update `version` in the bundle's `bundle.yaml`, and in its `Cargo.toml` if it has one. Bump every bundle that is built from a shared crate you changed. CI rejects a changed bundle whose version is already published.
+2. **Merge to `main`.** When CI is green, a workflow tags the commit `bundle-v*`, then builds and tests the bundles on three platforms.
+3. **Get one approval.** A maintainer approves the `release-bundles` deployment. The workflow then signs the archives and updates the `catalog` branch.
+
+Never edit the `catalog` branch or push `bundle-v*` and `advisories-v*` tags by hand. See [Releasing bundles](../../bundle/README.md#releasing-bundles) for host requirements and recovery.
+
 ## Releasing
 
 **Do not bump host versions or edit root `CHANGELOG.md` in regular PRs**—`.github/scripts/check_repo_text.py` rejects host version/changelog edits unless a maintainer labels the PR `release`.
@@ -593,7 +610,8 @@ When preparing a requested release:
 
 1. **Align unified host versions:** Root `versions.toml` is the single source of truth for `version`, `minimum_backend_version`, and `abi_version`. Mirror `version` across `Cargo.toml`, `crates/hya-backend/Cargo.toml`, `packages/hya-tui/frontend-version.ts` (`frontendVersion`), `README.md`, and the top `# <version>` heading of `CHANGELOG.md` (no `v` prefix; archive the previous `CHANGELOG.md` to `docs/changes/CHANGELOG_<old>.md`). Do not bump the SDK, the TUI compatibility level or bundle versions for a host release.
 2. **Verify metadata & installer:** Run `cargo test -p xtask -p hya-backend --features xtask/codegen` and `bash tests/hya_install_script.sh`.
-3. **Tag the release.** Push the release commit to `main` first and wait until its `ci-gate` check is green, then push an annotated `v<version>` tag (e.g. `v0.59.0` for stable or `v0.59.0-rc.1` for pre-release; bare versions without `v` or split prefixes are rejected).
+3. **Publish pending bundles.** A stable host release fails while a bundle version on its commit is missing from the catalog. Approve and finish the [bundle release](#bundle-releases) first.
+4. **Tag the release.** Push the release commit to `main` first and wait until its `ci-gate` check is green, then push an annotated `v<version>` tag (e.g. `v0.59.0` for stable or `v0.59.0-rc.1` for pre-release; bare versions without `v` or split prefixes are rejected).
 
 </details>
 
