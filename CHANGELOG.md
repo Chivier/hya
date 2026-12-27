@@ -1,9 +1,9 @@
-# 0.68.2
+# 0.68.3
 
 ## Changes
 
-- **Upgrade every installed official bundle with `hya update` (#707).** The default mode now includes disabled official bundles, which stay disabled, and installs new prerequisites. A bundle that can't be upgraded keeps its version and is listed with the reason, while Hya and the other bundles are updated. Official bundles that you haven't installed are not added.
+- **Install official bundles from hya's own catalog by default (#711).** `hya bundle` and `hya update` now read the signed catalog that the main repository publishes with each bundle release, so a new official bundle version no longer waits for a second repository. The address of the former `hya-registry` is redirected to this catalog wherever it is configured: in saved registries, in `HYA_REGISTRY_URL` and in `--registry`. You don't need to change anything. A registry pinned to a commit and your own registries stay as they are.
 
 ## Fixes
 
-- **Keep conversations working when old and new bundles are installed together (#708).** On 0.68.1, upgrading a single official bundle could stop every conversation with ``unknown field `mounts` ``. The host now serves bundle manifests in a form that bundles built with an SDK before 4.0.0 can read.
+- **Verify the catalog right after a release (#711).** A download cache could briefly pair a new catalog file with its previous signature, and verification then failed. The host now looks up the signature by the digest of the file it received.
