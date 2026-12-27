@@ -1,4 +1,5 @@
 """Release metadata tests: synthetic bytes, no network or publication."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -264,6 +265,10 @@ class RepositoryTest(unittest.TestCase):
         self.assertEqual(versions.published(self.root), dict(revision=2))
         self.assertEqual(self.git('show', 'origin/catalog:advisories.json'), '{"feed": 1}')
         self.assertEqual(self.git('rev-list', '--count', 'origin/catalog'), '3')
+        # Every published file keeps the proof of its exact bytes.
+        for text in ('{"feed": 1}', '{"revision": 1}', '{"revision": 2}'):
+            digest = hashlib.sha256(text.encode()).hexdigest()
+            self.assertEqual(self.git('show', f'origin/catalog:proofs/{digest}.sigstore.json'), text)
         self.assertEqual(self.git('status', '--porcelain'), '')
 
 

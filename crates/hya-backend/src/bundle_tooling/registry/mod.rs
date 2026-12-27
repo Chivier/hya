@@ -481,6 +481,21 @@ impl RegistryClient {
             Fetch::Unchanged => bail!("unexpected 304 for {url}"),
         }
     }
+    /// The Sigstore proof of `bytes`, which were read from `url`. A CDN caches a
+    /// catalog file and its sidecar apart, so just after a release it can pair the
+    /// old one with the new one. A catalog also keeps each proof under the digest
+    /// it signs, and that one always matches.
+    async fn proof(&self, url: &Url, bytes: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
+        if self.is_snapshot() {
+            let digest = hex::encode(Sha256::digest(bytes));
+            let by_digest = url.join(&format!("proofs/{digest}.sigstore.json"))?;
+            // Copies of a catalog may lack it, and some hosts answer 403 for that.
+            if let Ok(Some(proof)) = self.bytes(&by_digest, METADATA_LIMIT).await {
+                return Ok(Some(proof));
+            }
+        }
+        self.bytes(&sigstore_sidecar(url), METADATA_LIMIT).await
+    }
     async fn json<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<Option<T>> {
         let url = self.url(path)?;
         self.bytes(&url, METADATA_LIMIT)
@@ -612,29 +627,18 @@ impl RegistryClient {
                         .as_deref()
                         .unwrap_or("v2/advisories.json"),
                 )?;
-                let (bytes_opt, sig_raw) = if disc.advisories_url.is_some() {
-                    let sig_url = sigstore_sidecar(&url);
-                    tokio::try_join!(
-                        self.bytes(&url, METADATA_LIMIT),
-                        self.bytes(&sig_url, METADATA_LIMIT)
-                    )?
-                } else {
-                    let bytes_opt = self.bytes(&url, METADATA_LIMIT).await?;
-                    let sig_raw = if bytes_opt.is_some() {
-                        self.bytes(&sigstore_sidecar(&url), METADATA_LIMIT).await?
-                    } else {
-                        None
-                    };
-                    (bytes_opt, sig_raw)
-                };
-                let Some(bytes) = bytes_opt else {
+                let Some(bytes) = self.bytes(&url, METADATA_LIMIT).await? else {
                     ensure!(
                         disc.advisories_url.is_none(),
                         "declared advisories are missing: {url}"
                     );
                     return Ok(None);
                 };
-                let sig = sig_raw.map(String::from_utf8).transpose()?;
+                let sig = self
+                    .proof(&url, &bytes)
+                    .await?
+                    .map(String::from_utf8)
+                    .transpose()?;
                 let list = if let Some(s) = &sig {
                     let (verifier, _) = cached_bundle_verifier()?;
                     let catalog = self.catalog_advisories(disc);

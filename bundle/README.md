@@ -159,6 +159,8 @@ change it, then merge to main. The rest follows from that:
    Release with `--latest=false`, and commits the signed `registry.json` to the
    `catalog` branch, which clients read at
    `https://raw.githubusercontent.com/chrono-foundry/hya/catalog/registry.json`.
+   The proof is also kept as `proofs/<sha256>.sigstore.json`, so clients can
+   verify a file that a CDN still caches from the previous release.
 
 Only workflows write to the `catalog` branch. Clients check the signature and
 refuse a lower revision, so never edit or roll back its files. To undo a
