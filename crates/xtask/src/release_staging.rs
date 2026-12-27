@@ -868,7 +868,7 @@ fn emit_release_manifest(root: &Path, pkg: &Path, target: &str) -> Result<()> {
         "targets": targets,
         "bundles": {
             "default_profile": "default",
-            "recommended_registry": "https://raw.githubusercontent.com/chrono-foundry/hya-registry/main",
+            "recommended_registry": "https://raw.githubusercontent.com/chrono-foundry/hya/catalog/registry.json",
             "min_official_versions": {}
         }
     });

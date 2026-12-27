@@ -90,7 +90,7 @@ Check the executable directly in the same shell. These examples use the default 
 ```
 
 - **Core** — The first command should print a version. For an intentional `--bare` install, this is enough.
-- **Bundles** — For a standard install, check that the JSON includes every name in the [default profile](https://raw.githubusercontent.com/chrono-foundry/hya-registry/main/v2/profiles/default.json). For a lightweight install, use the [minimal profile](https://raw.githubusercontent.com/chrono-foundry/hya-registry/main/v2/profiles/minimal.json). Extra user bundles are fine. If a bundle is inactive, read its `error` field before reinstalling.
+- **Bundles** — For a standard install, check that the JSON includes every name in `profiles.default.bundles` of the [official catalog](https://raw.githubusercontent.com/chrono-foundry/hya/catalog/registry.json). For a lightweight install, use `profiles.minimal.bundles`. Extra user bundles are fine. If a bundle is inactive, read its `error` field before reinstalling.
 
 ### Make Hya available on PATH
 

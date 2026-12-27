@@ -2,7 +2,7 @@
 
 Look up tool permissions, check what each agent can use, and find the bundle that provides a tool.
 
-Jump to [Code Mode](#code-mode-scripts), [background jobs](#background-jobs), [bundle tools](#full-mode-tools-from-official-bundles), [agent roles](#built-in-agent-roles) or [registry profiles](#official-registry-v2-profiles).
+Jump to [Code Mode](#code-mode-scripts), [background jobs](#background-jobs), [bundle tools](#full-mode-tools-from-official-bundles), [agent roles](#built-in-agent-roles) or [registry profiles](#official-bundle-profiles).
 
 ## Core `hya-bare` tools & Code Mode
 
@@ -772,7 +772,7 @@ Internal private agents — `hya-title` in `hya/core-agents`, `hya-goal-guide` a
 
 ---
 
-## Official Registry v2 profiles
+## Official bundle profiles
 
 Choose an installation profile from the table below. For example, to install the minimal set, run
 

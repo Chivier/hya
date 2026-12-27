@@ -81,7 +81,7 @@ If you cannot reach `get.hyagent.ai`, run the same installer from GitHub Pages i
 curl -fsSL https://chrono-foundry.github.io/hya/install.sh | sh
 ```
 
-Prebuilt releases support Linux (`x86_64` and `ARM64`, glibc) and macOS (Apple Silicon) without requiring Rust, Node, or Bun. The installer verifies the archive against the release's `SHA256SUMS`, installs `hya` into `~/.local`, and pulls the official `default` bundle profile (21 first-party packages from the [Hya registry] / [Hya bundles repository]) with Sigstore verification.
+Prebuilt releases support Linux (`x86_64` and `ARM64`, glibc) and macOS (Apple Silicon) without requiring Rust, Node, or Bun. The installer verifies the archive against the release's `SHA256SUMS`, installs `hya` into `~/.local`, and pulls the official `default` bundle profile (21 first-party packages from the [Hya bundle sources]) with Sigstore verification.
 
 Choose a smaller profile or the core binary alone:
 
@@ -95,8 +95,7 @@ curl -fsSL https://get.hyagent.ai/install.sh | sh -s -- --bare
 
 > **Windows (WSL 2):** Run the Linux one-liner inside Ubuntu/Debian on WSL 2 and open `http://localhost:3250` in your Windows browser. See **[Installation — Windows (WSL 2)](docs/getting-started/installation.md#install-on-windows-wsl-2)** and **[Offline Mirrors & Source Builds](docs/advanced/offline-and-source.md)** for setup tips, offline mirrors (`hya bundle mirror`), version pinning, and source installs.
 
-[Hya registry]: https://github.com/chrono-foundry/hya-registry
-[Hya bundles repository]: https://github.com/chrono-foundry/hya/tree/main/bundle
+[Hya bundle sources]: https://github.com/chrono-foundry/hya/tree/main/bundle
 
 ---
 
