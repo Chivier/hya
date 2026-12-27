@@ -143,6 +143,7 @@ impl CodeModeTool {
             Ok(opt) => match check_script(&script, || ctx.nested.list(), agent_run) {
                 Ok(checked) => {
                     let job = repl::Job {
+                        host: tokio::runtime::Handle::current(),
                         checked,
                         args: args.clone(),
                         config: self.config.clone(),

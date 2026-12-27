@@ -615,6 +615,31 @@ async fn images_reach_the_model_with_the_result_of_the_script() {
 }
 
 #[tokio::test]
+async fn tasks_of_a_tool_outlive_the_script() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let host = Host {
+        call: Box::new(move |_, _| {
+            let tx = tx.clone();
+            async move {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let _ = tx.send(());
+                });
+                Ok(json!("started"))
+            }
+            .boxed()
+        }),
+        ..Host::default()
+    };
+    let f = Fixture::with_host(false, host);
+    f.script("return await tools.echo({value: 'x'});")
+        .await
+        .unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+    assert_eq!(done, Ok(Some(())));
+}
+
+#[tokio::test]
 async fn stateless_scripts_share_nothing() {
     let f = Fixture::new(false);
     f.script("var x = 7; globalThis.y = 1;").await.unwrap();

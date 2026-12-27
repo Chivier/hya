@@ -86,6 +86,7 @@ const BUSY: &str = "REPL: another script of this session is running, so this one
 const STUCK: &str = "the script waits for a promise that can never settle: no call is running. A call is stopped when its script ends, so a promise kept from an earlier script may never settle; start the call again";
 
 pub(super) struct Job {
+    pub(super) host: tokio::runtime::Handle,
     pub(super) checked: Checked,
     pub(super) args: Value,
     pub(super) config: CodeModeConfig,
@@ -269,7 +270,9 @@ impl Vm {
             log: Rc::clone(log),
             calls: req_tx,
         });
-        let driver = local_rt.spawn(job.run.clone().scope(drive_host(
+        // Tools start tasks that outlive the script, such as the supervisor of a background
+        // command. They need the runtime of the host, not the one of this script.
+        let driver = job.host.spawn(job.run.clone().scope(drive_host(
             job.config.judge.clone(),
             Arc::clone(&job.transport),
             job.nested.clone(),
