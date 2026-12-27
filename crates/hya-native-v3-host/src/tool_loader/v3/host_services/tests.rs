@@ -742,3 +742,65 @@ async fn get_bundle_answers_from_the_catalog_served_to_its_call_context() {
     assert_eq!(get(42).await, "sha256:current");
     assert_eq!(get(0).await, "sha256:current");
 }
+
+// Bundles built with an SDK before 4.0.0 decode every peer manifest and reject
+// unknown fields. A single bundle with `mounts` must not break their turns.
+#[tokio::test]
+async fn peer_manifest_stays_readable_for_bundles_that_predate_mounts() {
+    struct Mounted;
+    impl abi::HostRuntime for Mounted {
+        fn get_bundle<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<Option<p::bundle::Bundle>, abi::HostError>> {
+            Box::pin(async {
+                Ok(Some(
+                    serde_json::from_value(serde_json::json!({
+                        "format_version": 1,
+                        "identity": {"id": "hya/new", "version": "1", "publisher": "hya"},
+                        "mounts": {"exports": []},
+                        "digest": "sha256:new", "agents": [], "tools": [], "skills": [], "mcp": [],
+                        "hooks": [], "extensions": [], "schemas": [], "process": null, "apis": [],
+                        "permission_modes": [],
+                    }))
+                    .unwrap(),
+                ))
+            })
+        }
+    }
+    let rpc = runtime_host_rpc("hya/old", Arc::new(Mounted), None);
+    let pkt = Packet::<_, Attachment>::new(h::GetBundleRequest {
+        id: "hya/new".into(),
+        field_mask: Some(w::FieldMask {
+            paths: vec!["digest".into(), "manifest".into()],
+        }),
+    })
+    .encode(ENCODING_PROTOBUF)
+    .unwrap();
+    let opts = CallOptions {
+        interface_id: catalog_reader::ID,
+        method_id: catalog_reader::GET_BUNDLE.id.method,
+        encoding: ENCODING_PROTOBUF,
+        context_token: 0,
+        budget_ns: 0,
+        deadline_mono_ns: 0,
+    };
+    let reply = rpc.dispatch.unwrap()(Incoming::for_test(opts), pkt).await;
+    assert_eq!(reply.code, STATUS_OK, "{}", reply.message);
+    let reply = reply
+        .payload
+        .decode::<h::GetBundleResponse>(ENCODING_PROTOBUF)
+        .unwrap();
+    let found = reply.message.bundle.as_ref().unwrap();
+    let manifest: Value = serde_json::from_slice(
+        reply
+            .attachment(found.manifest.as_ref().unwrap())
+            .unwrap()
+            .bytes(),
+    )
+    .unwrap();
+    assert_eq!(manifest.get("mounts"), None);
+    // The SDK compares this digest with the descriptor's.
+    assert_eq!(manifest["digest"], "sha256:new");
+    assert_eq!(found.digest, "sha256:new");
+}
