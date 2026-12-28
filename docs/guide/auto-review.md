@@ -74,8 +74,9 @@ Reviews can incur additional model charges.
 
 1. **Local checks.** Auto can allow ordinary project edits without a model.
    Edits to protected paths such as Git hooks, CI files and `AGENTS.md` need
-   review. Direct edits to Hya's own settings require a person, so headless
-   runs decline them. Auto rejects incomplete arguments and commands that
+   review. Direct edits to Hya's settings require a person, including edits
+   to the active file selected by `--config` or `HYA_CONFIG` inside the project.
+   Headless runs decline them. Auto rejects incomplete arguments and commands that
    target Hya's own permissions, configuration, bundles or credentials.
 2. **Quick assessment.** When the user messages fit the review budget and
    there are no mandatory risk categories, Auto asks for a short assessment.

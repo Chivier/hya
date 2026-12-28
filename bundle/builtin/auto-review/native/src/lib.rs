@@ -109,7 +109,7 @@ impl BundleAuthor for AutoReview {
                 ("SessionStore", 1),
                 ("TurnRunner", 1),
                 ("ModelCaller", 1),
-                ("CatalogReader", 1),
+                ("CatalogReader", 2),
             ]
             .map(|(name, min_revision)| hs::InterfaceRequirement {
                 interface: format!("hya.native.v3.host.{name}"),
@@ -246,9 +246,29 @@ async fn review(
         append(cx, session, record).await;
         return Some((Reject, Some(feedback::TURN_INTERRUPTED.to_owned())));
     }
+    // The executing host resolves --config and HYA_CONFIG, including for
+    // requests routed to an existing daemon. Never infer its choice here.
+    let Some(config_file) = cx
+        .host()
+        .runtime_context()
+        .await
+        .ok()
+        .map(|context| decode_path(context.config_file))
+        .filter(|path| path.is_absolute())
+    else {
+        record["route"] = json!("deny");
+        record["rule"] = json!("unavailable_config_path");
+        append(cx, session, record).await;
+        return Some((
+            Reject,
+            Some(feedback::failed(
+                "cannot locate the active Hya configuration",
+            )),
+        ));
+    };
     let cx_route = RouteContext {
         workdir: workdir.clone(),
-        guarded_roots: guarded_roots(),
+        guarded_roots: guarded_roots(config_file),
     };
     let required = match route(action, &cx_route) {
         Route::Deny(text) => {
@@ -610,9 +630,9 @@ async fn session_workdir(cx: &CallContext<'_>, session: SessionId) -> Option<Pat
     Some(std::fs::canonicalize(&workdir).unwrap_or(workdir))
 }
 
-/// Hya's configuration and data roots, from the environment conventions the
-/// host uses. Missing variables simply contribute nothing.
-fn guarded_roots() -> Vec<PathBuf> {
+/// Guard the active file in addition to the standard Hya directories.
+/// Its parent can be the project root, so it must not become a guarded root.
+fn guarded_roots(config_file: PathBuf) -> Vec<PathBuf> {
     let env = |key: &str| {
         std::env::var_os(key)
             .filter(|v| !v.is_empty())
@@ -620,6 +640,12 @@ fn guarded_roots() -> Vec<PathBuf> {
     };
     let home = env("HOME");
     let mut roots = Vec::new();
+    // An edit target is canonicalized. Keep the selected spelling too for
+    // commands and for writes that only supply a path in their arguments.
+    if let Ok(resolved) = std::fs::canonicalize(&config_file) {
+        roots.push(resolved);
+    }
+    roots.push(config_file);
     roots.extend(env("HYA_HOME"));
     roots.extend(env("XDG_CONFIG_HOME").map(|p| p.join("hya")));
     roots.extend(env("XDG_DATA_HOME").map(|p| p.join("hya")));
@@ -645,6 +671,30 @@ hya_bus::export_native_bundle_v3!(AutoReview, id = "hya/auto-review", version = 
 mod tests {
     use super::*;
     use hya_auto_review_core::Category::*;
+
+    #[test]
+    fn custom_config_is_human_only_without_guarding_its_siblings() {
+        let project = PathBuf::from("/work/project");
+        let context = RouteContext {
+            guarded_roots: guarded_roots(project.join("project.toml")),
+            workdir: Some(project),
+        };
+        let edit = |name: &str| PlannedAction {
+            tool: "edit".into(),
+            action: "edit".into(),
+            path: Some(canonical(name, context.workdir.as_deref())),
+            arguments: Some(json!({"path": name, "old": "a", "new": "b"})),
+            ..Default::default()
+        };
+        assert!(matches!(
+            route(&edit("project.toml"), &context),
+            Route::HumanOnly(_)
+        ));
+        assert_eq!(
+            route(&edit("other.toml"), &context),
+            Route::FastAllow("project_edit")
+        );
+    }
 
     #[test]
     fn reviewer_follows_session_or_explicit_pin() {

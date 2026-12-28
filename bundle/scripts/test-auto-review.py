@@ -58,8 +58,8 @@ with tempfile.TemporaryDirectory() as scratch, support["model_server"](model) as
         HYA_DISABLE_LOCAL_DISCOVERY="1", HYA_DISABLE_MODELS_FETCH="1",
     )
 
-    def cli(*args):
-        result = subprocess.run([hya, *args], cwd=project, env=env, capture_output=True, text=True, timeout=60)
+    def cli(*args, environment=env):
+        result = subprocess.run([hya, *args], cwd=project, env=environment, capture_output=True, text=True, timeout=60)
         assert result.returncode == 0, result.stdout + result.stderr
         return result.stdout
 
@@ -74,6 +74,32 @@ with tempfile.TemporaryDirectory() as scratch, support["model_server"](model) as
         'models = [{id="model", tools=true}, {id="reviewer", reasoning=true}, '
         '{id="alternate", tools=true, reasoning=true}]\n')
     cli("bundle", "install", "-y", str(archive))
+
+    # The selected config can live beside ordinary project files. The flag
+    # takes precedence over the environment, even for an in-project path.
+    active = project / "project.toml"
+    sibling = project / "other.toml"
+    original = defaults + "# original\n"
+    for selector, args in [("env", []), ("flag", ["--config", "project.toml"])]:
+        active.write_text(original)
+        sibling.write_text(original)
+        custom = dict(env, HYA_CONFIG=str(active if selector == "env" else sibling),
+                      HYA_MODELS_CONFIG=str(cfg / "models.toml"),
+                      HYA_PERMISSIONS_CONFIG=str(cfg / "permissions.toml"))
+        commands[:] = [
+            ("edit", {"path": path.name, "old": "# original", "new": "# edited"})
+            for path in (sibling, active)
+        ]
+        output = cli(*args, "exec", "--ephemeral", "--permission-mode", "Auto", "--json",
+                     "Edit both TOML files.", environment=custom)
+        events = [json.loads(line)["event"] for line in output.splitlines()]
+        records = [e["payload"] for e in events if e.get("kind") == "review_recorded"]
+        assert [r["route"] for r in records] == ["fast_path", "human_only"], (selector, records)
+        assert records[0]["rule"] == "project_edit"
+        assert active.read_text() == original
+        assert sibling.read_text() == original.replace("# original", "# edited")
+        assert not reviews
+    print("ok Auto protects the active config selected by HYA_CONFIG and --config")
 
     # Approving a REPL script must not approve the nested Bash call.
     commands[:] = [
