@@ -103,6 +103,15 @@ async fn routed_exec_unroutable_exit_75_and_readonly_commands_against_live_serve
     assert_eq!(first.len(), 1);
     for args in [
         &["--yolo", "exec", "-c", "yolo continued"][..],
+        &["exec", "--permission-mode", "bypass", "-c", "continued"][..],
+        &[
+            "exec",
+            "--permission-mode",
+            "danger",
+            "--session",
+            &first[0],
+            "targeted",
+        ][..],
         &["--yolo", "exec", "--session", &first[0], "yolo targeted"][..],
     ] {
         let out = s.run(args)?;
@@ -120,6 +129,7 @@ async fn routed_exec_unroutable_exit_75_and_readonly_commands_against_live_serve
         .json()
         .await?;
     assert_ne!(info["permissionMode"], "yolo", "{info}");
+    assert_ne!(info["permissionMode"], "bypass", "{info}");
 
     let json_out = s.run(&["exec", "--json", "hello routed json"])?;
     assert_success("routed json", &json_out);

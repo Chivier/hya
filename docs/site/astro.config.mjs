@@ -55,6 +55,7 @@ export default defineConfig({
           { label: 'Models, Providers & Auth', slug: 'guide/models-and-auth' },
           { label: 'Migrating from Claude Code, Codex & Pi', slug: 'guide/migrating-to-hya' },
           { label: 'Projects, Permissions & Trust', slug: 'guide/projects-and-permissions' },
+          { label: 'Auto permission mode', slug: 'guide/auto-review' },
           { label: 'Context, Memory & AGENTS.md', slug: 'guide/context-and-memory' },
           { label: 'Skills, Commands & MCP', slug: 'guide/skills-commands-and-mcp' },
           { label: 'Subagents & Workflows', slug: 'guide/subagents-and-workflows' },

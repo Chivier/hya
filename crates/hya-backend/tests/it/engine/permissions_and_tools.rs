@@ -120,9 +120,19 @@ impl NativeHook for Approver {
         input: NativePermissionApproveInput,
     ) -> BoxFuture<'a, Result<Option<Decision>, hya_backend::tool::host_runtime::HostError>> {
         Box::pin(async move {
-            let allow = input.resource == hya_backend::tool::Resource::Command("printf ok".into());
+            let command =
+                |c: &str| input.resource == hya_backend::tool::Resource::Command(c.into());
+            let decision = if command("printf ok") {
+                Some(Decision::AllowOnce)
+            } else if command("printf blocked") {
+                Some(Decision::Reject {
+                    feedback: Some("too risky for this mode".into()),
+                })
+            } else {
+                None
+            };
             self.seen.lock().unwrap().push(input);
-            Ok(allow.then_some(Decision::AllowOnce))
+            Ok(decision)
         })
     }
 }
@@ -601,6 +611,49 @@ async fn bundle_mode_approver_decides_defers_and_direct_shell_bypasses() {
         assert!(asks.try_recv().is_err());
     }
     assert_eq!(seen.lock().unwrap().len(), before);
+}
+
+/// A bundle approver's refusal reaches the agent as the approver's reason. The
+/// agent must not read it as something the user said.
+#[tokio::test]
+async fn bundle_mode_rejection_is_attributed_to_the_approver() {
+    let dir = support::TestDir::new("perm-approver-reject");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (engine, mut asks) = mode_engine(
+        &["printf blocked"],
+        PermissionModel::Default,
+        approver_runtime(Arc::clone(&seen)),
+    )
+    .await;
+    let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    engine
+        .set_permission_mode(session, "acme/approver/careful")
+        .await
+        .unwrap();
+    join_turn(spawn_mode_turn(&engine, session, dir.path())).await;
+    assert!(
+        asks.try_recv().is_err(),
+        "the approver answered, not the user"
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    let errors: Vec<String> = engine
+        .replay(session)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.event {
+            Event::ToolError { message_text, .. } => Some(message_text),
+            _ => None,
+        })
+        .collect();
+    let [error] = errors.as_slice() else {
+        panic!("expected one refused call, got {errors:?}");
+    };
+    assert!(
+        error.contains("rejected by the session's approver: too risky for this mode"),
+        "{error}"
+    );
+    assert!(!error.contains("user says"), "{error}");
 }
 
 /// The source recorded for the calls of a session that ran, in order.

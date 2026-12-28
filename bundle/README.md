@@ -60,6 +60,7 @@ python3 scripts/package.py "$XTASK" native dist .abi-sdk-v3/abi-manifest.json
 python3 scripts/check-bus.py dist
 python3 scripts/test-process-bundles.py dist
 python3 scripts/test-bus-drivers.py .. dist "$(mktemp -d)"
+python3 scripts/test-auto-review.py "$HYA_BIN" dist
 python3 scripts/test-native-v3.py "$HYA_BIN" dist
 python3 scripts/test-goal-review.py "$HYA_BIN" dist
 python3 scripts/test-loop-review.py "$HYA_BIN" dist

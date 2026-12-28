@@ -98,6 +98,9 @@ rpc_impl! { catalog_reader for CatalogReader {
         ok(w::RuntimeContext {
             profile: context.profile,
             config_file: path_bytes(&context.config_file),
+            permissions_file: path_bytes(&context.permissions_file),
+            models_file: path_bytes(&context.models_file),
+            additional_config_files: context.additional_config_files.iter().map(|p| path_bytes(p)).collect(),
             config_dir: path_bytes(&context.config_dir),
             state_dir: path_bytes(&context.state_dir),
             profile_state_dir: path_bytes(&context.profile_state_dir),

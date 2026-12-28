@@ -542,6 +542,9 @@ impl PermissionPlane {
     ) -> Result<(), PermissionError> {
         let (decision, expires_after) = self.intercept_check(a.clone(), &r).await;
         if let Some(d) = decision {
+            if let Decision::Reject { feedback } = d {
+                return Err(rejected_by_approver(a, r, feedback));
+            }
             return self.apply_decision(a, r, d);
         }
         let (reply, rx) = oneshot::channel();
@@ -687,6 +690,20 @@ pub fn denied(action: Action, resource: Resource, feedback: Option<String>) -> P
         reason: None,
         feedback,
     }
+}
+/// A refusal by an interceptor or a permission-mode approver. Its text is the
+/// approver's explanation, not the person's: the agent must not read it as an
+/// instruction from the user.
+pub(crate) fn rejected_by_approver(
+    action: Action,
+    resource: Resource,
+    feedback: Option<String>,
+) -> PermissionError {
+    let reason = match feedback.as_deref().map(str::trim) {
+        Some(f) if !f.is_empty() => format!("rejected by the session's approver: {f}"),
+        _ => "rejected by the session's approver".to_owned(),
+    };
+    denied_with_reason(action, resource, Some(reason))
 }
 fn denied_with_reason(
     action: Action,

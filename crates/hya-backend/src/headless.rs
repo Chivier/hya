@@ -619,7 +619,7 @@ async fn routed_exec(
     url: &str,
     prompt: String,
     model: Option<String>,
-    yolo: bool,
+    permission_mode: Option<String>,
     json: bool,
     session: Option<String>,
     cont: bool,
@@ -655,10 +655,20 @@ async fn routed_exec(
         create_remote_session(&sdk, &wd, model).await?
     };
     let sid: SessionId = id.parse()?;
-    if yolo {
+    if let Some(mode) = permission_mode {
+        if !created {
+            ensure!(
+                sdk.get_session(&id)
+                    .await
+                    .map_err(sdk_err)?
+                    .parent
+                    .is_empty(),
+                "--permission-mode must target a root session"
+            );
+        }
         let req = pb::UpdateSessionRequest {
             session: id.clone(),
-            permission_mode: Some("yolo".into()),
+            permission_mode: Some(mode),
             ..Default::default()
         };
         sdk.update_session(req).await.map_err(sdk_err)?;
@@ -779,6 +789,8 @@ pub(crate) struct ExecRun {
     pub(crate) trust_override: bool,
     pub(crate) session: Option<String>,
     pub(crate) continue_session: bool,
+    /// Permission mode to select for the session before the prompt runs.
+    pub(crate) permission_mode: Option<String>,
 }
 
 pub(crate) fn read_prompt_arg(mut prompt: String) -> Result<String> {
@@ -840,8 +852,14 @@ pub(crate) async fn exec_entry(run: ExecRun, db: &str, flags: RunFlags) -> Resul
                     "--time-budget cannot apply to a running server (its clock is not this run's)",
                 ),
                 (
-                    flags.yolo && (run.session.is_some() || run.continue_session),
-                    "--yolo cannot apply to an existing session on a running server",
+                    (flags.yolo
+                        || run
+                            .permission_mode
+                            .as_deref()
+                            .and_then(crate::tool::PermissionModel::from_label)
+                            == Some(crate::tool::PermissionModel::Bypass))
+                        && (run.session.is_some() || run.continue_session),
+                    "--yolo cannot apply to an existing session on a running server (including --permission-mode bypass)",
                 ),
             ] {
                 if bad {
@@ -852,7 +870,8 @@ pub(crate) async fn exec_entry(run: ExecRun, db: &str, flags: RunFlags) -> Resul
                 &srv.url,
                 run.prompt,
                 flags.model,
-                flags.yolo,
+                run.permission_mode
+                    .or_else(|| flags.yolo.then(|| "yolo".to_owned())),
                 run.output == ExecOutput::Json,
                 run.session,
                 run.continue_session,
@@ -892,6 +911,7 @@ pub(crate) async fn exec_entry(run: ExecRun, db: &str, flags: RunFlags) -> Resul
                     run.output,
                     existing,
                     run.actions,
+                    run.permission_mode,
                 ))
                 .await
         }
@@ -905,6 +925,7 @@ async fn cmd_exec(
     output: ExecOutput,
     existing: Option<SessionId>,
     actions: Option<crate::cli_args::ActionOutput>,
+    permission_mode: Option<String>,
 ) -> Result<()> {
     let mut sigs = Signals::install()?;
     let es = store.clone();
@@ -928,6 +949,29 @@ async fn cmd_exec(
             return Err(e);
         }
     };
+    if let Some(mode) = permission_mode {
+        let set = async {
+            let engine = rt.built.engine();
+            if existing.is_some() {
+                ensure!(
+                    engine
+                        .read_projection_shared(session)
+                        .await?
+                        .session
+                        .parent
+                        .is_none(),
+                    "--permission-mode must target a root session"
+                );
+            }
+            engine.set_permission_mode(session, &mode).await?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(e) = set {
+            let _ = rt.shutdown().await;
+            return Err(anyhow::anyhow!("--permission-mode {mode}: {e}"));
+        }
+    }
     let body = async {
         let engine = rt.built.engine();
         let focused =

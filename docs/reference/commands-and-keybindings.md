@@ -218,7 +218,7 @@ Use `/key` to manage credentials and `/model` to select the active model. For a 
 
 | Command | Description |
 | --- | --- |
-| `/permissions [<mode>]` | Open the permission mode picker or switch directly (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`). |
+| `/permissions [<mode>]` | Open the permission mode picker or switch directly to a built-in or installed bundle mode. For example, `/permissions Auto` selects [Auto](../guide/auto-review.md). |
 | `/rules` | Inspect saved rules and active session grants (`/` filter, `r` refresh, `d` revoke grant or delete rule). |
 
 </div>

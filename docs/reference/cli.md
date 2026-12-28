@@ -251,6 +251,7 @@ hya -p <PROMPT | ->
 | `-c, --continue` | Continue the latest active session on `--db` (conflicts with `-s` and `--ephemeral`). |
 | `-s, --session <SESSION_ID>` | Continue a specific session ID on `--db` (conflicts with `-c` and `--ephemeral`). |
 | `--ephemeral` | Run against a transient in-memory store without touching `--db`. |
+| `--permission-mode <ID>` | For `hya exec`, set the session mode before running the prompt. Accepts built-in modes such as `plan` and installed bundle modes such as [`Auto`](../guide/auto-review.md). Set this on a root session. Conflicts with `--yolo`. A running server refuses `bypass` and its aliases on resumed sessions. |
 
 </div>
 

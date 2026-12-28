@@ -576,8 +576,10 @@ When `<id>` matches a preset below, `kind`, `base_url`, and environment variable
 | `providers.<id>.include` / `exclude` | `string[]` | `[]` | Glob filters (`*`, `?`) applied to discovered model IDs. |
 | `providers.<id>.prompt_cache` | `bool` | Kind default | Override route-level prompt caching. |
 | `providers.<id>.retry` | `ProviderRetryFile` | Inherits `[provider_retry]` | Per-provider `max_attempts`, `backoff_base_ms`, `backoff_max_ms`. |
-| `providers.<id>.compat` | `Compat` | — | Wire compatibility flags (`reasoning_field`, `max_tokens_field`, `require_reasoning_replay`, `supports_stream_options`, `supports_developer_role`, `headers`). `require_reasoning_replay = true` puts the reasoning field on every assistant message, empty when the message had no reasoning; `false` never sends it. By default Hya does so for known DeepSeek, GLM, Kimi, QwQ, MiniMax and Muse models unless the effort is `off`, and for any model once the history holds its reasoning. |
+| `providers.<id>.compat` | `Compat` | — | Wire compatibility flags (`reasoning_field`, `max_tokens_field`, `require_reasoning_replay`, `disable_thinking_on_off`, `supports_stream_options`, `supports_developer_role`, `headers`). `require_reasoning_replay = true` puts the reasoning field on every assistant message, empty when the message had no reasoning; `false` never sends it. By default Hya does so for known DeepSeek, GLM, Kimi, QwQ, MiniMax and Muse models unless the effort is `off`, and for any model once the history holds its reasoning. |
 | `providers.<id>.models` | `array` or `table` | — | Model IDs/objects array or `[providers.<id>.models."<model-id>"]` override tables (`name`, `kind`, `limit`, `reasoning`, `modalities`, `tools`, `prompt_cache`, `cost`, `compat`). |
+
+If an OpenAI Chat Completions endpoint requires `"thinking": {"type": "disabled"}` to turn off reasoning, set `compat = { disable_thinking_on_off = true }` on that provider or model. The flag defaults to `false`. A model setting overrides the provider setting. Hya sends the switch only for explicit `off` or `none` requests. The setting applies to every caller using that route. To limit it to [Auto](../guide/auto-review.md), configure a separate reviewer route.
 
 </div>
 
@@ -997,6 +999,7 @@ Configure any bundle either in its own file at `~/.config/hya/bundles/<publisher
 
 | Official Bundle | External File | Supported Settings |
 | --- | --- | --- |
+| [`hya/auto-review`](../guide/auto-review.md) | `bundles/hya/auto-review.toml` | `model` (defaults to the session model), `timeout_secs` (default `90`), `trusted_destinations` (default `[]`) |
 | `hya/network` | `bundles/hya/network.toml` | `webfetch = { enabled = true, allow_private_networks = false }`, `websearch = { enabled = true, provider = "exa" \| "parallel", endpoint?, key? }` |
 | `hya/coding-extras` | `bundles/hya/coding-extras.toml` | `formatter = bool \| map<name, { command, extensions, environment?, disabled? }>`, `lsp = bool \| map<name, { command, extensions, disabled?, env?, initialization? }>` |
 | `hya/workspace-files` | `bundles/hya/workspace-files.toml` | `references = map<name, path_or_git>` (mounted into prompts as `<available_references>` with automatic external-directory read access) |

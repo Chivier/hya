@@ -463,8 +463,29 @@ pub fn validate_project(cfg: &Path, t: &toml::Table) -> anyhow::Result<()> {
 
 pub(super) struct FileLayers {
     pub(super) file: FileConfig,
+    profile_files: Vec<PathBuf>,
     table: toml::Table,
     pub(super) provenance: LayerProvenance,
+}
+
+/// Resolve the host's configuration inputs from one profile expansion.
+pub(in crate::app) fn runtime_config_files(
+    cfg: &Path,
+    profile: Option<&str>,
+) -> anyhow::Result<(PathBuf, PathBuf, Vec<PathBuf>)> {
+    let layers = load_layers_for_profile(cfg, &[], profile)?;
+    let permissions = layers.file.permissions_path(cfg, &layers.provenance);
+    let models = layers.file.models_path(cfg, &layers.provenance);
+    let mut profiles = layers.profile_files;
+    if profiles.is_empty() {
+        // Creating the optional default profile also changes configuration.
+        profiles.push(profile_path(cfg, "default")?);
+    }
+    Ok((
+        std::path::absolute(permissions)?,
+        std::path::absolute(models)?,
+        profiles,
+    ))
 }
 
 /// Read user declarations without constructing any engine bindings.
@@ -549,7 +570,11 @@ fn merge_from_base(
     if let Some(b) = base {
         merge_layer(&mut table, b, &mut prov, &base_src);
     }
+    // Keep the paths even for profiles that only declare an inheritance
+    // relationship or whose values have all been overridden by a child.
+    let mut profile_files = Vec::new();
     for (p, layer) in profile_chain(cfg, &name, true)? {
+        profile_files.push(p.path.clone());
         merge_layer(
             &mut table,
             layer,
@@ -607,6 +632,7 @@ fn merge_from_base(
 
     Ok(FileLayers {
         file,
+        profile_files,
         table,
         provenance: prov,
     })

@@ -7,7 +7,7 @@ import { extensionManager } from "./extensions/manager"
 import { sandboxPolicies, type SandboxPolicy } from "./extensions/sandbox"
 import { activeInheritedBindingRows, bindingScopes, bindingSettings, customKeybindings, findBindingSetting, inheritedBindingRows, parseShortcut, sameShortcut, setCustomKeybindings, validateCustomKeybindings, type BindingSetting, type CommandBindingScope, type CustomKeybindings } from "./keys"
 import { bubblePane, closePane, defaultPaneLayout, insertPane, isSelectablePane, layoutBreakpoints, movePane, movePaneFocus, openLayoutPane, paneKinds, paneLeaves, parseSwitch, projectsSidebarVisible, resizePane, rotatePaneFocus, setPaneKind, sidebarTooNarrowNotice, sidebarVisible, splitPane, visiblePaneLayout, wrapPane, type LayoutDirection, type PaneDirection, type PaneKind, type PaneLayout, type Rect } from "./state/panes"
-import { type AppStore, type BackendInfo, canonicalEffort, effortFallbackSummary, effortPickWarning, formatUpdateProgress, lastReplyText, transcriptViews, canonicalMode, currentModel, effectiveMode, effortRows, forkSourceText, isKnownEffort, knownEfforts, modelBaseReference, modelReference, modelRows, modeRows, relativeTime, reloadAllTargets, reloadSummary, reloadTargetDescriptions, reloadTargets, sessionCostText, sessionNumbers, sessionRows, sessionTree, startupLines, strategyText, stripTerminalControls, thinkingEffortLabel, truncate, webTabBackgroundNotice, type PickerRow, type PickerSpec, type ReloadOutcome, type ReloadTarget } from "./state/store"
+import { type AppStore, type BackendInfo, canonicalEffort, effortFallbackSummary, effortPickWarning, formatUpdateProgress, lastReplyText, transcriptViews, canonicalMode, currentModel, effectiveMode, effortRows, forkSourceText, isKnownEffort, knownEfforts, modelBaseReference, modelReference, modelRows, modeRows, modeWireId, relativeTime, reloadAllTargets, reloadSummary, reloadTargetDescriptions, reloadTargets, sessionCostText, sessionNumbers, sessionRows, sessionTree, startupLines, strategyText, stripTerminalControls, thinkingEffortLabel, truncate, webTabBackgroundNotice, type PickerRow, type PickerSpec, type ReloadOutcome, type ReloadTarget } from "./state/store"
 import { autoThemeFor, autoThemeSetting, resolveThemeSetting, setTheme, setThemeSetting, terminalThemeMode, themeSetting, themes, type ThemeDefinition } from "./theme"
 import { answerPrompt, revertReadOnlyStatus, startupInput } from "./app/sessionActions"
 import type { StructureControl, SwitchableComponent } from "./config/tuiConfig"
@@ -502,7 +502,18 @@ export const nativeCommandSpecs = (): CommandSpec[] => [
     // ACP can change instructions without sending a TUI session metadata update, so reread the session row.
     if (id) void client.getSession(id).then((row) => { store.syncSession(row); if (store.state.view === "status" && store.state.statusText === shown && store.state.selected?.id === id) store.set("statusText", text()) }, () => undefined)
   }),
-  cmd("/permissions", "Pick the session's permission mode (default, accept_edits, plan, dont_ask, bypass, bundle modes), or set one directly", async ({ store, client, actions }, { args }) => { if (args[0]) { await actions.requestPermissionMode(args[0]); return }; const modes = await client.listPermissionModes(); store.set("permissionModes", modes); actions.openPicker({ title: "Permission mode", rows: modeRows(modes, effectiveMode(store.state)), onSelect: (r) => actions.requestPermissionMode(r.id) }) }, "[mode]", w1((c) => c.permissionModes ?? [])),
+  cmd("/permissions", "Pick a permission mode or set one directly, e.g. /permissions Auto", async ({ store, client, actions }, { args }) => {
+    if (args[0]) { await actions.requestPermissionMode(modeWireId(args[0])); return }
+    const sid = store.state.selected?.id
+    const modes = await client.listPermissionModes(sid)
+    if (store.state.selected?.id !== sid) return
+    store.set("permissionModes", modes)
+    actions.openPicker({
+      title: "Permission mode",
+      rows: modeRows(modes, effectiveMode(store.state)),
+      onSelect: (row) => actions.requestPermissionMode(row.id),
+    })
+  }, "[mode]", w1((c) => c.permissionModes ?? [])),
   cmd("/skills", "Open the Skills view: every skill of the scope by source, its file and body; u puts /skill:<name> into the input", ({ actions }, { argumentsText }) => actions.openSkills(argumentsText.trim()), "[filter]", w1((c) => c.backendCommands.filter((n) => n.startsWith(skillCommandPrefix)).map((n) => n.slice(skillCommandPrefix.length)))),
   cmd("/bus", "Open the Bus Mount view: domain tree, active owner, provider order, pipeline order, and conflicts", ({ actions }, { argumentsText }) => actions.openBus(argumentsText.trim()), "[filter]"),
   cmd("/projects-sidebar", "Show or hide the left Projects sidebar. Without an argument it toggles what is visible now", ({ store, actions }, { args }) => { const shown = parseSwitch(args[0], store.state.structure.sidebar.enabled && projectsSidebarVisible(store.state.projectsSidebar, store.state.columns), "Usage: /projects-sidebar [on|off]"); if (shown && !extensionManager.hasSurface("projects")) { store.set("status", "Projects sidebar unavailable: no TUI bundles loaded"); return }; if (shown && !store.state.structure.sidebar.enabled) enableSidebar(actions); store.set("projectsSidebar", shown ? "open" : "closed"); store.set("status", `Projects sidebar ${projectsSidebarVisible(store.state.projectsSidebar, store.state.columns) ? "shown" : "hidden"}`) }, "[on|off]"),
