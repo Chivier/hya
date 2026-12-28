@@ -242,7 +242,6 @@ pub(crate) fn inspect_trust_snapshot(
         ".hya/tool-priority.toml",
         ".hya/bundles",
         ".hya/plugins",
-        ".hya/workflows",
         ".hya/commands",
         ".hya/skills",
         ".agents/skills",

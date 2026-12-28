@@ -789,7 +789,7 @@ fn agent_catalog_private_and_first_party_agent_runs() {
             "{caller}->{target}: {err:?}"
         );
     }
-    // An all-agents caller may direct a private agent (as a workflow node),
+    // An all-agents caller may direct a private agent (as a bundle's driver does),
     // but never spawn it.
     assert!(
         cat.resolve_agent_run("hya-main", "hya-title")
@@ -797,23 +797,19 @@ fn agent_catalog_private_and_first_party_agent_runs() {
             .private
     );
 
-    for bundle_id in ["hya/goal", "hya/workflow"] {
-        let prepared = support::first_party_bundle(bundle_id);
-        let fp_cat = catalog_from_verified(&[prepared]);
-        let agents = prepared.bundles()[0].agents();
-        assert!(!agents.is_empty());
-        for a in agents {
-            assert!(a.private && fp_cat.resolve_spawn("hya-main", a.id.as_str()).is_err());
-            assert!(fp_cat.resolve_agent_run("hya-main", a.id.as_str()).is_ok());
-        }
-        if bundle_id == "hya/goal" {
-            assert!(
-                fp_cat
-                    .resolve_spawn("hya-goal-guide", "hya-goal-verifier")
-                    .is_ok()
-            );
-        }
+    let prepared = support::first_party_bundle("hya/goal");
+    let fp_cat = catalog_from_verified(&[prepared]);
+    let agents = prepared.bundles()[0].agents();
+    assert!(!agents.is_empty());
+    for a in agents {
+        assert!(a.private && fp_cat.resolve_spawn("hya-main", a.id.as_str()).is_err());
+        assert!(fp_cat.resolve_agent_run("hya-main", a.id.as_str()).is_ok());
     }
+    assert!(
+        fp_cat
+            .resolve_spawn("hya-goal-guide", "hya-goal-verifier")
+            .is_ok()
+    );
 }
 
 // ===========================================================================

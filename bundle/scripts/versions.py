@@ -5,8 +5,9 @@ from pathlib import Path
 import re
 import subprocess
 
+from catalog import RETIRED
+
 ROOT = Path(__file__).resolve().parents[1]
-RETIRED = {'hya/hashline'}
 FIRST_TAG = 'bundle-v0.7.0'
 # Files that never change what a package does.
 IGNORED = re.compile(r'(^|/)(tests?/|tests\.rs$|README\.md$|[^/]*\.(test|scenario)\.tsx?$)')

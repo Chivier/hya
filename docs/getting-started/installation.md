@@ -161,7 +161,7 @@ The installer can skip bundle setup when the same core version is already presen
 
 ## Choose a bundle profile
 
-By default, the installer sets up the bundles in the `default` profile (model providers, TUI components, subagents, `goal`/`loop`/workflows, and coding tools). If you want a lighter footprint, pass `--profile` or `--bare`:
+By default, the installer sets up the bundles in the `default` profile (model providers, TUI components, subagents, `goal`/`loop`, and coding tools). If you want a lighter footprint, pass `--profile` or `--bare`:
 
 ```sh
 # Lightweight coding setup (TUI presets, model providers, and file tools)

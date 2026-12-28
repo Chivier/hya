@@ -134,7 +134,6 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
         "ls",
         "glob",
         "find",
-        "workflow",
         "plan_exit",
     ] {
         assert!(
@@ -152,20 +151,19 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
         "bare has no `channel://` scheme: {exec_dump}"
     );
 
-    // `hya workflow` is contributed by `hya/workflow`, so bare has no such command.
-    let mut workflow_cmd = headless.command();
-    workflow_cmd.args(["--bare", "workflow", "list"]);
-    let workflow_out = tokio::time::timeout(Duration::from_secs(30), workflow_cmd.output())
+    // `hya goal` is contributed by `hya/goal`, so bare has no such command.
+    let mut goal_cmd = headless.command();
+    goal_cmd.args(["--bare", "goal", "check"]);
+    let goal_out = tokio::time::timeout(Duration::from_secs(30), goal_cmd.output())
         .await
-        .expect("bare workflow list timed out")
-        .expect("spawn bare workflow list");
+        .expect("bare goal timed out")
+        .expect("spawn bare goal");
     assert!(
-        workflow_out.status.code() == Some(2)
-            && String::from_utf8_lossy(&workflow_out.stderr)
-                .contains("unrecognized subcommand 'workflow'"),
-        "bare workflow list must be an unknown command: status={:?} stderr={}",
-        workflow_out.status,
-        String::from_utf8_lossy(&workflow_out.stderr)
+        goal_out.status.code() == Some(2)
+            && String::from_utf8_lossy(&goal_out.stderr).contains("unrecognized subcommand 'goal'"),
+        "bare goal must be an unknown command: status={:?} stderr={}",
+        goal_out.status,
+        String::from_utf8_lossy(&goal_out.stderr)
     );
 
     // 2. Pure `hya --bare serve` from the core-only prefix.
@@ -211,7 +209,6 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
         "webfetch",
         "task",
         "ls",
-        "workflow",
         "send",
         "list_channel",
         "plan_exit",

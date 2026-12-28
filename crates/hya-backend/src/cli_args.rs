@@ -45,9 +45,6 @@ impl FlagCaps {
     pub(crate) const ATTACH: Self = Self(Self::MODEL);
     pub(crate) const CONFIG_SHOW: Self =
         Self(Self::MODEL | Self::YOLO | Self::BUNDLES | Self::BARE | Self::DB);
-    pub(crate) fn with_trust(self, on: bool) -> Self {
-        Self(self.0 | if on { Self::TRUST } else { 0 })
-    }
 }
 
 fn parse_fwd(t: &str) -> Result<ForwardedHeader, String> {

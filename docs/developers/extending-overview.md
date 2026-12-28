@@ -17,12 +17,12 @@ Use Markdown for instructions, reusable prompts and multi-stage tasks.
 | [`AGENTS.md`](../guide/context-and-memory.md) | Set conventions for a repository in `<repo>/AGENTS.md` or personal defaults in `~/.config/hya/AGENTS.md`. |
 | [Slash command](authoring-skills-and-workflows.md#custom-slash-commands-hyacommandsnamemd) | Turn a prompt into a shortcut such as `/review-file` with `.hya/commands/<name>.md`. |
 | [Skill](authoring-skills-and-workflows.md#writing-skills-skillmd) | Load a playbook and its supporting files on demand from `.hya/skills/<name>/SKILL.md`. |
-| [Workflow](authoring-skills-and-workflows.md#multi-stage-workflows-hyamd) | Hand work between agents with a `flowchart TD` stage graph in `.hya/workflows/*.hya.md`. |
+| [Agent script](authoring-skills-and-workflows.md#multi-stage-agent-scripts) | Hand work between agents with a script saved in a slash command. |
 
 <details class="guide-detail">
 <summary>Which instructions belong in a skill?</summary>
 
-Keep rules that apply across tasks in `AGENTS.md`. Put a detailed release checklist in a skill so Hya can load it for releases. If a reviewer needs a separate session to check the implementation, give that review its own workflow stage.
+Keep rules that apply across tasks in `AGENTS.md`. Put a detailed release checklist in a skill so Hya can load it for releases. If a reviewer needs a separate session to check the implementation, give that review its own agent in a script.
 
 </details>
 
@@ -71,7 +71,7 @@ Call the daemon from your application backend. Hya rejects direct browser reques
 
 ## Start Small, Grow Only When You Need Code
 
-For a code review, start with a prompt you can run on one file. Add a workflow when the task needs separate sessions. Package the result when other projects need the same setup.
+For a code review, start with a prompt you can run on one file. Add a script when the task needs separate sessions. Package the result when other projects need the same setup.
 
 <div class="docs-tabs" data-label="Build and share a code review extension">
 
@@ -100,9 +100,9 @@ Check that the project root contains `.hya/commands/review-file.md` and the sess
 
 </div>
 
-<div id="extend-flow" data-tab="Workflow">
+<div id="extend-flow" data-tab="Agent script">
 
-For independent review, create a [workflow](authoring-skills-and-workflows.md#multi-stage-workflows-hyamd) with three stages.
+For independent review, write a [script](authoring-skills-and-workflows.md#multi-stage-agent-scripts) with three stages.
 
 1. **Plan** the change and list the behaviors to preserve.
 2. **Implement** the change and record the tests that ran.
@@ -111,7 +111,7 @@ For independent review, create a [workflow](authoring-skills-and-workflows.md#mu
 <details class="guide-detail">
 <summary>What to pass to the reviewer</summary>
 
-Include the intended behavior, changed paths and exact test commands. Ask the reviewer to report reproducible failures. See [stage inputs and handoffs](authoring-skills-and-workflows.md#stage-dag-inputs--upstream-handoffs).
+Include the intended behavior, changed paths and exact test commands. Ask the reviewer to report reproducible failures. The reviewer sees only the prompt that the script gives it.
 
 </details>
 
@@ -119,7 +119,7 @@ Include the intended behavior, changed paths and exact test commands. Ask the re
 
 <div id="extend-package" data-tab="Bundle">
 
-Use [Creating & Publishing Bundles](bundles.md) to put the command and workflow in a versioned package. Start with `bundle.yaml` (`schema_version: 2`) or a single-file `bundle.hya.md`.
+Use [Creating & Publishing Bundles](bundles.md) to put the command in a versioned package. Start with `bundle.yaml` (`schema_version: 2`) or a single-file `bundle.hya.md`.
 
 Once you have a bundle directory, replace `./my-bundle` and the example archive name with your own. Verify it before and after packing.
 

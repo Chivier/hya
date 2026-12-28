@@ -1,8 +1,8 @@
 # Authoring Skills, Commands & Workflows
 
-Write a [skill](#writing-skills-skillmd) for a procedure Hya can load on demand, a [slash command](#custom-slash-commands-hyacommandsnamemd) for a reusable prompt, or a [workflow](#multi-stage-workflows-hyamd) for work that passes between agents.
+Write a [skill](#writing-skills-skillmd) for a procedure Hya can load on demand, a [slash command](#custom-slash-commands-hyacommandsnamemd) for a reusable prompt, or a [script](#multi-stage-agent-scripts) for work that passes between agents.
 
-The examples use a [trusted project](../guide/projects-and-permissions.md#checkout-trust-on-new-folders). For personal use, save files under `~/.config/hya/` instead of the project’s `.hya/` directory. [Inspect a workflow from the CLI](#author-cli) or [compare evaluators](#customizing-goal--loop-evaluators).
+The examples use a [trusted project](../guide/projects-and-permissions.md#checkout-trust-on-new-folders). For personal use, save files under `~/.config/hya/` instead of the project’s `.hya/` directory. You can also [change how goal and loop runs are evaluated](#customizing-goal--loop-evaluators).
 
 ## Writing Skills (`SKILL.md`)
 
@@ -201,228 +201,73 @@ Use `${@:2}` to pass all arguments after the file path to a later part of the pr
 
 </div>
 
-## Multi-Stage Workflows (`*.hya.md`)
+## Multi-Stage Agent Scripts
 
-Save `feature-delivery.hya.md` in `.hya/workflows/` or `~/.config/hya/workflows/`. A project workflow takes precedence over user and bundle workflows with the same name.
+A [REPL Mode script](../reference/tools-and-bundles.md#repl-mode-scripts) can pass work between agents. Put one in a slash command to run the same stages again. REPL Mode is off by default, so set `mode = "with_tools"` under [`[tools.code]`](../reference/configuration.md#toolscode-and-toolscodejudge) first.
 
-The planner passes its output to two parallel stages. A reviewer checks the implementation for up to three attempts. The original planner then checks both branches.
+Save this command as `.hya/commands/ship-fix.md`. **The `hya-task` stage edits files.**
 
-```text
-flowchart TD
-  plan --> impl_core & impl_tests
-  impl_core & impl_tests --> signoff
-```
-
-<details class="guide-detail">
-<summary>Complete feature-delivery.hya.md file</summary>
-
-```markdown
+````markdown
 ---
-kind: Workflow
-name: feature-delivery
-description: Plan, implement in parallel, and verify with a loop reviewer.
-inputs:
-  request: Feature description to implement.
-on_failure: collect_all
-nodes:
-  plan:
-    title: Produce implementation plan
-    agent: hya-scout
-    actor: architect
-    directive: Analyze the codebase and write a clear plan for {{input.request}}.
-
-  impl_core:
-    title: Implement feature
-    agent: hya-task
-    directive: Implement the core changes from the upstream plan for {{input.request}}.
-    mode: loop
-    verify:
-      agent: hya-reviewer
-      until: Implementation matches the plan and builds cleanly.
-      max_iterations: 3
-
-  impl_tests:
-    title: Write regression tests
-    agent: hya-task
-    directive: Add focused tests covering {{input.request}}.
-
-  signoff:
-    title: Final architectural sign-off
-    agent: hya-scout
-    actor: architect
-    directive: Check both upstream branches against your original plan.
+description: Plan a fix, implement it, and repeat until a reviewer accepts
+argument-hint: "<bug>"
 ---
-flowchart TD
-  plan --> impl_core & impl_tests
-  impl_core & impl_tests --> signoff
+Run the script below with `repl-mode__run`. Do not change it. Pass the bug as
+`args.request`, then report the outcome.
+
+Bug: $ARGUMENTS
+
+```js
+const plan = await agents.run({
+  agent: "hya-scout",
+  prompt: `Investigate and write a concrete fix plan. Change nothing.\n\nBug: ${args.request}`,
+});
+if (plan.status !== "done") return plan;
+
+let feedback = "";
+for (let round = 1; round <= 3; round++) {
+  const fix = await agents.run({
+    agent: "hya-task",
+    prompt: `Fix this bug and run the relevant tests.\n\nBug: ${args.request}\n\nPlan:\n${plan.report}\n\n${feedback}`,
+  });
+  if (fix.status !== "done") return fix;
+  const review = await agents.run({
+    agent: "hya-reviewer",
+    prompt: `Review the uncommitted diff and run the tests.\n\nBug: ${args.request}`,
+    result: { accepted: "true or false", findings: "what must change, or an empty string" },
+  });
+  if (String(review.result?.accepted) === "true") return { rounds: round, summary: fix.report };
+  feedback = `A reviewer rejected the previous attempt:\n${review.result?.findings ?? review.report}`;
+}
+return { accepted: false, feedback };
 ```
+````
 
-</details>
-
-Check that `feature-delivery` appears in the workflow list before running it. **The implementation and test stages can edit files.** Adjust the request for your repository.
-
-<div class="docs-tabs" data-label="Inspect and run feature-delivery">
-
-<div id="author-cli" data-tab="Terminal">
-
-```sh
-hya workflow list
-hya workflow info feature-delivery
-```
-
-After checking the stage definitions, start the workflow.
-
-```sh
-hya workflow run feature-delivery --input request="Add ETag caching to registry fetches"
-```
-
-</div>
-
-<div id="author-tui" data-tab="In Hya">
-
-Enter each line separately in chat.
+Reload the commands and start it in chat.
 
 ```text
-/workflow list
-/workflow info feature-delivery
+/reload-commands
+/ship-fix The reset button stays disabled after a failed request
 ```
 
-Run the workflow and check progress with `/workflow state`.
-
-```text
-/workflow run feature-delivery request="Add ETag caching to registry fetches"
-```
-
-</div>
-
-</div>
-
-See [Subagents & Workflows](../guide/subagents-and-workflows.md) for session management and progress checks.
-
-### Stage DAG, Inputs & Upstream Handoffs
-
-<div class="docs-tabs" data-label="Workflow execution rules">
-
-<div id="author-graph" data-tab="Graph">
-
-Start the body with `flowchart TD`. Each stage ID must match a key in `nodes`.
-
-| Connection | Meaning |
+| `agents.run` field | Meaning |
 | --- | --- |
-| `a --> b` | Run `b` after `a`. |
-| `a --> b & c` | Start two branches after `a`. |
-| `a & b --> c` | Wait for both predecessors before `c`. |
+| `agent`, `prompt` | Required. The agent sees only this prompt, so include the request and earlier reports. |
+| `result` | Fields to return, as `{name: "what to put there"}`. They arrive parsed in `result`, which is `null` if the agent did not supply them. |
+| `model`, `effort` | Override the agent's model route for this run. |
+| `timeout_secs` | Defaults to `600`, at most `1800`. |
 
-<details class="guide-detail">
-<summary>Graph syntax and compilation errors</summary>
+Each call resolves to `{handle, session, status, report, result}`. `status` is `done`, `failed`, `cancelled` or `timeout`. Use `Promise.all` for stages that do not depend on each other. The whole script stops after 30 minutes unless its first line [raises the limit](../reference/tools-and-bundles.md#repl-mode-scripts), to at most 50 minutes.
 
-Use `%%` for comments. The compiler rejects cycles, self-edges, subgraphs and Mermaid node shapes or labels. Keep display text in each node’s `title`.
+The calling agent needs the `task` tool from `hya/multi-agent` and can start only the agents it may delegate to.
 
-</details>
+Hya can also store a script by name. Ask it to pass `save_as` with the script, and later to run that name with new `args`.
 
-</div>
-
-<div id="author-inputs" data-tab="Inputs">
-
-Supply every key declared under `inputs` when starting the run. In a directive, `{{input.request}}` expands to the value of `request`.
-
-**Automatic upstream context:** Whenever `a --> b`, stage `b` automatically receives a `<workflow-upstream>` block containing up to 4,000 UTF-8 bytes of output from each direct predecessor in declared edge order.
-
-</div>
-
-<div id="author-failure" data-tab="Failure">
-
-Choose `on_failure` based on whether independent branches should keep running.
-
-- `fail_fast` *(default)* — Lets currently running stages finish settling, skips unstarted stages, and marks the run failed.
-- `collect_all` — Lets independent parallel branches finish and skips only stages downstream of a failure.
-
-</div>
-
-</div>
-
-### Review Loops (`mode: loop`) vs. Persistent Actors (`actor:`)
-
-Use a review loop for independent verification or a persistent actor to reuse an earlier session. A stage cannot combine both.
-
-<div class="docs-tabs" data-label="Stage session behavior">
-
-<div id="author-loop" data-tab="Review loop">
-
-Each attempt gets a fresh verifier session. Only the verifier decides whether the worker met `until`. In the example, the `impl_core` stage uses this block.
-
-```yaml
-mode: loop
-verify:
-  agent: hya-reviewer
-  until: Implementation matches the plan and builds cleanly.
-  max_iterations: 3
-```
-
-</div>
-
-<div id="author-actor" data-tab="Persistent actor">
-
-Stages normally start in fresh sessions. Give sequential stages the same `actor` key to preserve earlier context. They must use the same agent and model route.
-
-In `feature-delivery`, `plan` and `signoff` both use `actor: architect` with `agent: hya-scout`. The scout compares the implementation and tests against its original plan.
-
-</div>
-
-</div>
-
-### Per-Stage Model Routing & Failover
-
-Set `model` on a worker stage or its `verify` block to override the agent’s default. Use a plain `provider/model` ID and put effort in `reasoning`. Workflow model blocks reject `#variant` suffixes.
-
-<details class="guide-detail">
-<summary>Worker and verifier routes with ordered fallback models</summary>
-
-This YAML fragment illustrates two routes. Replace the example IDs with [configured models](../getting-started/connect-a-model.md). Before streaming starts, `UnknownModel`, transport errors, HTTP `429` and `5xx` responses can trigger the next candidate in `fallback`.
-
-```yaml
-nodes:
-  implement:
-    title: Implement core
-    agent: hya-task
-    directive: Implement {{input.request}}.
-    model:
-      id: openai/gpt-5
-      reasoning: high
-      fallback:
-        - id: anthropic/claude-sonnet-4-6
-          reasoning: medium
-    mode: loop
-    verify:
-      agent: hya-reviewer
-      until: All acceptance criteria pass.
-      max_iterations: 3
-      model:
-        id: anthropic/claude-sonnet-4-6
-        reasoning: low
-        fallback:
-          - id: openai/gpt-5-mini
-```
-
-</details>
-
-<details class="guide-detail">
-<summary>Ship a workflow in a bundle</summary>
-
-To ship a workflow inside a `.hyabundle`, add `{ id: <name>, path: workflows/<name>.hya.md }` under `assets:` in `bundle.yaml` and declare every agent its stages reference under `agents:` (see [Creating & Publishing Bundles](bundles.md)).
-
-</details>
-
-<details class="guide-detail">
-<summary>Generate agent tasks at runtime</summary>
-
-Need dynamic, runtime-generated agent graphs instead of static `flowchart TD` stages? Check out the optional [`hya-extra/orchestrator`](https://github.com/chrono-foundry/hya/tree/main/bundle/extra/orchestrator) bundle, which lets an orchestrator write short async JavaScript coordination scripts across cached read-only scout, editor, and shell workers.
-
-</details>
+To share the command, list it under `resources.commands` in a [bundle](bundles.md). The optional [`hya-extra/orchestrator`](https://github.com/chrono-foundry/hya/tree/main/bundle/extra/orchestrator) bundle adds a lead agent that works only through such scripts and stores them by name.
 
 ## Customizing Goal & Loop Evaluators
 
-A workflow verifier checks one stage. For a standalone run, choose the corresponding evaluation mechanism below.
+Choose the corresponding evaluation mechanism below.
 
 <div class="docs-tabs" data-label="Goal and loop evaluation">
 

@@ -27,16 +27,16 @@
 
 ---
 
-**Hya** (`hya`) is an open-source, local-first multi-agent coding runtime written in Rust. Start from the minimal `hya-bare` three-primitive kernel or compose verified `.hyabundle` packages for multi-agent teams, durable workflows, LSP/formatting, and custom TUI panes — without changing a line of core code.
+**Hya** (`hya`) is an open-source, local-first multi-agent coding runtime written in Rust. Start from the minimal `hya-bare` three-primitive kernel or compose verified `.hyabundle` packages for multi-agent teams, LSP/formatting, and custom TUI panes — without changing a line of core code.
 
 Bring any model provider you choose — Anthropic, OpenAI (including ChatGPT/Codex OAuth), Google Gemini, xAI Grok, OpenRouter, or local OpenAI-compatible servers like Ollama and vLLM. Out of the box, Hya also ships with an offline echo model (`hya/offline`) so you can launch and explore immediately without configuring keys.
 
 <table>
 <tr><td><b>Long-horizon 3-primitive kernel</b></td><td>Every session is an event-sourced SQLite v2 log (<code>event_log</code>) replayed into a deterministic projection. Context mutates only through model output, tool observations, and explicit <code>rewrite</code> compaction at 80% — preserving your prompts and todos verbatim. → <a href="docs/guide/context-and-memory.md">Context &amp; Memory</a></td></tr>
-<tr><td><b>Verified autonomy, never self-grading</b></td><td>Stop decisions are owned by independent evaluators and verifiers, never by the worker grading its own output. Run judge-verified <code>hya goal</code> loops, command-verified <code>hya loop</code> runs, and durable multi-stage <code>*.hya.md</code> <a href="docs/guide/subagents-and-workflows.md">Workflows</a>.</td></tr>
+<tr><td><b>Verified autonomy, never self-grading</b></td><td>Stop decisions are owned by independent evaluators and verifiers, never by the worker grading its own output. Run judge-verified <code>hya goal</code> loops and command-verified <code>hya loop</code> runs, or script <a href="docs/guide/subagents-and-workflows.md#multi-stage-work-with-scripts">multi-stage agent work</a> with a reviewer.</td></tr>
 <tr><td><b>Terminal, browser &amp; editor as one</b></td><td>Running <code>hya</code> launches a Bun/OpenTUI terminal interface and an identical browser WebUI (<code>http://127.0.0.1:3250</code>) backed by a persistent daemon that outlives your terminal. Connect Zed and other editors over ACP v1 with <code>hya acp</code>.</td></tr>
 <tr><td><b>Subagents, channels &amp; REPL Mode</b></td><td>Spawn isolated subagents that return concise handoff notes instead of raw transcripts, steer or inspect them live via <code>/subagents</code>, coordinate over channels, or collapse multi-step tool pipelines into programmatic <code>repl-mode</code> runs.</td></tr>
-<tr><td><b>Modular from <code>hya-bare</code> to 21 default bundles</b></td><td>Run the lean 8-tool core (<code>--bare</code>) or compose first-party and custom <code>.hyabundle</code> packages, Native ABI v3 Rust extensions, Bun/JSON-RPC plugins, MCP servers, Skills, and sandboxed <code>@hya/tui-sdk</code> panes.</td></tr>
+<tr><td><b>Modular from <code>hya-bare</code> to 20 default bundles</b></td><td>Run the lean 8-tool core (<code>--bare</code>) or compose first-party and custom <code>.hyabundle</code> packages, Native ABI v3 Rust extensions, Bun/JSON-RPC plugins, MCP servers, Skills, and sandboxed <code>@hya/tui-sdk</code> panes.</td></tr>
 <tr><td><b>End-to-end encrypted remote relay</b></td><td>Run your daemon on a workstation, GPU box, or cloud VM and attach from your laptop (<code>hya attach -</code>) over a blind <code>Noise_NKpsk0</code> relay proxy — no open inbound ports, and the relay never sees plaintext.</td></tr>
 <tr><td><b>Explicit trust, permissions &amp; undo</b></td><td>Multi-root Projects with saved checkout trust (<code>none</code>, <code>limited</code>, <code>all</code>), <code>permissions.toml</code> rules, 5 built-in modes (<code>default</code>, <code>accept_edits</code>, <code>plan</code>, <code>dont_ask</code>, <code>bypass</code>), and <code>/undo</code> that reverts both chat turns and edited files on disk.</td></tr>
 </table>
@@ -81,7 +81,7 @@ If you cannot reach `get.hyagent.ai`, run the same installer from GitHub Pages i
 curl -fsSL https://chrono-foundry.github.io/hya/install.sh | sh
 ```
 
-Prebuilt releases support Linux (`x86_64` and `ARM64`, glibc) and macOS (Apple Silicon) without requiring Rust, Node, or Bun. The installer verifies the archive against the release's `SHA256SUMS`, installs `hya` into `~/.local`, and pulls the official `default` bundle profile (21 first-party packages from the [Hya bundle sources]) with Sigstore verification.
+Prebuilt releases support Linux (`x86_64` and `ARM64`, glibc) and macOS (Apple Silicon) without requiring Rust, Node, or Bun. The installer verifies the archive against the release's `SHA256SUMS`, installs `hya` into `~/.local`, and pulls the official `default` bundle profile (20 first-party packages from the [Hya bundle sources]) with Sigstore verification.
 
 Choose a smaller profile or the core binary alone:
 
@@ -163,7 +163,7 @@ Press **`?`** on an empty prompt inside Hya to search every active shortcut and 
 | `/diff` · `/undo` · `/redo` | Inspect side-by-side Git diffs or rewind the last turn *and* its file edits |
 | `/permissions` · `Shift+Tab` | Switch or cycle permission modes (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`) |
 | `/project` · `/sessions` · `/fork` | Switch multi-root Projects, browse session trees, or branch a conversation |
-| `/subagents` · `/workflow` | Inspect/steer live subagents or run multi-stage `*.hya.md` pipelines |
+| `/subagents` | Inspect and steer live subagents |
 | `/skills` · `/mcp` · `/bundles` | Browse Skills, manage MCP tool servers, or enable/disable `.hyabundle` packages |
 | `Ctrl+D` / `Ctrl+C` twice | Leave session running in background daemon / quit and archive active session |
 
@@ -173,10 +173,10 @@ Press **`?`** on an empty prompt inside Hya to search every active shortcut and 
 
 Adapt Hya to your workflow from lightweight Markdown up to compiled Rust extensions — without forking the runtime:
 
-- **Zero-code customization:** Project rules in `AGENTS.md`, on-demand domain playbooks in `SKILL.md`, reusable `.hya/commands/<name>.md` slash commands, MCP servers in `config.toml`, and multi-stage `.hya/workflows/*.hya.md` DAGs.
+- **Zero-code customization:** Project rules in `AGENTS.md`, on-demand domain playbooks in `SKILL.md`, reusable `.hya/commands/<name>.md` slash commands, and MCP servers in `config.toml`.
 - **Bundles (`.hyabundle`):** Package agents, tools, hooks, custom `/v2` HTTP/gRPC endpoints (`BundleApi`), CLI subcommands, and sandboxed `@hya/tui-sdk` v2 UI panels into a single verifiable package. Your bundles use the exact same Native ABI v3 and TUI SDK entry points as Hya's own first-party bundles.
 - **Profiles (Distribution & Configuration):**
-  - **Distribution profiles** install or mirror a curated bundle set from a registry in one command — `default` (21 first-party bundles), `minimal`, `providers`, or `tui` — via `hya bundle install --profile <name> -y` or `hya bundle mirror --profile <name>`.
+  - **Distribution profiles** install or mirror a curated bundle set from a registry in one command — `default` (20 first-party bundles), `minimal`, `providers`, or `tui` — via `hya bundle install --profile <name> -y` or `hya bundle mirror --profile <name>`.
   - **Configuration profiles** (`profiles/*.toml` beside `config.toml`) are standalone, composable presets supporting `extends` inheritance (e.g. `extends = "default"`). Switch models, roles, enabled/disabled bundles, MCP servers, or `permission_preset` per workflow with `--profile <name>` or `HYA_PROFILE`, and inspect the merged result with `hya profile list` or `hya config show --profile <name> --effective` ([Profiles reference](docs/reference/configuration.md#profiles-and-registered-projects)).
 - **Per-run bundle selection (`--bare`, `--pure`, `--bundles`):** Override bundle composition for a single run without editing config — run `--bare` for the minimal 8-tool core (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill`), `--pure` to ignore external project/user context, or `--bundles <SPEC>` to pick an exact subset:
 
@@ -191,8 +191,8 @@ hya config show --profile review --effective
 # Pure kernel run with zero bundles
 hya --bare --pure --model hya/offline exec --ephemeral "hello"
 
-# Compose only workflow, TUI presets, and the OpenAI provider
-hya --bundles workflow,tui,provider-openai
+# Compose only multi-agent, TUI presets, and the OpenAI provider
+hya --bundles multi-agent,tui,provider-openai
 
 # Full bundle set minus network and multi-agent bundles
 hya --bundles full,-network,-multi-agent
@@ -214,7 +214,7 @@ See **[Extending Hya](docs/developers/extending-overview.md)** and **[Creating &
 
 Hya is designed around explicit boundaries rather than implicit trust:
 
-- **Checkout Trust (`permissions.toml`):** Opening an undecided directory pauses and shows detected `.hya/` artifacts before loading repository config, bundles, plugins, workflows, commands, or skills. Choose **`all`** (load repo resources), **`limited`** (user-local resources only; also the default for headless runs), or **`none`** (block opening).
+- **Checkout Trust (`permissions.toml`):** Opening an undecided directory pauses and shows detected `.hya/` artifacts before loading repository config, bundles, plugins, commands, or skills. Choose **`all`** (load repo resources), **`limited`** (user-local resources only; also the default for headless runs), or **`none`** (block opening).
 - **Permission Modes & Rules:** File tools enforce symlink-safe multi-root Project boundaries. Control actions with `Tool(pattern)` rules, remembered grants, and five built-in modes (`default`, `accept_edits`, `plan`, `dont_ask`, `bypass`), plus bundle-defined modes.
 - **Verified Distribution:** `install.sh` and `hya update` verify `SHA256SUMS`, swap prefixes atomically, and roll back on failure; `hya update` first checks the release's `SHA256SUMS` against its keyless Sigstore signature from the hya release workflow. Official registry `.hyabundle` packages are verified offline via Sigstore provenance and pinned trust roots, and native `cdylib` bundles negotiate ABI v3 interface revisions.
 - **Blind Remote Relay:** Remote sessions use `Noise_NKpsk0` end-to-end encryption; `hya relay proxy` forwards only ciphertext and holds no keys.
@@ -259,7 +259,7 @@ Full documentation is published at **[hyagent.ai/docs](https://hyagent.ai/docs/)
 | [Models, Providers & Auth](docs/guide/models-and-auth.md) | API keys, OAuth flows, `models.toml`, local servers, and model roles |
 | [Projects, Permissions & Trust](docs/guide/projects-and-permissions.md) | Multi-root Projects, checkout trust, modes, and `permissions.toml` |
 | [Context & Memory](docs/guide/context-and-memory.md) · [Skills & MCP](docs/guide/skills-commands-and-mcp.md) | `AGENTS.md`, automatic 80% compaction, `SKILL.md`, `/commands`, and MCP |
-| [Subagents & Workflows](docs/guide/subagents-and-workflows.md) · [Editor (ACP)](docs/guide/editor-integration.md) | Delegating to subagents, `*.hya.md` pipelines, and Zed ACP integration |
+| [Subagents & Workflows](docs/guide/subagents-and-workflows.md) · [Editor (ACP)](docs/guide/editor-integration.md) | Delegating to subagents, multi-stage scripts, and Zed ACP integration |
 | [Headless & Autopilot](docs/advanced/automation.md) · [Daemon & Relay](docs/advanced/daemon-and-relay.md) | `hya exec`, `hya goal`, `hya loop`, `hya server`, and encrypted `hya://` relay |
 | [Profiles & Bundles](docs/advanced/profiles-and-bundles.md) · [Limits & Tuning](docs/advanced/tuning.md) | Configuration profiles, `.hyabundle` management, REPL Mode, and admission tuning |
 | [CLI Reference](docs/reference/cli.md) · [Configuration](docs/reference/configuration.md) | Complete CLI flags, Config v3 (`config.toml`), [tools & bundles](docs/reference/tools-and-bundles.md), and [troubleshooting](docs/reference/troubleshooting.md) |

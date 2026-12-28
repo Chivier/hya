@@ -7,7 +7,7 @@ Run `hya` to open the terminal and browser interfaces. Use subcommands to automa
 | Task | Commands |
 | --- | --- |
 | Start or resume a chat | [`hya`](#bare-hya) · [`hya attach`](#hya-attach) · [`hya acp`](#hya-acp) |
-| Run a prompt or automate a task | [`exec` / `-p`](#hya-exec-and-hya--p) · [`goal`](#hya-goal-from-hyagoal) · [`loop`](#hya-loop-from-hyaloop) · [`workflow`](#hya-workflow) |
+| Run a prompt or automate a task | [`exec` / `-p`](#hya-exec-and-hya--p) · [`goal`](#hya-goal-from-hyagoal) · [`loop`](#hya-loop-from-hyaloop) |
 | Manage the daemon and remote access | [`server`](#hya-server) · [`remote`](#hya-remote) · [`relay`](#hya-relay) |
 | Configure an environment | [`config`](#cli-config) · [`profile`](#cli-profile) · [`migrate`](#cli-migrate) · [`trust`](#cli-trust) · [`permissions`](#cli-permissions) |
 | Connect a model | [`auth`](#hya-auth) · [`provider`](#hya-provider) · [`model`](#hya-model--hya-agent) |
@@ -65,7 +65,7 @@ Global flags work before or after core subcommands. For bundle-contributed comma
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--trust <all\|limited>` | Saved decision, else `limited` | One-off checkout trust override for headless runs (`exec`, `-p`, `goal`, `loop`, `workflow`) without saving to `permissions.toml`. |
+| `--trust <all\|limited>` | Saved decision, else `limited` | One-off checkout trust override for headless runs (`exec`, `-p`, `goal`, `loop`) without saving to `permissions.toml`. |
 | `--yolo` | `false` | Switch permission mode to `bypass` (skips interactive prompts; explicit `deny` rules still apply unless `bypass_ignores_deny = true`). |
 
 </div>
@@ -93,7 +93,7 @@ Global flags work before or after core subcommands. For bundle-contributed comma
 | `acp` | yes | no | yes | yes | no |
 | `attach` | yes | no | no | no | no |
 | `config show` | yes | yes | `--bare` / `--bundles` | yes | no |
-| `auth login\|logout`, `provider add\|list`, `model list`, `doctor`, `bus *`, `workflow list\|info` | no | no | yes | yes | `workflow` |
+| `auth login\|logout`, `provider add\|list`, `model list`, `doctor`, `bus *` | no | no | yes | yes | no |
 | `agent list`, `bundle list\|search`, `completions` | no | no | yes | no | no |
 | `config validate\|paths`, `permissions *`, `server stop\|status\|reload\|upgrade\|logs`, `relay connect\|disconnect\|status\|link\|rotate`, `auth use`, `provider remove`, `session *`, `bundle install\|upgrade\|remove\|enable\|disable\|refresh`, `update` | no | no | no | yes | no |
 | `config schema`, `profile *`, `migrate`, `server list`, `trust *`, `relay proxy\|bridge\|doctor`, `auth list`, `model default`, `abi info`, `bundle registry\|mirror\|info\|schema\|pack\|verify` | no | no | no | no | no |
@@ -106,7 +106,7 @@ Global flags work before or after core subcommands. For bundle-contributed comma
 
 ```sh
 hya --bundles bare --model hya/offline exec --ephemeral "hello"
-hya --bundles workflow,tui,provider-openai
+hya --bundles multi-agent,tui,provider-openai
 hya --bundles full,-network,-multi-agent server run --bind 127.0.0.1:8080
 ```
 
@@ -117,10 +117,10 @@ hya --bundles full,-network,-multi-agent server run --bind 127.0.0.1:8080
 - **Tokens in `<SPEC>`** (comma-separated):
   - `bare` — zero bundles.
   - `full` — all enabled bundles in the registry.
-  - **Bundle ID or short name** — e.g. `workflow` (`hya/workflow`), `provider-openai` (`hya/provider-openai`).
+  - **Bundle ID or short name** — e.g. `multi-agent` (`hya/multi-agent`), `provider-openai` (`hya/provider-openai`).
   - **Group presets** — `static` / `presets` (`core-agents`, `core-skills`, `core-commands`), `tui` (`basic-tui-components` + `static`), `providers` (`provider-anthropic`, `provider-google`, `provider-openai`, `provider-grok`).
   - **Negation (`-<name>` or `-<preset>`)** — exclude a bundle or group (e.g. `full,-network,-multi-agent`).
-- **Bundle CLI commands:** Enabled bundles can contribute CLI subcommands (labeled `[from: <publisher/name>]` in `--help`), such as `hya goal`, `hya loop`, and `hya workflow`. Bundle commands cannot shadow core commands or reserved flags; `--bare` disables built-in bundle commands and `--pure` disables user/project bundle commands.
+- **Bundle CLI commands:** Enabled bundles can contribute CLI subcommands (labeled `[from: <publisher/name>]` in `--help`), such as `hya goal` and `hya loop`. Bundle commands cannot shadow core commands or reserved flags; `--bare` disables built-in bundle commands and `--pure` disables user/project bundle commands.
 
 </details>
 
@@ -445,40 +445,6 @@ The `hya/loop` bundle runs up to 10 rounds by default. Use `--budget` or `--max-
 | `--while <CMD>` | Continue | Stop |
 
 Any other exit code or a timeout aborts the loop. See [command-verified autopilot](../advanced/automation.md#3-command-verified-autopilot-hya-loop) for examples.
-
-### `hya workflow`
-
-Contributed by `hya/workflow` (see [Subagents & Workflows](../guide/subagents-and-workflows.md)). `list` and `info` open `--db` read-only without taking the daemon lock; `use`, `run`, and `state` execute on `--db` (routing through the running daemon when active).
-
-<div class="docs-tabs" data-label="Workflow commands">
-
-<div id="workflow-browse" data-tab="Browse">
-
-```sh
-hya workflow list [--json]
-hya workflow info <NAME> [--json]
-```
-
-</div>
-
-<div id="workflow-run" data-tab="Select and run">
-
-```sh
-hya [--db <PATH>] workflow use <NAME> --session <SESSION_ID> [--revision <REV>]
-hya [--db <PATH>] workflow run [<NAME>] [--session <SESSION_ID>] [--input KEY=VALUE]... [--revision <REV>] [--json]
-```
-
-</div>
-
-<div id="workflow-state" data-tab="State">
-
-```sh
-hya [--db <PATH>] workflow state --session <SESSION_ID> [--json]
-```
-
-</div>
-
-</div>
 
 ## Background daemon & remote relay
 
@@ -960,8 +926,8 @@ Official updates require a `cosign sign-blob` message signature on `SHA256SUMS` 
 <summary>Why a command exits with code 75</summary>
 
 Only **one writer** may hold a file-backed SQLite database (`<db>.runtime-owner.lock`) at a time:
-- When a daemon owns `--db`, compatible commands (`hya exec`, `hya workflow run`, `hya session archive`) automatically route over `/v2` to that server.
+- When a daemon owns `--db`, compatible commands (`hya exec`, `hya session archive`) automatically route over `/v2` to that server.
 - Flags that cannot apply to an already-running server (`exec --bare`, `exec --bundles`, `exec --pure`, `exec --yolo` with `--session`/`-c`, or a second `hya server run` on the same DB) fail immediately with exit code **`75`** — pass `--ephemeral` or a separate `--db` instead.
-- Read-only commands (`hya session list`, `hya session events`, `hya workflow list|info`) never acquire the write lock.
+- Read-only commands (`hya session list`, `hya session events`) never acquire the write lock.
 
 </details>

@@ -8,5 +8,5 @@ Already connected a model? Choose a task below. For setup, start with [Hya Basic
 - [Projects, Permissions & Trust](projects-and-permissions.md) — Multi-root projects, repository checkout trust, permission modes, and `permissions.toml` rules.
 - [Context, Memory & AGENTS.md](context-and-memory.md) — Teaching Hya project conventions with `AGENTS.md` and how automatic 80% context compaction works.
 - [Skills, Commands & MCP](skills-commands-and-mcp.md) — Using `SKILL.md` playbooks, custom `/commands`, Model Context Protocol servers, and REPL Mode.
-- [Subagents & Workflows](subagents-and-workflows.md) — Delegating parallel tasks to isolated subagents and running multi-stage `*.hya.md` workflows.
+- [Subagents & Workflows](subagents-and-workflows.md) — Delegating parallel tasks to isolated subagents and running multi-stage work with scripts.
 - [Editor Integration (ACP)](editor-integration.md) — Use Hya in Zed or another ACP-compatible editor with `hya acp`.

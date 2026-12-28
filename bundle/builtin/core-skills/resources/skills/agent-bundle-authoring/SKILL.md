@@ -8,13 +8,12 @@ description: >-
 # Bundle authoring
 
 Use an `agents` list. One `Bundle` can supply agentless resources, multiple
-Agents sharing a resource plane, optional restrictive `channels` templates,
-and an optional Workflow with its exact reachable Agent closure. All declarations
-contribute to its digest; prepared format 4 stores one complete Bundle and
+Agents sharing a resource plane, and optional restrictive `channels` templates.
+All declarations contribute to its digest; prepared format 4 stores one complete Bundle and
 recomputes catalog indexes on load.
 
 Read `docs/agent-bundle-authoring.md`, `docs/bundle-runtime.md`, and the relevant
-`docs/workflows.md`, `docs/agent-channels.md`, or `docs/claude-plugin-import.md`
+`docs/agent-channels.md`, or `docs/claude-plugin-import.md`
 page before changing an authoring contract. Preserve these names; do not invent
 another bundle kind for tools, subagents, or channels.
 
@@ -134,7 +133,7 @@ parent-DM operations; runtime channel ids still come from engine events.
 New process/MCP providers initialize before atomic publication. Failed startup
 leaves the old generation intact. Running rounds keep their captured tools and
 hooks after replacement or uninstall. Root turns may adopt updates at the next
-model-round boundary; bound child and Workflow activations stay pinned. Unchanged sources are reused; private
+model-round boundary; bound child activations stay pinned. Unchanged sources are reused; private
 materialized files remain as long as an old process owner is retained. Resident
 mail/replay uses durable engine events, never persisted PIDs or stdio state.
 

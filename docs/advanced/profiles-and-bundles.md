@@ -6,7 +6,7 @@ Choose which packages to install, keep settings and sessions separate, and contr
 | --- | --- |
 | Install an official set of packages | [Distribution profiles](#distribution-profiles-installing-official-bundles) |
 | Keep review and development sessions separate | [Configuration profiles](#configuration-profiles-profilestoml) |
-| Add a provider, skill, or workflow | [Manage bundles](#2-managing-hyabundle-packages) |
+| Add a provider, skill, or command | [Manage bundles](#2-managing-hyabundle-packages) |
 | Try a different set of tools for one run | [Per-run selection](#3-per-run-bundle-selection---bundles) |
 | Combine multiple tool calls in TypeScript | [REPL Mode](#4-programmatic-repl-mode-toolscodemode) |
 
@@ -27,7 +27,7 @@ Choose one collection to install. You can add packages later without reinstallin
 
 <div id="dist-default" data-tab="Default">
 
-Start here for everyday development. The default set includes the coding tools, TUI, model providers, workspace files, networking, subagents, and goal, loop, and workflow automation.
+Start here for everyday development. The default set includes the coding tools, TUI, model providers, workspace files, networking, subagents, and goal and loop automation.
 
 ```sh
 hya bundle install --profile default -y
@@ -36,9 +36,11 @@ hya bundle install --profile default -y
 <details class="guide-detail">
 <summary>What the default collection includes</summary>
 
-**21** official first-party bundles (core agents/skills/commands, TUI components, Anthropic/Google/OpenAI/Grok providers + OpenAI OAuth, coding extras, workspace files, multi-agent, network, agent channels, goal, loop, workflow, plan, compaction, session title, and direct shell).
+**20** official first-party bundles (core agents/skills/commands, TUI components, Anthropic/Google/OpenAI/Grok providers + OpenAI OAuth, coding extras, workspace files, multi-agent, network, agent channels, goal, loop, plan, compaction, session title, and direct shell).
 
 `hya/hashline` is temporarily deprecated and disabled, including for existing installations. The built-in file tools remain available without a bundle.
+
+`hya/workflow` was removed, and existing installations no longer load it. Use [scripts for multi-stage work](../guide/subagents-and-workflows.md#multi-stage-work-with-scripts).
 
 </details>
 
@@ -258,7 +260,7 @@ Use `hya --profile <name>` to open a local profile. `hya attach` expects an expl
 
 ## 2. Managing `.hyabundle` packages
 
-A `.hyabundle` archive can include agents, skills, commands, workflows, JavaScript, TypeScript or native ABI v3 tools, model providers, and TUI extensions.
+A `.hyabundle` archive can include agents, skills, commands, JavaScript, TypeScript or native ABI v3 tools, model providers, and TUI extensions.
 
 ### Find and install bundles
 
@@ -266,7 +268,7 @@ Search the remote registry for a package. An empty search string lists the full 
 
 ```sh
 hya bundle search --remote ""
-hya bundle search --remote workflow
+hya bundle search --remote network
 ```
 
 <div class="docs-tabs" data-label="Bundle source and scope">
@@ -276,7 +278,7 @@ hya bundle search --remote workflow
 Install an official package by ID.
 
 ```sh
-hya bundle install hya/workflow -y
+hya bundle install hya/network -y
 ```
 
 To pin a version from a configured registry, supply the version and registry name. Replace the example ID and `acme` with your own values.
@@ -485,10 +487,10 @@ Pass `--bundles <SPEC>` or set `HYA_BUILTIN_BUNDLES` to try a selection for one 
 
 <div id="select-include" data-tab="Include only">
 
-Start from an empty set and add the workflow bundle, TUI preset, and OpenAI provider.
+Start from an empty set and add the multi-agent bundle, TUI preset, and OpenAI provider.
 
 ```sh
-hya --bundles workflow,tui,provider-openai
+hya --bundles multi-agent,tui,provider-openai
 ```
 
 Short names such as `network` resolve to `hya/network`. Presets include `static`, `tui`, and `providers`.

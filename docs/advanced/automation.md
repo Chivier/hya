@@ -443,7 +443,7 @@ hya exec --bare --pure --ephemeral "Implement binary search in src/search.rs"
 
 The eight core tools are `read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, and `skill`.
 
-The default profile includes `hya/goal` and `hya/loop`. Running with `--bare` removes these commands along with `hya/workflow` and `hya/multi-agent`. To select the loop bundle explicitly, use the following example.
+The default profile includes `hya/goal` and `hya/loop`. Running with `--bare` removes these commands along with `hya/multi-agent`. To select the loop bundle explicitly, use the following example.
 
 ```sh
 hya --bundles loop loop --target "Write an API summary to REPORT.md" --until "test -s REPORT.md"

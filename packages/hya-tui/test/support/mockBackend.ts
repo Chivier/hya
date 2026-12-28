@@ -12,7 +12,6 @@ import type {
 import type { PermissionModeInfo } from "../../src/state/modes"
 import { isBusToolShared } from "../../src/views/busView"
 
-export interface WorkflowSummary { name: string; description?: string }
 export interface RecordedCall { method: string; path: string; body?: unknown }
 export interface TuiCatalogEntry {
   bundleId: string; bundleVersion: string; preparedDigest: string; apiVersion: number
@@ -28,15 +27,15 @@ export interface FakeBackendSeed {
   version?: string; pid?: number; generation?: string; instanceId?: string; draining?: boolean; tuiBuildId?: string; tuiWebBuildId?: string; directory?: string; projects?: ProjectInfo[]; sessions?: SessionInfo[]
   messages?: Record<string, MessageInfo[]>; interactions?: Interaction[]; models?: ModelSummary[]
   agents?: AgentSummary[]; providers?: ProviderSummary[]; protocols?: ProviderProtocol[]
-  providerDetails?: Record<string, ProviderInfo>; workflows?: WorkflowSummary[]
-  workflowState?: Record<string, Record<string, unknown>>; commands?: CommandSummary[]
+  providerDetails?: Record<string, ProviderInfo>
+  commands?: CommandSummary[]
   commandDiagnostics?: CatalogDiagnostic[]; skills?: SkillSummary[]; skillDiagnostics?: SkillDiagnostic[]
   contextFiles?: NonNullable<Bootstrap["contextFiles"]>; permissionModes?: PermissionModeInfo[]
   todos?: Record<string, TodoItem[]>; mcpServers?: McpServerStatus[]; savedRules?: SavedRule[]
   agentModels?: AgentModelState[]; modelEffortPrefs?: ModelEffortPreference[]; bundles?: BundleSummary[]
   busMounts?: BusMountEntry[]; busConflicts?: BusMountConflict[]; busDiagnostics?: BusDiagnostic[]; busProject?: string
   tuiExtensions?: unknown[]; bundleApi?: Record<string, BundleApiRoutes>; hydrate?: boolean
-  workflowsUnavailable?: boolean; vcs?: VcsStatus; diff?: string; files?: Record<string, string | Uint8Array>
+  vcs?: VcsStatus; diff?: string; files?: Record<string, string | Uint8Array>
   autoReply?: string | ((text: string, sessionId: string) => string | { text: string; reasoning?: string; finish?: string })
   onTurn?: (sessionId: string, body: Record<string, unknown>, backend: FakeBackend) => TurnInfo | Promise<TurnInfo>
   onRespond?: (id: string, body: Record<string, unknown>, backend: FakeBackend) => void | Promise<void>
@@ -163,11 +162,6 @@ const defaultBundleApi: Record<string, BundleApiRoutes> = {
       return { from: "user" }
     },
   },
-  "hya/workflow": {
-    "GET /workflows": (_c, b) => b.workflowsUnavailable ? errorResponse(404, "not_found", "bundle hya/workflow is not loaded") : { workflows: b.workflows },
-    "GET /state": ({ session }, b) => b.workflowState.get(session!.id) ?? {},
-    "POST /command": () => ({ ok: true }),
-  },
   "hya/workspace-files": {
     "GET /fs/find": ({ query }, b) => ({ paths: [...b.files.keys()].filter((p) => globMatch(p, query.get("pattern") ?? "*")).slice(0, Number(query.get("limit") ?? "50")) }),
     "GET /fs/read": ({ query }, b) => {
@@ -191,7 +185,6 @@ export class FakeBackend {
   projects: ProjectInfo[]; sessions: SessionInfo[]; messages = new Map<string, MessageInfo[]>()
   interactions: Interaction[]; models: ModelSummary[]; agents: AgentSummary[]
   providers: ProviderSummary[]; protocols: ProviderProtocol[]; providerDetails = new Map<string, ProviderInfo>()
-  workflows: WorkflowSummary[]; workflowState = new Map<string, Record<string, unknown>>()
   commands: CommandSummary[]; commandDiagnostics: CatalogDiagnostic[]
   skills: SkillSummary[]; skillDiagnostics: SkillDiagnostic[]
   contextFiles: NonNullable<Bootstrap["contextFiles"]>; permissionModes: PermissionModeInfo[]
@@ -202,7 +195,7 @@ export class FakeBackend {
   busReadError = ""
   /** The global owner, where the open session has another one. */
   busGlobalOwner = ""
-  tuiExtensions: unknown[]; workflowsUnavailable: boolean; vcs: VcsStatus; diff: string
+  tuiExtensions: unknown[]; vcs: VcsStatus; diff: string
   files = new Map<string, Uint8Array>(); calls: RecordedCall[] = []
   bundleApi = new Map<string, BundleApiRoutes>(); busy = new Map<string, string>()
   readonly seed: FakeBackendSeed
@@ -237,8 +230,6 @@ export class FakeBackend {
       { kind: "openai-codex", description: "ChatGPT Codex subscription (<base>/responses)", supportsOauth: true },
     ])
     for (const [id, info] of Object.entries(seed.providerDetails ?? {})) this.providerDetails.set(id, structuredClone(info))
-    this.workflows = structuredClone(seed.workflows ?? [])
-    for (const [id, st] of Object.entries(seed.workflowState ?? {})) this.workflowState.set(id, structuredClone(st))
     this.commands = structuredClone(seed.commands ?? []); this.commandDiagnostics = structuredClone(seed.commandDiagnostics ?? [])
     this.skills = structuredClone(seed.skills ?? []); this.skillDiagnostics = structuredClone(seed.skillDiagnostics ?? [])
     this.contextFiles = structuredClone(seed.contextFiles ?? [])
@@ -258,7 +249,6 @@ export class FakeBackend {
     this.busMounts = structuredClone(seed.busMounts ?? [])
     this.busConflicts = structuredClone(seed.busConflicts ?? [])
     this.busDiagnostics = structuredClone(seed.busDiagnostics ?? []); this.busProject = seed.busProject ?? ""
-    this.workflowsUnavailable = seed.workflowsUnavailable === true
     this.vcs = structuredClone(seed.vcs ?? { branch: "main" }); this.diff = seed.diff ?? ""
     for (const [p, d] of Object.entries(seed.files ?? {})) this.files.set(p, typeof d === "string" ? enc.encode(d) : d)
     for (const [id, r] of Object.entries(defaultBundleApi)) this.mockBundleApi(id, r)

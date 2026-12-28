@@ -3,7 +3,7 @@
 Choose an extension point, build a client, or contribute to Hya.
 
 - [Extending Hya](extending-overview.md) — Choosing the right extension layer, from `AGENTS.md` and Skills up to Native ABI v3 bundles.
-- [Authoring Skills, Commands & Workflows](authoring-skills-and-workflows.md) — Writing `SKILL.md` guides, `.hya/commands/*.md` templates, and `*.hya.md` pipelines.
+- [Authoring Skills, Commands & Workflows](authoring-skills-and-workflows.md) — Writing `SKILL.md` guides, `.hya/commands/*.md` templates, and multi-stage agent scripts.
 - [Building & Publishing Bundles](bundles.md) — Packaging `.hyabundle` archives, `bundle.yaml` manifests, and static registries.
 - [Plugins & Hooks](plugins-and-hooks.md) — Extending tool execution and lifecycle events with out-of-process plugins and hooks.
 - [TUI Extensions](tui-extensions.md) — Building sandboxed custom panels, status items, and slash commands with `@hya/tui-sdk`.

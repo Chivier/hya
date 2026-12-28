@@ -1,13 +1,13 @@
 # Subagents & Workflows
 
-Delegate independent tasks to subagents during a conversation, or use a workflow to repeat the same stages across projects.
+Delegate independent tasks to subagents during a conversation, or use a script to run several stages in order.
 
 | What you want to do | Where to start |
 | --- | --- |
 | Investigate two parts of a codebase at once | [Ask for parallel scouts](#delegating-to-subagents). |
 | Check progress or send a follow-up | Open [`/subagents`](#inspecting-and-steering-helpers-subagents). |
-| Plan, implement, and review a change | [Run the built-in workflow](#running-workflows-in-hya-or-from-the-terminal). |
-| Define your own stages and inputs | [Create a workflow file](#custom-workflow). |
+| Plan, implement, and review a change | [Use a script](#multi-stage-work-with-scripts). |
+| Repeat the same stages later | [Save the script in a slash command](../developers/authoring-skills-and-workflows.md#multi-stage-agent-scripts). |
 
 ## Built-in agent roles
 
@@ -112,132 +112,39 @@ To follow up with an active or sleeping helper, send a specific instruction.
 
 </div>
 
-## Repeatable multi-stage Workflows (`*.hya.md`)
+## Multi-stage work with scripts
 
-Use a workflow when you want Hya to follow the same sequence each time. A workflow defines the inputs, the agent for each stage, and how results pass between stages.
+For work with several stages, let Hya write a script that starts the subagents. A script can run agents in parallel, branch on their results, and repeat a stage until a reviewer accepts it. It runs in [REPL Mode](../reference/tools-and-bundles.md#repl-mode-scripts), which is off by default. Turn it on in `config.toml`:
 
-<div class="docs-tabs" data-label="Workflow source">
+```toml
+[tools.code]
+mode = "with_tools"
+```
 
-<div id="builtin-workflow" data-tab="Built-in">
+Then describe the stages in chat. The agents can edit files, so check the working directory first.
 
-Start with `plan-impl-review`. It accepts a `request` and takes the change through planning, implementation, and review. You can run it without creating a file.
+```text title="Example" wrap
+Use a script for this. Have a scout plan the fix for the disabled reset button,
+a task agent implement it, and a reviewer check the diff.
+Repeat the fix with the reviewer's findings until it accepts, at most three times.
+```
 
-</div>
+To repeat the same stages later, save the script in a [slash command](../developers/authoring-skills-and-workflows.md#multi-stage-agent-scripts).
 
-<div id="custom-workflow" data-tab="Custom">
+<details class="guide-detail">
+<summary>Moving from *.hya.md workflows</summary>
 
-Save a `*.hya.md` file in one of these locations. Project workflows take precedence over personal and bundled workflows with the same name.
+Hya no longer includes the `hya/workflow` bundle. The `workflow` tool, `hya workflow`, `/workflow`, and the `plan-impl-review` workflow are gone, and Hya ignores `*.hya.md` files in `.hya/workflows/` and `~/.config/hya/workflows/`. An installed copy of the bundle no longer loads.
 
-| Scope | Location |
+| In the workflow file | In a script |
 | --- | --- |
-| Project | `.hya/workflows/` with [checkout trust](projects-and-permissions.md#checkout-trust-on-new-folders) set to `all` |
-| Personal | `~/.config/hya/workflows/` |
+| A node with `agent` and `directive` | `await agents.run({agent, prompt})` |
+| `inputs` | The `args` of the call |
+| `a --> b` | Put `a`'s `report` in the prompt of `b` |
+| `a & b --> c` | `await Promise.all([...])` before `c` |
+| `mode: loop` with `verify` | A loop that runs a reviewer and checks its `result` |
+| `model` on a node | `model` and `effort` in `agents.run` |
 
-<details class="guide-detail">
-<summary>Complete example for ship-fix.hya.md</summary>
-
-Save this file as `ship-fix.hya.md`. It accepts a `bug` description and passes the scout's findings to the implementer, then sends the result to a reviewer.
-
-```markdown
----
-kind: Workflow
-name: ship-fix
-description: Investigate a bug, implement a tested fix, and review the diff.
-inputs:
-  bug: Short description of the bug to fix.
-nodes:
-  plan:
-    title: Investigate & plan
-    agent: hya-scout
-    directive: Investigate {{input.bug}} and write a concrete fix plan.
-  implement:
-    title: Implement & test
-    agent: hya-task
-    directive: Apply the upstream fix plan and run the relevant test suite.
-  review:
-    title: Review patch
-    agent: hya-reviewer
-    directive: Review the diff against {{input.bug}} and flag any edge cases.
----
-flowchart TD
-  plan --> implement
-  implement --> review
-```
-
-</details>
-
-After saving, check that `/workflow list` includes `ship-fix`. This workflow takes `bug` as its input.
-
-```text
-/workflow run ship-fix bug="Reset button stays disabled after an error"
-```
-
-</div>
-
-</div>
-
-<details class="guide-detail">
-<summary>Run stages in sequence or in parallel</summary>
-
-| Connection | Behavior |
-| --- | --- |
-| `plan --> implement` | The implementation stage receives the plan. |
-| `plan --> backend & frontend` | Both workers start after planning finishes. |
-| `backend & frontend --> review` | Review waits for both workers and receives both results. |
-
-Define each stage under `nodes` before referring to it in the flowchart. For verification loops, conditional execution, and per-stage model settings, see [Authoring Skills, Commands & Workflows](../developers/authoring-skills-and-workflows.md).
-
-</details>
-
-### Running Workflows in Hya or from the terminal
-
-These examples run the built-in `plan-impl-review` workflow. **The implementation stage can edit files.** Check the working directory and adjust the request before starting.
-
-<div class="docs-tabs" data-label="Run a workflow">
-
-<div id="workflow-tui" data-tab="In Hya">
-
-Enter `/workflow` or its alias `/workflows` to browse workflows. To select and run one, enter each line separately in chat.
-
-```text
-/workflow list
-/workflow select plan-impl-review
-/workflow run request="Fix the reset button after a failed request"
-/workflow state
-```
-
-Use `/workflow state` to check progress in the current session.
-
-</div>
-
-<div id="workflow-cli" data-tab="Terminal">
-
-List available workflows and check the expected inputs before running one.
-
-```sh
-hya workflow list
-hya workflow info plan-impl-review
-```
-
-Pass the request with `--input`. Quote values that contain spaces.
-
-```sh
-hya workflow run plan-impl-review --input request="Fix the reset button after a failed request"
-```
-
-For machine-readable output in CI, append `--json` to the run command.
-
-</div>
-
-</div>
-
-<details class="guide-detail">
-<summary>Optional example bundle for parallel review and verification</summary>
-
-To explore a larger workflow, install the `hya/argus-example` bundle from your terminal.
-
-```sh
-hya bundle install hya/argus-example -y
-```
+A script does not resume after Hya restarts. Neither persistent actors (`actor`) nor ordered fallback models (`fallback`) have a script option.
 
 </details>

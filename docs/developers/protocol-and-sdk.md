@@ -287,7 +287,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 - **`Client`** — Low-level unscoped HTTP client (`Client::with_http_client(base_url, http)` lets you attach default headers like `x-hya-bridge-token`).
 - **`SessionMirror`** — Deterministic reducer that reconciles live `seq = 0` part deltas, durable `seq > 0` updates, `ExtensionEvent` frames, and `SessionInfo.extensions` snapshots without duplicating parts.
 
-Subscribe before submitting the prompt. If the mirror requests a resync, load every message page before rebuilding it. This example uses `hya/offline` to demonstrate events without a provider. The final API call requires `hya/workflow`.
+Subscribe before submitting the prompt. If the mirror requests a resync, load every message page before rebuilding it. This example uses `hya/offline` to demonstrate events without a provider.
 
 <details class="guide-detail">
 <summary>Complete Rust example with pagination and mirror recovery</summary>
@@ -296,7 +296,6 @@ Subscribe before submitting the prompt. If the mirror requests a resync, load ev
 use futures::StreamExt;
 use hya_api::sdk::{Sdk, SessionMirror};
 use hya_api::v2 as pb;
-use reqwest::Method;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -354,10 +353,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("Mirrored messages: {}", mirror.messages().len());
-    let workflows = sdk
-        .invoke_global_bundle_api("hya/workflow", Method::GET, "/workflows", None, None)
-        .await?;
-    println!("Workflows: {workflows}");
     Ok(())
 }
 ```
@@ -692,10 +687,10 @@ Core `hya.v2` services stay free of bundle-specific RPCs. Instead, [native](nati
 | Route | gRPC Method | Purpose |
 | --- | --- | --- |
 | `GET /v2/bundle-apis` | `BundleApi.ListBundleApis` | List bundle endpoints active in the given `session` or `directory`. |
-| `ANY /v2/sessions/{session}/bundles/{bundle}/{path}` | `BundleApi.InvokeSessionBundleApi` | Call a session-scoped bundle route (e.g. `hya%2Fmulti-agent/steer`, `hya%2Fworkflow/state`, `hya%2Fagent-channels/inbox`). |
+| `ANY /v2/sessions/{session}/bundles/{bundle}/{path}` | `BundleApi.InvokeSessionBundleApi` | Call a session-scoped bundle route (e.g. `hya%2Fmulti-agent/steer`, `hya%2Fagent-channels/inbox`). |
 | `ANY /v2/bundles/{bundle}/api/{path}` | `BundleApi.InvokeGlobalBundleApi` | Call a workspace/global route (e.g. `GET /v2/bundles/hya%2Fworkspace-files/api/fs/find?directory=...&pattern=**/*.rs` or `hya%2Fcoding-extras/api/lsp/symbols`). |
 
-Durable domain events emitted by bundles stream inside `StreamEvent.extensionEvent` (`{ sessionId, bundle, kind, payload }`), while each bundle's folded `ProjectionReducer` snapshot is returned on `SessionInfo.extensions["<bundle-id>"]` (accessible via `mirror.extension("hya/workflow")` in Rust).
+Durable domain events emitted by bundles stream inside `StreamEvent.extensionEvent` (`{ sessionId, bundle, kind, payload }`), while each bundle's folded `ProjectionReducer` snapshot is returned on `SessionInfo.extensions["<bundle-id>"]` (accessible via `mirror.extension("hya/multi-agent")` in Rust).
 
 <details class="guide-detail">
 <summary>Model round retries and the round_retry event</summary>

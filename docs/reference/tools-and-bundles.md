@@ -743,17 +743,16 @@ See [Subagents & Workflows](../guide/subagents-and-workflows.md) for usage patte
 
 </div>
 
-### `hya/plan`, `hya/network` & `hya/workflow`
+### `hya/plan`, `hya/goal` & `hya/network`
 
 <div class="docs-tabs" data-label="Planning and network tools">
 
-<div id="tools-plan-planning-workflows" data-tab="Planning & workflows">
+<div id="tools-plan-planning-goals" data-tab="Planning & goals">
 
 | Tool | Bundle | Default permission | What it does |
 | --- | --- | --- | --- |
 | `plan_exit` | `hya/plan` | Interactive *(alias `plan`)* | Show the user the full text of the required `plan` argument and ask for approval (auto-hidden in headless runs). In a `/plan` run, approval starts the implementation by the session's own agent. In a session that runs `hya-plan` itself, the tool cannot switch agents: switch with `/agent` after approving. In any other session, approval tells the agent to implement the plan. |
 | `goal_complete` | `hya/goal` | Allow | Submit a completion report for the active goal. The tool acknowledges receipt. After the worker ends its turn, the reviewer checks the workspace against the goal and the latest report. Fails if the session has no active goal. |
-| `workflow` | `hya/workflow` | Allow / Ask | Inspect or run multi-stage `*.hya.md` Workflow DAGs (`list`, `info`, `select`, `run`, `state`). |
 
 </div>
 
@@ -806,9 +805,9 @@ The restricted roles list the tools they may use, so a bundle installed later ad
 </details>
 
 <details class="guide-detail">
-<summary>Private agents used by built-in workflows</summary>
+<summary>Private agents used by built-in features</summary>
 
-Internal private agents — `hya-title` in `hya/core-agents`, `hya-goal-guide` and `hya-goal-verifier` in `hya/goal`, `hya-loop-verifier` in `hya/loop`, and `hya-pir-*` in `hya/workflow` — run automatically behind session titling, `hya goal`, `hya loop`, and `plan-impl-review`.
+Internal private agents — `hya-title` in `hya/core-agents`, `hya-goal-guide` and `hya-goal-verifier` in `hya/goal`, and `hya-loop-verifier` in `hya/loop` — run automatically behind session titling, `hya goal`, and `hya loop`.
 
 </details>
 
@@ -828,12 +827,12 @@ Replace `minimal` with the desired profile name. Each built-in bundle can be ena
 
 | Profile | Count | Included bundles |
 | --- | ---: | --- |
-| **`default`** | **21** | All 21 first-party bundles listed in [the catalog below](#all-21-bundles-in-default). |
+| **`default`** | **20** | All 20 first-party bundles listed in [the catalog below](#all-20-bundles-in-default). |
 | **`minimal`** | **11** | `hya/core-agents`, `hya/core-skills`, `hya/core-commands`, `hya/basic-tui-components`, `hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`, `hya/openai-oauth`, `hya/coding-extras`, `hya/workspace-files`. |
 | **`providers`** | **5** | `hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`, `hya/openai-oauth`. |
 | **`tui`** | **4** | `hya/core-agents`, `hya/core-skills`, `hya/core-commands`, `hya/basic-tui-components`. |
 
-### All 21 bundles in `default`
+### All 20 bundles in `default`
 
 <div class="docs-tabs" data-label="Default bundle catalog">
 
@@ -859,7 +858,6 @@ Replace `minimal` with the desired profile name. Each built-in bundle can be ena
 | `hya/plan` | Native ABI v3 + TUI v2 | Read-only `hya-plan` agent, `plan_exit` approval tool, `/plan` command, and plan card renderer. |
 | `hya/goal` | Native ABI v3 + TUI v2 | Autonomous `hya goal` driver, `goal_complete` tool, `hya-goal-verifier` reviewer agent, `/goal` command, and goal skills. |
 | `hya/loop` | Native ABI v3 + TUI v2 | Autonomous `hya loop` (`--until` / `--while`) driver, `hya-loop-verifier` agent, planner, and `/loop` command. |
-| `hya/workflow` | Native ABI v3 + TUI v2 | Durable `*.hya.md` Workflow DAG engine, `workflow` tool, `hya workflow` CLI, `/workflow` TUI pane, and `plan-impl-review`. |
 
 </div>
 
@@ -888,7 +886,7 @@ Replace `minimal` with the desired profile name. Each built-in bundle can be ena
 
 </div>
 
-Historical `hya/hashline` releases remain in the registry, but the bundle is temporarily disabled.
+Historical `hya/hashline` and `hya/workflow` releases remain in the registry, but Hya does not load them. `hya/hashline` is temporarily disabled. `hya/workflow` was replaced by [scripts](../guide/subagents-and-workflows.md#multi-stage-work-with-scripts).
 
 ---
 
@@ -929,7 +927,7 @@ Install a selected package with `hya bundle install <id> -y`. See [Authoring & P
 
 | Bundle ID | Runtime | What it adds |
 | --- | --- | --- |
-| `hya/argus-example` / `hya/cli-driver-example` | Native / JS | Reference SDK example bundles demonstrating custom tools, CLI drivers, and Native ABI v3 bindings. |
+| `hya/cli-driver-example` | Native ABI v3 | Reference SDK example bundle demonstrating a CLI driver. |
 
 </div>
 
