@@ -598,7 +598,7 @@ Official bundles and their catalog are developed and released from this reposito
 
 1. **Bump the version with the change.** Update `version` in the bundle's `bundle.yaml`, and in its `Cargo.toml` if it has one. Bump every bundle that is built from a shared crate you changed. CI rejects a changed bundle whose version is already published.
 2. **Merge to `main`.** When CI is green, a workflow tags the commit `bundle-v*`, then builds and tests the bundles on three platforms.
-3. **Get one approval.** A maintainer approves the `release-bundles` deployment. The workflow then signs the archives and updates the `catalog` branch.
+3. **Wait for publication.** When the tests pass, the workflow signs the archives and updates the `catalog` branch. No approval is needed, so merge a version bump only when it is ready for users.
 
 Never edit the `catalog` branch or push `bundle-v*` and `advisories-v*` tags by hand. See [Releasing bundles](../../bundle/README.md#releasing-bundles) for host requirements and recovery.
 
@@ -613,7 +613,7 @@ When preparing a requested release:
 
 1. **Align unified host versions:** Root `versions.toml` is the single source of truth for `version`, `minimum_backend_version`, and `abi_version`. Mirror `version` across `Cargo.toml`, `crates/hya-backend/Cargo.toml`, `packages/hya-tui/frontend-version.ts` (`frontendVersion`), `README.md`, and the top `# <version>` heading of `CHANGELOG.md` (no `v` prefix; archive the previous `CHANGELOG.md` to `docs/changes/CHANGELOG_<old>.md`). Do not bump the SDK, the TUI compatibility level or bundle versions for a host release.
 2. **Verify metadata & installer:** Run `cargo test -p xtask -p hya-backend --features xtask/codegen` and `bash tests/hya_install_script.sh`.
-3. **Publish pending bundles.** A stable host release fails while a bundle version on its commit is missing from the catalog. Approve and finish the [bundle release](#bundle-releases) first.
+3. **Publish pending bundles.** A stable host release fails while a bundle version on its commit is missing from the catalog. Wait until the [bundle release](#bundle-releases) finishes first.
 4. **Tag the release.** Push the release commit to `main` first and wait until its `ci-gate` check is green, then push an annotated `v<version>` tag (e.g. `v0.59.0` for stable or `v0.59.0-rc.1` for pre-release; bare versions without `v` or split prefixes are rejected).
 
 </details>

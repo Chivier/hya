@@ -151,8 +151,9 @@ change it, then merge to main. The rest follows from that:
 1. When CI is green on main, [bundle-release.yml](../.github/workflows/bundle-release.yml)
    compares the versions with the newest `bundle-v*` tag. If any differ, it tags
    the commit and starts [release-bundle.yml](../.github/workflows/release-bundle.yml).
-2. After the three-platform tests, the publish job waits for one approval in the
-   `release-bundles` environment. It then signs the archives, publishes a GitHub
+2. After the three-platform tests, the publish job runs in the `release-bundles`
+   environment without an approval: merging the version bump is the decision to
+   release. The job signs the archives, publishes a GitHub
    Release with `--latest=false`, and commits the signed `registry.json` to the
    `catalog` branch, which clients read at
    `https://raw.githubusercontent.com/chrono-foundry/hya/catalog/registry.json`.
@@ -193,8 +194,8 @@ failed run needs attention before that deadline.
 ### Setup and earlier releases
 
 Publication requires the repository variable `BUNDLE_PUBLISH_ENABLED=true` and a
-`release-bundles` environment with required reviewers. Publish the advisory feed
-before the first bundle release.
+`release-bundles` environment that only `bundle-v*` tags can deploy to. Publish
+the advisory feed before the first bundle release.
 
 `history.lock.json` lists the bundle releases before `bundle-v0.7.0`, with the
 addresses of their signed archives. The catalog includes them, so existing

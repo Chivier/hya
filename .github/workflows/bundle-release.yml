@@ -1,6 +1,6 @@
 name: Release changed bundles
 # When main is green and a bundle version differs from the newest bundle-v* tag,
-# tag the commit and start release-bundle.yml, which waits for one approval.
+# tag the commit and start release-bundle.yml, which publishes without an approval.
 on:
   workflow_run:
     workflows: [ci]

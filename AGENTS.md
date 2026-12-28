@@ -72,7 +72,8 @@ the bundles in `bundle/` and the signed catalog on the `catalog` branch.
 - Never edit the `catalog` branch or push `bundle-v*` and `advisories-v*` tags
   by hand. Workflows publish them. Security advisories start as entries in
   `bundle/advisory-entries.json`.
-- A merged version bump starts a bundle release that a maintainer must approve.
+- A merged version bump publishes a bundle release once CI is green on main,
+  without an approval. A published version cannot be replaced.
   Say so when you hand over the change. Follow
   [Releasing bundles](bundle/README.md#releasing-bundles).
 
