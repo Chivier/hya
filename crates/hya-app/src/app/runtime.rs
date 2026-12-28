@@ -39,7 +39,7 @@ use crate::provider::ProviderRouter;
 pub use agents::{agent_base_with_model, agent_with_model, category_model_fallbacks};
 pub use host::EngineBuild;
 use host::defer_sideplanes;
-pub(super) use host::resolve_host_runtime_context;
+pub(super) use host::{current_host_runtime_context, resolve_host_runtime_context};
 pub use lifecycle::BuiltSessionEngine;
 use lifecycle::{RuntimeOwnerGuard, RuntimeTaskOwner};
 pub use selection::{

@@ -36,6 +36,9 @@ workers = []
 def model(body):
     if body.get("tools"):
         workers.append(body["model"])
+        if commands and callable(commands[0]):
+            # A user can change settings between calls on the same host.
+            commands.pop(0)()
         if commands:
             return support["tool_frames"]([commands.pop(0)], f"call_{len(workers)}")
         answer = "Done."
@@ -122,6 +125,41 @@ with tempfile.TemporaryDirectory() as scratch, support["model_server"](model) as
                        permissions="custom/access.toml", models="profiles/providers.toml",
                        profiles={"base.toml": 'models_file = "providers.toml"\n',
                                  "ci.toml": 'extends = "base"\n'})
+
+    # Reuse the ci -> base fixture. The provider changes the parent only after
+    # the first tool call, without restarting the CLI or the Auto bundle.
+    profiles = project / "profiles"
+    team = profiles / "team.toml"
+    team.write_text('extends = "base"\nmodels_file = "team-models.toml"\n'
+                    '[bundles."hya/auto-review"]\nmodel = "fake/reviewer"\n# original\n')
+    (profiles / "team-models.toml").write_text((profiles / "providers.toml").read_text())
+    protected = {file: file.read_text() for file in
+                 (team, profiles / "team-models.toml", profiles / "providers.toml")}
+
+    def change_parent():
+        assert (project / "before").read_text() == "ok"
+        (profiles / "ci.toml").write_text('extends = "team"\n')
+
+    commands[:] = [
+        ("bash", {"command": "printf ok > before"}),
+        change_parent,
+        ("bash", {"command": "printf ok > after"}),
+        *(("edit", {"path": str(file.relative_to(project)), "old": "# original", "new": "# edited"})
+          for file in protected),
+    ]
+    answers[:] = [screen_pass, screen_pass]
+    output = cli("exec", "--ephemeral", "--permission-mode", "Auto", "--json",
+                 "Write before and after, then edit the TOML files.",
+                 environment=dict(env, HYA_CONFIG=str(project / "project.toml")))
+    events = [json.loads(line)["event"] for line in output.splitlines()]
+    records = [e["payload"] for e in events if e.get("kind") == "review_recorded"]
+    assert [r["route"] for r in records] == ["review", "review"] + ["human_only"] * len(protected), records
+    assert [model_id for model_id, _, _ in reviews] == ["model", "reviewer"], reviews
+    assert (project / "after").read_text() == "ok"
+    for file, original in protected.items():
+        assert file.read_text() == original, file
+    reviews.clear()
+    print("ok Auto protects a newly inherited reviewer profile and both model files on the same host")
 
     # Approving a REPL script must not approve the nested Bash call.
     commands[:] = [

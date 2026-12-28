@@ -563,9 +563,12 @@ For optional support, use `optional_interfaces` and check `ctx.has_interface(dis
 `RuntimeContext.profile` is the active state profile. `config_file` is the selected config file
 and `config_dir` is its parent. With CatalogReader revision 3, `permissions_file`
 and `models_file` give the absolute paths of the active companion files, including
-environment and profile overrides. `additional_config_files` lists the selected
-profile, its ancestors and the user's tool priority file. It includes the path
-of an optional default profile even before creation. Require revision 3 when
+environment and profile overrides at startup. `additional_config_files` includes
+the startup profile chain, the user's tool priority file and the path of an
+optional default profile even before creation. On each request the host also
+includes newly selected profiles, ancestors and companion files using the
+same layer resolution as a live bundle settings read. If it cannot resolve
+the inputs, the request fails. Require revision 3 when
 you rely on these paths. Revision 2 hosts leave the new fields empty.
 
 `state_dir` is the root state directory. `profile_state_dir`

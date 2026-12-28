@@ -471,15 +471,15 @@ pub(super) struct FileLayers {
 /// Resolve the host's configuration inputs from one profile expansion.
 pub(in crate::app) fn runtime_config_files(
     cfg: &Path,
-    profile: &str,
+    profile: Option<&str>,
 ) -> anyhow::Result<(PathBuf, PathBuf, Vec<PathBuf>)> {
-    let layers = load_layers_for_profile(cfg, &[], Some(profile))?;
+    let layers = load_layers_for_profile(cfg, &[], profile)?;
     let permissions = layers.file.permissions_path(cfg, &layers.provenance);
     let models = layers.file.models_path(cfg, &layers.provenance);
     let mut profiles = layers.profile_files;
     if profiles.is_empty() {
         // Creating the optional default profile also changes configuration.
-        profiles.push(profile_path(cfg, profile)?);
+        profiles.push(profile_path(cfg, "default")?);
     }
     Ok((
         std::path::absolute(permissions)?,

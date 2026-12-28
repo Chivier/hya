@@ -77,8 +77,9 @@ Reviews can incur additional model charges.
    files require a person, even inside the project. This includes paths
    selected by `--config`, profiles or environment variables. Auto also protects
    the active profile and its parents, the user's `tool-priority.toml` and
-   the Auto bundle's own `bundles/hya/auto-review.toml`. Check
-   `hya config paths` for their locations. Headless runs decline these edits.
+   the Auto bundle's own `bundles/hya/auto-review.toml`. Before each decision
+   the host checks for changes to profile inheritance and file locations,
+   keeping the startup files protected too. Headless runs decline these edits.
    Auto rejects incomplete arguments and commands that
    target Hya's own permissions, configuration, bundles or credentials.
 2. **Quick assessment.** When the user messages fit the review budget and
