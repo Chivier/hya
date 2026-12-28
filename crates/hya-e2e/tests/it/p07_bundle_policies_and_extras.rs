@@ -592,11 +592,11 @@ async fn code_mode_only_with_tools_and_default() {
     let cfg = std::fs::read_to_string(&config_path).unwrap();
     std::fs::write(&config_path, cfg.replace("repl = false\n", "")).unwrap();
 
-    // 3. T2.52: default (`normal`) mode publishes no `repl-mode__run` and `hya/code-mode` is no longer a bundle.
+    // 3. T2.52: `normal` mode publishes no `repl-mode__run` and `hya/code-mode` is no longer a bundle.
     let cfg = std::fs::read_to_string(&config_path).unwrap();
     std::fs::write(
         &config_path,
-        cfg.replace("[tools.code]\nmode = \"with_tools\"\n", ""),
+        cfg.replace("mode = \"with_tools\"\n", "mode = \"normal\"\n"),
     )
     .unwrap();
     env.reopen().expect("reopen normal");
@@ -613,6 +613,27 @@ async fn code_mode_only_with_tools_and_default() {
     let (names, desc) = offered(&env.fake.requests()[before]);
     assert!(names.iter().any(|n| n == "read"));
     assert_eq!(desc, None);
+
+    // Without the setting, scripts are offered next to the other tools.
+    let cfg = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(
+        &config_path,
+        cfg.replace("[tools.code]\nmode = \"normal\"\n", ""),
+    )
+    .unwrap();
+    env.reopen().expect("reopen default");
+    let before = env.fake.request_count();
+    env.fake.push_scripts([text_step("DEFAULT_DONE")]);
+    let s4 = env.create_session().await.unwrap();
+    assert!(
+        env.prompt(s4, "default mode")
+            .await
+            .unwrap()
+            .error_message
+            .is_empty()
+    );
+    let (names, desc) = offered(&env.fake.requests()[before]);
+    assert!(names.iter().any(|n| n == "read") && desc.is_some());
     let listed =
         String::from_utf8_lossy(&env.backend.bundle_cli(&["bundle", "list"]).unwrap().stdout)
             .into_owned();

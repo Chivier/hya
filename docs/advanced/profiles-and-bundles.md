@@ -542,7 +542,7 @@ REPL Mode gives an agent a workspace of its own: it combines tool calls in TypeS
 | `tools.code.mode` | Tools available to the agent |
 | --- | --- |
 | `"normal"` | Standard tool calls only. This is the default of the bare kernel (`--bare`). |
-| `"with_tools"` | Regular tools plus `repl-mode__run`. This is the default. MCP servers with `exposure = "code"` expose their namespace and description for discovery. |
+| `"with_tools"` | Regular tools plus `repl-mode__run`. This is the default. MCP tools are called from scripts, and the prompt holds only the namespace and description of their server, unless you set `exposure = "direct"`. |
 | `"only"` | `repl-mode__run` is the only direct tool. File, shell, and MCP calls run through scripts. |
 
 Set `tools.code.repl = false` for the traditional Code Mode. The tool is then `code-mode__run`, and every script starts empty. The two tools are never offered together. Restart Hya after a change.

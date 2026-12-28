@@ -118,7 +118,7 @@ return { echoed, namespace: describeNamespace("echo"), found: searchTools("ping 
 
     // `normal`: without Code Mode the `code` tier is offered directly while `hidden` stays absent.
     reconfigure(&mut env, |config| {
-        config.replace("[tools.code]\nmode = \"with_tools\"\n", "")
+        config.replace("mode = \"with_tools\"\n", "mode = \"normal\"\n")
     })
     .await;
     let (first, later) = prompt(
