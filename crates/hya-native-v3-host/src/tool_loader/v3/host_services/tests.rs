@@ -17,7 +17,7 @@ async fn unconfigured_host_retains_negotiation_and_default_outcomes() {
             ("hya.native.v3.host.TurnRunner", 3, 2),
             ("hya.native.v3.host.ModelCaller", 4, 1),
             ("hya.native.v3.host.EventBus", 5, 1),
-            ("hya.native.v3.host.CatalogReader", 6, 2),
+            ("hya.native.v3.host.CatalogReader", 6, 3),
             ("hya.native.v3.host.ExtensionRegistry", 7, 1),
             ("hya.native.v3.host.ToolHost", 13, 2),
             ("hya.native.v3.host.BusyLeases", 10, 1),

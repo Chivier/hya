@@ -12,7 +12,7 @@ runtime:
     - { interface_id: 1, min_revision: 1 }
     - { interface_id: 3, min_revision: 1 }
     - { interface_id: 4, min_revision: 1 }
-    - { interface_id: 6, min_revision: 2 }
+    - { interface_id: 6, min_revision: 3 }
   crate_dir: native
   capabilities:
     - hooks

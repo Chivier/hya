@@ -561,7 +561,12 @@ and declare the same requirement in `BundleAuthor::describe`.
 For optional support, use `optional_interfaces` and check `ctx.has_interface(dispatch::host::catalog_reader::ID, 2)` before calling.
 
 `RuntimeContext.profile` is the active state profile. `config_file` is the selected config file
-and `config_dir` is its parent. `state_dir` is the root state directory. `profile_state_dir`
+and `config_dir` is its parent. With CatalogReader revision 3, `permissions_file`
+and `models_file` give the absolute paths of the active companion files, including
+environment and profile overrides. Require revision 3 in both declarations when
+you rely on these paths. Revision 2 hosts leave the new fields empty.
+
+`state_dir` is the root state directory. `profile_state_dir`
 equals `state_dir` for `default` and points to `state_dir/profiles/<profile>` for other profiles.
 Each path is an absolute Unix `OsStr` encoded as raw bytes. In Rust, reconstruct a path with
 `Path::new(OsStr::from_bytes(&context.config_file))` using `std::os::unix::ffi::OsStrExt`.

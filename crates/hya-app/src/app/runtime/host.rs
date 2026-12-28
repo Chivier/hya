@@ -41,12 +41,20 @@ pub(in crate::app) fn resolve_host_runtime_context(
         .parent()
         .context("the hya config file must have a parent directory")?
         .to_path_buf();
+    // Resolve both companions together using the same user layers as provider
+    // startup. Relative settings belong to the layer that declared them.
+    let report = config::load_existing_layers(&config_file, &[])?;
+    let permissions_file =
+        std::path::absolute(config::permissions_path_from_report(&config_file, &report))?;
+    let models_file = std::path::absolute(config::models_path_from_report(&config_file, &report))?;
     let state_dir = std::path::absolute(config::state::state_dir_path())
         .context("resolve the hya state directory")?;
     let profile_state_dir = config::state::profile_state_dir(&state_dir, &profile);
     Ok(HostRuntimeContext {
         profile,
         config_file,
+        permissions_file,
+        models_file,
         config_dir,
         state_dir,
         profile_state_dir,

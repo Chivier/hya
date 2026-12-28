@@ -254,6 +254,8 @@ pub enum HostProcessKind {
 pub struct HostRuntimeContext {
     pub profile: String,
     pub config_file: PathBuf,
+    pub permissions_file: PathBuf,
+    pub models_file: PathBuf,
     pub config_dir: PathBuf,
     pub state_dir: PathBuf,
     pub profile_state_dir: PathBuf,

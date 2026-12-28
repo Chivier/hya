@@ -781,7 +781,7 @@ message BundleDescriptor {
 // Config reads are scoped. Large catalog reads use pages and field masks.
 service CatalogReader {
   option (hya.native.v3.interface_id) = 6;
-  option (hya.native.v3.interface_revision) = 2;
+  option (hya.native.v3.interface_revision) = 3;
 
   rpc GetAgent(GetAgentRequest) returns (GetAgentResponse) {
     option (hya.native.v3.method_id) = 1;

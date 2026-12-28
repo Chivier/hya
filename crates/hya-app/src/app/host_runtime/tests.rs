@@ -206,6 +206,8 @@ async fn host_runtime_config_catalog_and_model_handoff() {
             .with_runtime_context(HostRuntimeContext {
                 profile: "default".into(),
                 config_file: config_file.clone(),
+                permissions_file: dir.join("permissions.toml"),
+                models_file: dir.join("models.toml"),
                 config_dir: dir.clone(),
                 state_dir: dir.join("state"),
                 profile_state_dir: dir.join("state"),

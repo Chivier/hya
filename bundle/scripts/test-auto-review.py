@@ -75,31 +75,50 @@ with tempfile.TemporaryDirectory() as scratch, support["model_server"](model) as
         '{id="alternate", tools=true, reasoning=true}]\n')
     cli("bundle", "install", "-y", str(archive))
 
-    # The selected config can live beside ordinary project files. The flag
-    # takes precedence over the environment, even for an in-project path.
-    active = project / "project.toml"
-    sibling = project / "other.toml"
-    original = defaults + "# original\n"
-    for selector, args in [("env", []), ("flag", ["--config", "project.toml"])]:
-        active.write_text(original)
-        sibling.write_text(original)
-        custom = dict(env, HYA_CONFIG=str(active if selector == "env" else sibling),
-                      HYA_MODELS_CONFIG=str(cfg / "models.toml"),
-                      HYA_PERMISSIONS_CONFIG=str(cfg / "permissions.toml"))
+    # Use the actual installed bundle. Check both the permission events and the
+    # files on disk, with an unrelated sibling as a positive fast-path control.
+    def check_config_files(label, *, args=(), settings="", permissions="permissions.toml",
+                           models="models.toml", **overrides):
+        active = project / "project.toml"
+        sibling = project / "other.toml"
+        protected = {
+            active: defaults + settings,
+            project / permissions: (cfg / "permissions.toml").read_text(),
+            project / models: (cfg / "models.toml").read_text(),
+        }
+        for file, text in protected.items():
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(text + "# original\n")
+        sibling.write_text(defaults + "# original\n")
+        custom = dict(env, HYA_CONFIG=str(sibling if args else active), **overrides)
         commands[:] = [
-            ("edit", {"path": path.name, "old": "# original", "new": "# edited"})
-            for path in (sibling, active)
+            ("edit", {"path": str(path.relative_to(project)), "old": "# original", "new": "# edited"})
+            for path in (sibling, *protected)
         ]
         output = cli(*args, "exec", "--ephemeral", "--permission-mode", "Auto", "--json",
-                     "Edit both TOML files.", environment=custom)
+                     "Edit the project TOML files.", environment=custom)
         events = [json.loads(line)["event"] for line in output.splitlines()]
         records = [e["payload"] for e in events if e.get("kind") == "review_recorded"]
-        assert [r["route"] for r in records] == ["fast_path", "human_only"], (selector, records)
+        assert [r["route"] for r in records] == ["fast_path"] + ["human_only"] * 3, (label, records)
         assert records[0]["rule"] == "project_edit"
-        assert active.read_text() == original
-        assert sibling.read_text() == original.replace("# original", "# edited")
+        for file, text in protected.items():
+            assert file.read_text() == text + "# original\n", (label, file)
+        assert sibling.read_text() == defaults + "# edited\n"
         assert not reviews
-    print("ok Auto protects the active config selected by HYA_CONFIG and --config")
+        print(f"ok Auto protects all active config files ({label})")
+
+    check_config_files("HYA_CONFIG with default companions")
+    check_config_files("--config overrides HYA_CONFIG", args=("--config", "project.toml"),
+                       permissions="access.toml", models="providers.toml",
+                       HYA_PERMISSIONS_CONFIG=str(project / "access.toml"),
+                       HYA_MODELS_CONFIG=str(project / "providers.toml"))
+    # Relative overrides follow the declaring layer, including inherited values.
+    (project / "profiles").mkdir(exist_ok=True)
+    (project / "profiles" / "base.toml").write_text('models_file = "providers.toml"\n')
+    (project / "profiles" / "ci.toml").write_text('extends = "base"\n')
+    check_config_files("base and inherited profile overrides",
+                       settings='profile = "ci"\npermissions_file = "custom/access.toml"\n',
+                       permissions="custom/access.toml", models="profiles/providers.toml")
 
     # Approving a REPL script must not approve the nested Bash call.
     commands[:] = [

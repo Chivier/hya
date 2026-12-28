@@ -32,10 +32,9 @@ instead of the registry ID.
 hya exec --permission-mode Auto --json "Fix the failing parser tests"
 ```
 
-The short name, the CLI flag and the optional provider compatibility
-setting require a host that supports them. On an older host with bundle
-permission modes, select `/permissions hya/auto-review/auto` in the TUI
-and omit the compatibility setting.
+Auto requires a host with CatalogReader revision 3 to identify the active
+configuration, permissions and model files. Upgrade the host if the bundle
+reports an unsupported interface.
 
 Both commands accept `Auto`, `auto` and the full mode ID
 `hya/auto-review/auto`. Hya records the full ID in the session.
@@ -74,9 +73,11 @@ Reviews can incur additional model charges.
 
 1. **Local checks.** Auto can allow ordinary project edits without a model.
    Edits to protected paths such as Git hooks, CI files and `AGENTS.md` need
-   review. Direct edits to Hya's settings require a person, including edits
-   to the active file selected by `--config` or `HYA_CONFIG` inside the project.
-   Headless runs decline them. Auto rejects incomplete arguments and commands that
+   review. Direct edits to Hya's active configuration, permissions and model
+   files require a person, even inside the project. This includes paths
+   selected by `--config`, profiles or environment variables. Check
+   `hya config paths` for their locations. Headless runs decline these edits.
+   Auto rejects incomplete arguments and commands that
    target Hya's own permissions, configuration, bundles or credentials.
 2. **Quick assessment.** When the user messages fit the review budget and
    there are no mandatory risk categories, Auto asks for a short assessment.

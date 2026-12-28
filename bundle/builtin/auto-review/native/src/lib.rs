@@ -109,7 +109,7 @@ impl BundleAuthor for AutoReview {
                 ("SessionStore", 1),
                 ("TurnRunner", 1),
                 ("ModelCaller", 1),
-                ("CatalogReader", 2),
+                ("CatalogReader", 3),
             ]
             .map(|(name, min_revision)| hs::InterfaceRequirement {
                 interface: format!("hya.native.v3.host.{name}"),
@@ -246,15 +246,14 @@ async fn review(
         append(cx, session, record).await;
         return Some((Reject, Some(feedback::TURN_INTERRUPTED.to_owned())));
     }
-    // The executing host resolves --config and HYA_CONFIG, including for
-    // requests routed to an existing daemon. Never infer its choice here.
-    let Some(config_file) = cx
+    // Only the executing host knows the active profile, layer provenance
+    // and environment overrides, especially when routing to a daemon.
+    let Some(guarded_roots) = cx
         .host()
         .runtime_context()
         .await
         .ok()
-        .map(|context| decode_path(context.config_file))
-        .filter(|path| path.is_absolute())
+        .and_then(guarded_roots)
     else {
         record["route"] = json!("deny");
         record["rule"] = json!("unavailable_config_path");
@@ -268,7 +267,7 @@ async fn review(
     };
     let cx_route = RouteContext {
         workdir: workdir.clone(),
-        guarded_roots: guarded_roots(config_file),
+        guarded_roots,
     };
     let required = match route(action, &cx_route) {
         Route::Deny(text) => {
@@ -630,9 +629,9 @@ async fn session_workdir(cx: &CallContext<'_>, session: SessionId) -> Option<Pat
     Some(std::fs::canonicalize(&workdir).unwrap_or(workdir))
 }
 
-/// Guard the active file in addition to the standard Hya directories.
-/// Its parent can be the project root, so it must not become a guarded root.
-fn guarded_roots(config_file: PathBuf) -> Vec<PathBuf> {
+/// Protect the specific files, never their shared parent (possibly the project).
+/// Missing or relative paths cannot safely identify the active configuration.
+fn guarded_roots(context: w::RuntimeContext) -> Option<Vec<PathBuf>> {
     let env = |key: &str| {
         std::env::var_os(key)
             .filter(|v| !v.is_empty())
@@ -642,10 +641,20 @@ fn guarded_roots(config_file: PathBuf) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     // An edit target is canonicalized. Keep the selected spelling too for
     // commands and for writes that only supply a path in their arguments.
-    if let Ok(resolved) = std::fs::canonicalize(&config_file) {
-        roots.push(resolved);
+    for bytes in [
+        context.config_file,
+        context.permissions_file,
+        context.models_file,
+    ] {
+        let path = decode_path(bytes);
+        if !path.is_absolute() {
+            return None;
+        }
+        if let Ok(resolved) = std::fs::canonicalize(&path) {
+            roots.push(resolved);
+        }
+        roots.push(path);
     }
-    roots.push(config_file);
     roots.extend(env("HYA_HOME"));
     roots.extend(env("XDG_CONFIG_HOME").map(|p| p.join("hya")));
     roots.extend(env("XDG_DATA_HOME").map(|p| p.join("hya")));
@@ -658,7 +667,7 @@ fn guarded_roots(config_file: PathBuf) -> Vec<PathBuf> {
     }
     roots.sort();
     roots.dedup();
-    roots
+    Some(roots)
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -673,11 +682,17 @@ mod tests {
     use hya_auto_review_core::Category::*;
 
     #[test]
-    fn custom_config_is_human_only_without_guarding_its_siblings() {
-        let project = PathBuf::from("/work/project");
+    fn active_config_and_companions_are_human_only() -> Result<(), &'static str> {
+        let mut runtime = w::RuntimeContext {
+            config_file: b"/work/project/project.toml".to_vec(),
+            permissions_file: b"/work/project/access.toml".to_vec(),
+            ..Default::default()
+        };
+        assert!(guarded_roots(runtime.clone()).is_none());
+        runtime.models_file = b"/work/project/profile/providers.toml".to_vec();
         let context = RouteContext {
-            guarded_roots: guarded_roots(project.join("project.toml")),
-            workdir: Some(project),
+            guarded_roots: guarded_roots(runtime).ok_or("absolute configuration paths required")?,
+            workdir: Some("/work/project".into()),
         };
         let edit = |name: &str| PlannedAction {
             tool: "edit".into(),
@@ -686,14 +701,17 @@ mod tests {
             arguments: Some(json!({"path": name, "old": "a", "new": "b"})),
             ..Default::default()
         };
-        assert!(matches!(
-            route(&edit("project.toml"), &context),
-            Route::HumanOnly(_)
-        ));
+        for name in ["project.toml", "access.toml", "profile/providers.toml"] {
+            assert!(
+                matches!(route(&edit(name), &context), Route::HumanOnly(_)),
+                "{name}"
+            );
+        }
         assert_eq!(
             route(&edit("other.toml"), &context),
             Route::FastAllow("project_edit")
         );
+        Ok(())
     }
 
     #[test]
