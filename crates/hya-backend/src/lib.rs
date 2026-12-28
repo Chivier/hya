@@ -225,9 +225,6 @@ async fn run_bundle_command(
     );
     cli_args::reject_bare_only_flags(&cli)?;
     validate_flag_caps(&cli, label, route.flag_caps())?;
-    if matches!(&route, bundle_cli::Route::Api { bundle, .. } if bundle == "hya/workflow") {
-        headless::preflight_project_trust(&cli)?;
-    }
     let flags = cli.run_flags()?;
     if let bundle_cli::Route::Api {
         bundle,

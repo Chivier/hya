@@ -10,7 +10,7 @@ import runpy
 import subprocess
 from advisories import render
 
-from catalog import generate, host_floor, prune, REPO, TARGETS
+from catalog import generate, host_floor, prune, REPO, RETIRED, TARGETS
 import versions
 
 
@@ -60,9 +60,14 @@ class CatalogTest(unittest.TestCase):
             self.assertEqual(art['optional_interfaces'][0]['interface_id'], 16)
             self.assertEqual(art['download_url'], REPO + '/releases/download/bundle-v1.1.0/' + art['filename'])
 
-    def test_hashline_is_historical_only(self):
+    def test_retired_bundles_are_historical_only(self):
+        for name in RETIRED:
+            with self.subTest(name):
+                self.setUp()
+                self.check_historical_only(name)
+
+    def check_historical_only(self, name):
         first = self.catalog()
-        name = 'hya/hashline'
         self.assertNotIn(name, first['bundles'])
         # The first release imports history as a list of versions, without
         # index metadata. Subsequent releases inherit the previous manifest.
@@ -83,7 +88,7 @@ class CatalogTest(unittest.TestCase):
         first['bundles']['hya/other'] = dict(versions=old)
         with self.assertRaisesRegex(ValueError, 'drop published'):
             self.catalog(first, 'bundle-v1.0.1')
-        (self.dist / 'hya--hashline-aarch64-apple-darwin.hyabundle').touch()
+        (self.dist / f"{name.replace('/', '--')}-aarch64-apple-darwin.hyabundle").touch()
         with self.assertRaisesRegex(ValueError, 'retired bundle'):
             self.catalog()
 

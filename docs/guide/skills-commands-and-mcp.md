@@ -229,25 +229,22 @@ If a name needs shortening but the server name has 46 or more characters, no ali
 
 </details>
 
-### Keeping big MCP catalogs lean with Code Mode
+### Keeping big MCP catalogs lean with REPL Mode
 
-For large catalogs, [Code Mode](../advanced/profiles-and-bundles.md) lets Hya find and call tools from sandboxed TypeScript [scripts](../reference/tools-and-bundles.md#code-mode-scripts) without sending every tool schema on every turn.
+For large catalogs, [REPL Mode](../advanced/profiles-and-bundles.md) lets Hya find and call tools from sandboxed TypeScript [scripts](../reference/tools-and-bundles.md#repl-mode-scripts) without sending every tool schema on every turn.
 
 <details class="guide-detail">
-<summary>How to expose a server through Code Mode</summary>
+<summary>How a server is exposed, and how to offer its tools directly</summary>
 
-Set `mode` under `[tools.code]` and add `exposure = "code"` to the server's existing configuration. This example uses a documentation server.
+REPL Mode is on by default, and scripts are then the way to call MCP tools: `exposure` defaults to `"code"`. To offer the tools of a server directly to the model, as Hya does with `tools.code.mode = "normal"`, set `exposure = "direct"`. This example uses a documentation server.
 
 ```toml
-[tools.code]
-mode = "with_tools"
-
 [mcp.docs]
 url = "https://mcp.example.com/mcp"
 description = "Search product documentation"
-exposure = "code"
+exposure = "direct"
 ```
 
-Hya lists the server namespace and description in the prompt. The model can discover tools and call them in parallel from a script. See the [Configuration Reference](../reference/configuration.md) for per-tool overrides.
+Without `exposure`, Hya lists only the server namespace and description in the prompt. The model can discover tools and call them in parallel from a script. See the [Configuration Reference](../reference/configuration.md) for per-tool overrides.
 
 </details>

@@ -8,7 +8,7 @@ Press `?` in an empty composer or enter `/help` to search the shortcuts and slas
 | Review permission requests | [Approval keys](#grouped-approval-keys) · [Pending requests](#cmd-requests) |
 | Resume work or correct a running turn | [Sessions](#cmd-sessions) · [Turn controls](#cmd-turns) |
 | Change a provider, model, or agent | [Models and agents](#cmd-models) |
-| Delegate work or invoke a skill | [Subagents](#cmd-subagents) · [Workflows](#cmd-workflows) · [Skills](#cmd-skills) |
+| Delegate work or invoke a skill | [Subagents](#cmd-subagents) · [Automation](#cmd-automation) · [Skills](#cmd-skills) |
 | Inspect changes or reconnect | [Git and jobs](#cmd-work) · [Server](#cmd-server) |
 | Customize your setup | [Keybindings](#customizing-shortcuts-keybind--tuitoml) · [Command templates](#custom-markdown-command-placeholders) |
 
@@ -235,7 +235,7 @@ Use `/key` to manage credentials and `/model` to select the active model. For a 
 
 </div>
 
-### Subagents, Workflows, Skills & Extensions
+### Subagents, Automation, Skills & Extensions
 
 <div class="docs-tabs" data-label="Delegation and extensions">
 
@@ -260,11 +260,10 @@ Use `/subagents select <session>` to select a helper, `/subagents pin [session]`
 
 </div>
 
-<div id="cmd-workflows" data-tab="Workflows">
+<div id="cmd-automation" data-tab="Automation">
 
 | Command | Description |
 | --- | --- |
-| `/workflow ...` (`/workflows`) | `list`, `info <name>`, `select <name>` (`use`), `run [<name>] [k=v ...]`, `state`. Quote a value that contains spaces (`bug="button stays disabled"`). Provided by `hya/workflow`. |
 | `/goal <condition>` | Work on `<condition>` in the open session until the goal's independent reviewer confirms it. `/goal` or `/goal status` shows the run or its outcome; `/goal stop` stops it. One goal per session. Provided by `hya/goal`. |
 | `/loop <target> [--budget <n>] [--until <cmd> \| --while <cmd>]` | Run `hya loop` from the open session, with its agent, model, and working directory. `--until` and `--while` take the rest of the line as the shell command. `/loop status` and `/loop stop` read and stop the run. Provided by `hya/loop`. |
 | `/plan <request>` | Plan `<request>` with the read-only `hya-plan` agent in a child session. When you approve the plan, the open session's own agent implements it. `/plan status` and `/plan stop` read and stop the run. Provided by `hya/plan`. |

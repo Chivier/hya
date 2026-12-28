@@ -1,4 +1,4 @@
-# Profiles, Bundles & Code Mode
+# Profiles, Bundles & REPL Mode
 
 Choose which packages to install, keep settings and sessions separate, and control how Hya calls tools.
 
@@ -6,9 +6,9 @@ Choose which packages to install, keep settings and sessions separate, and contr
 | --- | --- |
 | Install an official set of packages | [Distribution profiles](#distribution-profiles-installing-official-bundles) |
 | Keep review and development sessions separate | [Configuration profiles](#configuration-profiles-profilestoml) |
-| Add a provider, skill, or workflow | [Manage bundles](#2-managing-hyabundle-packages) |
+| Add a provider, skill, or command | [Manage bundles](#2-managing-hyabundle-packages) |
 | Try a different set of tools for one run | [Per-run selection](#3-per-run-bundle-selection---bundles) |
-| Combine multiple tool calls in TypeScript | [Code Mode](#4-programmatic-code-mode-toolscodemode) |
+| Combine multiple tool calls in TypeScript | [REPL Mode](#4-programmatic-repl-mode-toolscodemode) |
 
 ## 1. Distribution profiles vs Configuration profiles
 
@@ -27,7 +27,7 @@ Choose one collection to install. You can add packages later without reinstallin
 
 <div id="dist-default" data-tab="Default">
 
-Start here for everyday development. The default set includes the coding tools, TUI, model providers, workspace files, networking, subagents, and goal, loop, and workflow automation.
+Start here for everyday development. The default set includes the coding tools, TUI, model providers, workspace files, networking, subagents, and goal and loop automation.
 
 ```sh
 hya bundle install --profile default -y
@@ -36,9 +36,11 @@ hya bundle install --profile default -y
 <details class="guide-detail">
 <summary>What the default collection includes</summary>
 
-**21** official first-party bundles (core agents/skills/commands, TUI components, Anthropic/Google/OpenAI/Grok providers + OpenAI OAuth, coding extras, workspace files, multi-agent, network, agent channels, goal, loop, workflow, plan, compaction, session title, and direct shell).
+**20** official first-party bundles (core agents/skills/commands, TUI components, Anthropic/Google/OpenAI/Grok providers + OpenAI OAuth, coding extras, workspace files, multi-agent, network, agent channels, goal, loop, plan, compaction, session title, and direct shell).
 
 `hya/hashline` is temporarily deprecated and disabled, including for existing installations. The built-in file tools remain available without a bundle.
+
+`hya/workflow` was removed, and an installed copy no longer loads after you update Hya. Use [scripts for multi-stage work](../guide/subagents-and-workflows.md#multi-stage-work-with-scripts).
 
 </details>
 
@@ -84,11 +86,11 @@ A named profile stores settings that differ from your base `config.toml`. To cre
 
 <div id="profile-create" data-tab="Create">
 
-This example enables Code Mode and disables web fetching for the review profile. It uses the `review` preset from `permissions.toml`. Define that [permission preset](../guide/projects-and-permissions.md#rules-file) first or omit the `permission_preset` line. Replace the model IDs with models you have configured.
+This example enables REPL Mode and disables web fetching for the review profile. It uses the `review` preset from `permissions.toml`. Define that [permission preset](../guide/projects-and-permissions.md#rules-file) first or omit the `permission_preset` line. Replace the model IDs with models you have configured.
 
 ```toml
 #:schema https://hya.ed-aisys.com/schema/v3/profile.json
-description = "Strict read-heavy code review profile with Code Mode enabled"
+description = "Strict read-heavy code review profile with REPL Mode enabled"
 extends = "default"
 permission_preset = "review"
 reasoning = "high"
@@ -258,7 +260,7 @@ Use `hya --profile <name>` to open a local profile. `hya attach` expects an expl
 
 ## 2. Managing `.hyabundle` packages
 
-A `.hyabundle` archive can include agents, skills, commands, workflows, JavaScript, TypeScript or native ABI v3 tools, model providers, and TUI extensions.
+A `.hyabundle` archive can include agents, skills, commands, JavaScript, TypeScript or native ABI v3 tools, model providers, and TUI extensions.
 
 ### Find and install bundles
 
@@ -266,7 +268,7 @@ Search the remote registry for a package. An empty search string lists the full 
 
 ```sh
 hya bundle search --remote ""
-hya bundle search --remote workflow
+hya bundle search --remote network
 ```
 
 <div class="docs-tabs" data-label="Bundle source and scope">
@@ -276,7 +278,7 @@ hya bundle search --remote workflow
 Install an official package by ID.
 
 ```sh
-hya bundle install hya/workflow -y
+hya bundle install hya/network -y
 ```
 
 To pin a version from a configured registry, supply the version and registry name. Replace the example ID and `acme` with your own values.
@@ -485,10 +487,10 @@ Pass `--bundles <SPEC>` or set `HYA_BUILTIN_BUNDLES` to try a selection for one 
 
 <div id="select-include" data-tab="Include only">
 
-Start from an empty set and add the workflow bundle, TUI preset, and OpenAI provider.
+Start from an empty set and add the multi-agent bundle, TUI preset, and OpenAI provider.
 
 ```sh
-hya --bundles workflow,tui,provider-openai
+hya --bundles multi-agent,tui,provider-openai
 ```
 
 Short names such as `network` resolve to `hya/network`. Presets include `static`, `tui`, and `providers`.
@@ -533,27 +535,29 @@ disable = ["hya/network", "hya/session-title"]
 
 </details>
 
-## 4. Programmatic Code Mode (`tools.code.mode`)
+## 4. Programmatic REPL Mode (`tools.code.mode`)
 
-Code Mode lets an agent combine tool calls in a TypeScript script and return a short result. For example, it can search several files in parallel, filter the matches, and send only the relevant lines back to the model.
+REPL Mode gives an agent a workspace of its own: it combines tool calls in TypeScript scripts, keeps data and functions in variables for later scripts, and returns only a short result. For example, it can search several files in parallel, filter the matches, and send only the relevant lines back to the model.
 
 | `tools.code.mode` | Tools available to the agent |
 | --- | --- |
-| `"normal"` | Standard tool calls only. This is the default. |
-| `"with_tools"` | Regular tools plus `code-mode__run`. MCP servers with `exposure = "code"` expose their namespace and description for discovery. |
-| `"only"` | `code-mode__run` is the only direct tool. File, shell, and MCP calls run through scripts. |
+| `"normal"` | Standard tool calls only. This is the default of the bare kernel (`--bare`). |
+| `"with_tools"` | Regular tools plus `repl-mode__run`. This is the default. MCP tools are called from scripts, and the prompt holds only the namespace and description of their server, unless you set `exposure = "direct"`. |
+| `"only"` | `repl-mode__run` is the only direct tool. File, shell, and MCP calls run through scripts. |
+
+Set `tools.code.repl = false` for the traditional Code Mode. The tool is then `code-mode__run`, and every script starts empty. The two tools are never offered together. Restart Hya after a change.
 
 **Project boundaries and permission checks still apply to every nested call.** Choose a configuration below and merge it into `~/.config/hya/config.toml`. Update existing sections in place.
 
-<div class="docs-tabs" data-label="Code Mode configuration">
+<div class="docs-tabs" data-label="REPL Mode configuration">
 
 <div id="code-basic" data-tab="Basic setup">
 
-Enable scripts alongside regular tools. To route all tool calls through scripts, change `"with_tools"` to `"only"`.
+Scripts are available alongside regular tools without any configuration. To turn them off, set `"normal"`. To route all tool calls through scripts, set `"only"`.
 
 ```toml
 [tools.code]
-mode = "with_tools"
+mode = "normal"
 ```
 
 </div>
@@ -601,4 +605,4 @@ Filter large responses in the script before returning the result to the model.
 
 </details>
 
-See [Code Mode scripts](../reference/tools-and-bundles.md#code-mode-scripts) for the full script API and its limits, and [Developing & Publishing Bundles](../developers/bundles.md) to author your own `.hyabundle` packages.
+See [REPL Mode scripts](../reference/tools-and-bundles.md#repl-mode-scripts) for the full script API and its limits, and [Developing & Publishing Bundles](../developers/bundles.md) to author your own `.hyabundle` packages.

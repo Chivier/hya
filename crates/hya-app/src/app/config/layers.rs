@@ -107,7 +107,7 @@ toml_structs! {
     }
     struct CatalogScopesFile { directory_max: Option<usize>, project_max: Option<usize>, idle_ttl_secs: Option<u64> }
     struct ToolsConfig { code: CodeToolConfig }
-    struct CodeToolConfig { mode: CodeMode, judge: Option<CodeJudgeConfig> }
+    struct CodeToolConfig { mode: Option<CodeMode>, repl: Option<bool>, judge: Option<CodeJudgeConfig> }
     struct ContextFile { token_accounting: Option<TokenAccountingMode>, compact_max_context: Option<u32> }
 }
 
@@ -134,30 +134,33 @@ fn depth3<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<[NonZeroU32;
         })
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CodeMode {
-    #[default]
     Normal,
     WithTools,
     Only,
 }
 impl CodeMode {
     #[cfg(feature = "code-mode")]
-    pub const TOOL: &'static str = hya_code_mode::code_mode::TOOL_NAME;
+    #[must_use]
+    pub fn tool(repl: bool) -> &'static str {
+        hya_code_mode::code_mode::tool_name(repl)
+    }
 
     /// Startup and reload must agree on whether to expose the code tool.
     /// Explicitly requested execution must never degrade to a different tool set.
-    pub fn active_tool(self, pure: bool) -> anyhow::Result<Option<&'static str>> {
+    pub fn active_tool(self, repl: bool, pure: bool) -> anyhow::Result<Option<&'static str>> {
         if pure || self == Self::Normal {
             return Ok(None);
         }
         #[cfg(feature = "code-mode")]
         {
-            Ok(Some(Self::TOOL))
+            Ok(Some(Self::tool(repl)))
         }
         #[cfg(not(feature = "code-mode"))]
         {
+            let _ = repl;
             anyhow::bail!(
                 "tools.code.mode requires an application built with the code-mode feature"
             )

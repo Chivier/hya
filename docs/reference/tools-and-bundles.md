@@ -2,9 +2,9 @@
 
 Look up tool permissions, check what each agent can use, and find the bundle that provides a tool.
 
-Jump to [Code Mode](#code-mode-scripts), [background jobs](#background-jobs), [bundle tools](#full-mode-tools-from-official-bundles), [agent roles](#built-in-agent-roles) or [registry profiles](#official-bundle-profiles).
+Jump to [REPL Mode](#repl-mode-scripts), [background jobs](#background-jobs), [bundle tools](#full-mode-tools-from-official-bundles), [agent roles](#built-in-agent-roles) or [registry profiles](#official-bundle-profiles).
 
-## Core `hya-bare` tools & Code Mode
+## Core `hya-bare` tools & REPL Mode
 
 These tools live in the core runtime and are available even under `hya --bare` (`profile = "bare"`).
 
@@ -27,7 +27,7 @@ These tools live in the core runtime and are available even under `hya --bare` (
 | --- | --- | --- |
 | `bash` | Ask *(alias `shell`)* | Run a shell command (`command`, optional `cwd`, `timeout`, `background`, `service`, `tty`, `notify`), enforcing output caps and `--time-budget` supervision. With `background: true` it starts a background job and returns at once. Use `service: true` to keep it running after headless exit. |
 | `job` | Allow; Ask for `input` | List, wait for, stop, or type into the session's background jobs, and list, wait for, or stop its [detached tool executions](#detached-tool-executions) (`op`: `list`, `wait`, `stop`, `input`; optional `ids`, `timeout`, `text`). `list` identifies services. |
-| `code-mode__run` | Ask *(opt-in)* | Run a traced async TypeScript program that finds and calls other tools (see [Code Mode scripts](#code-mode-scripts)). Enable via `[tools.code]` in [Configuration Reference](configuration.md#toolscode-and-toolscodejudge). |
+| `repl-mode__run` | Ask | Run a traced async TypeScript program that finds and calls other tools (see [REPL Mode scripts](#repl-mode-scripts)). On by default, except in the bare kernel. Change it with `[tools.code]` in [Configuration Reference](configuration.md#toolscode-and-toolscodejudge). |
 
 </div>
 
@@ -43,14 +43,14 @@ These tools live in the core runtime and are available even under `hya --bare` (
 
 </div>
 
-### Code Mode scripts
+### REPL Mode scripts
 
-A `code-mode__run` script is the body of an async TypeScript function. The tool
-description names the MCP namespaces behind Code Mode and, with
+A `repl-mode__run` script is the body of an async TypeScript function. The tool
+description names the MCP namespaces behind REPL Mode and, with
 `tools.code.mode = "only"`, the tools that only scripts can call. Scripts look up
 everything else at run time:
 
-<div class="docs-tabs" data-label="Code Mode script API">
+<div class="docs-tabs" data-label="REPL Mode script API">
 
 <div id="tools-api-discovery" data-tab="Discovery">
 
@@ -78,6 +78,7 @@ everything else at run time:
 | --- | --- |
 | `await agent({agent, prompt, ...})` or `agents.run(...)` | Run a child agent. Available when the agent has the `task` tool. |
 | `await models.classify({state, questions})` | Ask the [configured classifier](configuration.md#toolscode-and-toolscodejudge). |
+| `await artifact(text, mediaType?)` | Store text in the host-owned artifact store and return `{uri, media_type, bytes}` without granting filesystem access. The body is limited to 2 MiB. |
 | `args`, `text(value)`, `console.log(...)`, `return value` | The call's `args` and the script's output. |
 
 </div>
@@ -91,7 +92,8 @@ A tool that is itself named `search`, `call`, `call_async` or `get_result` keeps
 name and hides that helper. `searchTools` and `tools.<name>` still work.
 
 File and shell tools resolve to `{title, output, metadata}`, where `output` is the text
-of a direct call. Before a script runs, Hya checks tool names and literal arguments for
+of a direct call, which is cut when it is long. A foreground `bash` result also has `text`:
+the complete output, up to 16 MiB, without the status line. Before a script runs, Hya checks tool names and literal arguments for
 unknown or missing keys. Each tool validates its other input itself, after
 `tool.execute.before` hooks. When a script ends, fails or times out, its running calls are
 dropped and calls still waiting for a slot never start. The trace marks the first kind
@@ -99,12 +101,52 @@ dropped and calls still waiting for a slot never start. The trace marks the firs
 
 </details>
 
+#### Variables between scripts
+
+The scripts of a session share a REPL. Top-level variables, functions and classes of one
+script are available to the next, also after a script fails, times out or is interrupted:
+
+```ts
+// First script
+const log = await tools.bash({ command: "cargo test 2>&1" });
+const failed = () => log.text.split("\n").filter((l) => l.endsWith("FAILED"));
+return failed().length;
+
+// A later script reads the same output without another run
+return failed().slice(0, 5);
+```
+
+- A name can be declared again, also when it was a `const`. Variables inside a block or a
+  function end with it. `var` belongs to the whole script.
+- Names of the script API and of JavaScript built-ins, such as `text`, `args` or `Map`, last
+  for one script. The result lists them.
+- A call that is still running when its script ends is stopped. A promise or a handle kept
+  from it cannot be awaited later: that script fails at once.
+- `{reset: true}` as the input of `repl-mode__run` clears the REPL.
+
+The variables live in the memory of the Hya process and hold no file, network or process
+access. They are not part of the session history: a restart or a fork starts empty, and
+`/undo` does not change them. Hya also drops them after 30 minutes without a script, when
+32 other sessions used a REPL more recently, or when they take more than 90% of the 128 MiB
+limit. The first result afterwards says `REPL: started empty`.
+
+While a script of the session is still running, for example after a steering message moved it
+to the background, a new script runs in an empty REPL of its own and its result says so.
+
+Set `tools.code.repl = false` to start every script empty. The tool is then called
+`code-mode__run`, as it was before it kept variables. Hya offers one of the two, never both, so
+a bundle resource view must name the one you use. Permission rules for `code-mode__run` also
+apply to `repl-mode__run`, but not the other way round.
+
+Saved scripts and traces of both modes are in `scripting/` next to `config.toml`. Hya moves a
+directory with the former name, `code-mode/`, there once.
+
 A first line such as `// @options: {"timeout_ms": 60000}` changes the limits of one run:
 
 | Option | Default | Maximum | Limit |
 | --- | --- | --- | --- |
 | `timeout_ms` | `1800000` | `3000000` | Run time of the script. |
-| `max_output_chars` | `3000` | `3600` | Output returned to the model. Longer output keeps its start and end. |
+| `max_output_chars` | `8000` | `8000` | Output returned to the model. Longer output keeps its start and end, and up to 2 MiB of it is stored under the `artifact://` URI in the result. |
 | `max_concurrency` | `32` | `256` | Calls running at once. Further calls wait for a free slot. |
 
 A script can have up to 10,000 unfinished calls. One more throws an error, because it
@@ -153,7 +195,7 @@ its input is rejected before the tool starts, a hook blocks it or permission is 
 returns its error without waiting for other calls; it waits only for a free slot when its
 batch already runs as many calls at once as the configured
 [concurrency limits](../advanced/tuning.md#default-admission-pools-by-session-depth) allow.
-Nested calls from one Code Mode program or native tool call follow the same dependency rules.
+Nested calls from one REPL Mode program or native tool call follow the same dependency rules.
 
 </details>
 
@@ -315,7 +357,7 @@ contain `ranked` instead.
 <details class="guide-detail">
 <summary>When the usual output limits apply</summary>
 
-Small results, explicit file reads, direct user shell commands, Code Mode's
+Small results, explicit file reads, direct user shell commands, REPL Mode's
 internal calls and the Actions view keep their existing behavior. If storage
 is unavailable, the output exceeds 16 MiB or the model has no `read` tool, the
 usual output limits apply. A text-only MCP result below the preview limit always
@@ -701,17 +743,16 @@ See [Subagents & Workflows](../guide/subagents-and-workflows.md) for usage patte
 
 </div>
 
-### `hya/plan`, `hya/network` & `hya/workflow`
+### `hya/plan`, `hya/goal` & `hya/network`
 
 <div class="docs-tabs" data-label="Planning and network tools">
 
-<div id="tools-plan-planning-workflows" data-tab="Planning & workflows">
+<div id="tools-plan-planning-goals" data-tab="Planning & goals">
 
 | Tool | Bundle | Default permission | What it does |
 | --- | --- | --- | --- |
 | `plan_exit` | `hya/plan` | Interactive *(alias `plan`)* | Show the user the full text of the required `plan` argument and ask for approval (auto-hidden in headless runs). In a `/plan` run, approval starts the implementation by the session's own agent. In a session that runs `hya-plan` itself, the tool cannot switch agents: switch with `/agent` after approving. In any other session, approval tells the agent to implement the plan. |
 | `goal_complete` | `hya/goal` | Allow | Submit a completion report for the active goal. The tool acknowledges receipt. After the worker ends its turn, the reviewer checks the workspace against the goal and the latest report. Fails if the session has no active goal. |
-| `workflow` | `hya/workflow` | Allow / Ask | Inspect or run multi-stage `*.hya.md` Workflow DAGs (`list`, `info`, `select`, `run`, `state`). |
 
 </div>
 
@@ -764,9 +805,9 @@ The restricted roles list the tools they may use, so a bundle installed later ad
 </details>
 
 <details class="guide-detail">
-<summary>Private agents used by built-in workflows</summary>
+<summary>Private agents used by built-in features</summary>
 
-Internal private agents — `hya-title` in `hya/core-agents`, `hya-goal-guide` and `hya-goal-verifier` in `hya/goal`, `hya-loop-verifier` in `hya/loop`, and `hya-pir-*` in `hya/workflow` — run automatically behind session titling, `hya goal`, `hya loop`, and `plan-impl-review`.
+Internal private agents — `hya-title` in `hya/core-agents`, `hya-goal-guide` and `hya-goal-verifier` in `hya/goal`, and `hya-loop-verifier` in `hya/loop` — run automatically behind session titling, `hya goal`, and `hya loop`.
 
 </details>
 
@@ -786,12 +827,12 @@ Replace `minimal` with the desired profile name. Each built-in bundle can be ena
 
 | Profile | Count | Included bundles |
 | --- | ---: | --- |
-| **`default`** | **21** | All 21 first-party bundles listed in [the catalog below](#all-21-bundles-in-default). |
+| **`default`** | **20** | All 20 first-party bundles listed in [the catalog below](#all-20-bundles-in-default). |
 | **`minimal`** | **11** | `hya/core-agents`, `hya/core-skills`, `hya/core-commands`, `hya/basic-tui-components`, `hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`, `hya/openai-oauth`, `hya/coding-extras`, `hya/workspace-files`. |
 | **`providers`** | **5** | `hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`, `hya/openai-oauth`. |
 | **`tui`** | **4** | `hya/core-agents`, `hya/core-skills`, `hya/core-commands`, `hya/basic-tui-components`. |
 
-### All 21 bundles in `default`
+### All 20 bundles in `default`
 
 <div class="docs-tabs" data-label="Default bundle catalog">
 
@@ -817,7 +858,6 @@ Replace `minimal` with the desired profile name. Each built-in bundle can be ena
 | `hya/plan` | Native ABI v3 + TUI v2 | Read-only `hya-plan` agent, `plan_exit` approval tool, `/plan` command, and plan card renderer. |
 | `hya/goal` | Native ABI v3 + TUI v2 | Autonomous `hya goal` driver, `goal_complete` tool, `hya-goal-verifier` reviewer agent, `/goal` command, and goal skills. |
 | `hya/loop` | Native ABI v3 + TUI v2 | Autonomous `hya loop` (`--until` / `--while`) driver, `hya-loop-verifier` agent, planner, and `/loop` command. |
-| `hya/workflow` | Native ABI v3 + TUI v2 | Durable `*.hya.md` Workflow DAG engine, `workflow` tool, `hya workflow` CLI, `/workflow` TUI pane, and `plan-impl-review`. |
 
 </div>
 
@@ -846,7 +886,7 @@ Replace `minimal` with the desired profile name. Each built-in bundle can be ena
 
 </div>
 
-Historical `hya/hashline` releases remain in the registry, but the bundle is temporarily disabled.
+Historical `hya/hashline` and `hya/workflow` releases remain in the registry, but Hya does not load them. `hya/hashline` is temporarily disabled. `hya/workflow` was replaced by [scripts](../guide/subagents-and-workflows.md#multi-stage-work-with-scripts).
 
 ---
 
@@ -887,7 +927,7 @@ Install a selected package with `hya bundle install <id> -y`. See [Authoring & P
 
 | Bundle ID | Runtime | What it adds |
 | --- | --- | --- |
-| `hya/argus-example` / `hya/cli-driver-example` | Native / JS | Reference SDK example bundles demonstrating custom tools, CLI drivers, and Native ABI v3 bindings. |
+| `hya/cli-driver-example` | Native ABI v3 | Reference SDK example bundle demonstrating a CLI driver. |
 
 </div>
 

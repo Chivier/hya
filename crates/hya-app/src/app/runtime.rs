@@ -145,7 +145,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
 ) -> anyhow::Result<BuiltSessionEngine<S>> {
     let (process_model, mut settings) = tool_config;
     let code_mode = settings.code_mode();
-    let code_tool = code_mode.active_tool(options.pure)?;
+    let code_tool = code_mode.active_tool(settings.code_repl(), options.pure)?;
     let startup_providers = settings.startup_providers.take();
     let store = settings
         .file

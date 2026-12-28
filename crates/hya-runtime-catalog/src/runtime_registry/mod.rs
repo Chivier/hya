@@ -940,7 +940,11 @@ impl RuntimeSource {
                 }
             }
             for dp in hook.declared_points() {
-                if !entry.admits(dp) {
+                // A bundle's own point is one that others implement, not an export.
+                let own = dp
+                    .split_once(':')
+                    .is_some_and(|(owner, _)| owner == self.id.configured_id);
+                if own || !entry.admits(dp) {
                     continue;
                 }
                 let point = format!("hya.hook/{dp}");
@@ -6961,6 +6965,34 @@ mod tests {
             permission_modes: Vec::new(),
             tui: None,
         }
+    }
+
+    #[test]
+    fn a_hook_point_needs_a_mount_only_in_the_bundles_that_implement_it() {
+        let source = |id: &str| {
+            RuntimeSource::new(
+                RuntimeSourceId::bundle(id),
+                [1; 32],
+                Arc::new(()),
+                Vec::new(),
+            )
+            .with_explicit_mounts(true)
+            .with_native_integrations(
+                vec![HookEntry::new(Arc::new(RecordingHook {
+                    id: "hook",
+                    label: "hook",
+                    points: Vec::new(),
+                    declared: vec!["acme/owner:spawn".into()],
+                    log: Arc::default(),
+                }))],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+        let publish = |id: &str| registry().refresh(|c| c.upsert_sources(vec![source(id)]));
+        assert!(publish("acme/owner").is_ok());
+        assert!(publish("acme/implementer").is_err());
     }
 
     #[tokio::test]

@@ -120,6 +120,20 @@ async fn host_update_covers_every_official_bundle() {
     let next = release(&root, "other", "2.0.0", &[], false);
     bundle(&root, "other", &[other, next], "local");
 
+    // This version does not load `hya/workflow`, which an earlier one installed.
+    let retired = cwd.join("retired");
+    write(
+        &retired.join("bundle.yaml"),
+        "kind: Bundle\nschema_version: 2\nidentity: { id: hya/workflow, version: 0.2.8, publisher: hya }\nassets: [{ id: note, path: note.txt }]\n",
+    );
+    write(&retired.join("note.txt"), "note");
+    cli(&["pack", "retired", "retired.hyabundle"])
+        .await
+        .unwrap();
+    cli(&["install", "-y", "retired.hyabundle"]).await.unwrap();
+    let refused = cli(&["enable", "hya/workflow"]).await.unwrap_err();
+    assert!(refused.to_string().contains("retired"), "{refused:#}");
+
     let plan = cwd.join("plan.json");
     let update = async |mode: &str, registry: &str| {
         for args in [
@@ -153,7 +167,11 @@ async fn host_update_covers_every_official_bundle() {
             .into_iter()
             .map(|r| {
                 (
-                    r.bundle_id.trim_start_matches("acme/").to_owned(),
+                    r.bundle_id
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
                     r.version,
                 )
             })
@@ -168,6 +186,7 @@ async fn host_update_covers_every_official_bundle() {
             ("pinned", "1.0.0"),
             ("unmet", "1.0.0"),
             ("unsigned", "1.0.0"),
+            ("workflow", "0.2.8"),
         ]
         .map(|(name, version)| (name.to_owned(), version.to_owned()))
         .into()
@@ -179,20 +198,21 @@ async fn host_update_covers_every_official_bundle() {
         ("acme/unsigned", "requires a Sigstore bundle"),
         ("acme/unmet", "acme/missing"),
         ("acme/pinned", "requires acme/enabled@1.0.0"),
+        ("hya/workflow", "hya bundle remove hya/workflow"),
     ] {
         assert!(skipped[id].contains(reason), "{skipped:?}");
     }
-    assert_eq!(skipped.len(), 3, "{skipped:?}");
+    assert_eq!(skipped.len(), 4, "{skipped:?}");
     let reg = admin::open_registry().await.unwrap();
     assert_eq!(
         reg.disabled_bundle_ids("default").await.unwrap(),
         std::collections::BTreeSet::from(["acme/disabled".to_owned()])
     );
 
-    assert_eq!(update("all", url.as_str()).await.len(), 3);
+    assert_eq!(update("all", url.as_str()).await.len(), 4);
     assert_eq!(versions().await, expected("2.0.0"));
 
     // An unreachable registry leaves the bundles alone and does not fail the host update.
-    assert_eq!(update("profile", "http://127.0.0.1:1/").await.len(), 6);
+    assert_eq!(update("profile", "http://127.0.0.1:1/").await.len(), 7);
     assert_eq!(versions().await, expected("2.0.0"));
 }

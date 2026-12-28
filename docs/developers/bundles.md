@@ -1,6 +1,6 @@
 # Creating & Publishing Bundles (.hyabundle)
 
-Package agents, skills, commands, workflows and executable extensions in a `.hyabundle` archive. Develop from a directory, verify the package locally, then publish it to a static HTTPS registry.
+Package agents, skills, commands and executable extensions in a `.hyabundle` archive. Develop from a directory, verify the package locally, then publish it to a static HTTPS registry.
 
 [Build your first bundle](#quickstart-your-first-bundle) · [Manifest fields](#bundleyaml-manifest--descriptors) · [Verify and pack](#verifying--packing) · [Test a registry](#bundle-local)
 
@@ -60,7 +60,7 @@ Look for `acme/sql-helper` at version `1.0.0`. See the [single-file example](../
 
 <div id="bundle-multi" data-tab="Multiple files">
 
-Save this manifest as `review-pack/bundle.yaml`. Create the referenced skill, command, prompt and workflow before verifying it. The optional `check.command` in this example runs Bun.
+Save this manifest as `review-pack/bundle.yaml`. Create the referenced skill, command and prompt before verifying it. The optional `check.command` in this example runs Bun.
 
 ```yaml
 kind: Bundle
@@ -85,8 +85,6 @@ agents:
     model_policy: { category: deep, reasoning: high }
     resource_view:
       allow: [harness:tool/read, harness:tool/grep, harness:tool/skill, review-checklist]
-assets:
-  - { id: review-flow, path: workflows/review-flow.hya.md }
 ```
 
 <details class="guide-detail">
@@ -97,11 +95,10 @@ review-pack/
 ├── bundle.yaml
 ├── skills/review-checklist/SKILL.md
 ├── commands/review-pr.md
-├── prompts/reviewer.md
-└── workflows/review-flow.hya.md
+└── prompts/reviewer.md
 ```
 
-Use [Authoring Skills, Commands & Workflows](authoring-skills-and-workflows.md) to create the resources. Match the workflow name to the asset ID `review-flow`.
+Use [Authoring Skills, Commands & Workflows](authoring-skills-and-workflows.md) to create the resources.
 
 </details>
 
@@ -121,7 +118,7 @@ Choose one `runtime.kind`. Any runtime can include a [TUI extension](tui-extensi
 
 <div id="bundle-static" data-tab="Static">
 
-Use the default `static` runtime for agents, skills, commands, workflows, channel templates, MCP configuration and standalone TUI bundles. The runtime loads declarative files without starting an extra process. Publish with `target: any`.
+Use the default `static` runtime for agents, skills, commands, channel templates, MCP configuration and standalone TUI bundles. The runtime loads declarative files without starting an extra process. Publish with `target: any`.
 
 </div>
 
@@ -161,7 +158,6 @@ my-bundle/
 ├── agents/<agent-id>.md        # Standalone Markdown agents (or prompts/*.md)
 ├── skills/<skill-id>/SKILL.md  # On-demand skills (<= 256 KiB each)
 ├── commands/<cmd-id>.md        # Slash command templates
-├── workflows/<id>.hya.md       # Workflows (listed under `assets:` with id = workflow name)
 ├── tui/main.ts                 # TUI extension entrypoint (@hya/tui-sdk v2, listed in `assets:`)
 ├── src/index.ts                # JS runtime entrypoint (self-contained single file for `managed`)
 └── native/                     # Rust cdylib crate (`hya-bundle-sdk`, `abi_version: 3`)
@@ -207,7 +203,7 @@ my-bundle/
 | --- | --- |
 | `resources` | `{ tools, hooks, mcp, skills, commands }` entries (`{ id, path, aliases?, overrides? }`). |
 | `agents` | List of `{ path: "agents/<id>.md" }` files or inline agent definitions (`id`, `role`, `prompt`, `model_policy`, `resource_view`, `can_spawn`, `handoff`, `hook_refs`). |
-| `assets` | Runtime data files (`[{ id, path }]`): JSON schemas, TUI sources, `workflows/<id>.hya.md`, and `channels/<id>.yaml`. |
+| `assets` | Runtime data files (`[{ id, path }]`): JSON schemas, TUI sources, and `channels/<id>.yaml`. |
 | `tui` | `{ api_version: 2, entry: "tui/main.ts", sdk: "2.1.0", permissions: [...] }` ([guide](tui-extensions.md)). |
 
 </div>
@@ -478,7 +474,7 @@ After editing project files, run `hya bundle refresh` or `hya server reload`. Us
 <details class="guide-detail">
 <summary>Which sessions pick up changes?</summary>
 
-Installing, upgrading, or removing a `.hyabundle` publishes a new immutable runtime generation into the running daemon automatically (and editing project bundles or TOML configs on disk can be picked up immediately via `hya bundle refresh`, `hya server reload`, or `/reload` in the TUI). Active sessions and subagents they spawn stay pinned to their old generation — including native ABI v3 `cdylib` instances, `ProjectionReducer`s, tools, commands, skills, and TUI extensions — while newly created sessions, interrupted-and-restarted sessions, and explicitly `/reload`ed sessions pick up the new generation cleanly. Use `hya --bundles <spec>` for per-run selection or `hya --bare` to disable all bundles (see [Bundle Profiles & Code Mode](../advanced/profiles-and-bundles.md)).
+Installing, upgrading, or removing a `.hyabundle` publishes a new immutable runtime generation into the running daemon automatically (and editing project bundles or TOML configs on disk can be picked up immediately via `hya bundle refresh`, `hya server reload`, or `/reload` in the TUI). Active sessions and subagents they spawn stay pinned to their old generation — including native ABI v3 `cdylib` instances, `ProjectionReducer`s, tools, commands, skills, and TUI extensions — while newly created sessions, interrupted-and-restarted sessions, and explicitly `/reload`ed sessions pick up the new generation cleanly. Use `hya --bundles <spec>` for per-run selection or `hya --bare` to disable all bundles (see [Bundle Profiles & REPL Mode](../advanced/profiles-and-bundles.md)).
 
 </details>
 

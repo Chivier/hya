@@ -398,6 +398,11 @@
         "mode": {
           "$ref": "#/$defs/CodeMode"
         },
+        "repl": {
+          "type": "boolean",
+          "default": true,
+          "description": "Keep the variables of a script for the later scripts of the session (`repl-mode__run`). `false` starts every script empty (`code-mode__run`). A change applies after a restart."
+        },
         "judge": {
           "anyOf": [
             {
@@ -428,7 +433,7 @@
           "description": "The tool is the only one offered; the others are called from programs."
         }
       ],
-      "description": "`tools.code.mode`: whether built-in agents get the code-mode tool, a tool\nthat runs a JavaScript program calling the agent's other tools."
+      "description": "`tools.code.mode`: whether built-in agents get the script tool, which\nruns TypeScript programs that call the agent's other tools."
     },
     "CodeJudgeConfig": {
       "type": "object",

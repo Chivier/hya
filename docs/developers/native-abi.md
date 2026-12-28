@@ -15,7 +15,7 @@ Use a native bundle for high-frequency tools, durable projection state or direct
 - **Durable event-sourced state** folded directly into `SessionInfo.extensions` via a deterministic `ProjectionReducer`.
 - **Deep runtime integration** such as custom upstream LLM wire codecs (`provider.Protocol`), context compaction (`bundle.Rewriter`), depth-tiered stream admission, or fenced multi-agent orchestration.
 
-If you only need prompt templates, `*.hya.md` workflows, or a quick TypeScript hook, start with [skills and workflows](authoring-skills-and-workflows.md) or [Plugins & Hooks](plugins-and-hooks.md) first—they are platform-independent and require no native compilation.
+If you only need prompt templates, agent scripts, or a quick TypeScript hook, start with [skills and commands](authoring-skills-and-workflows.md) or [Plugins & Hooks](plugins-and-hooks.md) first—they are platform-independent and require no native compilation.
 
 For a session-scoped call from one plugin to another, start with [hya-bus](hya-bus.md). It supplies discovery, version negotiation and a single-target invocation over this ABI.
 
@@ -796,7 +796,7 @@ rejects the approval with feedback so the agent can continue its turn.
 From `Hook` revision `3`, `PermissionAskInput` (also nested in `PermissionApproveInput`)
 names the tool call that needs the permission in `call` (`call_id`, `tool`, and `arguments`).
 `arguments` references a `MEDIA_JSON` attachment holding the call's effective input, after
-`tool.execute.before` rewrites. A nested tool call (Code Mode or `ToolHost.CallNested`) is
+`tool.execute.before` rewrites. A nested tool call (REPL Mode or `ToolHost.CallNested`) is
 named by its own call. For a subagent run a call starts (`task` action), `arguments` holds the
 run request instead (`agent`, `prompt`, `description`, `model`, `effort`, `timeout_secs`),
 because one call can start several runs. Treat `arguments` as untrusted model output. Inputs

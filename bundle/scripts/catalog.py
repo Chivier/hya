@@ -8,7 +8,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 REPO = 'https://github.com/chrono-foundry/hya'
 TARGETS = {'aarch64-apple-darwin', 'aarch64-unknown-linux-gnu', 'x86_64-unknown-linux-gnu'}
-RETIRED = 'hya/hashline'
+# Bundles that keep only their signed history, with the summary of their index row.
+RETIRED = {
+    'hya/hashline': 'Temporarily deprecated. Use the built-in read, write, edit and grep tools.',
+    'hya/workflow': 'Removed. Use agents.run in REPL Mode scripts for multi-stage agent work.',
+    'hya/argus-example': 'Removed together with hya/workflow.',
+}
 
 
 def version(value):
@@ -91,18 +96,20 @@ def generate(dist, profiles, tag=None, commit=None, previous=None, host=None):
                 art.update({k: row[k] for k in ('encoding', 'required_interfaces', 'optional_interfaces') if k in row})
             artifacts[name][target] = art
     manifests, entries = {}, []
-    if RETIRED in rows or any(dist.glob('hya--hashline-*.hyabundle')):
-        raise ValueError(f'{RETIRED}: retired bundle cannot be republished')
-    if previous and RETIRED in previous['bundles']:
+    for retired, summary in RETIRED.items():
+        if retired in rows or any(dist.glob(f"{retired.replace('/', '--')}-*.hyabundle")):
+            raise ValueError(f'{retired}: retired bundle cannot be republished')
+        if not previous or retired not in previous['bundles']:
+            continue
         # Keep every signed historical version discoverable. Only the active
         # rows below may satisfy a new profile or a package prerequisite.
-        versions = previous['bundles'][RETIRED]['versions']
+        versions = previous['bundles'][retired]['versions']
         latest = versions[0]
-        manifests[RETIRED] = dict(schema_version=2, id=RETIRED, publisher='hya',
+        manifests[retired] = dict(schema_version=2, id=retired, publisher='hya',
                                   trust_tier=tier, versions=versions)
-        entries.append(dict(id=RETIRED, publisher='hya', tags=['deprecated'],
-                            summary='Temporarily deprecated. Use the built-in read, write, edit and grep tools.',
-                            capabilities=['tools'], runtime_kind=latest['runtime_kind'],
+        entries.append(dict(id=retired, publisher='hya', tags=['deprecated'], summary=summary,
+                            capabilities=['tools'] if latest['runtime_kind'] == 'native' else [],
+                            runtime_kind=latest['runtime_kind'],
                             latest_version=latest['version'], has_tui=False, trust_tier=tier,
                             supported_targets=sorted(a['target'] for a in latest['artifacts']),
                             supports_source_build='source' in latest))

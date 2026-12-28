@@ -84,12 +84,12 @@ Paths below are relative to the selected root. For non-default profiles, look un
 | `tui.toml` | Declarative TUI layout, theme, statusline, and shortcut defaults (`version = 2`). |
 
 <details class="guide-detail">
-<summary>Registry, skills, commands and workflows</summary>
+<summary>Registry, skills and commands</summary>
 
 | Relative path | Purpose |
 | --- | --- |
 | `bundle-registries.json` | Custom static Registry v2 roots (`hya bundle registry ...`). |
-| `skills/`, `commands/`, `workflows/` | User-level `SKILL.md` directories, `/command` Markdown templates, and `*.hya.md` Workflows. |
+| `skills/`, `commands/` | User-level `SKILL.md` directories and `/command` Markdown templates. |
 
 </details>
 
@@ -163,7 +163,6 @@ For registered Projects, check [checkout trust](../guide/projects-and-permission
 | --- | --- |
 | `<root>/.hya/skills/<name>/SKILL.md` (or `.agents/skills/`) | Project skills. |
 | `<root>/.hya/commands/**/*.md` | Project slash commands. |
-| `<root>/.hya/workflows/*.hya.md` | Project Workflows. |
 
 </div>
 

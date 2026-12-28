@@ -23,8 +23,6 @@ members = [
     "builtin/provider-openai/native",
     "builtin/provider-openai/native/core",
     "builtin/session-title/native",
-    "builtin/workflow/native",
-    "builtin/workflow/native/core",
     "builtin/workspace-files/native",
     "examples/cli-driver-example/native",
     "examples/mini-agents/native",
@@ -53,7 +51,6 @@ hya-bundle-team-contract = { path = "shared/team-contract" }
 hya-coding-extras-core = { path = "builtin/coding-extras/native/core" }
 hya-multi-agent-core = { path = "builtin/multi-agent/native/core" }
 hya-agent-channels-core = { path = "builtin/agent-channels/native/core" }
-hya-workflow-core = { path = "builtin/workflow/native/core" }
 hya-provider-openai-core = { path = "builtin/provider-openai/native/core" }
 tokio = { version = "1", features = [
     "fs",

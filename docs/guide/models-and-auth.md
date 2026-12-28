@@ -314,7 +314,7 @@ reasoning = "low"
 
 </div>
 
-For every `models.toml` compatibility flag, pricing field, and retry setting, see the [Configuration Reference](../reference/configuration.md). To manage provider bundles in minimal or `--bare` installs, see [Profiles, Bundles & Code Mode](../advanced/profiles-and-bundles.md).
+For every `models.toml` compatibility flag, pricing field, and retry setting, see the [Configuration Reference](../reference/configuration.md). To manage provider bundles in minimal or `--bare` installs, see [Profiles, Bundles & REPL Mode](../advanced/profiles-and-bundles.md).
 
 ## Unsupported effort levels
 
