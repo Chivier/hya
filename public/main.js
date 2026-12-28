@@ -72,6 +72,30 @@
     });
   });
 
+  // Blog category filter tabs
+  const blogFilters = document.querySelectorAll('.blog-filter-btn');
+  if (blogFilters.length) {
+    const items = document.querySelectorAll('[data-blog-item]');
+    const empty = document.getElementById('blogEmpty');
+    blogFilters.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cat = btn.dataset.blogFilter || 'all';
+        blogFilters.forEach((b) => {
+          const on = b === btn;
+          b.classList.toggle('active', on);
+          b.setAttribute('aria-selected', String(on));
+        });
+        let shown = 0;
+        items.forEach((el) => {
+          const match = cat === 'all' || el.dataset.category === cat;
+          el.hidden = !match;
+          if (match) shown++;
+        });
+        if (empty) empty.hidden = shown > 0;
+      });
+    });
+  }
+
   // Theme toggle
   const themeToggle = document.getElementById('themeToggle');
   if (themeToggle) {

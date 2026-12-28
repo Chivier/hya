@@ -295,6 +295,7 @@ actual filesystem tools.
 | A security advisory for an official bundle | `bundle/advisory-entries.json`. See [Security advisories](../../bundle/README.md#security-advisories). |
 | How bundles are released or the official catalog is built | `bundle/scripts` and `.github/workflows/{bundle-release,release-bundle,bundle-advisories}.yml` |
 | Core TUI layout, slash commands, keybindings, or `@hya/tui-sdk` | `packages/hya-tui` and `packages/hya-tui-sdk` |
+| Landing page (`public/`), Blog posts (`public/blog/`), or Blog cover artwork | `public/` and [`scripts/blog-cover/`](../../scripts/blog-cover/README.md). Run `python3 .github/scripts/check_web.py`. |
 
 <details class="guide-detail">
 <summary>Shared values, native integration and host capabilities</summary>

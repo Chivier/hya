@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Hya is now open source · Hya Blog</title>
+<meta name="description" content="Hya is now open source under the MIT license — an event-sourced, local-first Rust runtime for long-horizon multi-agent coding. Hya 正式以 MIT 协议开源。">
+<link rel="canonical" href="https://hyagent.ai/blog/hya-is-open-source/">
+<meta property="og:url" content="https://hyagent.ai/blog/hya-is-open-source/">
+<meta property="og:type" content="article">
+<meta property="article:published_time" content="2026-12-20">
+<meta property="og:title" content="Hya is now open source">
+<meta property="og:description" content="Opening the full Rust runtime, three-primitive kernel, 21 Native ABI v3 bundles, and unified Terminal + WebUI + ACP interface under the MIT license.">
+<meta property="og:image" content="https://hyagent.ai/assets/blog/hya-open-source.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="720">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://hyagent.ai/assets/blog/hya-open-source.png">
+<script>
+  (() => {
+    const r = document.documentElement;
+    let lang = '';
+    try {
+      const q = new URLSearchParams(location.search).get('lang');
+      lang = q === 'en' || q === 'zh' ? q : localStorage.getItem('hya:lang') || '';
+      if (q === lang) localStorage.setItem('hya:lang', q);
+    } catch {}
+    if (lang !== 'en' && lang !== 'zh') lang = (navigator.languages || [navigator.language]).some(l => /^zh\b/i.test(l)) ? 'zh' : 'en';
+    r.dataset.lang = lang; r.lang = lang === 'zh' ? 'zh-CN' : 'en';
+    let theme = null;
+    try { theme = localStorage.getItem('hya:theme'); } catch {}
+    if (theme !== 'light' && theme !== 'dark') theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    if (theme === 'dark') r.dataset.theme = 'dark';
+  })();
+</script>
+<link rel="icon" type="image/svg+xml" href="../../assets/favicon.svg">
+<link rel="icon" type="image/png" sizes="32x32" href="../../assets/favicon.png">
+<link rel="apple-touch-icon" href="../../assets/hya-mark.png">
+<meta name="theme-color" content="#111116" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f8f8fa" media="(prefers-color-scheme: light)">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500&family=Inter:wght@400;500;600&family=Noto+Sans+SC:wght@400;500&display=swap">
+<link rel="stylesheet" href="../../style.css">
+<script src="../../main.js" defer></script>
+</head>
+<body>
+<svg aria-hidden="true" width="0" height="0" style="position:absolute">
+  <defs>
+    <linearGradient id="crest" x1="64" y1="36" x2="192" y2="211" gradientUnits="userSpaceOnUse">
+      <stop offset="0" style="stop-color: var(--crest-top)"/><stop offset="1" style="stop-color: var(--crest-bot)"/>
+    </linearGradient>
+    <symbol id="mark" viewBox="40 33 177 181">
+      <path d="M 128 64 C 143 64 157 68 168 75 L 199 42 Q 206 36 207 45 L 213 130 C 214 174 177 211 128 211 C 79 211 42 174 43 130 L 49 45 Q 50 36 57 42 L 88 75 C 99 68 113 64 128 64 Z" fill="url(#crest)"/>
+      <path d="M 66 125 L 75.5 115.5 L 100 140 L 75.5 164.5 L 66 155 L 81 140 Z M 97 164.5 L 108.5 153 L 140.5 153 L 129 164.5 Z" fill="var(--sym-main)"/>
+      <ellipse cx="167" cy="140" rx="16.5" ry="19" fill="none" stroke="var(--sym-mod)" stroke-width="11.5"/>
+    </symbol>
+  </defs>
+</svg>
+
+  <header class="site-header">
+    <a href="../../" class="brand-link" aria-label="Hya home">
+      <svg class="brand-mark" role="img" aria-label="Hya"><use href="#mark"/></svg>
+    </a>
+
+    <nav class="nav-right" aria-label="Primary navigation">
+      <div class="nav-links">
+        <a href="../../"><span data-en>Home</span><span data-zh>主页</span></a>
+        <a href="../" class="is-active" aria-current="page"><span data-en>Blog</span><span data-zh>博客</span></a>
+        <a href="../../docs/"><span data-en>Docs</span><span data-zh>文档</span></a>
+        <a href="https://github.com/chrono-foundry/hya" target="_blank" rel="noopener">GitHub</a>
+      </div>
+
+      <div class="lang-toggle" role="group" aria-label="Language">
+        <button type="button" class="lang-btn" data-lang="en">EN</button>
+        <button type="button" class="lang-btn" data-lang="zh">中</button>
+      </div>
+
+      <button type="button" class="theme-toggle" id="themeToggle" aria-label="Toggle light and dark theme">
+        <span class="theme-knob"></span>
+        <svg class="theme-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"></circle>
+          <line x1="12" y1="2" x2="12" y2="4"></line>
+          <line x1="12" y1="20" x2="12" y2="22"></line>
+          <line x1="4.93" y1="4.93" x2="6.34" y2="6.34"></line>
+          <line x1="17.66" y1="17.66" x2="19.07" y2="19.07"></line>
+          <line x1="2" y1="12" x2="4" y2="12"></line>
+          <line x1="20" y1="12" x2="22" y2="12"></line>
+          <line x1="4.93" y1="19.07" x2="6.34" y2="17.66"></line>
+          <line x1="17.66" y1="6.34" x2="19.07" y2="4.93"></line>
+        </svg>
+      </button>
+
+      <a href="#try-hya" class="btn-install"><span data-en>Install</span><span data-zh>安装</span></a>
+    </nav>
+  </header>
+
+  <main class="blog-article-wrap col" id="top">
+    <article class="blog-article">
+      <header class="blog-article-header">
+        <a href="../" class="blog-back">
+          <span aria-hidden="true">←</span>
+          <span data-en>Blog</span><span data-zh>返回博客</span>
+        </a>
+
+        <div class="blog-meta-row">
+          <span class="blog-cat-pill">
+            <i class="cat-dot cat-announcement" aria-hidden="true"></i>
+            <span data-en>Announcement</span><span data-zh>开源公告</span>
+          </span>
+          <span class="blog-meta-sep" aria-hidden="true">·</span>
+          <time datetime="2026-12-20">
+            <span data-en>December 20, 2026</span><span data-zh>2026 年 12 月 20 日</span>
+          </time>
+          <span class="blog-meta-sep" aria-hidden="true">·</span>
+          <span class="blog-meta-license">MIT License</span>
+        </div>
+
+        <h1 class="blog-article-title">
+          <span data-en>Hya is now open source</span>
+          <span data-zh>Hya 正式开源</span>
+        </h1>
+
+        <p class="blog-article-lead">
+          <span data-en>An event-sourced, local-first Rust runtime built for long-horizon coding — verified at every step, modular by design, and ready to work in swarm.</span>
+          <span data-zh>专为长程软件工程打造的事件溯源、本地优先 Rust 多智能体运行时——每一步可验证、内核级模块化、成百智能体协同作战。</span>
+        </p>
+      </header>
+
+      <figure class="blog-hero-figure">
+        <div class="blog-cover-frame">
+          <img
+            src="../../assets/blog/hya-open-source.png"
+            width="1200"
+            height="720"
+            alt="Hya is Open Source — retro-futurist quadtree square-halftone cover"
+            class="blog-cover-img"
+          >
+        </div>
+      </figure>
+
+      <div class="blog-prose">
+        <p data-en>Today we are releasing <strong>Hya</strong> (<code>chrono-foundry/hya</code>) as open-source software under the <strong>MIT</strong> license. Everything that powers our daily engineering workflows — the event-sourced Rust engine, the three-primitive <code>hya-bare</code> kernel, 21 official Native ABI v3 bundles, the terminal UI, the browser WebUI, the ACP editor bridge, and the end-to-end encrypted relay — is now open in one repository.</p>
+        <p data-zh>今天，我们将 <strong>Hya</strong>（<code>chrono-foundry/hya</code>）以 <strong>MIT</strong> 协议正式开源。支撑我们日常复杂研发工作的全部核心组件——事件溯源 Rust 引擎、三原语 <code>hya-bare</code> 极简内核、21 个官方 Native ABI v3 扩展包、终端 TUI、浏览器 WebUI、ACP 编辑器接入层以及端到端加密 Relay——现已在同一代码仓库完整开放。</p>
+
+        <h2>
+          <span data-en>Why we built Hya for the long horizon</span>
+          <span data-zh>为什么我们要为「长程任务」重写运行时</span>
+        </h2>
+        <p data-en>Most coding agents start strong and degrade once a task crosses dozens of files, test cycles, and hours of tool output. Transcript compaction summarizes away your exact constraints, workers grade their own unfinished work as complete, and closing a terminal window kills the session.</p>
+        <p data-zh>大多数编码 Agent 在短任务上表现亮眼，但一旦任务跨越数十个文件、多轮测试回归与数小时的工具输出，可靠性便急剧衰减：上下文压缩把关键约束一并抹去、干活的模型自己给自己判定“已完成”、关掉终端窗口就丢失整个会话现场。</p>
+
+        <p data-en>Hya treats every session as an append-only SQLite event log (<code>sessions.db</code>) projected deterministically into state. Context is separated into three parts: <code>m</code> (the transcript), <code>g</code> (your completion criteria and todos), and <code>w</code> (workspace file mutations). At 60% capacity Hya prompts a goal checkpoint; at 80%, bulky tool traces spill to <code>artifact://</code> on disk where they remain readable on demand, while the compaction marker preserves your prompts and re-renders <code>session.todos</code> word for word.</p>
+        <p data-zh>Hya 将每一次会话建模为只追加的 SQLite 事件日志（<code>sessions.db</code>），通过确定性投影重放状态。上下文严格拆分为三部分：<code>m</code>（对话记录）、<code>g</code>（完成标准与待办清单）和 <code>w</code>（磁盘文件变更）。当窗口接近 60% 时触发目标检查点；到达 80% 时，庞大的工具输出自动转存至本地 <code>artifact://</code> 按需读回，而压缩标记始终逐字保留你的原始 prompt 与 <code>session.todos</code> 待办清单。</p>
+
+        <div class="blog-kpi-grid" aria-label="Benchmark highlights">
+          <div class="blog-kpi-card">
+            <span class="blog-kpi-eyebrow">FrontierHarness Arena</span>
+            <strong class="blog-kpi-num">91.0%</strong>
+            <span class="blog-kpi-sub">
+              <span data-en>$0.193 / task · +11.4 pp lead across 500 trials</span>
+              <span data-zh>$0.193 / 题 · 500 次评测领先 +11.4 个百分点</span>
+            </span>
+          </div>
+          <div class="blog-kpi-card">
+            <span class="blog-kpi-eyebrow">Workflow Benchmark</span>
+            <strong class="blog-kpi-num">−57%</strong>
+            <span class="blog-kpi-sub">
+              <span data-en>55.1k tokens / task at 95.2% pass rate</span>
+              <span data-zh>95.2% 通过率 · 单题仅耗 55.1k tokens</span>
+            </span>
+          </div>
+          <div class="blog-kpi-card">
+            <span class="blog-kpi-eyebrow">Modular Kernel</span>
+            <strong class="blog-kpi-num">3 + 8</strong>
+            <span class="blog-kpi-sub">
+              <span data-en>3 primitives, 8 core tools, 21 ABI v3 bundles</span>
+              <span data-zh>3 个内核原语 · 8 个核心工具 · 21 个官方扩展包</span>
+            </span>
+          </div>
+        </div>
+
+        <h2>
+          <span data-en>Verified autonomy, modular bundles, and swarm execution</span>
+          <span data-zh>独立验证、模块化内核与大规模协同</span>
+        </h2>
+        <ul class="blog-list">
+          <li>
+            <span data-en><strong>Independent verification:</strong> Model text is treated as a plan, never as proof. Stop decisions belong to independent command verifiers (<code>hya loop</code>), evaluator judges (<code>hya goal</code>), and durable multi-stage workflows.</span>
+            <span data-zh><strong>独立验证闭环：</strong>模型的回复只算计划，工具输出才算事实。何时停止由独立的命令验证器（<code>hya loop</code>）、裁判模型（<code>hya goal</code>）与持久化工作流决定，绝不让执行者自评自判。</span>
+          </li>
+          <li>
+            <span data-en><strong>Bare kernel + Native ABI v3:</strong> Run <code>hya --bare</code> for the minimal 8-tool kernel alone, or snap in any combination of the 21 first-party bundles (subagents, planning, compaction, code-mode, LSP, channels) over the same scoped Native ABI v3 and Rust SDK available to third-party extensions.</span>
+            <span data-zh><strong>极简内核 + Native ABI v3：</strong>使用 <code>hya --bare</code> 可仅运行 8 工具极简内核；默认的 21 个官方 bundle（子智能体、规划、压缩、Code Mode、LSP、通信频道等）全部通过与第三方扩展完全一致的 Native ABI v3 与 Rust SDK 接入。</span>
+          </li>
+          <li>
+            <span data-en><strong>Two-level swarm &amp; one daemon for every window:</strong> Fan work out across hundreds of depth-1 and depth-2 subagents in isolated admission pools; finished agents return concise handoff notes and sleep at zero tokens. One background server powers the terminal TUI, the identical browser WebUI at <code>127.0.0.1:3250</code>, and ACP editors.</span>
+            <span data-zh><strong>双层并发 Swarm 与全窗口共享运行时：</strong>在独立并发池中铺开数百个双层子 Agent，完成后仅交回精炼交接笔记并以 0 token 休眠待命。同一个后台守护进程同时驱动终端 TUI、<code>127.0.0.1:3250</code> 浏览器 WebUI 以及支持 ACP 协议的编辑器。</span>
+          </li>
+        </ul>
+
+        <h2 id="try-hya">
+          <span data-en>Try Hya today</span>
+          <span data-zh>立即体验与参与共建</span>
+        </h2>
+        <p data-en>Prebuilt binaries for macOS (Apple Silicon) and Linux (<code>x86_64</code> and <code>ARM64</code>) install with a single command and ship an offline echo model so you can explore the interface before adding any API keys:</p>
+        <p data-zh>macOS（Apple Silicon）与 Linux（<code>x86_64</code> / <code>ARM64</code>）预编译版本支持一行命令安装，并内置离线 echo 模型，无需配置密钥即可直接启动体验：</p>
+
+        <div class="blog-install-box">
+          <div class="copy-box">
+            <span class="copy-cmd" id="blogInstallCmd">curl -fsSL https://get.hyagent.ai/install.sh | sh</span>
+            <button type="button" class="copy-btn" aria-describedby="blogInstallCmd" data-copy-target="blogInstallCmd">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
+              <span class="copy-label"><span data-en>Copy</span><span data-zh>复制</span></span>
+            </button>
+          </div>
+        </div>
+
+        <p data-en>Explore the source code, star the project, or file feedback on <a href="https://github.com/chrono-foundry/hya" target="_blank" rel="noopener">GitHub</a>, and read the <a href="../../docs/">Documentation</a> to connect your models or author your first bundle.</p>
+        <p data-zh>欢迎前往 <a href="https://github.com/chrono-foundry/hya" target="_blank" rel="noopener">GitHub 代码仓库</a> 浏览源码、点亮 Star 或提交 Issue，并参阅 <a href="../../docs/">官方文档</a> 接入模型或编写你的第一个扩展 Bundle。</p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div class="footer-left">
+        <svg class="footer-mark" aria-hidden="true"><use href="#mark"/></svg>
+        <div>
+          <div class="footer-org">Hya &amp; Contributors</div>
+          <div class="footer-meta">© 2026 · MIT</div>
+        </div>
+      </div>
+
+      <div class="footer-links">
+        <a href="../"><span data-en>Blog</span><span data-zh>博客</span></a>
+        <a href="../../docs/"><span data-en>Docs</span><span data-zh>文档</span></a>
+        <a href="https://github.com/chrono-foundry/hya" target="_blank" rel="noopener">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"></path>
+          </svg>
+          GitHub
+        </a>
+        <a href="https://github.com/chrono-foundry/hya/tree/main/bundle" target="_blank" rel="noopener">Bundles</a>
+        <a href="https://github.com/chrono-foundry/hya/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/chrono-foundry/hya/issues" target="_blank" rel="noopener">Issues</a>
+      </div>
+    </div>
+
+    <div class="footer-rule" aria-hidden="true"></div>
+  </footer>
+</body>
+</html>

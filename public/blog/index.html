@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Blog · Hya</title>
+<meta name="description" content="Announcements, benchmarks, and engineering notes from Hya — open-source runtime built for the long horizon. Hya 官方博客与开源动态。">
+<link rel="canonical" href="https://hyagent.ai/blog/">
+<meta property="og:url" content="https://hyagent.ai/blog/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Blog · Hya">
+<meta property="og:description" content="Announcements, benchmarks, and systems notes on long-horizon multi-agent engineering.">
+<meta property="og:image" content="https://hyagent.ai/assets/blog/hya-open-source.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="720">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://hyagent.ai/assets/blog/hya-open-source.png">
+<script>
+  (() => {
+    const r = document.documentElement;
+    let lang = '';
+    try {
+      const q = new URLSearchParams(location.search).get('lang');
+      lang = q === 'en' || q === 'zh' ? q : localStorage.getItem('hya:lang') || '';
+      if (q === lang) localStorage.setItem('hya:lang', q);
+    } catch {}
+    if (lang !== 'en' && lang !== 'zh') lang = (navigator.languages || [navigator.language]).some(l => /^zh\b/i.test(l)) ? 'zh' : 'en';
+    r.dataset.lang = lang; r.lang = lang === 'zh' ? 'zh-CN' : 'en';
+    let theme = null;
+    try { theme = localStorage.getItem('hya:theme'); } catch {}
+    if (theme !== 'light' && theme !== 'dark') theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    if (theme === 'dark') r.dataset.theme = 'dark';
+  })();
+</script>
+<link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
+<link rel="icon" type="image/png" sizes="32x32" href="../assets/favicon.png">
+<link rel="apple-touch-icon" href="../assets/hya-mark.png">
+<meta name="theme-color" content="#111116" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f8f8fa" media="(prefers-color-scheme: light)">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500&family=Inter:wght@400;500;600&family=Noto+Sans+SC:wght@400;500&display=swap">
+<link rel="stylesheet" href="../style.css">
+<script src="../main.js" defer></script>
+</head>
+<body>
+<svg aria-hidden="true" width="0" height="0" style="position:absolute">
+  <defs>
+    <linearGradient id="crest" x1="64" y1="36" x2="192" y2="211" gradientUnits="userSpaceOnUse">
+      <stop offset="0" style="stop-color: var(--crest-top)"/><stop offset="1" style="stop-color: var(--crest-bot)"/>
+    </linearGradient>
+    <symbol id="mark" viewBox="40 33 177 181">
+      <path d="M 128 64 C 143 64 157 68 168 75 L 199 42 Q 206 36 207 45 L 213 130 C 214 174 177 211 128 211 C 79 211 42 174 43 130 L 49 45 Q 50 36 57 42 L 88 75 C 99 68 113 64 128 64 Z" fill="url(#crest)"/>
+      <path d="M 66 125 L 75.5 115.5 L 100 140 L 75.5 164.5 L 66 155 L 81 140 Z M 97 164.5 L 108.5 153 L 140.5 153 L 129 164.5 Z" fill="var(--sym-main)"/>
+      <ellipse cx="167" cy="140" rx="16.5" ry="19" fill="none" stroke="var(--sym-mod)" stroke-width="11.5"/>
+    </symbol>
+  </defs>
+</svg>
+
+  <header class="site-header">
+    <a href="../" class="brand-link" aria-label="Hya home">
+      <svg class="brand-mark" role="img" aria-label="Hya"><use href="#mark"/></svg>
+    </a>
+
+    <nav class="nav-right" aria-label="Primary navigation">
+      <div class="nav-links">
+        <a href="../"><span data-en>Home</span><span data-zh>主页</span></a>
+        <a href="./" class="is-active" aria-current="page"><span data-en>Blog</span><span data-zh>博客</span></a>
+        <a href="../docs/"><span data-en>Docs</span><span data-zh>文档</span></a>
+        <a href="https://github.com/chrono-foundry/hya" target="_blank" rel="noopener">GitHub</a>
+      </div>
+
+      <div class="lang-toggle" role="group" aria-label="Language">
+        <button type="button" class="lang-btn" data-lang="en">EN</button>
+        <button type="button" class="lang-btn" data-lang="zh">中</button>
+      </div>
+
+      <button type="button" class="theme-toggle" id="themeToggle" aria-label="Toggle light and dark theme">
+        <span class="theme-knob"></span>
+        <svg class="theme-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"></circle>
+          <line x1="12" y1="2" x2="12" y2="4"></line>
+          <line x1="12" y1="20" x2="12" y2="22"></line>
+          <line x1="4.93" y1="4.93" x2="6.34" y2="6.34"></line>
+          <line x1="17.66" y1="17.66" x2="19.07" y2="19.07"></line>
+          <line x1="2" y1="12" x2="4" y2="12"></line>
+          <line x1="20" y1="12" x2="22" y2="12"></line>
+          <line x1="4.93" y1="19.07" x2="6.34" y2="17.66"></line>
+          <line x1="17.66" y1="6.34" x2="19.07" y2="4.93"></line>
+        </svg>
+      </button>
+
+      <a href="../#install" class="btn-install"><span data-en>Install</span><span data-zh>安装</span></a>
+    </nav>
+  </header>
+
+  <main class="blog-main col" id="top">
+    <section class="blog-masthead">
+      <div class="chapter-rule"><span class="chapter-rule-block"></span></div>
+      <div class="blog-masthead-grid">
+        <div>
+          <div class="bench-eyebrow">
+            <span data-en>Chrono Foundry · Journal</span>
+            <span data-zh>Chrono Foundry · 动态与技术博客</span>
+          </div>
+          <h1 class="blog-heading"><span data-en>Blog</span><span data-zh>博客</span></h1>
+        </div>
+        <p class="blog-subhead">
+          <span data-en>Announcements, harness benchmarks, and systems notes on long-horizon multi-agent engineering.</span>
+          <span data-zh>关于长程多智能体工程的开源发布、基准评测与系统架构手记。</span>
+        </p>
+      </div>
+
+      <div class="blog-filters" role="tablist" aria-label="Blog categories">
+        <button type="button" class="blog-filter-btn active" role="tab" aria-selected="true" data-blog-filter="all">
+          <span data-en>All</span><span data-zh>全部</span>
+        </button>
+        <button type="button" class="blog-filter-btn" role="tab" aria-selected="false" data-blog-filter="announcement">
+          <i class="cat-dot cat-announcement" aria-hidden="true"></i>
+          <span data-en>Announcements</span><span data-zh>发布公告</span>
+        </button>
+        <button type="button" class="blog-filter-btn" role="tab" aria-selected="false" data-blog-filter="research">
+          <i class="cat-dot cat-research" aria-hidden="true"></i>
+          <span data-en>Research</span><span data-zh>评测与研究</span>
+        </button>
+        <button type="button" class="blog-filter-btn" role="tab" aria-selected="false" data-blog-filter="engineering">
+          <i class="cat-dot cat-engineering" aria-hidden="true"></i>
+          <span data-en>Engineering</span><span data-zh>架构工程</span>
+        </button>
+        <button type="button" class="blog-filter-btn" role="tab" aria-selected="false" data-blog-filter="release">
+          <i class="cat-dot cat-release" aria-hidden="true"></i>
+          <span data-en>Releases</span><span data-zh>版本更新</span>
+        </button>
+      </div>
+    </section>
+
+    <section class="blog-feed" aria-label="Featured and recent posts">
+      <article class="blog-featured" data-blog-item data-category="announcement">
+        <a href="hya-is-open-source/" class="blog-featured-link">
+          <div class="blog-cover-frame">
+            <img
+              src="../assets/blog/hya-open-source.png"
+              width="1200"
+              height="720"
+              alt="Hya is Open Source — retro-futurist quadtree square-halftone cover"
+              class="blog-cover-img"
+            >
+          </div>
+          <div class="blog-featured-body">
+            <div class="blog-meta-row">
+              <span class="blog-cat-pill">
+                <i class="cat-dot cat-announcement" aria-hidden="true"></i>
+                <span data-en>Announcement</span><span data-zh>开源公告</span>
+              </span>
+              <span class="blog-meta-sep" aria-hidden="true">·</span>
+              <time datetime="2026-12-20">
+                <span data-en>Dec 20, 2026</span><span data-zh>2026 年 12 月 20 日</span>
+              </time>
+            </div>
+
+            <h2 class="blog-featured-title">
+              <span data-en>Hya is now open source</span>
+              <span data-zh>Hya 正式开源</span>
+            </h2>
+
+            <p class="blog-featured-excerpt">
+              <span data-en>We are opening the full Rust runtime under the MIT license: a three-primitive long-horizon kernel, independent verification loops, 21 Native ABI v3 bundles, and one daemon shared across Terminal, WebUI, and code editors.</span>
+              <span data-zh>我们将完整的 Rust 多智能体编码运行时以 MIT 协议开源：三原语长程内核、独立验证闭环、21 个 Native ABI v3 扩展包，以及横跨终端、浏览器 WebUI 与代码编辑器的统一守护进程。</span>
+            </p>
+
+            <div class="blog-featured-foot">
+              <span class="blog-read-cta">
+                <span data-en>Read announcement</span><span data-zh>阅读全文</span>
+                <span aria-hidden="true">→</span>
+              </span>
+              <span class="blog-read-time">
+                <span data-en>4 min read</span><span data-zh>4 分钟阅读</span>
+              </span>
+            </div>
+          </div>
+        </a>
+      </article>
+
+      <div class="blog-ledger-section" id="all-posts">
+        <div class="blog-ledger-head">
+          <span><span data-en>Archive</span><span data-zh>文章归档</span></span>
+          <span><span data-en>Published</span><span data-zh>发布日期</span></span>
+        </div>
+
+        <a href="hya-is-open-source/" class="blog-ledger-row" data-blog-item data-category="announcement">
+          <div class="blog-ledger-main">
+            <span class="blog-cat-pill">
+              <i class="cat-dot cat-announcement" aria-hidden="true"></i>
+              <span data-en>Announcement</span><span data-zh>开源公告</span>
+            </span>
+            <span class="blog-ledger-title">
+              <span data-en>Hya is now open source</span>
+              <span data-zh>Hya 正式开源</span>
+            </span>
+          </div>
+          <time class="blog-ledger-date" datetime="2026-12-20">2026-12-20</time>
+        </a>
+
+        <p class="blog-empty" id="blogEmpty" hidden>
+          <span data-en>No posts in this category yet — benchmark deep-dives and architecture notes are on the way.</span>
+          <span data-zh>该分类下暂无文章，基准评测深度解读与架构设计笔记即将发布。</span>
+        </p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div class="footer-left">
+        <svg class="footer-mark" aria-hidden="true"><use href="#mark"/></svg>
+        <div>
+          <div class="footer-org">Hya &amp; Contributors</div>
+          <div class="footer-meta">© 2026 · MIT</div>
+        </div>
+      </div>
+
+      <div class="footer-links">
+        <a href="./"><span data-en>Blog</span><span data-zh>博客</span></a>
+        <a href="../docs/"><span data-en>Docs</span><span data-zh>文档</span></a>
+        <a href="https://github.com/chrono-foundry/hya" target="_blank" rel="noopener">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"></path>
+          </svg>
+          GitHub
+        </a>
+        <a href="https://github.com/chrono-foundry/hya/tree/main/bundle" target="_blank" rel="noopener">Bundles</a>
+        <a href="https://github.com/chrono-foundry/hya/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/chrono-foundry/hya/issues" target="_blank" rel="noopener">Issues</a>
+      </div>
+    </div>
+
+    <div class="footer-rule" aria-hidden="true"></div>
+  </footer>
+</body>
+</html>

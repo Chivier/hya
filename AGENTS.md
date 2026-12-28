@@ -110,6 +110,10 @@ the bundles in `bundle/` and the signed catalog on the `catalog` branch.
   Report untested configurations and any failures that passed only on retry.
 - A user-visible feature ships with its docs in the same change: what it does,
   how to use it, and its exact interface. Place pages per `docs/README.md`.
+- When adding or updating a Blog post under `public/blog/`, follow the
+  [blog-cover skill](.agents/skills/blog-cover/SKILL.md) to generate its cover
+  image with [generate.mjs](scripts/blog-cover/generate.mjs) and verify with
+  `python3 .github/scripts/check_web.py`.
 - Check TUI output in the browser, not tmux. Against the mock backend, with
   reload on save: `cd packages/hya-tui && bun run dev`
   ([docs](docs/developers/contributing.md#tui-development)). Against the real backend:
