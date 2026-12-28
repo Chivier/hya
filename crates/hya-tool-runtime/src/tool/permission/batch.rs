@@ -23,6 +23,7 @@ use crate::tool::{
         PermissionModel, PermissionPlane, PermissionRules, PolicyBackend, PolicyView, ProjectTrust,
         Resource, denied, denied_with_reason, grant_directory,
         policy::{PathResolver, Pattern, Target, is_file_action, resolve_once},
+        rejected_by_approver,
         snapshot::{
             Canonicalize, CompiledPermissionSnapshot, ResolvedSubject, SavedGrants, web_origin,
         },
@@ -502,6 +503,13 @@ impl CallApproval {
             let (decision, expires_after) =
                 plane.intercept_check(c.action.clone(), &c.resource).await;
             if let Some(d) = decision {
+                if let Decision::Reject { feedback } = d {
+                    return Err(rejected_by_approver(
+                        c.action.clone(),
+                        c.resource.clone(),
+                        feedback,
+                    ));
+                }
                 accept(
                     c,
                     if d == Decision::AllowAlways {

@@ -202,6 +202,7 @@ base_url = "https://us.llm.example.test/v1"
 api_key = "{env:CORP_US_KEY}"
 headers = { X-Region = "us-east" }
 [providers.corp.models.internal]
+compat = { disable_thinking_on_off = true }
 limit = { context = 131072, output = 16384 }
 reasoning = { default = "high", variants = ["low", "high"] }
 modalities = { input = ["text"] }
@@ -212,6 +213,7 @@ cost = { input = 0.55, output = 2.19 }
                 "schema_version = 1\n[providers.openai]\nmodels = [{ reasoning = false }]",
                 "schema_version = 1\n[providers.openai.models.sample]\nlimit = { unknown = 10 }",
                 "schema_version = 1\n[providers.openai]\ncompat = { max_tokens_field = 'typo' }",
+                "schema_version = 1\n[providers.openai]\ncompat = { disable_thinking_on_off = 'true' }",
                 "schema_version = 1\n[providers.openai.accounts.backup]\nunknown = true",
                 "schema_version = 1\n[providers.openai.accounts.backup]\nheaders = { X-Test = 123 }",
             ][..],
@@ -390,6 +392,7 @@ fn models_schema_covers_provider_wire_fields() -> anyhow::Result<()> {
     let compat = hya_backend::provider::ModelCompat {
         reasoning_field: Some(ReasoningField::ReasoningContent),
         require_reasoning_replay: Some(true),
+        disable_thinking_on_off: Some(true),
         max_tokens_field: Some(MaxTokensField::MaxTokens),
         supports_stream_options: Some(true),
         supports_developer_role: Some(false),

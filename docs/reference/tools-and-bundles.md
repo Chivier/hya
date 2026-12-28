@@ -890,7 +890,7 @@ Historical `hya/hashline` and `hya/workflow` releases remain in the registry, bu
 
 ---
 
-## Optional `hya-extra/*` & example bundles
+## Optional and example bundles
 
 Search the remote registry for optional packages.
 
@@ -906,6 +906,7 @@ Install a selected package with `hya bundle install <id> -y`. See [Authoring & P
 
 | Bundle ID | Runtime | What it adds |
 | --- | --- | --- |
+| `hya/auto-review` | Native ABI v3 | [Auto permission mode](../guide/auto-review.md) uses a reviewer model to assess tool calls that would prompt you. Install separately and enable with `/permissions Auto`. |
 | `hya-extra/zvec-grep` | Static | `zvec-grep` semantic code search MCP configuration and usage skill. |
 | `hya-extra/scout` | Static | Read-only `scout` subagent combining `zvec-grep` with `read`, `grep`, and `glob`. |
 | `hya-extra/orchestrator` | JS | `orchestrator` lead agent coordinating `orchestrator-scout`, `orchestrator-editor`, and `orchestrator-runner` via traced JS programs. |

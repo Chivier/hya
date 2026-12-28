@@ -119,6 +119,7 @@ cli_structs! {
         #[arg(short = 'c', long = "continue", conflicts_with_all = ["session", "ephemeral"])] continue_session: bool,
         #[arg(short = 's', long, value_name = "SESSION_ID", conflicts_with = "ephemeral")] session: Option<String>,
         #[arg(long)] ephemeral: bool,
+        #[arg(long = "permission-mode", value_name = "ID", help = "Run the session in this permission mode, such as `plan` or `Auto` (requires hya/auto-review). Conflicts with --yolo")] permission_mode: Option<String>,
         #[arg(long, requires = "ephemeral", num_args = 0..=1, require_equals = true, default_missing_value = "json", value_enum, help = "Offer foreground bash and file writing (requires --bare --ephemeral). Use --actions=tables for experimental table packing")] actions: Option<ActionOutput>,
     }
     RelayFlags [Args, Clone, Debug, Default, PartialEq, Eq] {

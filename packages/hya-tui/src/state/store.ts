@@ -64,7 +64,11 @@ export const builtinModes: readonly PermissionModeInfo[] = [
   { id: "dont_ask", title: "Don't ask", description: "Reject actions that require prompting.", source: "builtin" },
   { id: "bypass", title: "Bypass", description: "Skip permission prompts. Policy controls explicit denials.", source: "builtin" },
 ]
-export const canonicalMode = (m: string) => !m || m === "manual" ? defaultMode : m === "yolo" ? "bypass" : m
+// Keep the bundle ID on the wire and use the same short name on every surface.
+const autoMode = "hya/auto-review/auto"
+export const modeWireId = (id: string) => id === "auto" || id === "Auto" ? autoMode : id
+const modeName = (id: string) => modeWireId(id) === autoMode ? "Auto" : id
+export const canonicalMode = (m: string) => !m || m === "manual" ? defaultMode : m === "yolo" ? "bypass" : modeName(m)
 export const effectiveMode = (s: { selected?: { permissionMode?: string }; pendingMode?: string }) => (s.selected ? s.selected.permissionMode : s.pendingMode) || defaultMode
 const listedModes = (l: readonly PermissionModeInfo[]) => !l.length ? builtinModes : [...builtinModes.flatMap((m) => l.find((r) => r.id === m.id) ?? l.find((r) => canonicalMode(r.id) === m.id) ?? []), ...l.filter((r) => r.id && !builtinModes.some((b) => b.id === canonicalMode(r.id)))]
 export const modeCycle = (l: readonly PermissionModeInfo[]) => [...new Set(listedModes(l).map((m) => m.id))]
@@ -75,7 +79,7 @@ export { isShiftTab }
 export const confirmKey = (k: KeyLike, c: ModeConfirm, cycle: readonly string[]): { type: "confirm" | "cancel" | "pass" } | { type: "advance"; mode: string } => !k.ctrl && !k.meta && !k.shift && isEnter(k) ? { type: "confirm" } : k.name === "escape" ? { type: "cancel" } : isShiftTab(k) ? (() => { const n = nextMode(c.target, cycle); return canonicalMode(n) === canonicalMode(c.from) ? { type: "cancel" } : { type: "advance", mode: n } })() : { type: "pass" }
 export const modeDisplay = (mode: string, l: readonly PermissionModeInfo[]): { text: string; tone: "normal" | "error" | "accent" } => { const id = canonicalMode(mode); return id === defaultMode ? { text: defaultMode, tone: "normal" } : id === "bypass" ? { text: "⚠ bypass", tone: "error" } : { text: l.find((r) => r.id === id)?.title || builtinModes.find((r) => r.id === id)?.title || id, tone: "accent" } }
 export const modeNotice = (mode: string, l: readonly PermissionModeInfo[]) => { const id = canonicalMode(mode), t = l.find((r) => r.id === id)?.title; return `Permission mode → ${id !== defaultMode && id !== "bypass" && t && t !== id ? `${t} (${id})` : id}` }
-export const modeRows = (l: readonly PermissionModeInfo[], cur: string): PickerRow[] => { const eff = canonicalMode(cur); return listedModes(l).map((m) => ({ id: m.id, label: m.title || m.id, tag: m.source || "", detail: m.description ?? "", current: canonicalMode(m.id) === eff })) }
+export const modeRows = (l: readonly PermissionModeInfo[], cur: string): PickerRow[] => { const eff = canonicalMode(cur); return listedModes(l).map((m) => ({ id: m.id, label: m.id === autoMode ? modeName(m.id) : m.title || m.id, tag: m.id === autoMode ? "bundle" : m.source || "", detail: m.description ?? "", current: canonicalMode(m.id) === eff })) }
 
 export const noProjectStatus = "No project is open · choose a project or start a temporary session"
 const trimSlashes = (p: string) => p.length > 1 ? p.replace(/\/+$/, "") || "/" : p
@@ -1306,7 +1310,7 @@ export function createAppStore() {
     setProviderCatalog: (p: ProviderSummary[], m: ModelSummary[]) => batch(() => { set("providers", p); set("models", m) }), setSkills: (l: SkillListing) => batch(() => { set("skills", l.skills); set("skillDiagnostics", l.diagnostics) }),
     setProjects: (v: ProjectInfo[]) => { set("projects", v); set("projectsError", undefined) },
     setProjectsFocus: (focus: boolean) => { const ls = paneLeaves(state.paneLayout.root), act = ls.find((p) => p.id === state.paneLayout.active), target = focus ? ls.find((p) => p.kind === "projects") : act?.kind === "projects" ? ls.find((p) => p.kind === "composer") : undefined; if (target) set("paneLayout", { ...state.paneLayout, active: target.id }) },
-    completionContext: (): CompletionContext => ({ panes: paneLeaves(state.paneLayout.root).map(({ id, kind }) => ({ id, kind })), layoutContainers: paneNodes(state.paneLayout.root).flatMap((n) => n.type === "pane" ? [] : [{ id: n.id, children: n.children.map((c) => c.node.id), removable: paneLeaves(n).every((p) => p.kind !== "conversation" && p.kind !== "composer") }]), backendCommands: state.backendCommands.map((c) => c.name), models: state.models.map((m) => m.id), sessions: state.sessions.map((s) => ({ id: s.id, title: s.title })), interactions: state.interactions.map((i) => i.id), agents: state.agents.map((a) => a.name), apiOperations: apiOperationNames, permissionModes: modeCycle(state.permissionModes), webTab: state.webTab }),
+    completionContext: (): CompletionContext => ({ panes: paneLeaves(state.paneLayout.root).map(({ id, kind }) => ({ id, kind })), layoutContainers: paneNodes(state.paneLayout.root).flatMap((n) => n.type === "pane" ? [] : [{ id: n.id, children: n.children.map((c) => c.node.id), removable: paneLeaves(n).every((p) => p.kind !== "conversation" && p.kind !== "composer") }]), backendCommands: state.backendCommands.map((c) => c.name), models: state.models.map((m) => m.id), sessions: state.sessions.map((s) => ({ id: s.id, title: s.title })), interactions: state.interactions.map((i) => i.id), agents: state.agents.map((a) => a.name), apiOperations: apiOperationNames, permissionModes: modeCycle(state.permissionModes).map(modeName), webTab: state.webTab }),
   }
 }
 export type AppStore = ReturnType<typeof createAppStore>

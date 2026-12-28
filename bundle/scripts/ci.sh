@@ -22,6 +22,7 @@ python3 scripts/package.py "$xtask" portable dist
 python3 scripts/check-bus.py dist
 python3 scripts/test-process-bundles.py dist
 python3 scripts/test-bus-drivers.py .. dist "$RUNNER_TEMP/drivers"
+python3 scripts/test-auto-review.py "$HYA_BIN" dist
 python3 scripts/test-goal-bus.py "$HYA_BIN" "$RUNNER_TEMP/drivers"
 python3 scripts/catalog.py dist
 python3 scripts/test-snapshot.py "$HYA_BIN" dist

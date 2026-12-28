@@ -110,6 +110,7 @@ Press **Shift+Tab** to cycle modes or enter `/permissions` to choose one directl
 | `plan` | Explore and plan with read-only tools. Ask before making changes. |
 | `dont_ask` | Allow read-only tools and explicitly allowed actions. Deny anything that would prompt. |
 | `bypass` | Confirm once when switching in, then skip prompts. Explicit denies still apply by default. |
+| [Auto](auto-review.md) | Use the optional `hya/auto-review` bundle to decide tool requests that would prompt you. Choose the reviewer in `config.toml`. |
 
 **Headless runs can edit files and run commands without a prompt.** Fresh local runs start in `bypass` when no mode, `allow` rule, or `ask` rule applies. Set `default_mode = "dont_ask"` to decline actions that would require approval. This leaves [checkout trust](../advanced/automation.md#headless-checkout-trust-and-permissions) unchanged.
 
@@ -124,6 +125,8 @@ Press **Shift+Tab** to cycle modes or enter `/permissions` to choose one directl
 | `bypass` | `yolo`, `danger`, `bypassPermissions` |
 
 Session modes and `permissions.toml` accept these aliases. Hya reports the canonical name and rejects unknown modes.
+
+For sessions, `/permissions Auto` and `/permissions auto` select `hya/auto-review/auto`.
 
 Bundles can register `<bundle-id>/<mode-id>`. Your rules apply first. In a bundle mode, the bundle handles remaining approval decisions even if `default_mode` is `bypass` or `dont_ask`. Unresolved requests go to you or are declined in unattended runs.
 

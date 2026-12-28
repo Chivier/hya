@@ -153,7 +153,7 @@ def test(hya, dist, count):
     ]
     archives = {row["id"]: dist / row["filename"] for row in inventory}
     assert "hya/hashline" not in archives
-    assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 17, False: 12}
+    assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 18, False: 12}
 
     with tempfile.TemporaryDirectory(prefix="hya-native-v3-") as scratch:
         root = Path(scratch)
@@ -454,7 +454,7 @@ def test_stateful(hya, dist):
     ]
     archives = {row["id"]: dist / row["filename"] for row in inventory}
     assert "hya/hashline" not in archives
-    assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 17, False: 12}
+    assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 18, False: 12}
     for row in inventory:
         if row["id"] in STATEFUL:
             source = (Path(row["subdir"]) / "bundle.yaml").read_text()
