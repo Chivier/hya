@@ -208,6 +208,7 @@ async fn host_runtime_config_catalog_and_model_handoff() {
                 config_file: config_file.clone(),
                 permissions_file: dir.join("permissions.toml"),
                 models_file: dir.join("models.toml"),
+                additional_config_files: vec![dir.join("tool-priority.toml")],
                 config_dir: dir.clone(),
                 state_dir: dir.join("state"),
                 profile_state_dir: dir.join("state"),

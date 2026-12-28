@@ -256,6 +256,7 @@ pub struct HostRuntimeContext {
     pub config_file: PathBuf,
     pub permissions_file: PathBuf,
     pub models_file: PathBuf,
+    pub additional_config_files: Vec<PathBuf>,
     pub config_dir: PathBuf,
     pub state_dir: PathBuf,
     pub profile_state_dir: PathBuf,

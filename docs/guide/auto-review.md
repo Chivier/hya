@@ -75,7 +75,9 @@ Reviews can incur additional model charges.
    Edits to protected paths such as Git hooks, CI files and `AGENTS.md` need
    review. Direct edits to Hya's active configuration, permissions and model
    files require a person, even inside the project. This includes paths
-   selected by `--config`, profiles or environment variables. Check
+   selected by `--config`, profiles or environment variables. Auto also protects
+   the active profile and its parents, the user's `tool-priority.toml` and
+   the Auto bundle's own `bundles/hya/auto-review.toml`. Check
    `hya config paths` for their locations. Headless runs decline these edits.
    Auto rejects incomplete arguments and commands that
    target Hya's own permissions, configuration, bundles or credentials.

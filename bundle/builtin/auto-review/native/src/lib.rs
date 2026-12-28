@@ -607,11 +607,14 @@ fn canonical(raw: &str, workdir: Option<&std::path::Path>) -> String {
         Some(base) if path.is_relative() => base.join(path),
         _ => path,
     };
-    let resolved = std::fs::canonicalize(&path).ok().or_else(|| {
+    resolved_target(&path).unwrap_or(path).display().to_string()
+}
+
+fn resolved_target(path: &std::path::Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok().or_else(|| {
         let parent = std::fs::canonicalize(path.parent()?).ok()?;
         Some(parent.join(path.file_name()?))
-    });
-    resolved.unwrap_or(path).display().to_string()
+    })
 }
 
 async fn session_workdir(cx: &CallContext<'_>, session: SessionId) -> Option<PathBuf> {
@@ -641,16 +644,27 @@ fn guarded_roots(context: w::RuntimeContext) -> Option<Vec<PathBuf>> {
     let mut roots = Vec::new();
     // An edit target is canonicalized. Keep the selected spelling too for
     // commands and for writes that only supply a path in their arguments.
-    for bytes in [
-        context.config_file,
-        context.permissions_file,
-        context.models_file,
-    ] {
-        let path = decode_path(bytes);
+    if context.additional_config_files.is_empty() {
+        return None;
+    }
+    let config = decode_path(context.config_file);
+    let settings = config
+        .with_file_name("bundles")
+        .join(format!("{BUNDLE_ID}.toml"));
+    let files = [
+        config,
+        decode_path(context.permissions_file),
+        decode_path(context.models_file),
+        settings,
+    ];
+    for path in files
+        .into_iter()
+        .chain(context.additional_config_files.into_iter().map(decode_path))
+    {
         if !path.is_absolute() {
             return None;
         }
-        if let Ok(resolved) = std::fs::canonicalize(&path) {
+        if let Some(resolved) = resolved_target(&path) {
             roots.push(resolved);
         }
         roots.push(path);
@@ -690,6 +704,12 @@ mod tests {
         };
         assert!(guarded_roots(runtime.clone()).is_none());
         runtime.models_file = b"/work/project/profile/providers.toml".to_vec();
+        assert!(guarded_roots(runtime.clone()).is_none());
+        runtime.additional_config_files = vec![
+            b"/work/project/profiles/ci.toml".to_vec(),
+            b"/work/project/profiles/base.toml".to_vec(),
+            b"/work/project/tool-priority.toml".to_vec(),
+        ];
         let context = RouteContext {
             guarded_roots: guarded_roots(runtime).ok_or("absolute configuration paths required")?,
             workdir: Some("/work/project".into()),
@@ -701,7 +721,15 @@ mod tests {
             arguments: Some(json!({"path": name, "old": "a", "new": "b"})),
             ..Default::default()
         };
-        for name in ["project.toml", "access.toml", "profile/providers.toml"] {
+        for name in [
+            "project.toml",
+            "access.toml",
+            "profile/providers.toml",
+            "profiles/ci.toml",
+            "profiles/base.toml",
+            "tool-priority.toml",
+            "bundles/hya/auto-review.toml",
+        ] {
             assert!(
                 matches!(route(&edit(name), &context), Route::HumanOnly(_)),
                 "{name}"
