@@ -26,7 +26,7 @@
       lang = q === 'en' || q === 'zh' ? q : localStorage.getItem('hya:lang') || '';
       if (q === lang) localStorage.setItem('hya:lang', q);
     } catch {}
-    if (lang !== 'en' && lang !== 'zh') lang = (navigator.languages || [navigator.language]).some(l => /^zh\b/i.test(l)) ? 'zh' : 'en';
+    if (lang !== 'en' && lang !== 'zh') lang = 'en';
     r.dataset.lang = lang; r.lang = lang === 'zh' ? 'zh-CN' : 'en';
     let theme = null;
     try { theme = localStorage.getItem('hya:theme'); } catch {}
@@ -45,7 +45,7 @@
 <link rel="stylesheet" href="../../style.css">
 <script src="../../main.js" defer></script>
 </head>
-<body>
+<body class="blog">
 <svg aria-hidden="true" width="0" height="0" style="position:absolute">
   <defs>
     <linearGradient id="crest" x1="64" y1="36" x2="192" y2="211" gradientUnits="userSpaceOnUse">
@@ -62,6 +62,7 @@
   <header class="site-header">
     <a href="../../" class="brand-link" aria-label="Hya home">
       <svg class="brand-mark" role="img" aria-label="Hya"><use href="#mark"/></svg>
+      <svg class="brand-type" aria-hidden="true"><symbol id="wordmark" viewBox="0.075 0.075 21.85 10.85"><path d="M0.075 0.075h0.85v0.85h-0.85ZM1.075 0.075h0.85v0.85h-0.85ZM4.075 0.075h0.85v0.85h-0.85ZM5.075 0.075h0.85v0.85h-0.85ZM0.075 1.075h0.85v0.85h-0.85ZM1.075 1.075h0.85v0.85h-0.85ZM4.075 1.075h0.85v0.85h-0.85ZM5.075 1.075h0.85v0.85h-0.85ZM0.075 2.075h0.85v0.85h-0.85ZM1.075 2.075h0.85v0.85h-0.85ZM4.075 2.075h0.85v0.85h-0.85ZM5.075 2.075h0.85v0.85h-0.85ZM0.075 3.075h0.85v0.85h-0.85ZM1.075 3.075h0.85v0.85h-0.85ZM4.075 3.075h0.85v0.85h-0.85ZM5.075 3.075h0.85v0.85h-0.85ZM0.075 4.075h0.85v0.85h-0.85ZM1.075 4.075h0.85v0.85h-0.85ZM2.075 4.075h0.85v0.85h-0.85ZM3.075 4.075h0.85v0.85h-0.85ZM4.075 4.075h0.85v0.85h-0.85ZM5.075 4.075h0.85v0.85h-0.85ZM0.075 5.075h0.85v0.85h-0.85ZM1.075 5.075h0.85v0.85h-0.85ZM4.075 5.075h0.85v0.85h-0.85ZM5.075 5.075h0.85v0.85h-0.85ZM0.075 6.075h0.85v0.85h-0.85ZM1.075 6.075h0.85v0.85h-0.85ZM4.075 6.075h0.85v0.85h-0.85ZM5.075 6.075h0.85v0.85h-0.85ZM0.075 7.075h0.85v0.85h-0.85ZM1.075 7.075h0.85v0.85h-0.85ZM4.075 7.075h0.85v0.85h-0.85ZM5.075 7.075h0.85v0.85h-0.85ZM0.075 8.075h0.85v0.85h-0.85ZM1.075 8.075h0.85v0.85h-0.85ZM4.075 8.075h0.85v0.85h-0.85ZM5.075 8.075h0.85v0.85h-0.85ZM8.075 3.075h0.85v0.85h-0.85ZM9.075 3.075h0.85v0.85h-0.85ZM12.075 3.075h0.85v0.85h-0.85ZM13.075 3.075h0.85v0.85h-0.85ZM8.075 4.075h0.85v0.85h-0.85ZM9.075 4.075h0.85v0.85h-0.85ZM12.075 4.075h0.85v0.85h-0.85ZM13.075 4.075h0.85v0.85h-0.85ZM8.075 5.075h0.85v0.85h-0.85ZM9.075 5.075h0.85v0.85h-0.85ZM12.075 5.075h0.85v0.85h-0.85ZM13.075 5.075h0.85v0.85h-0.85ZM8.075 6.075h0.85v0.85h-0.85ZM9.075 6.075h0.85v0.85h-0.85ZM12.075 6.075h0.85v0.85h-0.85ZM13.075 6.075h0.85v0.85h-0.85ZM9.075 7.075h0.85v0.85h-0.85ZM10.075 7.075h0.85v0.85h-0.85ZM11.075 7.075h0.85v0.85h-0.85ZM12.075 7.075h0.85v0.85h-0.85ZM13.075 7.075h0.85v0.85h-0.85ZM12.075 8.075h0.85v0.85h-0.85ZM13.075 8.075h0.85v0.85h-0.85ZM12.075 9.075h0.85v0.85h-0.85ZM13.075 9.075h0.85v0.85h-0.85ZM9.075 10.075h0.85v0.85h-0.85ZM10.075 10.075h0.85v0.85h-0.85ZM11.075 10.075h0.85v0.85h-0.85ZM12.075 10.075h0.85v0.85h-0.85ZM17.075 3.075h0.85v0.85h-0.85ZM18.075 3.075h0.85v0.85h-0.85ZM19.075 3.075h0.85v0.85h-0.85ZM20.075 3.075h0.85v0.85h-0.85ZM20.075 4.075h0.85v0.85h-0.85ZM21.075 4.075h0.85v0.85h-0.85ZM17.075 5.075h0.85v0.85h-0.85ZM18.075 5.075h0.85v0.85h-0.85ZM19.075 5.075h0.85v0.85h-0.85ZM20.075 5.075h0.85v0.85h-0.85ZM21.075 5.075h0.85v0.85h-0.85ZM16.075 6.075h0.85v0.85h-0.85ZM17.075 6.075h0.85v0.85h-0.85ZM20.075 6.075h0.85v0.85h-0.85ZM21.075 6.075h0.85v0.85h-0.85ZM16.075 7.075h0.85v0.85h-0.85ZM17.075 7.075h0.85v0.85h-0.85ZM20.075 7.075h0.85v0.85h-0.85ZM21.075 7.075h0.85v0.85h-0.85ZM17.075 8.075h0.85v0.85h-0.85ZM18.075 8.075h0.85v0.85h-0.85ZM19.075 8.075h0.85v0.85h-0.85ZM20.075 8.075h0.85v0.85h-0.85ZM21.075 8.075h0.85v0.85h-0.85Z"/></symbol><use href="#wordmark"/></svg>
     </a>
 
     <nav class="nav-right" aria-label="Primary navigation">
@@ -69,32 +70,46 @@
         <a href="../../"><span data-en>Home</span><span data-zh>主页</span></a>
         <a href="../" class="is-active" aria-current="page"><span data-en>Blog</span><span data-zh>博客</span></a>
         <a href="../../docs/"><span data-en>Docs</span><span data-zh>文档</span></a>
-        <a href="https://github.com/chrono-foundry/hya" target="_blank" rel="noopener">GitHub</a>
       </div>
 
-      <div class="lang-toggle" role="group" aria-label="Language">
-        <button type="button" class="lang-btn" data-lang="en">EN</button>
-        <button type="button" class="lang-btn" data-lang="zh">中</button>
-      </div>
-
-      <button type="button" class="theme-toggle" id="themeToggle" aria-label="Toggle light and dark theme">
-        <span class="theme-knob"></span>
-        <svg class="theme-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <circle cx="12" cy="12" r="4"></circle>
-          <line x1="12" y1="2" x2="12" y2="4"></line>
-          <line x1="12" y1="20" x2="12" y2="22"></line>
-          <line x1="4.93" y1="4.93" x2="6.34" y2="6.34"></line>
-          <line x1="17.66" y1="17.66" x2="19.07" y2="19.07"></line>
-          <line x1="2" y1="12" x2="4" y2="12"></line>
-          <line x1="20" y1="12" x2="22" y2="12"></line>
-          <line x1="4.93" y1="19.07" x2="6.34" y2="17.66"></line>
-          <line x1="17.66" y1="6.34" x2="19.07" y2="4.93"></line>
-        </svg>
+      <button type="button" class="search-trigger" aria-haspopup="dialog" aria-controls="docs-search" aria-label="Search docs" aria-keyshortcuts="Control+k Meta+k">
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><path d="M21.71 20.29 18 16.61A9 9 0 1 0 16.61 18l3.68 3.68a.999.999 0 0 0 1.42 0 1 1 0 0 0 0-1.39ZM11 18a7 7 0 1 1 0-14 7 7 0 0 1 0 14Z"/></svg>
+        <span data-en>Search</span><span data-zh>搜索</span><kbd>Ctrl K</kbd>
       </button>
+      <a class="github-link" href="https://github.com/chrono-foundry/hya" target="_blank" rel="noopener" aria-label="GitHub" title="GitHub">
+        <svg aria-hidden="true" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <label class="language-picker">
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4.5" ry="10"/><path d="M2 12h20"/>
+        </svg>
+        <select aria-label="Language">
+          <option value="en" lang="en">English</option>
+          <option value="zh" lang="zh-CN">简体中文</option>
+        </select>
+      </label>
 
-      <a href="#try-hya" class="btn-install"><span data-en>Install</span><span data-zh>安装</span></a>
+      <label class="theme-picker">
+        <svg class="mode-auto" aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><path d="M21 14h-1V7a3 3 0 0 0-3-3H7a3 3 0 0 0-3 3v7H3a1 1 0 0 0-1 1v2a3 3 0 0 0 3 3h14a3 3 0 0 0 3-3v-2a1 1 0 0 0-1-1ZM6 7a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v7H6V7Zm14 10a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-1h16v1Z"/></svg>
+        <svg class="mode-light" aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><path d="M5 12a1 1 0 0 0-1-1H3a1 1 0 0 0 0 2h1a1 1 0 0 0 1-1Zm.64 5-.71.71a1 1 0 0 0 0 1.41 1 1 0 0 0 1.41 0l.71-.71A1 1 0 0 0 5.64 17ZM12 5a1 1 0 0 0 1-1V3a1 1 0 0 0-2 0v1a1 1 0 0 0 1 1Zm5.66 2.34a1 1 0 0 0 .7-.29l.71-.71a1 1 0 1 0-1.41-1.41l-.66.71a1 1 0 0 0 0 1.41 1 1 0 0 0 .66.29Zm-12-.29a1 1 0 0 0 1.41 0 1 1 0 0 0 0-1.41l-.71-.71a1.004 1.004 0 1 0-1.43 1.41l.73.71ZM21 11h-1a1 1 0 0 0 0 2h1a1 1 0 0 0 0-2Zm-2.64 6A1 1 0 0 0 17 18.36l.71.71a1 1 0 0 0 1.41 0 1 1 0 0 0 0-1.41l-.76-.66ZM12 6.5a5.5 5.5 0 1 0 5.5 5.5A5.51 5.51 0 0 0 12 6.5Zm0 9a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Zm0 3.5a1 1 0 0 0-1 1v1a1 1 0 0 0 2 0v-1a1 1 0 0 0-1-1Z"/></svg>
+        <svg class="mode-dark" aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><path d="M21.64 13a1 1 0 0 0-1.05-.14 8.049 8.049 0 0 1-3.37.73 8.15 8.15 0 0 1-8.14-8.1 8.59 8.59 0 0 1 .25-2A1 1 0 0 0 8 2.36a10.14 10.14 0 1 0 14 11.69 1 1 0 0 0-.36-1.05Zm-9.5 6.69A8.14 8.14 0 0 1 7.08 5.22v.27a10.15 10.15 0 0 0 10.14 10.14 9.784 9.784 0 0 0 2.1-.22 8.11 8.11 0 0 1-7.18 4.32v-.04Z"/></svg>
+        <select aria-label="Theme">
+          <option value="auto">Auto</option>
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+        </select>
+      </label>
     </nav>
   </header>
+
+  <dialog id="docs-search" aria-label="Search Hya documentation">
+    <form method="dialog">
+      <input type="search" aria-label="Search documentation" placeholder="Search Hya docs…" autocomplete="off" autofocus>
+      <button type="submit" aria-label="Close search">Esc</button>
+    </form>
+    <div class="search-results" aria-live="polite"></div>
+    <a href="../../docs/"><span data-en>Browse all documentation</span><span data-zh>浏览全部文档</span> →</a>
+  </dialog>
 
   <main class="blog-article-wrap col" id="top">
     <article class="blog-article">
