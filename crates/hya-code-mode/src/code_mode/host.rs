@@ -331,7 +331,7 @@ pub(super) async fn drive_host(
                                     Some(body) => {
                                         let media_type = inp["media_type"].as_str().unwrap_or("text/plain");
                                         ArtifactStore::new(&artifact_root)
-                                            .store("code-mode", media_type, body.as_bytes())
+                                            .store("script", media_type, body.as_bytes())
                                             .map(|meta| json!({"uri": meta.handle(), "media_type": meta.media_type, "bytes": meta.bytes}))
                                             .map_err(|e| ToolError::Other(e.to_string()))
                                     }

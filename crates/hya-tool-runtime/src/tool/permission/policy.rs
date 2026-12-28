@@ -284,7 +284,11 @@ impl ParsedRule {
             (Pattern::Glob(g), Target::Paths { spellings, .. }) => spellings
                 .iter()
                 .any(|(abs, p)| *abs == g.absolute && g.matches(p)),
-            (Pattern::Glob(g), Target::Text(t)) => g.matches(t),
+            (Pattern::Glob(g), Target::Text(t)) => {
+                g.matches(t)
+                    || self.action == Action::Tool
+                        && former_tool_name(t).is_some_and(|old| g.matches(old))
+            }
             (Pattern::Glob(g), Target::Url { raw, .. }) => g.matches(raw),
             (Pattern::Domain(dom), Target::Url { host: Some(h), .. }) => {
                 dom.strip_prefix("*.").map_or_else(
@@ -564,6 +568,11 @@ pub fn format_rule_for_grant(action: Action, pattern: &str) -> String {
         _ => return format!("Tool({})", action.as_str()),
     };
     format!("{name}({pattern})")
+}
+
+/// The name that rules written before a tool was renamed use for it.
+fn former_tool_name(name: &str) -> Option<&'static str> {
+    (name == "repl-mode__run").then_some("code-mode__run")
 }
 
 #[derive(Clone, Debug, Default)]
@@ -878,7 +887,25 @@ pub(crate) fn resolved_invocation_subjects(
 
 #[cfg(test)]
 mod tests {
-    use super::ShellCommand;
+    use super::{Action, ParsedRule, ShellCommand};
+    use hya_domain::domain::Resource;
+
+    #[test]
+    fn rules_with_the_former_name_of_a_tool_still_match() {
+        let matches = |rule: &str, tool: &str| {
+            ParsedRule::parse(rule)
+                .is_ok_and(|r| r.matches(&Action::Tool, &Resource::Tool(tool.into()), None))
+        };
+        for rule in [
+            "code-mode__run",
+            "Tool(code-mode__*)",
+            "Tool(repl-mode__run)",
+        ] {
+            assert!(matches(rule, "repl-mode__run"), "{rule}");
+        }
+        assert!(!matches("Tool(repl-mode__run)", "code-mode__run"));
+        assert!(!matches("Tool(code-mode__run)", "other__run"));
+    }
 
     #[test]
     fn literal_command_keeps_the_shell_command_contract() {

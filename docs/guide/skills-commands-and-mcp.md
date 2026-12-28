@@ -229,12 +229,12 @@ If a name needs shortening but the server name has 46 or more characters, no ali
 
 </details>
 
-### Keeping big MCP catalogs lean with Code Mode
+### Keeping big MCP catalogs lean with REPL Mode
 
-For large catalogs, [Code Mode](../advanced/profiles-and-bundles.md) lets Hya find and call tools from sandboxed TypeScript [scripts](../reference/tools-and-bundles.md#code-mode-scripts) without sending every tool schema on every turn.
+For large catalogs, [REPL Mode](../advanced/profiles-and-bundles.md) lets Hya find and call tools from sandboxed TypeScript [scripts](../reference/tools-and-bundles.md#repl-mode-scripts) without sending every tool schema on every turn.
 
 <details class="guide-detail">
-<summary>How to expose a server through Code Mode</summary>
+<summary>How to expose a server through REPL Mode</summary>
 
 Set `mode` under `[tools.code]` and add `exposure = "code"` to the server's existing configuration. This example uses a documentation server.
 

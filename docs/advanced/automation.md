@@ -116,7 +116,7 @@ The built-in `bash` tool kills a command's process group when its effective time
 and returns the output captured so far. In a budgeted run, an omitted `timeout` is limited
 to one fifth of the total budget, and an explicit `timeout` is limited to two fifths. The
 time remaining in the run can shorten either limit further. See
-[Tools & Bundles](../reference/tools-and-bundles.md#core-hya-bare-tools--code-mode)
+[Tools & Bundles](../reference/tools-and-bundles.md#core-hya-bare-tools--repl-mode)
 for the tool's default and argument range.
 
 </details>
@@ -406,7 +406,7 @@ Choose which extensions and instructions to load for a benchmark or CI job. Thes
 
 <div id="runtime-bare" data-tab="--bare">
 
-Use the minimal `hya-bare` agent without the usual bundles or TUI extensions. Repository instructions, disk skills, configured plugins, MCP servers, and optional Code Mode remain available.
+Use the minimal `hya-bare` agent without the usual bundles or TUI extensions. Repository instructions, disk skills, configured plugins, MCP servers, and optional REPL Mode remain available.
 
 ```sh
 hya exec --bare --ephemeral "Fix the failing assertion in tests/math.test.ts"
@@ -416,7 +416,7 @@ hya exec --bare --ephemeral "Fix the failing assertion in tests/math.test.ts"
 
 <div id="runtime-pure" data-tab="--pure">
 
-Skip `AGENTS.md`, disk skills, MCP servers, user and project bundles, plugins, and Code Mode. Keep the built-in or selected runtime and your explicit prompt and model settings.
+Skip `AGENTS.md`, disk skills, MCP servers, user and project bundles, plugins, and REPL Mode. Keep the built-in or selected runtime and your explicit prompt and model settings.
 
 ```sh
 hya exec --pure --ephemeral "Summarize the public API in src/search.rs"
@@ -451,4 +451,4 @@ hya --bundles loop loop --target "Write an API summary to REPORT.md" --until "te
 
 </details>
 
-See the [CLI Reference](../reference/cli.md) for the full flag capability matrix across subcommands, and [Profiles, Bundles & Code Mode](profiles-and-bundles.md) for selective `--bundles` composition.
+See the [CLI Reference](../reference/cli.md) for the full flag capability matrix across subcommands, and [Profiles, Bundles & REPL Mode](profiles-and-bundles.md) for selective `--bundles` composition.

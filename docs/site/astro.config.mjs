@@ -68,7 +68,7 @@ export default defineConfig({
           { label: 'Advanced Usage', slug: 'advanced/overview' },
           { label: 'Headless CLI & Autopilot', slug: 'advanced/automation' },
           { label: 'Background Server & Relay', slug: 'advanced/daemon-and-relay' },
-          { label: 'Profiles, Bundles & Code Mode', slug: 'advanced/profiles-and-bundles' },
+          { label: 'Profiles, Bundles & REPL Mode', slug: 'advanced/profiles-and-bundles' },
           { label: 'Offline Mirrors & Source Builds', slug: 'advanced/offline-and-source' },
           { label: 'Concurrency, Limits & Diagnostics', slug: 'advanced/tuning' },
         ],

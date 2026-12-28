@@ -576,7 +576,7 @@ site-search button[data-open-modal] > span::after { content: '…'; }
   }
 }
 /* Keep permissions and descriptions readable beside long tool identifiers. */
-.sl-markdown-content:has(#core-hya-bare-tools--code-mode) .docs-table {
+.sl-markdown-content:has(#core-hya-bare-tools--repl-mode) .docs-table {
   & td { overflow-wrap: anywhere; }
   & th { overflow-wrap: normal; }
   & th:first-child { min-width: 7rem; }

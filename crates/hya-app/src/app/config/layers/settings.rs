@@ -71,6 +71,7 @@ getters!(EngineSettings {
     pub bundle_session_idle -> Duration : |s| Duration::from_secs(s.file.bundles.session_idle_secs);
     pub reasoning -> Option<ReasoningEffort> : |s| s.file.reasoning.as_deref().and_then(ReasoningEffort::parse);
     pub code_mode -> CodeMode : |s| s.file.tools.as_ref().map_or_else(CodeMode::default, |t| t.code.mode);
+    pub code_repl -> bool : |s| s.file.tools.as_ref().and_then(|t| t.code.repl).unwrap_or(true);
     pub(crate) plugin_ids -> Vec<String> : |s| s.file.plugins.keys().cloned().collect();
     pub(crate) token_accounting -> TokenAccountingMode : |s| std::env::var("HYA_TOKEN_ACCOUNTING").ok().and_then(|v| TokenAccountingMode::parse(&v)).unwrap_or_else(|| s.file.context.as_ref().and_then(|f| f.token_accounting).unwrap_or_default());
     pub compact_max_context -> u32 : |s| std::env::var("HYA_COMPACT_MAX_CONTEXT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| s.file.context.as_ref().and_then(|f| f.compact_max_context).unwrap_or(crate::tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT));

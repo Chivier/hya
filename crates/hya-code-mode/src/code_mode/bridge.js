@@ -27,7 +27,7 @@
   const insert = pending.set.bind(pending);
   const remove = pending.delete.bind(pending);
   const get = pending.get.bind(pending);
-  const frames = /code-mode-script-(\d+)\.js:(\d+)/g;
+  const frames = /hya-script-(\d+)\.js:(\d+)/g;
   // The line of the running script, or 0 when only code from an earlier one is on the stack.
   const locate = (stack) => {
     let found = false;
@@ -108,7 +108,7 @@
     : (async () => resolve("call", name))();
   const callAsync = (name, input) => {
     const { seq, promise } = schedule("tool", resolve("call_async", name), input);
-    const handle = `code-mode-call:${call}:${seq}`;
+    const handle = `script-call:${call}:${seq}`;
     asyncCalls.set(handle, promise);
     return handle;
   };
@@ -215,7 +215,7 @@
     } else {
       const error = new ScriptError(value.error.message);
       error.error = value.error;
-      error.stack = line ? `    at code-mode-script-${call}.js:${line}` : "";
+      error.stack = line ? `    at hya-script-${call}.js:${line}` : "";
       reject(error);
       return error;
     }

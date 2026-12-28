@@ -1,4 +1,4 @@
-# Profiles, Bundles & Code Mode
+# Profiles, Bundles & REPL Mode
 
 Choose which packages to install, keep settings and sessions separate, and control how Hya calls tools.
 
@@ -8,7 +8,7 @@ Choose which packages to install, keep settings and sessions separate, and contr
 | Keep review and development sessions separate | [Configuration profiles](#configuration-profiles-profilestoml) |
 | Add a provider, skill, or workflow | [Manage bundles](#2-managing-hyabundle-packages) |
 | Try a different set of tools for one run | [Per-run selection](#3-per-run-bundle-selection---bundles) |
-| Combine multiple tool calls in TypeScript | [Code Mode](#4-programmatic-code-mode-toolscodemode) |
+| Combine multiple tool calls in TypeScript | [REPL Mode](#4-programmatic-repl-mode-toolscodemode) |
 
 ## 1. Distribution profiles vs Configuration profiles
 
@@ -84,11 +84,11 @@ A named profile stores settings that differ from your base `config.toml`. To cre
 
 <div id="profile-create" data-tab="Create">
 
-This example enables Code Mode and disables web fetching for the review profile. It uses the `review` preset from `permissions.toml`. Define that [permission preset](../guide/projects-and-permissions.md#rules-file) first or omit the `permission_preset` line. Replace the model IDs with models you have configured.
+This example enables REPL Mode and disables web fetching for the review profile. It uses the `review` preset from `permissions.toml`. Define that [permission preset](../guide/projects-and-permissions.md#rules-file) first or omit the `permission_preset` line. Replace the model IDs with models you have configured.
 
 ```toml
 #:schema https://hya.ed-aisys.com/schema/v3/profile.json
-description = "Strict read-heavy code review profile with Code Mode enabled"
+description = "Strict read-heavy code review profile with REPL Mode enabled"
 extends = "default"
 permission_preset = "review"
 reasoning = "high"
@@ -533,19 +533,21 @@ disable = ["hya/network", "hya/session-title"]
 
 </details>
 
-## 4. Programmatic Code Mode (`tools.code.mode`)
+## 4. Programmatic REPL Mode (`tools.code.mode`)
 
-Code Mode lets an agent combine tool calls in a TypeScript script and return a short result. For example, it can search several files in parallel, filter the matches, and send only the relevant lines back to the model.
+REPL Mode gives an agent a workspace of its own: it combines tool calls in TypeScript scripts, keeps data and functions in variables for later scripts, and returns only a short result. For example, it can search several files in parallel, filter the matches, and send only the relevant lines back to the model.
 
 | `tools.code.mode` | Tools available to the agent |
 | --- | --- |
 | `"normal"` | Standard tool calls only. This is the default. |
-| `"with_tools"` | Regular tools plus `code-mode__run`. MCP servers with `exposure = "code"` expose their namespace and description for discovery. |
-| `"only"` | `code-mode__run` is the only direct tool. File, shell, and MCP calls run through scripts. |
+| `"with_tools"` | Regular tools plus `repl-mode__run`. MCP servers with `exposure = "code"` expose their namespace and description for discovery. |
+| `"only"` | `repl-mode__run` is the only direct tool. File, shell, and MCP calls run through scripts. |
+
+Set `tools.code.repl = false` for the traditional Code Mode. The tool is then `code-mode__run`, and every script starts empty. The two tools are never offered together. Restart Hya after a change.
 
 **Project boundaries and permission checks still apply to every nested call.** Choose a configuration below and merge it into `~/.config/hya/config.toml`. Update existing sections in place.
 
-<div class="docs-tabs" data-label="Code Mode configuration">
+<div class="docs-tabs" data-label="REPL Mode configuration">
 
 <div id="code-basic" data-tab="Basic setup">
 
@@ -601,4 +603,4 @@ Filter large responses in the script before returning the result to the model.
 
 </details>
 
-See [Code Mode scripts](../reference/tools-and-bundles.md#code-mode-scripts) for the full script API and its limits, and [Developing & Publishing Bundles](../developers/bundles.md) to author your own `.hyabundle` packages.
+See [REPL Mode scripts](../reference/tools-and-bundles.md#repl-mode-scripts) for the full script API and its limits, and [Developing & Publishing Bundles](../developers/bundles.md) to author your own `.hyabundle` packages.

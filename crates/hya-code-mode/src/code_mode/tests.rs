@@ -1380,6 +1380,7 @@ async fn search_tools_and_describe_namespace_and_register_effects() {
 
     let reg = crate::tool::ToolRegistry::default();
     register(&reg, Arc::new(f.tool.clone())).unwrap();
+    assert!(reg.resolve(REPL_TOOL_NAME).is_none());
     let resolved = reg.resolve(TOOL_NAME).unwrap();
     assert!(resolved.orchestrates());
     assert_eq!(
@@ -1388,4 +1389,48 @@ async fn search_tools_and_describe_namespace_and_register_effects() {
             .exclusivity,
         crate::tool::effects::Exclusivity::Exclusive
     );
+}
+
+#[tokio::test]
+async fn results_of_a_repl_do_not_name_code_mode() {
+    let f = Fixture::persistent();
+    let out = output(
+        f.script("const h = tools.call_async('echo', {value: 'a'}); await tools.get_result(h); const got = await tools.call('missing' + '_tool', {}).catch(e => e.stack); return {h, got, here: new Error('x').stack};")
+            .await,
+    );
+    contains(&out, "script-call:");
+    contains(&out, "hya-script-");
+    let schema = f.tool.schema();
+    for text in [out, schema.description, schema.input_schema.to_string()] {
+        let text = text.to_lowercase();
+        for name in ["code-mode", "code mode", "code_mode", "codemode"] {
+            assert!(!text.contains(name), "{name} in {text}");
+        }
+    }
+}
+
+#[test]
+fn a_repl_has_its_own_name_and_excludes_the_stateless_tool() {
+    let f = Fixture::persistent();
+    let schema = f.tool.schema();
+    assert_eq!(schema.name.as_str(), REPL_TOOL_NAME);
+    contains(&schema.description, "The REPL is your own workspace");
+    contains(
+        &schema.description,
+        "Reuse them: load data into a variable once",
+    );
+    assert!(!schema.description.contains("{intro}") && !schema.description.contains("{lifetime}"));
+
+    let stateless = Fixture::new(false);
+    for (first, second) in [(&f, &stateless), (&stateless, &f)] {
+        let reg = crate::tool::ToolRegistry::default();
+        register(&reg, Arc::new(first.tool.clone())).unwrap();
+        let name = first.tool.name();
+        assert_eq!(
+            register(&reg, Arc::new(second.tool.clone())),
+            Err(crate::tool::DuplicateName { name: name.into() })
+        );
+        assert!(reg.resolve(name).is_some());
+        assert!(reg.resolve(second.tool.name()).is_none());
+    }
 }

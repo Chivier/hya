@@ -925,7 +925,7 @@ fn nested_catalog() -> Arc<AgentCatalog> {
             resource_view: ResourceView {
                 allow: vec![
                     "harness:tool/nester".into(),
-                    "harness:tool/code-mode__run".into(),
+                    "harness:tool/repl-mode__run".into(),
                     "harness:tool/bash".into(),
                     "harness:tool/edit".into(),
                     "harness:tool/probe".into(),
@@ -1313,7 +1313,7 @@ async fn code_mode_variables_outlive_a_turn_but_not_a_session() {
     let dir = support::TestDir::new("code-mode-repl");
     let script = |s: &str| {
         vec![
-            FakeStep::tool_round("code-mode__run", json!({ "script": s })),
+            FakeStep::tool_round("repl-mode__run", json!({ "script": s })),
             vec![FakeStep::Finish(FinishReason::Stop)],
         ]
     };
@@ -1381,7 +1381,7 @@ async fn code_mode_preserves_partial_edit_without_a_shell() {
     std::fs::write(&file, "original").unwrap();
     let provider = FakeProvider::scripted_turns(vec![
         FakeStep::tool_round(
-            "code-mode__run",
+            "repl-mode__run",
             json!({"script":"await tools.edit({path:'a.txt'})"}),
         ),
         vec![FakeStep::Finish(FinishReason::Stop)],

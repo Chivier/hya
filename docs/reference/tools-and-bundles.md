@@ -2,9 +2,9 @@
 
 Look up tool permissions, check what each agent can use, and find the bundle that provides a tool.
 
-Jump to [Code Mode](#code-mode-scripts), [background jobs](#background-jobs), [bundle tools](#full-mode-tools-from-official-bundles), [agent roles](#built-in-agent-roles) or [registry profiles](#official-bundle-profiles).
+Jump to [REPL Mode](#repl-mode-scripts), [background jobs](#background-jobs), [bundle tools](#full-mode-tools-from-official-bundles), [agent roles](#built-in-agent-roles) or [registry profiles](#official-bundle-profiles).
 
-## Core `hya-bare` tools & Code Mode
+## Core `hya-bare` tools & REPL Mode
 
 These tools live in the core runtime and are available even under `hya --bare` (`profile = "bare"`).
 
@@ -27,7 +27,7 @@ These tools live in the core runtime and are available even under `hya --bare` (
 | --- | --- | --- |
 | `bash` | Ask *(alias `shell`)* | Run a shell command (`command`, optional `cwd`, `timeout`, `background`, `service`, `tty`, `notify`), enforcing output caps and `--time-budget` supervision. With `background: true` it starts a background job and returns at once. Use `service: true` to keep it running after headless exit. |
 | `job` | Allow; Ask for `input` | List, wait for, stop, or type into the session's background jobs, and list, wait for, or stop its [detached tool executions](#detached-tool-executions) (`op`: `list`, `wait`, `stop`, `input`; optional `ids`, `timeout`, `text`). `list` identifies services. |
-| `code-mode__run` | Ask *(opt-in)* | Run a traced async TypeScript program that finds and calls other tools (see [Code Mode scripts](#code-mode-scripts)). Enable via `[tools.code]` in [Configuration Reference](configuration.md#toolscode-and-toolscodejudge). |
+| `repl-mode__run` | Ask *(opt-in)* | Run a traced async TypeScript program that finds and calls other tools (see [REPL Mode scripts](#repl-mode-scripts)). Enable via `[tools.code]` in [Configuration Reference](configuration.md#toolscode-and-toolscodejudge). |
 
 </div>
 
@@ -43,14 +43,14 @@ These tools live in the core runtime and are available even under `hya --bare` (
 
 </div>
 
-### Code Mode scripts
+### REPL Mode scripts
 
-A `code-mode__run` script is the body of an async TypeScript function. The tool
-description names the MCP namespaces behind Code Mode and, with
+A `repl-mode__run` script is the body of an async TypeScript function. The tool
+description names the MCP namespaces behind REPL Mode and, with
 `tools.code.mode = "only"`, the tools that only scripts can call. Scripts look up
 everything else at run time:
 
-<div class="docs-tabs" data-label="Code Mode script API">
+<div class="docs-tabs" data-label="REPL Mode script API">
 
 <div id="tools-api-discovery" data-tab="Discovery">
 
@@ -122,7 +122,7 @@ return failed().slice(0, 5);
   for one script. The result lists them.
 - A call that is still running when its script ends is stopped. A promise or a handle kept
   from it cannot be awaited later: that script fails at once.
-- `{reset: true}` as the input of `code-mode__run` clears the REPL.
+- `{reset: true}` as the input of `repl-mode__run` clears the REPL.
 
 The variables live in the memory of the Hya process and hold no file, network or process
 access. They are not part of the session history: a restart or a fork starts empty, and
@@ -132,8 +132,14 @@ limit. The first result afterwards says `REPL: started empty`.
 
 While a script of the session is still running, for example after a steering message moved it
 to the background, a new script runs in an empty REPL of its own and its result says so.
-Embedders can select `Persistence::Stateless` in `CodeModeConfig` to start every script
-empty.
+
+Set `tools.code.repl = false` to start every script empty. The tool is then called
+`code-mode__run`, as it was before it kept variables. Hya offers one of the two, never both, so
+a bundle resource view must name the one you use. Permission rules for `code-mode__run` also
+apply to `repl-mode__run`, but not the other way round.
+
+Saved scripts and traces of both modes are in `scripting/` next to `config.toml`. Hya moves a
+directory with the former name, `code-mode/`, there once.
 
 A first line such as `// @options: {"timeout_ms": 60000}` changes the limits of one run:
 
@@ -189,7 +195,7 @@ its input is rejected before the tool starts, a hook blocks it or permission is 
 returns its error without waiting for other calls; it waits only for a free slot when its
 batch already runs as many calls at once as the configured
 [concurrency limits](../advanced/tuning.md#default-admission-pools-by-session-depth) allow.
-Nested calls from one Code Mode program or native tool call follow the same dependency rules.
+Nested calls from one REPL Mode program or native tool call follow the same dependency rules.
 
 </details>
 
@@ -351,7 +357,7 @@ contain `ranked` instead.
 <details class="guide-detail">
 <summary>When the usual output limits apply</summary>
 
-Small results, explicit file reads, direct user shell commands, Code Mode's
+Small results, explicit file reads, direct user shell commands, REPL Mode's
 internal calls and the Actions view keep their existing behavior. If storage
 is unavailable, the output exceeds 16 MiB or the model has no `read` tool, the
 usual output limits apply. A text-only MCP result below the preview limit always

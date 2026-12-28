@@ -21,8 +21,8 @@ mod contract;
 mod host;
 mod repl;
 use check::{check_script, render_diags};
-pub use contract::TOOL_NAME;
 use contract::{Input, parse_input};
+pub use contract::{REPL_TOOL_NAME, TOOL_NAME, tool_name};
 pub use host::{CodeModeConfig, JudgeConfig, JudgeSource, JudgeTransport, Persistence};
 use host::{Deadline, HttpTransport, Options, RunLog, now_ms, opt_payload, truncate, u16_len};
 
@@ -49,6 +49,7 @@ struct Metadata {
     last_error: String,
 }
 
+/// Add the REPL or the stateless tool. A registry takes only one of the two.
 pub fn register(
     registry: &crate::tool::ToolRegistry,
     tool: Arc<dyn Tool>,
@@ -57,6 +58,12 @@ pub fn register(
     let fx = Arc::new(|_: &Value, _: &Path| {
         ToolCallEffects::new(EffectClass::ProcessExec, Exclusivity::Exclusive)
     });
+    if let Some(name) = [REPL_TOOL_NAME, TOOL_NAME]
+        .into_iter()
+        .find(|name| registry.resolve(name).is_some())
+    {
+        return Err(crate::tool::DuplicateName { name: name.into() });
+    }
     registry.register_resolved(
         ResolvedTool::new(tool, ToolPermission::Tool)
             .with_nested_execution()
@@ -223,7 +230,7 @@ impl CodeModeTool {
 
 impl Tool for CodeModeTool {
     fn name(&self) -> &str {
-        TOOL_NAME
+        contract::tool_name(self.config.persistence == Persistence::Session)
     }
 
     fn schema(&self) -> ToolSchema {
@@ -252,7 +259,7 @@ impl Tool for CodeModeTool {
             let run = crate::tool::deadline::context();
             tokio::task::spawn_blocking(move || tool.call(ctx, input, cancel, run))
                 .await
-                .map_err(|e| ToolError::Other(format!("Code Mode worker: {e}")))?
+                .map_err(|e| ToolError::Other(format!("script worker: {e}")))?
         })
     }
 }
@@ -418,7 +425,7 @@ fn write_report(
             crate::tool::MAX_CODING_ATTACHMENT_BYTES
         )
     } else {
-        match ArtifactStore::new(artifact_root).store("code-mode", "text/plain", body.as_bytes()) {
+        match ArtifactStore::new(artifact_root).store("script", "text/plain", body.as_bytes()) {
             Ok(m) => format!("\noutput artifact: {}", m.handle()),
             Err(e) => format!("\noutput not stored: {}", truncate(&e.to_string(), 200)),
         }

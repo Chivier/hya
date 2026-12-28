@@ -76,7 +76,7 @@ Global flags work before or after core subcommands. For bundle-contributed comma
 | --- | --- | --- |
 | `--bare` | `false` | Run with zero bundles (`hya-bare` agent and core tools only; conflicts with `--bundles`). Keeps `AGENTS.md`, disk skills, MCP, and plugins. |
 | `--bundles <SPEC>` | `$HYA_BUILTIN_BUNDLES` or `config.toml` | Enable a specific subset of installed bundles for this run (conflicts with `--bare`). |
-| `--pure` | `false` | Ignore external context (`AGENTS.md`, MCP servers, user/project bundles and plugins, disk skills, and Code Mode). Combinable with `--bare` or `--bundles`. |
+| `--pure` | `false` | Ignore external context (`AGENTS.md`, MCP servers, user/project bundles and plugins, disk skills, and REPL Mode). Combinable with `--bare` or `--bundles`. |
 
 </div>
 

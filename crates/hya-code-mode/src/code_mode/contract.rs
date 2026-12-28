@@ -2,6 +2,9 @@
 use hya_domain::domain::{ToolName, ToolSchema, tool_error::ToolError};
 use serde_json::{Value, json};
 
+/// The tool when its variables last for the session.
+pub const REPL_TOOL_NAME: &str = "repl-mode__run";
+/// The tool when every script starts empty. A registry holds this tool or the REPL, never both.
 pub const TOOL_NAME: &str = "code-mode__run";
 const NAME_PAT: &str = "^[a-z0-9][a-z0-9-]{0,63}$";
 const FORMS: &str = "{script: string, args?: object, save_as?: string}, {run: string, args?: object}, {list: true}, {show: string}, or {reset: true}";
@@ -14,11 +17,18 @@ pub(super) enum Input {
     Reset,
 }
 
+/// The name of the tool with (`repl`) or without variables that last.
+pub fn tool_name(repl: bool) -> &'static str {
+    if repl { REPL_TOOL_NAME } else { TOOL_NAME }
+}
+
 pub(super) fn schema(repl: bool) -> ToolSchema {
     let name = json!({"type": "string", "pattern": NAME_PAT});
     ToolSchema {
-        name: ToolName::new(TOOL_NAME),
-        description: DESCRIPTION.replace("{lifetime}", if repl { REPL } else { ONE_SHOT }),
+        name: ToolName::new(tool_name(repl)),
+        description: DESCRIPTION
+            .replace("{intro}", if repl { REPL_INTRO } else { ONE_SHOT_INTRO })
+            .replace("{lifetime}", if repl { REPL } else { ONE_SHOT }),
         output_schema: None,
         input_schema: json!({"type": "object", "oneOf": [
             {"type": "object", "properties": {"script": {"type":"string"}, "args": {"type":"object"}, "save_as": name}, "required": ["script"], "additionalProperties": false},
@@ -78,10 +88,13 @@ pub(super) fn parse_input(v: &Value) -> Result<Input, ToolError> {
     Err(bad())
 }
 
-const REPL: &str = "The session is a REPL. Top-level variables, functions and classes stay available to your later scripts, also after a script fails or times out. Load data into a variable once, compute on it in the script and print only the part you need; the next script continues with the variable. A program you start with `bash`, such as `python3 -c`, forgets its data when it ends, so use it only for what a script cannot do. You can declare a name again. Names of the globals below and of JavaScript built-ins last for one script. A result that says `REPL: started empty` or `REPL: cleared` means that earlier variables are gone.";
+const REPL_INTRO: &str =
+    "Run a TypeScript program in your REPL. The program calls your other tools.";
+const ONE_SHOT_INTRO: &str = "Run a TypeScript program that calls your other tools.";
+const REPL: &str = "The REPL is your own workspace for this session, and you decide what it holds. Top-level variables, functions and classes are stored in it and stay available to your later scripts, also after a script fails or times out. Reuse them: load data into a variable once, compute on it in the script and print only the part you need; the next script continues with the variable instead of fetching or parsing the data again. Keep functions that you need more than once there too. A program you start with `bash`, such as `python3 -c`, forgets its data when it ends, so use it only for what a script cannot do. You can declare a name again. Names of the globals below and of JavaScript built-ins last for one script. A result that says `REPL: started empty` or `REPL: cleared` means that earlier variables are gone.";
 const ONE_SHOT: &str = "Every script starts empty: variables do not reach later scripts.";
 
-const DESCRIPTION: &str = r#"Run a TypeScript program that calls your other tools. Only what the program outputs comes back to you, so one script can search for tools, call several tools, run them in parallel, branch on their results, and filter or combine them.
+const DESCRIPTION: &str = r#"{intro} Only what the program outputs comes back to you, so one script can search for tools, call several tools, run them in parallel, branch on their results, and filter or combine them.
 
 Input is one of: `{script, args?, save_as?}` runs a program (`save_as` stores it under a name, also when it fails); `{run, args?}` runs a stored program with new `args`; `{list: true}` lists stored programs; `{show: name}` returns a stored program's source and last error so you can repair it; `{reset: true}` clears the session's variables.
 

@@ -31,7 +31,7 @@ use crate::tool::{
     NestedToolPlane, ToolNamespace, deadline::RunContext, declaration::identifier as tool_id,
 };
 
-const FILE: &str = "code-mode-script-";
+const FILE: &str = "hya-script-";
 
 fn script_file(call: usize) -> String {
     format!("{FILE}{call}.js")
@@ -346,7 +346,7 @@ impl Vm {
                     if settled == log.borrow().entries.len() {
                         return Err(STUCK.into());
                     }
-                    let u = tokio::select! { biased; f = dl.wait() => return Err(f), u = upd_rx.recv() => u.ok_or("Code Mode host disconnected")? };
+                    let u = tokio::select! { biased; f = dl.wait() => return Err(f), u = upd_rx.recv() => u.ok_or("script host disconnected")? };
                     let Some((i, res, overloaded)) = apply_upd(log, u) else {
                         continue;
                     };
@@ -371,7 +371,7 @@ impl Vm {
         *self.io.borrow_mut() = None;
         local_rt
             .block_on(driver)
-            .map_err(|e| format!("Code Mode host: {e}"))?;
+            .map_err(|e| format!("script host: {e}"))?;
         while let Ok(u) = upd_rx.try_recv() {
             apply_upd(log, u);
         }
@@ -435,7 +435,7 @@ fn execute(vm: &mut Option<Vm>, job: &Job) -> VmRun {
         notes.push(FRESH.to_owned());
     }
     let Some(live) = vm.as_mut() else {
-        return VmRun::failed("Code Mode VM unavailable".into());
+        return VmRun::failed("script VM unavailable".into());
     };
     let log = Rc::new(RefCell::new(RunLog::default()));
     let result = live.run(job, &log).err();
@@ -503,7 +503,7 @@ impl Sessions {
         let job = Arc::new(Mutex::new(Some(Box::new(job))));
         let (reply, result) = sync_channel(1);
         if let Err(e) = self.send(session, idle, &job, &reply) {
-            return VmRun::failed(format!("start Code Mode REPL: {e}"));
+            return VmRun::failed(format!("start REPL: {e}"));
         }
         drop(reply);
         if let Ok(out) = result.recv_timeout(BUSY_WAIT) {
@@ -518,7 +518,7 @@ impl Sessions {
             }
             None => result
                 .recv()
-                .unwrap_or_else(|_| VmRun::failed("Code Mode REPL stopped unexpectedly".into())),
+                .unwrap_or_else(|_| VmRun::failed("REPL stopped unexpectedly".into())),
         }
     }
 
@@ -544,7 +544,7 @@ impl Sessions {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let owner = Arc::downgrade(&self.0);
                 thread::Builder::new()
-                    .name("hya-code-mode-repl".into())
+                    .name("hya-repl".into())
                     .stack_size(4 << 20)
                     .spawn(move || serve(&rx, session, idle, &owner))?;
                 let slot = Slot {

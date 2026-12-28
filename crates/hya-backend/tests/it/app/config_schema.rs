@@ -153,6 +153,7 @@ streams = [1000, 200, 100]
 queue_capacity = 0
 [tools.code]
 mode = "only"
+repl = false
 [tools.code.judge]
 api_key = "{env:JEV_API_KEY}"
 timeout_ms = 20000
@@ -170,6 +171,7 @@ timeout_ms = 20000
                 "schema_version = 3\n[providers.openai]",
                 "schema_version = 3\n[permission]\nmodel = 'default'",
                 "schema_version = 3\n[tools.code]\nmode = 'typo'",
+                "schema_version = 3\n[tools.code]\nrepl = 'yes'",
                 "schema_version = 3\n[tools.code.judge]",
                 "schema_version = 3\n[tools.code.judge]\napi_key = 'key'\napi_key_file = '/key'",
                 "schema_version = 3\n[tools.code.judge]\napi_key = 'key'\ntimeout_ms = 0",

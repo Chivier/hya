@@ -121,7 +121,7 @@ reasoning = "medium"
 | `bundles` | `table` | `{builtin = {profile = "full"}, session_idle_secs = 3600}` | Installed bundle selection, idle reload interval, and inline `[bundles."<publisher>/<name>"]` overrides. |
 | `mcp` | `map<name, Mcp>` | `{}` | Local stdio and remote HTTP/SSE MCP tool servers (`[A-Za-z0-9_-]+` server names). |
 | `plugins` | `map<id, Plugin>` | `{}` | Sidecar JSON-RPC plugins (`rust`, `bun`, `claude`, `other`) and Project plugin overrides. |
-| `tools` | `{code?: CodeToolConfig}` | `{code = {mode = "normal"}}` | Core Code Mode (`code-mode__run`) and optional Jev classifier settings. |
+| `tools` | `{code?: CodeToolConfig}` | `{code = {mode = "normal"}}` | Core REPL Mode (`repl-mode__run`), its stateless variant and optional Jev classifier settings. |
 
 </div>
 
@@ -229,8 +229,8 @@ Connect stdio or HTTP/SSE MCP servers (see [Skills, Custom Commands & MCP](../gu
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `description` | `string` | — | Shown to the model next to the server's namespace in the `code-mode__run` description, where Code Mode is offered. |
-| `exposure` | `"code" \| "direct" \| "hidden"` | `"code"` | `"code"` exposes tools through `code-mode__run` when Code Mode is active (or directly when Code Mode is `"normal"`). `"direct"` always advertises tools directly to the model. `"hidden"` suppresses registration. |
+| `description` | `string` | — | Shown to the model next to the server's namespace in the `repl-mode__run` description, where REPL Mode is offered. |
+| `exposure` | `"code" \| "direct" \| "hidden"` | `"code"` | `"code"` exposes tools through `repl-mode__run` when REPL Mode is active (or directly when REPL Mode is `"normal"`). `"direct"` always advertises tools directly to the model. `"hidden"` suppresses registration. |
 | `tool_exposure` | `map<pattern, exposure>` | `{}` | Per-tool or `*` glob override on top of `exposure` (exact names beat globs; longer globs beat shorter ones). |
 
 </div>
@@ -267,11 +267,12 @@ tool_exposure = { search_code = "direct", "delete_*" = "hidden" }
 
 ### `tools.code` and `tools.code.judge`
 
-Configure native TypeScript Code Mode (`code-mode__run`) and the optional Jev classifier (`models.classify`):
+Configure native TypeScript REPL Mode (`repl-mode__run`) and the optional Jev classifier (`models.classify`):
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `tools.code.mode` | `"normal" \| "with_tools" \| "only"` | `"normal"` | `"normal"` disables Code Mode; `"with_tools"` offers `code-mode__run` alongside standard tools; `"only"` offers `code-mode__run` as the sole tool. |
+| `tools.code.mode` | `"normal" \| "with_tools" \| "only"` | `"normal"` | `"normal"` disables REPL Mode; `"with_tools"` offers `repl-mode__run` alongside standard tools; `"only"` offers `repl-mode__run` as the sole tool. |
+| `tools.code.repl` | `bool` | `true` | `true` keeps variables for the later scripts of a session. `false` selects the traditional Code Mode: the tool is `code-mode__run` instead and every script starts empty. A change applies after a restart. |
 | `tools.code.judge.endpoint` | `string` | `"https://api.typesafe.ai/v1/systemone"` | Non-blank Jev request URL. |
 | `tools.code.judge.model` | `string` | `"jev-1.14.0"` | Non-blank Jev model ID. |
 | `tools.code.judge.api_key` | `string` | — | Literal key, `{env:VAR}`, or `{file:path}` (set **exactly one** of `api_key` or `api_key_file`). |
@@ -279,7 +280,7 @@ Configure native TypeScript Code Mode (`code-mode__run`) and the optional Jev cl
 | `tools.code.judge.timeout_ms` | `u64` (`1..=3000000`) | `20000` | Classifier timeout in milliseconds. |
 
 <details class="guide-detail">
-<summary>Enable Code Mode and configure the judge</summary>
+<summary>Enable REPL Mode and configure the judge</summary>
 
 ```toml
 #:schema https://hya.ed-aisys.com/schema/v3/config.json
@@ -295,7 +296,7 @@ timeout_ms = 20000
 
 </details>
 
-Limits on a single run are set by the script itself, see [Code Mode scripts](tools-and-bundles.md#code-mode-scripts).
+Limits on a single run are set by the script itself, see [REPL Mode scripts](tools-and-bundles.md#repl-mode-scripts).
 
 ### `plugins.<id>`
 
