@@ -20,9 +20,7 @@ pub(super) fn remap<'a>(p: &'a Path, from: &Path, to: &Path) -> Cow<'a, Path> {
     Cow::Borrowed(p)
 }
 pub(super) const MAX_ENTRIES: usize = 65_536;
-// Each model round reconciles the workspace before it sends a request. A slow
-// or very large tree must fall back to polling known files instead of holding
-// the round until the entry budget is exhausted.
+// Bound workspace.state on slow trees even when the entry budget is not exhausted.
 const SCAN_BUDGET: Duration = Duration::from_secs(3);
 // After a watch fails, poll known files for this long before rebuilding it.
 // Each further failure doubles the wait, so a tree that never fits is not

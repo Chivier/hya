@@ -80,7 +80,7 @@ pub(super) fn changes(
     exclusions: Vec<PathBuf>,
     session: SessionId,
     known: &BTreeMap<String, FileStamp>,
-    inventory: bool,
+    pending: &BTreeMap<String, FileStamp>,
 ) -> io::Result<Option<Batch>> {
     let canonical = dir.canonicalize()?;
     let root = canonical.as_path();
@@ -98,7 +98,7 @@ pub(super) fn changes(
         initial,
     } = lock(readers).snapshot(root, dir, &ex, session, known)?;
     #[cfg(target_os = "macos")]
-    if inventory && let Some(files) = initial {
+    if let Some(files) = initial {
         return Ok(Some(Batch {
             files,
             cut: Some((readers.clone(), root.to_owned(), session, rev)),
@@ -137,9 +137,6 @@ pub(super) fn changes(
         });
         (rev, d, r.own.clone())
     };
-    if !inventory && delta.is_none() {
-        return Ok(None);
-    }
     // FileCapture uses the session's spelling (notably /var on Darwin).
     // Keep the native watch canonical, and use one spelling in replay.
     if dir != root {
@@ -230,7 +227,9 @@ pub(super) fn changes(
         };
         if let Some(after) = file_stamp::stamp_metadata(p, meta)
             && (after.size.is_some() || before.is_some_and(|s| s.size.is_some()))
-            && (full || !own_same(&after))
+            // A nested tool may write before the first query has a watch cursor.
+            // Only suppress its matching baseline stamp, never a later native event.
+            && if full { pending.get(&name) != Some(&after) } else { !own_same(&after) }
         {
             files.push(after);
         }

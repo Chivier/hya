@@ -39,13 +39,13 @@ impl ToolFileCheckpoint {
 }
 fn overlay<'a>(
     f: &'a BTreeMap<String, FileStamp>,
-    p: BTreeMap<String, FileStamp>,
+    p: &BTreeMap<String, FileStamp>,
 ) -> Cow<'a, BTreeMap<String, FileStamp>> {
     if p.is_empty() {
         Cow::Borrowed(f)
     } else {
         let mut m = f.clone();
-        m.extend(p);
+        m.extend(p.clone());
         Cow::Owned(m)
     }
 }
@@ -58,6 +58,9 @@ impl WorkspaceWatches {
         }
         #[cfg(target_os = "linux")]
         {
+            if lock(&self.readers).sessions.is_empty() {
+                return None;
+            }
             lock(HUB.as_ref().ok()?).path_revision(_path)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -73,7 +76,7 @@ impl WorkspaceWatches {
         pending: BTreeMap<String, FileStamp>,
     ) -> Result<Option<u64>, CoreError> {
         let proj = store.read_projection_shared(session).await?;
-        let mut batch = self.changes(store, session, proj, pending, true).await;
+        let mut batch = self.changes(store, session, proj, pending).await;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let native = batch.cut.is_some();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -86,24 +89,23 @@ impl WorkspaceWatches {
         batch.committed();
         Ok(native.then_some(proj.session.file_revision))
     }
-    pub(super) async fn changes(
+    async fn changes(
         &self,
         store: &dyn WorkspaceStorage,
         session: SessionId,
         proj: Arc<Projection>,
         pending: BTreeMap<String, FileStamp>,
-        inventory: bool,
     ) -> Batch {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (rs, exclusions) = (self.readers.clone(), store.workspace_exclusions());
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let _ = (store, session, inventory);
+        let _ = (store, session);
         tokio::task::spawn_blocking(move || {
-            let known = overlay(&proj.session.files, pending);
+            let known = overlay(&proj.session.files, &pending);
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(dir) = &proj.session.workdir
                 && let Ok(Some(b)) =
-                    native::changes(&rs, Path::new(dir), exclusions, session, &known, inventory)
+                    native::changes(&rs, Path::new(dir), exclusions, session, &known, &pending)
             {
                 return b;
             }
@@ -122,6 +124,7 @@ impl WorkspaceWatches {
             let (rs, dir) = (self.readers.clone(), _dir.to_owned());
             let task = tokio::task::spawn_blocking(move || {
                 let root = dir.canonicalize().ok()?;
+                lock(&rs).sessions.get(&(root.clone(), _session))?.cut?;
                 #[cfg(target_os = "macos")]
                 let rev = lock(&rs).fence(&root, None).ok()?;
                 #[cfg(target_os = "linux")]
@@ -171,6 +174,8 @@ mod tests {
     use super::*;
     use std::{fs, io};
 
+    const EMPTY: BTreeMap<String, FileStamp> = BTreeMap::new();
+
     #[tokio::test]
     async fn watches_track_edits_renames_creations_pruned_polling_and_cleanup() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
@@ -199,7 +204,7 @@ mod tests {
             Vec::new(),
             session,
             &known_map,
-            true,
+            &EMPTY,
         )?
         .unwrap();
         assert_eq!(b1.files.len(), 2);
@@ -221,7 +226,7 @@ mod tests {
             Vec::new(),
             session,
             &known_map,
-            true,
+            &EMPTY,
         )?
         .unwrap();
         let actual: BTreeMap<_, _> = b2
@@ -258,7 +263,7 @@ mod tests {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
         let (readers, session) = (Readers::default(), SessionId::new());
         let mut known = BTreeMap::new();
-        let first = native::changes(&readers, &root, Vec::new(), session, &known, true);
+        let first = native::changes(&readers, &root, Vec::new(), session, &known, &EMPTY);
         let second = first.and_then(|b| {
             let b = b.ok_or_else(|| io::Error::other("the inventory gave up on the root"))?;
             for f in &b.files {
@@ -266,7 +271,7 @@ mod tests {
             }
             b.committed();
             fs::write(&file, "edited")?;
-            native::changes(&readers, &root, Vec::new(), session, &known, true)
+            native::changes(&readers, &root, Vec::new(), session, &known, &EMPTY)
         });
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
         let second = second?.ok_or_else(|| io::Error::other("the root lost its watch"))?;
@@ -281,13 +286,13 @@ mod tests {
         let readers = Readers::default();
         let session = SessionId::new();
         let known = BTreeMap::new();
-        native::changes(&readers, &root, Vec::new(), session, &known, true)?;
+        native::changes(&readers, &root, Vec::new(), session, &known, &EMPTY)?;
         for d in ["src/new", "target/debug", "node_modules/pkg", ".hya/jobs"] {
             fs::create_dir_all(root.join(d))?;
         }
         fs::create_dir(outside.path().join("venv"))?;
         fs::rename(outside.path().join("venv"), root.join(".venv"))?;
-        native::changes(&readers, &root, Vec::new(), session, &known, true)?;
+        native::changes(&readers, &root, Vec::new(), session, &known, &EMPTY)?;
         #[cfg(target_os = "linux")]
         let hub = lock(HUB.as_ref().unwrap());
         #[cfg(target_os = "macos")]
@@ -312,7 +317,7 @@ mod tests {
             let root = dir.path().canonicalize()?;
             fs::write(root.join("file"), "old")?;
             let batch =
-                native::changes(&watches.readers, &root, Vec::new(), session, &known, true)?;
+                native::changes(&watches.readers, &root, Vec::new(), session, &known, &EMPTY)?;
             batch.unwrap().committed();
             files.push(root.join("file"));
         }
@@ -335,7 +340,7 @@ mod tests {
         let watches = WorkspaceWatches::default();
         let session = SessionId::new();
         let changes = |known: &BTreeMap<String, FileStamp>| {
-            native::changes(&watches.readers, &root, Vec::new(), session, known, true)
+            native::changes(&watches.readers, &root, Vec::new(), session, known, &EMPTY)
         };
         let initial = changes(&BTreeMap::new())?.unwrap();
         let known = BTreeMap::from([(initial.files[0].path.clone(), initial.files[0].clone())]);
@@ -382,7 +387,7 @@ mod tests {
         let watches = WorkspaceWatches::default();
         let session = SessionId::new();
         let changes = |known: &BTreeMap<String, FileStamp>| {
-            native::changes(&watches.readers, &root, Vec::new(), session, known, true)
+            native::changes(&watches.readers, &root, Vec::new(), session, known, &EMPTY)
         };
         let start = Instant::now();
         let mut batch = changes(&BTreeMap::new())?.unwrap();
@@ -425,7 +430,7 @@ mod tests {
         let watches = WorkspaceWatches::default();
         let session = SessionId::new();
         let changes = |known: &BTreeMap<String, FileStamp>| {
-            native::changes(&watches.readers, &root, Vec::new(), session, known, true)
+            native::changes(&watches.readers, &root, Vec::new(), session, known, &EMPTY)
         };
         let initial = changes(&BTreeMap::new())?.unwrap();
         assert!(initial.files.is_empty());
@@ -490,7 +495,7 @@ mod tests {
         let watches = WorkspaceWatches::default();
         let session = SessionId::new();
         let changes = |known: &BTreeMap<String, FileStamp>| {
-            native::changes(&watches.readers, &dir, Vec::new(), session, known, true)
+            native::changes(&watches.readers, &dir, Vec::new(), session, known, &EMPTY)
         };
         let initial = changes(&BTreeMap::new())?.unwrap();
         assert_eq!(initial.files, [file_stamp::stamp_sync(&file).unwrap()]);
@@ -524,7 +529,7 @@ mod tests {
         fs::write(root.join("file"), "x")?;
         let readers = Readers::default();
         let (session, known) = (SessionId::new(), BTreeMap::new());
-        let changes = || native::changes(&readers, &root, Vec::new(), session, &known, true);
+        let changes = || native::changes(&readers, &root, Vec::new(), session, &known, &EMPTY);
         SCAN_BUDGET_OVERRIDE.set(Some(Duration::ZERO));
         let timed_out = changes().err().map(|e| e.kind());
         SCAN_BUDGET_OVERRIDE.set(None);
