@@ -57,6 +57,8 @@ libc = { workspace = true }
 log = { workspace = true }
 qrcode = { version = "0.14", default-features = false }
 reqwest = { workspace = true }
+# Keep SIGINT under the CLI's terminal restoration guard.
+rustyline = { version = "19", default-features = false, features = ["signal-hook"] }
 semver = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }

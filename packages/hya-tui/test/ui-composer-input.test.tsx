@@ -200,6 +200,24 @@ describe("UI Composer, StatusLine, Dock, Vim, Chips, and Input", () => {
     expect(app.backend.calls.some((c) => c.path.includes("rasmus"))).toBe(false)
   })
 
+  test("Enter applies a selected effort once and Tab completes only one argument", async () => {
+    app = await renderApp({ seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] } })
+    const command = app.controller.ui.command!
+    command.open("/effort m")
+    await app.render()
+    await app.press("ARROW_DOWN")
+    await app.press("RETURN")
+    expect(command.active()).toBe(false)
+    await app.waitFor(() => app!.store.state.selected?.effectiveEffort === "medium", "selected effort")
+    command.open("/think hi")
+    await app.render()
+    await app.press("TAB")
+    expect(command.active()).toBe(true)
+    await app.press("RETURN")
+    await app.waitFor(() => app!.store.state.selected?.effectiveEffort === "high", "completed effort")
+    expect(app.backend.calls.filter((c) => c.method === "PUT" && c.path.includes("model-effort-preferences"))).toHaveLength(2)
+  })
+
   test("Up/Down and Ctrl+P/N recall prompt history across wrapped rows and restarts", async () => {
     const seed = { autoReply: "ok", sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] }
     const configDir = mkdtempSync(join(tmpdir(), "hya-tui-history-")); cleanup.push(configDir)
