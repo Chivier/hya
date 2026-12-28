@@ -237,6 +237,20 @@ async fn host_runtime_config_catalog_and_model_handoff() {
         host.global_config().await.unwrap()["references"]["docs"]["path"],
         "./docs"
     );
+    // Raw TOML can contain a section unknown to the configuration schema.
+    // Do not return stale paths when live resolution fails. The same host
+    // should recover as soon as the user repairs the file.
+    assert!(matches!(
+        host.runtime_context().await,
+        Err(HostError::Unavailable(_))
+    ));
+    tokio::fs::write(
+        &config_file,
+        "schema_version = 3\n[bundles.\"test/native\"]\npath = \"./docs\"\n",
+    )
+    .await
+    .unwrap();
+    assert!(host.runtime_context().await.unwrap().is_some());
     assert_eq!(
         host.get_bundle("test/native").await.unwrap(),
         Some(expected.clone())
@@ -373,7 +387,6 @@ async fn host_runtime_config_catalog_and_model_handoff() {
     assert_eq!(engine.stream_governor_metrics()[1].streams.admitted, 3);
     let (pure_host, _pe) = build(true);
     assert_eq!(pure_host.global_config().await.unwrap(), Value::Null);
-    assert!(host.runtime_context().await.unwrap().is_some());
     assert!(pure_host.runtime_context().await.unwrap().is_none());
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
