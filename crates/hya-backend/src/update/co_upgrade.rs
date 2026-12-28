@@ -134,6 +134,7 @@ async fn newer_releases(
     let eligible = req.snap.bundles.iter().filter(|l| {
         let id = &l.record.bundle_id;
         !req.planned.iter().any(|e| e.bundle_id == *id)
+            && !crate::bundle::installed::is_retired(id)
             && (req.mode == UpdateBundlesMode::All
                 || l.trust_tier == TrustTier::Official
                 || req.minimums.contains_key(id))

@@ -271,7 +271,7 @@ Configure native TypeScript REPL Mode (`repl-mode__run`) and the optional Jev cl
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `tools.code.mode` | `"normal" \| "with_tools" \| "only"` | `"normal"` | `"normal"` disables REPL Mode; `"with_tools"` offers `repl-mode__run` alongside standard tools; `"only"` offers `repl-mode__run` as the sole tool. |
+| `tools.code.mode` | `"normal" \| "with_tools" \| "only"` | `"with_tools"` | `"normal"` disables REPL Mode, and is the default of the bare kernel (`--bare`); `"with_tools"` offers `repl-mode__run` alongside standard tools; `"only"` offers `repl-mode__run` as the sole tool. |
 | `tools.code.repl` | `bool` | `true` | `true` keeps variables for the later scripts of a session. `false` selects the traditional Code Mode: the tool is `code-mode__run` instead and every script starts empty. A change applies after a restart. |
 | `tools.code.judge.endpoint` | `string` | `"https://api.typesafe.ai/v1/systemone"` | Non-blank Jev request URL. |
 | `tools.code.judge.model` | `string` | `"jev-1.14.0"` | Non-blank Jev model ID. |
@@ -280,14 +280,11 @@ Configure native TypeScript REPL Mode (`repl-mode__run`) and the optional Jev cl
 | `tools.code.judge.timeout_ms` | `u64` (`1..=3000000`) | `20000` | Classifier timeout in milliseconds. |
 
 <details class="guide-detail">
-<summary>Enable REPL Mode and configure the judge</summary>
+<summary>Configure the judge</summary>
 
 ```toml
 #:schema https://hya.ed-aisys.com/schema/v3/config.json
 schema_version = 3
-
-[tools.code]
-mode = "with_tools"
 
 [tools.code.judge]
 api_key = "{env:JEV_API_KEY}"

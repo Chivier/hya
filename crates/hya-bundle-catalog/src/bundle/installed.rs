@@ -36,6 +36,12 @@ const RETIRED: [&str; 2] = [
     "hya/workflow",
 ];
 
+/// Whether this version of Hya refuses to load `id`.
+#[must_use]
+pub fn is_retired(id: &str) -> bool {
+    RETIRED.contains(&id)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BundleProfileOverrides {
     pub enabled: BTreeSet<String>,
@@ -43,7 +49,7 @@ pub struct BundleProfileOverrides {
 }
 impl BundleProfileOverrides {
     pub fn allows(&self, profile: &str, id: &str, dedicated: Option<&str>) -> bool {
-        !RETIRED.contains(&id)
+        !is_retired(id)
             && !self.disabled.contains(id)
             && (dedicated.is_none_or(|name| name == profile) || self.enabled.contains(id))
     }

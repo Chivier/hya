@@ -27,7 +27,7 @@ These tools live in the core runtime and are available even under `hya --bare` (
 | --- | --- | --- |
 | `bash` | Ask *(alias `shell`)* | Run a shell command (`command`, optional `cwd`, `timeout`, `background`, `service`, `tty`, `notify`), enforcing output caps and `--time-budget` supervision. With `background: true` it starts a background job and returns at once. Use `service: true` to keep it running after headless exit. |
 | `job` | Allow; Ask for `input` | List, wait for, stop, or type into the session's background jobs, and list, wait for, or stop its [detached tool executions](#detached-tool-executions) (`op`: `list`, `wait`, `stop`, `input`; optional `ids`, `timeout`, `text`). `list` identifies services. |
-| `repl-mode__run` | Ask *(opt-in)* | Run a traced async TypeScript program that finds and calls other tools (see [REPL Mode scripts](#repl-mode-scripts)). Enable via `[tools.code]` in [Configuration Reference](configuration.md#toolscode-and-toolscodejudge). |
+| `repl-mode__run` | Ask | Run a traced async TypeScript program that finds and calls other tools (see [REPL Mode scripts](#repl-mode-scripts)). On by default, except in the bare kernel. Change it with `[tools.code]` in [Configuration Reference](configuration.md#toolscode-and-toolscodejudge). |
 
 </div>
 

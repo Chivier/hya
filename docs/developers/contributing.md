@@ -240,7 +240,9 @@ are independent. An empty base registry alone does not isolate the process.
 
 Omitting `code-mode` drops QuickJS and Oxc. In a non-pure host, asking for
 `tools.code.mode = "with_tools"` or `"only"` then fails before the application
-claims session ownership. Pure mode always excludes the code tool.
+claims session ownership. Without the setting, such a host starts without scripts,
+and so does one that supplies its own base tools. Pure mode always excludes the
+code tool.
 
 </details>
 

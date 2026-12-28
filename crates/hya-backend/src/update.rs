@@ -1642,7 +1642,20 @@ async fn preflight_plan(
     }
 
     // Step 2b: every installed official bundle, or with `--bundles=all` every installed bundle.
-    let mut skipped = Vec::new();
+    // The previous version prints this list, so it is how the user learns of a retirement.
+    let mut skipped: Vec<_> = snap
+        .bundles
+        .iter()
+        .map(|l| &l.record.bundle_id)
+        .filter(|id| crate::bundle::installed::is_retired(id))
+        .map(|id| plan_file::SkippedBundle {
+            bundle_id: id.clone(),
+            reason: format!(
+                "retired and disabled, because the new version of Hya does not load it. \
+                 To remove it: hya bundle remove {id}"
+            ),
+        })
+        .collect();
     if matches!(mode, UpdateBundlesMode::Profile | UpdateBundlesMode::All) {
         let minimums: BTreeMap<String, Version> = args
             .manifest
@@ -1666,7 +1679,7 @@ async fn preflight_plan(
         })
         .await?;
         entries.extend(upgrades);
-        skipped = left_out;
+        skipped.extend(left_out);
     }
 
     let plan = UpdatePreflightPlan {

@@ -203,7 +203,7 @@ Use `${@:2}` to pass all arguments after the file path to a later part of the pr
 
 ## Multi-Stage Agent Scripts
 
-A [REPL Mode script](../reference/tools-and-bundles.md#repl-mode-scripts) can pass work between agents. Put one in a slash command to run the same stages again. REPL Mode is off by default, so set `mode = "with_tools"` under [`[tools.code]`](../reference/configuration.md#toolscode-and-toolscodejudge) first.
+A [REPL Mode script](../reference/tools-and-bundles.md#repl-mode-scripts) can pass work between agents. Put one in a slash command to run the same stages again. REPL Mode is on unless [`tools.code.mode`](../reference/configuration.md#toolscode-and-toolscodejudge) is `"normal"`.
 
 Save this command as `.hya/commands/ship-fix.md`. **The `hya-task` stage edits files.**
 

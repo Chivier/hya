@@ -236,12 +236,9 @@ For large catalogs, [REPL Mode](../advanced/profiles-and-bundles.md) lets Hya fi
 <details class="guide-detail">
 <summary>How to expose a server through REPL Mode</summary>
 
-Set `mode` under `[tools.code]` and add `exposure = "code"` to the server's existing configuration. This example uses a documentation server.
+Add `exposure = "code"` to the server's existing configuration. REPL Mode is on by default. This example uses a documentation server.
 
 ```toml
-[tools.code]
-mode = "with_tools"
-
 [mcp.docs]
 url = "https://mcp.example.com/mcp"
 description = "Search product documentation"

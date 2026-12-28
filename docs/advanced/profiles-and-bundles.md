@@ -40,7 +40,7 @@ hya bundle install --profile default -y
 
 `hya/hashline` is temporarily deprecated and disabled, including for existing installations. The built-in file tools remain available without a bundle.
 
-`hya/workflow` was removed, and existing installations no longer load it. Use [scripts for multi-stage work](../guide/subagents-and-workflows.md#multi-stage-work-with-scripts).
+`hya/workflow` was removed, and an installed copy no longer loads after you update Hya. Use [scripts for multi-stage work](../guide/subagents-and-workflows.md#multi-stage-work-with-scripts).
 
 </details>
 
@@ -541,8 +541,8 @@ REPL Mode gives an agent a workspace of its own: it combines tool calls in TypeS
 
 | `tools.code.mode` | Tools available to the agent |
 | --- | --- |
-| `"normal"` | Standard tool calls only. This is the default. |
-| `"with_tools"` | Regular tools plus `repl-mode__run`. MCP servers with `exposure = "code"` expose their namespace and description for discovery. |
+| `"normal"` | Standard tool calls only. This is the default of the bare kernel (`--bare`). |
+| `"with_tools"` | Regular tools plus `repl-mode__run`. This is the default. MCP servers with `exposure = "code"` expose their namespace and description for discovery. |
 | `"only"` | `repl-mode__run` is the only direct tool. File, shell, and MCP calls run through scripts. |
 
 Set `tools.code.repl = false` for the traditional Code Mode. The tool is then `code-mode__run`, and every script starts empty. The two tools are never offered together. Restart Hya after a change.
@@ -553,11 +553,11 @@ Set `tools.code.repl = false` for the traditional Code Mode. The tool is then `c
 
 <div id="code-basic" data-tab="Basic setup">
 
-Enable scripts alongside regular tools. To route all tool calls through scripts, change `"with_tools"` to `"only"`.
+Scripts are available alongside regular tools without any configuration. To turn them off, set `"normal"`. To route all tool calls through scripts, set `"only"`.
 
 ```toml
 [tools.code]
-mode = "with_tools"
+mode = "normal"
 ```
 
 </div>

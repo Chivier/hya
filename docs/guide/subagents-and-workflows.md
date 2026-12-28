@@ -114,14 +114,9 @@ To follow up with an active or sleeping helper, send a specific instruction.
 
 ## Multi-stage work with scripts
 
-For work with several stages, let Hya write a script that starts the subagents. A script can run agents in parallel, branch on their results, and repeat a stage until a reviewer accepts it. It runs in [REPL Mode](../reference/tools-and-bundles.md#repl-mode-scripts), which is off by default. Turn it on in `config.toml`:
+For work with several stages, let Hya write a script that starts the subagents. A script can run agents in parallel, branch on their results, and repeat a stage until a reviewer accepts it. It runs in [REPL Mode](../reference/tools-and-bundles.md#repl-mode-scripts), which is on by default.
 
-```toml
-[tools.code]
-mode = "with_tools"
-```
-
-Then describe the stages in chat. The agents can edit files, so check the working directory first.
+Describe the stages in chat. The agents can edit files, so check the working directory first.
 
 ```text title="Example" wrap
 Use a script for this. Have a scout plan the fix for the disabled reset button,
@@ -134,7 +129,7 @@ To repeat the same stages later, save the script in a [slash command](../develop
 <details class="guide-detail">
 <summary>Moving from *.hya.md workflows</summary>
 
-Hya no longer includes the `hya/workflow` bundle. The `workflow` tool, `hya workflow`, `/workflow`, and the `plan-impl-review` workflow are gone, and Hya ignores `*.hya.md` files in `.hya/workflows/` and `~/.config/hya/workflows/`. An installed copy of the bundle no longer loads.
+Hya no longer includes the `hya/workflow` bundle. The `workflow` tool, `hya workflow`, `/workflow`, and the `plan-impl-review` workflow are gone, and Hya ignores `*.hya.md` files in `.hya/workflows/` and `~/.config/hya/workflows/`. An installed copy no longer loads after you update Hya, and `hya update` names it. To delete it, run `hya bundle remove hya/workflow`.
 
 | In the workflow file | In a script |
 | --- | --- |
