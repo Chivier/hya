@@ -2417,27 +2417,72 @@ fn release_active(s: &Session, state: &Arc<ActivePrompt>) {
     s.idle.notify_waiters();
 }
 
+fn turn_failure_update(error: &Error, wants: u8) -> SessionUpdate {
+    let title: &str = error.message.as_ref();
+    let detail: Vec<&str> = [
+        js(error.data.as_ref(), "message")
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != title),
+        js(error.data.as_ref(), "hint")
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let detail = (!detail.is_empty()).then(|| detail.join(" "));
+    if wants & 4 != 0 {
+        let mut notice = Notice::new(NoticeSeverity::Error, title);
+        if let Some(detail) = detail {
+            notice = notice.description(detail);
+        }
+        SessionUpdate::Notice(notice)
+    } else {
+        let text = match detail {
+            Some(detail) => format!("{title}: {detail}"),
+            None => title.to_owned(),
+        };
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(text.into()))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn drive_new_turn(
+    agent: Arc<Agent>,
     s: Arc<Session>,
     client: Editor,
     turn: String,
     cancel: CancellationToken,
     prompt: Arc<ActivePrompt>,
     wants: u8,
+    live: Live<'static>,
+    wm: u64,
 ) {
     let sdk = s.sdk();
-    let wm = s.wm();
+    let mut out = Output::new(&s, client.clone(), turn.clone(), wm, wants);
+    out.16 = !s.backend.no_follow.load(Relaxed);
     let res: Result<()> = async {
-        let live = ok(read_during_turn(|| sdk.stream_session(&s.id, wm)).await)?;
-        let mut out = Output::new(&s, client, turn.clone(), wm, wants);
-        out.16 = !s.backend.no_follow.load(Relaxed);
         out.replay_before_turn().await?;
         out.drive(live, &cancel).await?;
         Ok(())
     }
     .await;
-    if res.is_err() {
+    // Withdraw pending interactions before any further RPC on the error path.
+    out.8.clear();
+    if let Err(error) = res {
+        let (status, detail) = if cancel.is_cancelled() {
+            (CompactionStatus::Cancelled, None)
+        } else {
+            (CompactionStatus::Failed, Some(error.message.to_string()))
+        };
+        let _ = out.finish_compaction(status, detail);
         let _ = sdk.cancel_matching_turn(&s.id, &turn).await;
+        if is_auth_required(&error) {
+            agent.refresh_auth(&client).await;
+        }
+        if !cancel.is_cancelled() && !agent.shutdown.is_cancelled() && !s.is_closed() {
+            let _ = s.send(&client, turn_failure_update(&error, wants));
+        }
     }
     release_active(&s, &prompt);
 }
@@ -2499,8 +2544,44 @@ async fn start_new_turn(
         release_active(s, &state);
         return Ok(steer_failed("stopped"));
     }
+    let sdk = s.sdk();
+    let wm = s.wm();
+    let live = tokio::select! {
+        biased;
+        () = stop.cancelled() => {
+            release_active(s, &state);
+            return Err(Error::request_cancelled());
+        }
+        () = cancel.cancelled() => {
+            release_active(s, &state);
+            return if s.is_closed() {
+                Err(unk(&s.id))
+            } else {
+                Ok(steer_failed("stopped"))
+            };
+        }
+        r = read_during_turn(|| sdk.stream_session_with_descendants(&s.id, wm, true)) => match r {
+            Ok(stream) => stream,
+            Err(SdkError::Api { code, .. }) if code == "session_not_found" => {
+                release_active(s, &state);
+                return Err(unk(&s.id));
+            }
+            Err(_) => {
+                release_active(s, &state);
+                return Ok(steer_failed("backendError"));
+            }
+        },
+    };
+    if s.is_closed() {
+        release_active(s, &state);
+        return Err(unk(&s.id));
+    }
+    if state.stopped() {
+        release_active(s, &state);
+        return Ok(steer_failed("stopped"));
+    }
     let kind = pb::create_turn_request::Kind::Prompt(prompt);
-    let turn = match create_turn(s, &s.sdk(), kind, client_message_id).await {
+    let turn = match create_turn(s, &sdk, kind, client_message_id).await {
         Ok(t) if !t.id.is_empty() => t,
         Ok(_) => {
             release_active(s, &state);
@@ -2526,12 +2607,15 @@ async fn start_new_turn(
     state.bind(&turn.id);
     let wants = agent.ready().map_or(0, wants_of);
     agent.work.spawn(drive_new_turn(
+        agent.clone(),
         s.clone(),
         client,
         turn.id,
         cancel,
         state,
         wants,
+        live,
+        wm,
     ));
     Ok(json!({"outcome": "startedNewTurn"}))
 }
@@ -2852,7 +2936,7 @@ async fn reattach(
     } = restored;
     let (sdk, sid) = (session.sdk(), &session.id);
     prompt.bind(&turn);
-    let live = ok(read_during_turn(|| sdk.stream_session(sid, wm)).await)?;
+    let live = ok(read_during_turn(|| sdk.stream_session_with_descendants(sid, wm, true)).await)?;
     let mut out = Output::new(session, client, turn, wm, wants);
     if streamed {
         out.3 = Phase::Active;
@@ -2921,7 +3005,8 @@ async fn run_turn(
     if matches!(&kind, pb::create_turn_request::Kind::Command(c) if c.command == "compact") {
         return run_compact(session, client, wants, cancel).await;
     }
-    let mut live = ok(read_during_turn(|| sdk.stream_session(sid, wm)).await)?;
+    let mut live =
+        ok(read_during_turn(|| sdk.stream_session_with_descendants(sid, wm, true)).await)?;
     let mut waited = false;
     let mut needs_replay = true;
     let (mut seen, mut not_ans, mut backoff) = (wm, HashSet::new(), BUSY_MS.as_slice());
@@ -3029,7 +3114,10 @@ async fn run_turn(
                         () = cancel.cancelled() => return cancelled(),
                         error = &mut timeout => return Err(error),
                         result = async {
-                            let stream = ok(read_during_turn(|| sdk.stream_session(sid, seen)).await)?;
+                            let stream = ok(read_during_turn(|| {
+                                sdk.stream_session_with_descendants(sid, seen, true)
+                            })
+                            .await)?;
                             (&mut poll).await;
                             Ok::<_, Error>(stream)
                         } => live = result?,
@@ -3445,7 +3533,13 @@ impl<'a> Output<'a> {
                     info = &mut wait => break ok(info)?,
                     f = live.next(), if !reconn => match f.and_then(|r| r.ok()).map(ev_of) {
                         Some(Some(e)) => self.event(e).await?,
-                        Some(None) => { self.resync(); self.replay().await?; }
+                        Some(None) => {
+                            self.resync();
+                            self.replay().await?;
+                            if self.3 == Phase::Active && !cancelling {
+                                self.reconcile_interactions(&sdk, &sid, &turn).await?;
+                            }
+                        }
                         None => { self.resync(); reconn = true; }
                     },
                     r = poll_fn(|cx| {
@@ -3496,32 +3590,51 @@ impl<'a> Output<'a> {
                 });
             }
             if reconn {
-                live = ok(read_during_turn(|| sdk.stream_session(&sid, self.4.last_seq)).await)?;
+                live = ok(read_during_turn(|| {
+                    sdk.stream_session_with_descendants(&sid, self.4.last_seq, true)
+                })
+                .await)?;
                 self.replay().await?;
             }
             if self.3 == Phase::Active && !cancelling {
-                let mut pending = Vec::new();
-                for a in ok(read_during_turn(|| sdk.list_interactions()).await)? {
-                    if self.9.belongs(&sdk, &a.session).await {
-                        pending.push(a);
-                    }
-                }
-                // A later turn could have started between WaitTurn and the list.
-                // Validate a restored turn *after* taking the snapshot before asking.
-                if self.18 && !pending.is_empty() {
-                    let state = ok(read_during_turn(|| {
-                        sdk.wait_turn(&sid, &turn, Duration::from_millis(1))
-                    })
-                    .await)?;
-                    if state.state() != TurnState::Running {
-                        continue;
-                    }
-                }
-                for a in pending {
-                    self.ask(a);
-                }
+                self.reconcile_interactions(&sdk, &sid, &turn).await?;
             }
         }
+    }
+    async fn reconcile_interactions(&mut self, sdk: &Sdk, sid: &str, turn: &str) -> Result<()> {
+        let Ok(all) = read_during_turn(|| sdk.list_all_interactions()).await else {
+            return Ok(());
+        };
+        let mut live_ids = HashSet::with_capacity(all.len());
+        let mut pending = Vec::new();
+        for a in all {
+            live_ids.insert(a.id.clone());
+            if self.9.belongs(sdk, &a.session).await {
+                pending.push(a);
+            }
+        }
+        // The daemon pages by offset. A resolution on an earlier page can shift
+        // an unanswered request past the cursor. Confirm absence before withdrawing it.
+        if self.8.keys().any(|id| !live_ids.contains(id)) {
+            let Ok(confirm) = read_during_turn(|| sdk.list_all_interactions()).await else {
+                return Ok(());
+            };
+            live_ids.extend(confirm.into_iter().map(|a| a.id));
+            self.8.retain(|id, _| live_ids.contains(id));
+        }
+        // A later turn could have started between WaitTurn and the list.
+        // Validate a restored turn *after* taking the snapshot before asking.
+        if self.18 && !pending.is_empty() {
+            let state =
+                ok(read_during_turn(|| sdk.wait_turn(sid, turn, Duration::from_millis(1))).await)?;
+            if state.state() != TurnState::Running {
+                return Ok(());
+            }
+        }
+        for a in pending {
+            self.ask(a);
+        }
+        Ok(())
     }
     fn resync(&mut self) {
         let f = pb::stream_frame::Frame::Resync(pb::ResyncFrame {
@@ -3558,7 +3671,21 @@ impl<'a> Output<'a> {
         }
         let own = ev.session.is_empty() || ev.session == self.0.id;
         let manual = self.2.is_empty();
-        if self.13 && !manual && own {
+        if self.13
+            && !manual
+            && own
+            && !matches!(
+                &ev.payload,
+                Some(
+                    P::SessionCostChanged(_)
+                        | P::PermissionRequested(_)
+                        | P::QuestionRequested(_)
+                        | P::InteractionResolved(_)
+                        | P::SessionGrantChanged(_)
+                        | P::SessionGenerationChanged(_)
+                )
+            )
+        {
             // The turn went on, so there was nothing to fold. After an error
             // report the rewrite failed, and the end of the turn says how.
             self.13 = false;
@@ -3656,6 +3783,9 @@ impl<'a> Output<'a> {
         }
         if let Some(P::ServerStopping(s)) = &ev.payload {
             self.0.stop_notice(&self.1, self.6, s)?;
+        }
+        if !own {
+            return Ok(());
         }
         if !manual && self.3 != Phase::Active {
             self.4.last_seq = self.4.last_seq.max(ev.seq);
@@ -5990,17 +6120,28 @@ mod tests {
     struct SteerMock {
         calls: Mutex<Vec<(String, String, pb::SteerTurnRequest)>>,
         creates: Mutex<Vec<pb::CreateTurnRequest>>,
+        order: Mutex<Vec<&'static str>>,
         recorded: Mutex<Vec<Value>>,
         replies: Mutex<std::collections::VecDeque<(String, String, String)>>,
         failure: Mutex<Option<(u16, String, String)>>,
+        stream_failure: Mutex<Option<(u16, String, String)>>,
         health: AtomicBool,
         block_health: AtomicBool,
         block_session: AtomicBool,
+        block_stream: AtomicBool,
         block_first: AtomicBool,
         /// The `CreateTurnRequest` fields of an older daemon.
         create_fields: Mutex<Option<&'static [&'static str]>>,
         started: Notify,
         gate: Notify,
+        stream_sse: Mutex<Option<String>>,
+        wait_turn: Mutex<Option<pb::TurnInfo>>,
+        block_wait: AtomicBool,
+        wait_error: AtomicBool,
+        wait_started: Notify,
+        wait_gate: Notify,
+        cancellations: Mutex<Vec<String>>,
+        auth_requests: AtomicU64,
     }
     impl SteerMock {
         async fn steer(
@@ -6041,9 +6182,84 @@ mod tests {
         use axum::{
             Json, Router,
             extract::{Path as RoutePath, State},
+            response::IntoResponse,
             routing::{get, post},
         };
         let app = Router::new()
+            .route(
+                "/v2/sessions/{session}/events/stream",
+                get(|State(m): State<Arc<SteerMock>>| async move {
+                    lock(&m.order).push("stream");
+                    if m.block_stream.swap(false, Relaxed) {
+                        m.started.notify_one();
+                        m.gate.notified().await;
+                    }
+                    if let Some((status, code, message)) = lock(&m.stream_failure).take() {
+                        let status = axum::http::StatusCode::from_u16(status).unwrap();
+                        return (
+                            status,
+                            Json(json!({"error":{"code":code,"message":message}})),
+                        )
+                            .into_response();
+                    }
+                    ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], lock(&m.stream_sse).clone().unwrap_or_default()).into_response()
+                }),
+            )
+            .route(
+                "/v2/sessions/{session}/events",
+                get(|State(m): State<Arc<SteerMock>>| async move {
+                    if lock(&m.stream_sse).is_some() {
+                        Json(json!({})).into_response()
+                    } else {
+                        axum::http::StatusCode::NOT_FOUND.into_response()
+                    }
+                }),
+            )
+            .route(
+                "/v2/sessions/{session}/turns/{turn}/wait",
+                post(|State(m): State<Arc<SteerMock>>| async move {
+                    if m.block_wait.swap(false, Relaxed) {
+                        m.wait_started.notify_one();
+                        m.wait_gate.notified().await;
+                    }
+                    if m.wait_error.load(Relaxed) {
+                        return (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"error":{"code":"internal","message":"wait failed"}})),
+                        )
+                            .into_response();
+                    }
+                    match lock(&m.wait_turn).clone() {
+                        Some(info) => Json(info).into_response(),
+                        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                    }
+                }),
+            )
+            .route(
+                "/v2/sessions/{session}/turns/{turn}/cancel",
+                post(
+                    |State(m): State<Arc<SteerMock>>,
+                     RoutePath((_session, turn)): RoutePath<(String, String)>| async move {
+                        lock(&m.cancellations).push(turn);
+                        m.wait_gate.notify_one();
+                        Json(json!({"state":"TURN_STATE_CANCELLED"}))
+                    },
+                ),
+            )
+            .route(
+                "/v2/models",
+                get(|State(m): State<Arc<SteerMock>>| async move {
+                    m.auth_requests.fetch_add(1, Relaxed);
+                    Json(pb::ListModelsResponse::default())
+                }),
+            )
+            .route(
+                "/hya.v2.Auth/ListProviderAuth",
+                post(|State(m): State<Arc<SteerMock>>| async move {
+                    m.auth_requests.fetch_add(1, Relaxed);
+                    axum::http::StatusCode::OK
+                }),
+            )
             .route(
                 "/v2/health",
                 get(|State(m): State<Arc<SteerMock>>| async move {
@@ -6099,6 +6315,7 @@ mod tests {
                     |State(m): State<Arc<SteerMock>>,
                      RoutePath(session): RoutePath<String>,
                      Json(body): Json<serde_json::Map<String, Value>>| async move {
+                        lock(&m.order).push("create");
                         // An older daemon rejects the first field it does not know.
                         let unknown = lock(&m.create_fields).and_then(|known| {
                             let field = body.keys().find(|k| !known.contains(&k.as_str()))?;
@@ -6490,6 +6707,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_new_turn_opens_stream_before_creating_turn_and_releases_on_stream_error() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health.store(true, Relaxed);
+        let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+        let session = steering_session(&agent, "S", None);
+        lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        // 1. Stream opening failure releases ActivePrompt and never calls POST /turns.
+        *lock(&mock.stream_failure) = Some((500, "internal".into(), "boom".into()));
+        rpc_send(
+            &editor,
+            Some(2),
+            "_session/steering",
+            steering_call("S", "first", json!({})),
+        );
+        let failed = rpc_recv(&mut editor, 2).await;
+        assert_eq!(
+            failed["result"],
+            json!({"outcome":"failed","reason":"backendError"}),
+            "{failed}"
+        );
+        assert!(lock(&mock.creates).is_empty());
+        assert!(session.active_prompt().is_none());
+
+        // 2. Normal start opens the session stream strictly before POST /turns.
+        lock(&mock.order).clear();
+        rpc_send(
+            &editor,
+            Some(3),
+            "_session/steering",
+            steering_call("S", "second", json!({})),
+        );
+        let started = rpc_recv(&mut editor, 3).await;
+        assert_eq!(
+            started["result"],
+            json!({"outcome":"startedNewTurn"}),
+            "{started}"
+        );
+        assert_eq!(*lock(&mock.order), vec!["stream", "create"]);
+        assert_eq!(lock(&mock.creates).len(), 1);
+
+        drop(editor);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn start_new_turn_aborts_on_session_cancel_during_stream_open() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health.store(true, Relaxed);
+        mock.block_stream.store(true, Relaxed);
+        let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+        let session = steering_session(&agent, "S", None);
+        lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+        let (mut editor, task) = start_rpc(agent).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+        rpc_send(
+            &editor,
+            Some(2),
+            "_session/steering",
+            steering_call("S", "start", json!({})),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.started.notified())
+            .await
+            .unwrap();
+        assert!(session.active_prompt().is_some());
+        rpc_send(&editor, None, "session/cancel", json!({"sessionId":"S"}));
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(
+            wire["result"],
+            json!({"outcome":"failed","reason":"stopped"}),
+            "{wire}"
+        );
+        assert!(session.active_prompt().is_none());
+        assert!(lock(&mock.creates).is_empty());
+        mock.gate.notify_one();
+        drop(editor);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
     async fn steering_routes_to_the_bind_target_with_content_and_attachments() {
         let mock = Arc::new(SteerMock::default());
         mock.health
@@ -6544,6 +6845,295 @@ mod tests {
         assert!(!active.cancel.is_cancelled());
         drop(editor);
         let _ = task.await;
+    }
+
+    #[test]
+    fn turn_failure_update_formats_notice_and_fallback_with_auth_hint() {
+        let auth = failed_turn("provider_auth".into(), "API key expired".into());
+        let notice = serde_json::to_value(turn_failure_update(&auth, 4)).unwrap();
+        assert_eq!(notice["sessionUpdate"], "notice");
+        assert_eq!(notice["severity"], "error");
+        assert_eq!(notice["title"], "Authentication required");
+        let desc = notice["description"].as_str().unwrap();
+        assert!(desc.contains("API key expired"), "{notice}");
+        assert!(desc.contains("hya auth login"), "{notice}");
+
+        let fallback = serde_json::to_value(turn_failure_update(&auth, 0)).unwrap();
+        assert_eq!(fallback["sessionUpdate"], "agent_message_chunk");
+        let text = fallback["content"]["text"].as_str().unwrap();
+        assert!(text.contains("Authentication required"), "{fallback}");
+        assert!(text.contains("API key expired"), "{fallback}");
+        assert!(text.contains("hya auth login"), "{fallback}");
+
+        let generic = failed_turn("provider_error".into(), "rate limited".into());
+        let notice = serde_json::to_value(turn_failure_update(&generic, 4)).unwrap();
+        assert_eq!(notice["sessionUpdate"], "notice");
+        assert_eq!(notice["severity"], "error");
+        assert_eq!(notice["title"], "rate limited");
+        assert!(notice.get("description").is_none(), "{notice}");
+
+        let fallback = serde_json::to_value(turn_failure_update(&generic, 0)).unwrap();
+        assert_eq!(fallback["sessionUpdate"], "agent_message_chunk");
+        assert_eq!(fallback["content"]["text"], "rate limited");
+    }
+
+    async fn drain_session_updates(editor: &mut Channel) -> Vec<Value> {
+        let mut updates = Vec::new();
+        while let Ok(Some(TransportFrame::Single(frame))) =
+            tokio::time::timeout(Duration::from_millis(150), editor.rx.next()).await
+        {
+            let wire = serde_json::to_value(frame).unwrap();
+            if wire["method"] == "session/update" {
+                updates.push(wire["params"]["update"].clone());
+            }
+        }
+        updates
+    }
+
+    async fn wait_for_session_idle(session: &Session) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while session.active_prompt().is_some() {
+                session.idle.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn steering_started_turn_failure_finishes_compaction_and_notifies_editor() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health.store(true, Relaxed);
+        let started =
+            json!({"seq":"1","session":"S","messageStarted":{"message":"N1","role":"ROLE_USER"}});
+        let compacting =
+            json!({"seq":"0","session":"S","compactionProgress":{"active":true,"manual":false}});
+        *lock(&mock.stream_sse) = Some(format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({"event": started}),
+            json!({"event": compacting}),
+        ));
+        *lock(&mock.wait_turn) = Some(pb::TurnInfo {
+            id: "N1".into(),
+            session: "S".into(),
+            state: TurnState::Failed as i32,
+            error_code: "provider_error".into(),
+            error_message: "upstream overloaded".into(),
+            ..Default::default()
+        });
+        let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+        let session = steering_session(&agent, "S", None);
+        lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+        let (mut editor, task) = start_rpc(agent).await;
+        rpc_send(
+            &editor,
+            Some(1),
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "session": {"compaction": {}, "notices": {}}
+                }
+            }),
+        );
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        rpc_send(
+            &editor,
+            Some(2),
+            "_session/steering",
+            steering_call("S", "hello", json!({})),
+        );
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(wire["result"]["outcome"], "startedNewTurn", "{wire}");
+
+        wait_for_session_idle(&session).await;
+        let updates = drain_session_updates(&mut editor).await;
+
+        let compactions: Vec<_> = updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "compaction_update")
+            .collect();
+        assert_eq!(compactions.len(), 2, "{updates:?}");
+        assert_eq!(compactions[0]["status"], "in_progress");
+        assert_eq!(compactions[1]["status"], "failed");
+        assert_eq!(
+            compactions[1]["compactionId"],
+            compactions[0]["compactionId"]
+        );
+        assert_eq!(compactions[1]["error"], "upstream overloaded");
+
+        let notices: Vec<_> = updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "notice")
+            .collect();
+        assert_eq!(notices.len(), 1, "{updates:?}");
+        assert_eq!(notices[0]["severity"], "error");
+        assert_eq!(notices[0]["title"], "upstream overloaded");
+
+        assert_eq!(*lock(&mock.cancellations), ["N1".to_owned()]);
+        assert_eq!(mock.auth_requests.load(Relaxed), 0);
+        drop(editor);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn steering_started_turn_auth_failure_refreshes_auth_and_falls_back_to_message_chunk() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health.store(true, Relaxed);
+        let started =
+            json!({"seq":"1","session":"S","messageStarted":{"message":"N1","role":"ROLE_USER"}});
+        *lock(&mock.stream_sse) = Some(format!("data: {}\n\n", json!({"event": started})));
+        *lock(&mock.wait_turn) = Some(pb::TurnInfo {
+            id: "N1".into(),
+            session: "S".into(),
+            state: TurnState::Failed as i32,
+            error_code: "provider_auth".into(),
+            error_message: "token expired".into(),
+            ..Default::default()
+        });
+        let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+        let session = steering_session(&agent, "S", None);
+        lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+        let (mut editor, task) = start_rpc(agent).await;
+        rpc_send(
+            &editor,
+            Some(1),
+            "initialize",
+            json!({"protocolVersion": 1, "clientCapabilities": {}}),
+        );
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        rpc_send(
+            &editor,
+            Some(2),
+            "_session/steering",
+            steering_call("S", "hello", json!({})),
+        );
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(wire["result"]["outcome"], "startedNewTurn", "{wire}");
+
+        wait_for_session_idle(&session).await;
+        let updates = drain_session_updates(&mut editor).await;
+
+        assert!(
+            updates.iter().all(|u| u["sessionUpdate"] != "notice"),
+            "editors without notices capability must receive a message chunk fallback: {updates:?}"
+        );
+        let chunks: Vec<_> = updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "agent_message_chunk")
+            .collect();
+        assert_eq!(chunks.len(), 1, "{updates:?}");
+        let text = chunks[0]["content"]["text"].as_str().unwrap();
+        assert!(text.contains("Authentication required"), "{text}");
+        assert!(text.contains("token expired"), "{text}");
+        assert!(text.contains("hya auth login"), "{text}");
+        assert!(
+            mock.auth_requests.load(Relaxed) >= 1,
+            "provider_auth failure must trigger refresh_auth"
+        );
+        assert!(session.active_prompt().is_none());
+        drop(editor);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn steering_started_turn_cancel_finishes_compaction_without_error_notice() {
+        for wait_error in [false, true] {
+            let mock = Arc::new(SteerMock::default());
+            mock.health.store(true, Relaxed);
+            mock.block_wait.store(true, Relaxed);
+            mock.wait_error.store(wait_error, Relaxed);
+            let started = json!({"seq":"1","session":"S","messageStarted":{"message":"N1","role":"ROLE_USER"}});
+            let compacting = json!({"seq":"0","session":"S","compactionProgress":{"active":true,"manual":false}});
+            *lock(&mock.stream_sse) = Some(format!(
+                "data: {}\n\ndata: {}\n\n",
+                json!({"event": started}),
+                json!({"event": compacting}),
+            ));
+            *lock(&mock.wait_turn) = Some(pb::TurnInfo {
+                id: "N1".into(),
+                session: "S".into(),
+                state: TurnState::Cancelled as i32,
+                ..Default::default()
+            });
+            let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+            let session = steering_session(&agent, "S", None);
+            lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+            let (mut editor, task) = start_rpc(agent).await;
+            rpc_send(
+                &editor,
+                Some(1),
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "session": {"compaction": {}, "notices": {}}
+                    }
+                }),
+            );
+            let _ = rpc_recv(&mut editor, 1).await;
+
+            rpc_send(
+                &editor,
+                Some(2),
+                "_session/steering",
+                steering_call("S", "hello", json!({})),
+            );
+            let wire = rpc_recv(&mut editor, 2).await;
+            assert_eq!(wire["result"]["outcome"], "startedNewTurn", "{wire}");
+
+            tokio::time::timeout(Duration::from_secs(5), mock.wait_started.notified())
+                .await
+                .unwrap();
+            // Wait until the in_progress compaction update reaches the editor before cancelling.
+            let mut updates = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let Some(TransportFrame::Single(frame)) = editor.rx.next().await else {
+                        panic!("channel closed before compaction_update");
+                    };
+                    let wire = serde_json::to_value(frame).unwrap();
+                    if wire["method"] == "session/update" {
+                        let update = wire["params"]["update"].clone();
+                        let saw_in_progress = update["sessionUpdate"] == "compaction_update"
+                            && update["status"] == "in_progress";
+                        updates.push(update);
+                        if saw_in_progress {
+                            break;
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+
+            rpc_send(&editor, None, "session/cancel", json!({"sessionId":"S"}));
+            wait_for_session_idle(&session).await;
+            updates.extend(drain_session_updates(&mut editor).await);
+
+            let compactions: Vec<_> = updates
+                .iter()
+                .filter(|u| u["sessionUpdate"] == "compaction_update")
+                .collect();
+            assert_eq!(compactions.len(), 2, "wait_error={wait_error}: {updates:?}");
+            assert_eq!(compactions[0]["status"], "in_progress");
+            assert_eq!(compactions[1]["status"], "cancelled");
+            assert_eq!(
+                compactions[1]["compactionId"],
+                compactions[0]["compactionId"]
+            );
+            assert!(compactions[1].get("error").is_none(), "{compactions:?}");
+            assert!(
+                updates.iter().all(|u| u["sessionUpdate"] != "notice"
+                    && u["sessionUpdate"] != "agent_message_chunk"),
+                "cancelled turn must not emit error notice or fallback chunk (wait_error={wait_error}): {updates:?}"
+            );
+            assert!(session.active_prompt().is_none());
+            drop(editor);
+            let _ = task.await;
+        }
     }
 
     #[tokio::test]
@@ -7546,6 +8136,495 @@ mod tests {
         let mut other = x.clone();
         other.kind = "finished".into();
         assert_eq!(steer_applied_message(&other, "U1"), None);
+    }
+
+    fn permission_interaction(id: &str, session: &str) -> pb::Interaction {
+        pb::Interaction {
+            id: id.into(),
+            session: session.into(),
+            r#type: InteractionType::Permission as i32,
+            title: format!("Allow {id}"),
+            ..Default::default()
+        }
+    }
+
+    async fn capture_editor_and_session(url: &str) -> (Editor, Channel, Session) {
+        let (client, peer) = Channel::duplex();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _agent = tokio::spawn(async move {
+            agent_client_protocol::Agent
+                .v1()
+                .name("capture-editor")
+                .on_receive_request(
+                    async move |_: InitializeRequest, rp, cx| {
+                        let _ = tx.send(cx.clone());
+                        rp.respond(InitializeResponse::new(ProtocolVersion::V1))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(client)
+                .await
+        });
+        rpc_send(&peer, Some(1), "initialize", json!({"protocolVersion":1}));
+        let editor: Editor = rx.recv().await.unwrap();
+        let backend = Arc::new(Backend {
+            spec: None,
+            url: Mutex::new(url.into()),
+            no_follow: AtomicBool::new(true),
+        });
+        let sdk = Arc::new(Sdk::for_local_daemon(url, "").unwrap());
+        let session = Session {
+            backend,
+            sdk: Mutex::new((url.into(), sdk)),
+            id: "S".into(),
+            workdir: "/w".into(),
+            observed: Mutex::new((
+                SessionMirror::default(),
+                Updates("/w".into(), HashMap::new(), HashMap::new()),
+            )),
+            active: Mutex::default(),
+            interrupted: Mutex::default(),
+            closed: AtomicBool::default(),
+            steer_order: Mutex::default(),
+            steer_wake: Notify::new(),
+            idle: Arc::default(),
+            seen: AtomicU64::default(),
+            plan_operations: false,
+            stopping: AtomicBool::default(),
+            peers: None,
+            config: Mutex::default(),
+            commands: Vec::new(),
+            stop_target: Mutex::default(),
+            _watch: CancellationToken::new().drop_guard(),
+        };
+        (editor, peer, session)
+    }
+
+    async fn next_rpc(peer: &mut Channel, method: &str) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let TransportFrame::Single(frame) = tokio::time::timeout_at(deadline, peer.rx.next())
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {method}"))
+                .unwrap_or_else(|| panic!("channel closed waiting for {method}"))
+            else {
+                continue;
+            };
+            let wire = serde_json::to_value(frame).unwrap();
+            if wire.get("method").and_then(Value::as_str) == Some(method) {
+                return wire;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn live_subagent_interaction_resolved_cancels_editor_dialog_immediately() {
+        use axum::{Json, Router, routing::get};
+
+        let app = Router::new()
+            .route("/v2/sessions/S/events", get(|| async { Json(json!({})) }))
+            .route("/v2/interactions", get(|| async { Json(json!({})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (editor, mut peer, session) = capture_editor_and_session(&url).await;
+        let mut out = Output::new(&session, editor, "U1".into(), 0, 0);
+        out.3 = Phase::Active;
+
+        let sub_ask = permission_interaction("perm-sub-1", "sub1");
+        out.event(pb::StreamEvent {
+            seq: 0,
+            session: "sub1".into(),
+            payload: Some(P::PermissionRequested(pb::PermissionRequested {
+                request: sub_ask.id.clone(),
+                interaction: Some(sub_ask),
+            })),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(out.8.contains_key("perm-sub-1"));
+
+        // Poll the spawned ask future once so it transmits `session/request_permission`.
+        let _ = poll_fn(|cx| {
+            let _ = out.8.get_mut("perm-sub-1").unwrap().as_mut().poll(cx);
+            Poll::Ready(())
+        })
+        .await;
+        let req = next_rpc(&mut peer, "session/request_permission").await;
+        let req_id = req["id"].clone();
+
+        // Delivering the live descendant resolution drops the future and emits $/cancel_request.
+        out.event(pb::StreamEvent {
+            seq: 0,
+            session: "sub1".into(),
+            payload: Some(P::InteractionResolved(pb::InteractionResolved {
+                request: "perm-sub-1".into(),
+            })),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(!out.8.contains_key("perm-sub-1"));
+        assert!(out.7.contains("perm-sub-1"));
+
+        let cancel = next_rpc(&mut peer, "$/cancel_request").await;
+        assert_eq!(cancel["params"]["requestId"], req_id);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn post_reconnect_reconciliation_cancels_missed_resolution_and_subscribes_descendants() {
+        use axum::{
+            Json, Router,
+            http::Uri,
+            routing::{get, post},
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        let stream_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let wait_calls = Arc::new(AtomicUsize::new(0));
+        let wait_release = Arc::new(Notify::new());
+        let finish_turn = Arc::new(AtomicBool::new(false));
+        let reconciled = Arc::new(Notify::new());
+
+        let sq = stream_queries.clone();
+        let wc = wait_calls.clone();
+        let wr = wait_release.clone();
+        let ft = finish_turn.clone();
+        let rec = reconciled.clone();
+        let app = Router::new()
+            .route(
+                "/v2/sessions/S/events/stream",
+                get(move |uri: Uri| {
+                    let sq = sq.clone();
+                    async move {
+                        lock(&sq).push(uri.query().unwrap_or_default().to_owned());
+                        // Keep the reconnected stream open until the turn ends.
+                        let (_tx, rx) = tokio::sync::mpsc::channel::<
+                            std::result::Result<axum::body::Bytes, std::io::Error>,
+                        >(1);
+                        let body = axum::body::Body::from_stream(
+                            tokio_stream::wrappers::ReceiverStream::new(rx),
+                        );
+                        axum::response::Response::builder()
+                            .header("content-type", "text/event-stream")
+                            .body(body)
+                            .unwrap()
+                    }
+                }),
+            )
+            .route("/v2/sessions/S/events", get(|| async { Json(json!({})) }))
+            .route(
+                "/v2/interactions",
+                get(move || {
+                    let rec = rec.clone();
+                    async move {
+                        rec.notify_one();
+                        // Empty snapshot: `perm-missed` was resolved during the disconnect.
+                        Json(pb::ListInteractionsResponse {
+                            interactions: Vec::new(),
+                            page: Some(pb::PageInfo {
+                                next_cursor: String::new(),
+                                has_more: false,
+                            }),
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/v2/sessions/S/turns/U1/wait",
+                post(move || {
+                    let wc = wc.clone();
+                    let wr = wr.clone();
+                    let ft = ft.clone();
+                    async move {
+                        let n = wc.fetch_add(1, Relaxed);
+                        if n == 0 {
+                            wr.notified().await;
+                            return Json(
+                                json!({"session":"S","id":"U1","state":"TURN_STATE_RUNNING"}),
+                            );
+                        }
+                        if !ft.load(Relaxed) {
+                            wr.notified().await;
+                        }
+                        Json(
+                            json!({"session":"S","id":"U1","state":"TURN_STATE_FINISHED","finish":"FINISH_REASON_STOP"}),
+                        )
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (editor, mut peer, session) = capture_editor_and_session(&url).await;
+        let cancel = CancellationToken::new();
+        let mut out = Output::new(&session, editor, "U1".into(), 0, 0);
+        out.3 = Phase::Active;
+        out.ask(permission_interaction("perm-missed", "S"));
+
+        // Start with a stream that immediately drops (EOF) to simulate a network drop.
+        let reason = {
+            let dropped_stream: Live<'static> = futures::stream::empty().boxed();
+            let drive_fut = out.drive(dropped_stream, &cancel);
+            tokio::pin!(drive_fut);
+
+            // Drive until `session/request_permission` is sent to the editor.
+            let req = tokio::select! {
+                r = next_rpc(&mut peer, "session/request_permission") => r,
+                res = &mut drive_fut => panic!("drive exited early: {res:?}"),
+            };
+            let req_id = req["id"].clone();
+
+            // Release the first wait_turn poll so Output::drive reconnects and reconciles.
+            wait_release.notify_one();
+
+            let cancel_msg = tokio::select! {
+                c = next_rpc(&mut peer, "$/cancel_request") => c,
+                res = &mut drive_fut => panic!("drive exited before cancel: {res:?}"),
+            };
+            assert_eq!(cancel_msg["params"]["requestId"], req_id);
+
+            // Finish the turn cleanly and inspect Output state and reconnect query.
+            finish_turn.store(true, Relaxed);
+            wait_release.notify_one();
+            drive_fut.await.unwrap()
+        };
+        assert_eq!(reason, StopReason::EndTurn);
+        assert!(out.7.contains("perm-missed"));
+        assert!(out.8.is_empty());
+        assert!(
+            lock(&stream_queries)
+                .iter()
+                .any(|q| q.contains("includeDescendants=true")),
+            "reconnect stream must pass includeDescendants=true: {:?}",
+            *lock(&stream_queries)
+        );
+
+        // Late frame for the already-reconciled ID must not reopen the dialog.
+        out.ask(permission_interaction("perm-missed", "S"));
+        assert!(out.8.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn multi_page_snapshot_preserves_later_page_prompts_and_skips_pruning_on_error() {
+        use axum::{Json, Router, extract::Query, http::StatusCode, routing::get};
+        use hya_api::cursor::paginate as cursor_paginate;
+        use std::sync::atomic::AtomicUsize;
+
+        let fail_second_page = Arc::new(AtomicBool::new(false));
+        let page_calls = Arc::new(AtomicUsize::new(0));
+        let mut items: Vec<pb::Interaction> = (0..50)
+            .map(|i| permission_interaction(&format!("other-{i:03}"), "other-session"))
+            .collect();
+        items.push(permission_interaction("perm-page2", "S"));
+        let items = Arc::new(Mutex::new(items));
+        let shift = Arc::new(AtomicBool::new(false));
+        let shift_flag = shift.clone();
+        let fail_flag = fail_second_page.clone();
+        let calls = page_calls.clone();
+        let items_ref = items.clone();
+        let app = Router::new()
+            .route(
+                "/v2/interactions",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let fail_flag = fail_flag.clone();
+                    let shift_flag = shift_flag.clone();
+                    let calls = calls.clone();
+                    let items_ref = items_ref.clone();
+                    async move {
+                        let cursor = q.get("page.cursor").cloned().unwrap_or_default();
+                        let limit = q
+                            .get("page.limit")
+                            .and_then(|v| v.parse::<u32>().ok())
+                            .unwrap_or(0);
+                        calls.fetch_add(1, Relaxed);
+                        if !cursor.is_empty() && fail_flag.load(Relaxed) {
+                            return Err((StatusCode::INTERNAL_SERVER_ERROR, "transient failure"));
+                        }
+                        if !cursor.is_empty() && shift_flag.swap(false, Relaxed) {
+                            lock(&items_ref).remove(0);
+                        }
+                        let (interactions, page) = cursor_paginate(
+                            lock(&items_ref).clone(),
+                            &Some(pb::PageRequest { cursor, limit }),
+                        )
+                        .unwrap();
+                        Ok(Json(pb::ListInteractionsResponse {
+                            interactions,
+                            page: Some(page),
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v2/sessions/{id}",
+                get(|| async { Json(json!({"id": "other-session"})) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (editor, mut peer, session) = capture_editor_and_session(&url).await;
+        let sdk = session.sdk();
+        let mut out = Output::new(&session, editor, "U1".into(), 0, 0);
+        out.3 = Phase::Active;
+        out.ask(permission_interaction("perm-page2", "S"));
+        let _ = poll_fn(|cx| {
+            let _ = out.8.get_mut("perm-page2").unwrap().as_mut().poll(cx);
+            Poll::Ready(())
+        })
+        .await;
+        let _ = next_rpc(&mut peer, "session/request_permission").await;
+
+        // Multi-page reconciliation (>50 items) must keep the page-2 prompt open.
+        out.reconcile_interactions(&sdk, "S", "U1").await.unwrap();
+        assert!(out.8.contains_key("perm-page2"));
+        assert!(page_calls.load(Relaxed) >= 2);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.rx.next())
+                .await
+                .is_err(),
+            "prompt on page 2 must not be cancelled"
+        );
+
+        // A failed page fetch during polling must leave active prompts untouched.
+        fail_second_page.store(true, Relaxed);
+        out.reconcile_interactions(&sdk, "S", "U1").await.unwrap();
+        assert!(out.8.contains_key("perm-page2"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.rx.next())
+                .await
+                .is_err(),
+            "failed page fetch must not cancel active prompt"
+        );
+
+        // Removing the first row between reads shifts the last row behind the offset.
+        fail_second_page.store(false, Relaxed);
+        shift.store(true, Relaxed);
+        out.reconcile_interactions(&sdk, "S", "U1").await.unwrap();
+        assert!(
+            out.8.contains_key("perm-page2"),
+            "pending prompt moved to page 1"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn descendant_compaction_and_cost_notices_do_not_alter_root_state() {
+        let (editor, mut peer, session) = capture_editor_and_session("http://127.0.0.1:1").await;
+        let mut out = Output::new(&session, editor, "U1".into(), 0, 2);
+        out.3 = Phase::Active;
+
+        let progress = |active| {
+            P::CompactionProgress(pb::CompactionProgress {
+                active,
+                ..Default::default()
+            })
+        };
+        let events = [
+            // Root compaction starts.
+            pb::StreamEvent {
+                seq: 0,
+                session: "S".into(),
+                payload: Some(progress(true)),
+                ..Default::default()
+            },
+            // Descendant compaction, message, and cost notices must not alter root state.
+            pb::StreamEvent {
+                seq: 0,
+                session: "sub1".into(),
+                payload: Some(progress(false)),
+                ..Default::default()
+            },
+            pb::StreamEvent {
+                seq: 99,
+                session: "sub1".into(),
+                payload: Some(P::MessageStarted(pb::MessageStarted {
+                    message: "sub-msg".into(),
+                    role: Role::Assistant as i32,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            pb::StreamEvent {
+                seq: 0,
+                session: "S".into(),
+                payload: Some(P::SessionCostChanged(pb::SessionCostChanged {})),
+                ..Default::default()
+            },
+            // Root CompactionApplied completes the compaction, followed by progress(false).
+            pb::StreamEvent {
+                seq: 5,
+                session: "S".into(),
+                payload: Some(P::CompactionApplied(pb::CompactionApplied {
+                    message: "C".into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            pb::StreamEvent {
+                seq: 0,
+                session: "S".into(),
+                payload: Some(progress(false)),
+                ..Default::default()
+            },
+        ];
+        for ev in events {
+            out.event(ev).await.unwrap();
+        }
+        assert_eq!(out.4.last_seq, 5);
+        assert!(out.4.message("sub-msg").is_none());
+
+        // Also verify SessionCostChanged does not prematurely cancel an open compaction
+        // after progress(false) when waiting for the next turn event.
+        out.event(pb::StreamEvent {
+            seq: 0,
+            session: "S".into(),
+            payload: Some(progress(true)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        out.event(pb::StreamEvent {
+            seq: 0,
+            session: "S".into(),
+            payload: Some(progress(false)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        out.event(pb::StreamEvent {
+            seq: 0,
+            session: "S".into(),
+            payload: Some(P::SessionCostChanged(pb::SessionCostChanged {})),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(
+            out.12.is_some() && out.13,
+            "SessionCostChanged must not cancel pending compaction"
+        );
+
+        let mut statuses = Vec::new();
+        while let Ok(Some(message)) =
+            tokio::time::timeout(Duration::from_millis(200), peer.rx.next()).await
+        {
+            let wire = format!("{message:?}");
+            for status in ["in_progress", "completed", "cancelled"] {
+                if wire.contains("compaction_update") && wire.contains(status) {
+                    statuses.push(status);
+                }
+            }
+        }
+        assert_eq!(statuses, ["in_progress", "completed", "in_progress"]);
     }
 
     async fn capture_editor() -> (Editor, Channel) {
