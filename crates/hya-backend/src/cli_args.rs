@@ -434,7 +434,7 @@ pub(crate) fn command_caps(cmd: &Command) -> Option<(&'static str, FlagCaps)> {
         Command::Model { command: M::Default { .. } } => "hya model default": NONE, Command::Model { command: M::List { .. } } => "hya model list": BUNDLES_AND_DB,
         Command::Session { .. } => "hya session": DB_ONLY, Command::Agent { .. } => "hya agent list": BUNDLES_ONLY,
         Command::Bus { .. } => "hya bus": BUNDLES_AND_DB,
-        Command::Bundle { command: B::List { .. } } => "hya bundle list": BUNDLES_ONLY, Command::Bundle { command: B::Search { .. } } => "hya bundle search": BUNDLES_ONLY,
+        Command::Bundle { command: B::List { .. } } => "hya bundle list": BUNDLES_AND_DB, Command::Bundle { command: B::Search { .. } } => "hya bundle search": BUNDLES_ONLY,
         Command::Bundle { command: B::Install { .. } } => "hya bundle install": DB_ONLY, Command::Bundle { command: B::Upgrade { .. } } => "hya bundle upgrade": DB_ONLY,
         Command::Bundle { command: B::Remove { .. } } => "hya bundle remove": DB_ONLY, Command::Bundle { command: B::Enable { .. } } => "hya bundle enable": DB_ONLY,
         Command::Bundle { command: B::Disable { .. } } => "hya bundle disable": DB_ONLY, Command::Bundle { command: B::Refresh } => "hya bundle refresh": DB_ONLY,
