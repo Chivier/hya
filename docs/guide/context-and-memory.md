@@ -125,6 +125,8 @@ Hya moves the oldest large outputs, such as test logs and file reads, into `arti
 
 Providers such as OpenAI Responses and Grok Build support native folding. When Hya builds its own structured summary, it preserves the active checklist and the newest prompts that fit in a 48,000-character section. Headings, separators, and the omission notice count toward that limit. For prompts over 8,000 characters, Hya preserves the beginning and end.
 
+When Hya asks the model for a summary, the provider's connection and stream timeouts apply. With `hya exec --time-budget`, each summary request can use up to a quarter of the remaining time. If that share is under five seconds, Hya skips the request and continues with the context it can preserve locally.
+
 </details>
 
 ### Optional context tuning
