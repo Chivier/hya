@@ -3889,15 +3889,13 @@ impl Updates {
         let (locs, diff) = file_details(&t.tool, inp.as_ref(), path);
         let title = js(out.as_ref(), "title").and_then(ne).unwrap_or(dtitle);
         let mut content: Vec<_> = diff.into_iter().collect();
-        if content.is_empty() {
-            let txt = match st {
-                TES::Ok => js(out.as_ref(), "output"),
-                TES::Error | TES::Denied => Some(t.error_message.as_str()),
-                _ => None,
-            };
-            if let Some(s) = txt.filter(|s| !s.is_empty()) {
-                content.push(ToolCallContent::from(s.to_owned()));
-            }
+        let txt = match st {
+            TES::Ok if content.is_empty() => js(out.as_ref(), "output"),
+            TES::Error | TES::Denied => Some(t.error_message.as_str()),
+            _ => None,
+        };
+        if let Some(s) = txt.filter(|s| !s.is_empty()) {
+            content.push(ToolCallContent::from(s.to_owned()));
         }
         let mut flds = ToolCallUpdateFields::new()
             .status(status)
@@ -4582,6 +4580,112 @@ mod tests {
             fields.locations.unwrap(),
             [ToolCallLocation::new(Path::new("/"))]
         );
+    }
+
+    #[test]
+    fn failed_and_denied_file_edits_append_error_text_after_diff() {
+        let cases = [
+            (
+                "edit",
+                r#"{"path":"src/lib.rs","old":"a","new":"b"}"#,
+                TES::Error,
+                "old text not found",
+            ),
+            (
+                "edit",
+                r#"{"path":"src/lib.rs","old":"a","new":"b"}"#,
+                TES::Denied,
+                "permission denied",
+            ),
+            (
+                "write",
+                r#"{"path":"src/new.rs","content":"fn main() {}"}"#,
+                TES::Error,
+                "read-only filesystem",
+            ),
+            (
+                "write",
+                r#"{"path":"src/new.rs","content":"fn main() {}"}"#,
+                TES::Denied,
+                "write denied by user",
+            ),
+        ];
+
+        for (i, (tool, input_json, final_state, err_msg)) in cases.into_iter().enumerate() {
+            let call_id = format!("call-{i}");
+            let make_part = |state: TES, error_message: &str| pb::ToolCallPart {
+                call_id: call_id.clone(),
+                tool: tool.into(),
+                input_json: input_json.into(),
+                state: state as i32,
+                error_message: error_message.into(),
+                ..Default::default()
+            };
+
+            // Live transition: Running -> Error/Denied emits ToolCall then ToolCallUpdate.
+            let mut live = Updates("/w".into(), HashMap::new(), HashMap::new());
+            let running =
+                serde_json::to_value(live.tool(&make_part(TES::Running, "")).unwrap()).unwrap();
+            assert_eq!(running["sessionUpdate"], "tool_call");
+            assert_eq!(running["content"].as_array().unwrap().len(), 1);
+            assert_eq!(running["content"][0]["type"], "diff");
+
+            let failed =
+                serde_json::to_value(live.tool(&make_part(final_state, err_msg)).unwrap()).unwrap();
+            assert_eq!(failed["sessionUpdate"], "tool_call_update");
+            assert_eq!(failed["status"], "failed");
+            let content = failed["content"].as_array().unwrap();
+            assert_eq!(content.len(), 2, "{failed}");
+            assert_eq!(content[0]["type"], "diff");
+            assert_eq!(content[1]["type"], "content");
+            assert_eq!(content[1]["content"]["text"], err_msg);
+
+            // Replay: directly observing Error/Denied emits ToolCall with diff and error text.
+            let mut replay = Updates("/w".into(), HashMap::new(), HashMap::new());
+            let replayed =
+                serde_json::to_value(replay.tool(&make_part(final_state, err_msg)).unwrap())
+                    .unwrap();
+            assert_eq!(replayed["sessionUpdate"], "tool_call");
+            assert_eq!(replayed["status"], "failed");
+            let content = replayed["content"].as_array().unwrap();
+            assert_eq!(content.len(), 2, "{replayed}");
+            assert_eq!(content[0]["type"], "diff");
+            assert_eq!(content[1]["type"], "content");
+            assert_eq!(content[1]["content"]["text"], err_msg);
+
+            // Empty error_message must not append an empty text block.
+            let mut empty_err = Updates("/w".into(), HashMap::new(), HashMap::new());
+            let replayed_empty =
+                serde_json::to_value(empty_err.tool(&make_part(final_state, "")).unwrap()).unwrap();
+            let content = replayed_empty["content"].as_array().unwrap();
+            assert_eq!(content.len(), 1, "{replayed_empty}");
+            assert_eq!(content[0]["type"], "diff");
+        }
+
+        // TES::Ok keeps only the diff without duplicating output text.
+        for (tool, input_json) in [
+            ("edit", r#"{"path":"src/lib.rs","old":"a","new":"b"}"#),
+            ("write", r#"{"path":"src/new.rs","content":"fn main() {}"}"#),
+        ] {
+            let mut ok_upd = Updates("/w".into(), HashMap::new(), HashMap::new());
+            let ok = serde_json::to_value(
+                ok_upd
+                    .tool(&pb::ToolCallPart {
+                        call_id: format!("ok-{tool}"),
+                        tool: tool.into(),
+                        input_json: input_json.into(),
+                        output_json: r#"{"output":"wrote file"}"#.into(),
+                        state: TES::Ok as i32,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(ok["status"], "completed");
+            let content = ok["content"].as_array().unwrap();
+            assert_eq!(content.len(), 1, "{ok}");
+            assert_eq!(content[0]["type"], "diff");
+        }
     }
 
     #[tokio::test]
