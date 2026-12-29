@@ -229,6 +229,7 @@ Connect stdio or HTTP/SSE MCP servers (see [Skills, Custom Commands & MCP](../gu
 | --- | --- | --- | --- |
 | `command` | `string[]` | — | Command and arguments for a local stdio MCP server. |
 | `url` | `string` | — | Endpoint URL for a remote HTTP/SSE MCP server. |
+| `headers` | `map<string, string>` | `{}` | HTTP headers sent with every request to `url`, such as `Authorization`. `{env:VAR}` and `{file:path}` also work inside a value, as in `"Bearer {env:TOKEN}"`. |
 | `transport` | `string` | Auto | Optional transport hint (e.g. `"sse"`). |
 | `env` | `map<string, string>` | `{}` | Environment variables for stdio servers (supports `{env:VAR}` and `{file:path}`). |
 | `enabled` | `bool` | `true` | Enable or disable this server. |
@@ -269,6 +270,7 @@ timeout_ms = 30000
 
 [mcp.github]
 url = "https://api.githubcopilot.com/mcp/"
+headers = { Authorization = "Bearer {env:GITHUB_TOKEN}" }
 description = "GitHub repositories, issues, and pull requests"
 exposure = "code"
 tool_exposure = { search_code = "direct", "delete_*" = "hidden" }

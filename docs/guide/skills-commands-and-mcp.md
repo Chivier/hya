@@ -199,6 +199,18 @@ transport = "sse"
 
 </div>
 
+#### Authenticate to a remote server
+
+If an HTTP or SSE server needs a token, set `headers`. Hya sends them with every request to that server and refuses redirects to another origin.
+
+```toml
+[mcp.docs]
+url = "https://mcp.example.com/mcp"
+headers = { Authorization = "Bearer {env:DOCS_TOKEN}" }
+```
+
+Keep the token itself out of `config.toml`. `{env:VAR}` reads an environment variable of the Hya server, and `{file:/absolute/path}` reads a file. If the variable is not set or the file cannot be read, the server is not contacted and `/mcp` shows the reason. After you change a token, restart the daemon.
+
 After saving the configuration, restart the Hya daemon from your terminal to load the new entries.
 
 ```sh

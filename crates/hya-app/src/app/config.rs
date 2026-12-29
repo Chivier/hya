@@ -8,7 +8,7 @@ mod model_file;
 mod profiles;
 mod toml_input;
 pub(in crate::app) use toml_input::parse_toml_err;
-pub(crate) use toml_input::{format_toml_error, resolve_secret};
+pub(crate) use toml_input::{format_toml_error, resolve_embedded_secrets, resolve_secret};
 mod permission_edits;
 mod permission_policy;
 pub mod permissions_file;

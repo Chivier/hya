@@ -83,11 +83,22 @@ LOCK = threading.Lock()
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    authorization = None
 
     def log_message(self, fmt, *args):  # quiet
         pass
 
+    def _authorized(self):
+        if self.authorization in (None, self.headers.get("Authorization")):
+            return True
+        # Leave no unread body behind on a kept-alive connection.
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self._json(401, {"error": "unauthorized"})
+        return False
+
     def do_GET(self):
+        if not self._authorized():
+            return
         if self.path.split("?")[0] != "/sse":
             self._json(404, {"error": "not found"})
             return
@@ -120,6 +131,8 @@ class Handler(BaseHTTPRequestHandler):
                 SESSIONS.pop(session.id, None)
 
     def do_POST(self):
+        if not self._authorized():
+            return
         if self.path.split("?")[0] != "/messages":
             self._json(404, {"error": "not found"})
             return
@@ -190,7 +203,10 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("port", type=int)
+    parser.add_argument("--authorization",
+                        help="answer 401 unless every request has this Authorization header")
     args = parser.parse_args()
+    Handler.authorization = args.authorization
     server = LoopbackServer(("127.0.0.1", args.port), Handler)
     server.daemon_threads = True
     print(server.server_address[1], flush=True)
