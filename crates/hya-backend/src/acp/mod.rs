@@ -946,8 +946,12 @@ impl Session {
             if let Some(P::MessageStarted(m)) = &ev.payload
                 && m.role == Role::User as i32
                 && mirror.message(&m.message).is_none()
-                && !self.replayed_users.contains(&m.message)
             {
+                // Older replayed prompts must neither clear offsets nor replace
+                // the latest user message used by busy_turn_id.
+                if self.replayed_users.contains(&m.message) {
+                    return self.publish(c, &ev);
+                }
                 *mirror = SessionMirror::default();
                 updates.1.clear();
                 updates.2.clear();
@@ -7791,6 +7795,7 @@ mod tests {
                 SessionMirror::default(),
                 Updates("/w".into(), HashMap::new(), HashMap::new()),
             )),
+            replayed_users: HashSet::new(),
             active: Mutex::default(),
             interrupted: Mutex::default(),
             closed: AtomicBool::default(),
@@ -8189,6 +8194,7 @@ mod tests {
                 SessionMirror::default(),
                 Updates("/w".into(), HashMap::new(), HashMap::new()),
             )),
+            replayed_users: HashSet::new(),
             active: Mutex::default(),
             interrupted: Mutex::default(),
             closed: AtomicBool::default(),
@@ -8831,6 +8837,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catchup_keeps_only_the_latest_replayed_user_for_busy_turn_lookup() {
+        let agent = steering_agent("http://127.0.0.1:1".into());
+        let mut session = steering_session(&agent, "S", None);
+        Arc::get_mut(&mut session).unwrap().replayed_users =
+            HashSet::from(["U1".into(), "U2".into()]);
+        lock(&session.observed).0 = SessionMirror::from_messages(
+            vec![pb::MessageInfo {
+                id: "U2".into(),
+                role: Role::User as i32,
+                ..Default::default()
+            }],
+            1,
+        );
+        let (editor, _peer) = capture_editor().await;
+        for (seq, message) in [(2, "U1"), (3, "U2")] {
+            session
+                .observe(
+                    &editor,
+                    serde_json::from_value(json!({
+                        "seq": seq.to_string(), "session": "S",
+                        "messageStarted": {"message": message, "role": "ROLE_USER"}
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let observed = lock(&session.observed);
+        assert!(observed.0.message("U1").is_none());
+        assert!(observed.0.message("U2").is_some());
+        assert_eq!(session.wm(), 3);
+    }
+
+    #[tokio::test]
     async fn load_session_deduplicates_seeded_user_prompts_during_catchup_and_streams_later_turns()
     {
         use axum::{Json, Router, extract::Query, routing::get};
@@ -9187,6 +9226,7 @@ mod tests {
                 SessionMirror::default(),
                 Updates(PathBuf::from("/w"), HashMap::new(), HashMap::new()),
             )),
+            replayed_users: HashSet::new(),
             active: Mutex::default(),
             interrupted: Mutex::default(),
             closed: AtomicBool::default(),
