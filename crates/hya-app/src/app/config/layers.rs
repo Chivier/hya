@@ -71,6 +71,8 @@ pub struct ProviderDeclaration {
 pub(crate) struct BundlesConfig {
     pub builtin: BuiltinBundleSelection,
     pub session_idle_secs: u64,
+    /// Installed bundles whose agents may use every tool and skill, like Hya's own.
+    pub full_tool_plane: BTreeSet<String>,
     #[serde(flatten)]
     pub inline: BTreeMap<String, toml::Table>,
 }
@@ -79,6 +81,7 @@ impl Default for BundlesConfig {
         Self {
             builtin: Default::default(),
             session_idle_secs: 3600,
+            full_tool_plane: BTreeSet::new(),
             inline: BTreeMap::new(),
         }
     }
@@ -271,7 +274,7 @@ fn parse_config_shape(raw: &str) -> anyhow::Result<FileConfig> {
         f.schema_version == Some(CONFIG_SCHEMA_VERSION),
         "config.toml requires schema_version = 3"
     );
-    for id in f.bundles.inline.keys() {
+    for id in f.bundles.inline.keys().chain(&f.bundles.full_tool_plane) {
         split_bundle_id(id)?;
     }
     if let Some(j) = f.tools.as_ref().and_then(|t| t.code.judge.as_ref()) {

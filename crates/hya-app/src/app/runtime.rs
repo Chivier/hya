@@ -270,6 +270,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
             .with_tool_priority_updates(whole)
             .with_config_plugins(reconciler.clone(), options.pure)?,
     );
+    runtime.set_full_plane_grants(settings.full_plane_grants().clone());
     let (interaction, questions) = InteractionPlane::new();
     let bus = EventBus::new(config::resolve_event_bus_capacity());
     let sidecar_env = Arc::new(BundleSidecarEnvironment::production(
