@@ -143,6 +143,9 @@ model = "@fast"
 [mcp.memory]
 command = ["memory"]
 env = { API_TOKEN = "{env:MEMORY_TOKEN}" }
+[mcp.remote]
+url = "https://mcp.example.test/mcp"
+headers = { Authorization = "Bearer {env:REMOTE_TOKEN}" }
 [plugins.analyzer]
 kind = "rust"
 config = { filters = [ "rs" ] }
@@ -170,6 +173,7 @@ timeout_ms = 20000
                 "schema_version = 3\n[admission]\nunknown = 3",
                 "schema_version = 3\n[providers.openai]",
                 "schema_version = 3\n[permission]\nmodel = 'default'",
+                "schema_version = 3\n[mcp.remote]\nheaders = { X-Team = 1 }",
                 "schema_version = 3\n[tools.code]\nmode = 'typo'",
                 "schema_version = 3\n[tools.code]\nrepl = 'yes'",
                 "schema_version = 3\n[tools.code.judge]",
