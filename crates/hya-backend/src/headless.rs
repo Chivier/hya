@@ -473,16 +473,20 @@ impl Asks {
         let (mut chain, mut cur) = (Vec::new(), session.to_owned());
         let verdict = loop {
             if let Some(&k) = self.in_tree.get(&cur) {
-                break k;
+                break Some(k);
             }
             if cur.is_empty() || chain.len() > 64 {
-                break false;
+                break Some(false);
             }
             chain.push(cur.clone());
             match sdk.get_session(&cur).await {
                 Ok(r) if !r.parent.is_empty() => cur = r.parent,
-                _ => break cur == self.root,
+                Ok(_) => break Some(cur == self.root),
+                Err(_) => break None,
             }
+        };
+        let Some(verdict) = verdict else {
+            return false;
         };
         for s in chain {
             self.in_tree.insert(s, verdict);
@@ -1473,5 +1477,106 @@ mod tests {
         p.printed.remove(&all[1].seq.0);
         let seqs = |envs: &[Envelope]| envs.iter().map(|e| e.seq).collect::<Vec<_>>();
         assert_eq!(seqs(&p.replay(&st, true).await.unwrap()), seqs(&all[1..]));
+    }
+
+    async fn spawn_session_lookup_server(
+        script: Vec<(&'static str, Option<&'static str>)>,
+    ) -> (Sdk, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (expected_session, body) in script {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                assert_eq!(
+                    line,
+                    format!("GET /v2/sessions/{expected_session} HTTP/1.1\r\n")
+                );
+                while line != "\r\n" {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                }
+                let response = match body {
+                    Some(json) => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    ),
+                    None => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned(),
+                };
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let sdk = Sdk::for_local_daemon(url, "").unwrap();
+        (sdk, server)
+    }
+
+    #[tokio::test]
+    async fn asks_belongs_retries_after_transient_get_session_error() {
+        let (sdk, server) = spawn_session_lookup_server(vec![
+            ("child", None),
+            ("child", Some(r#"{"id":"child","parent":"root"}"#)),
+        ])
+        .await;
+        let mut asks = Asks::new("root".into());
+
+        assert!(!asks.belongs(&sdk, "child").await);
+        assert!(!asks.in_tree.contains_key("child"));
+
+        assert!(asks.belongs(&sdk, "child").await);
+        assert_eq!(asks.in_tree.get("child"), Some(&true));
+
+        // Subsequent poll hits cache without contacting the server again.
+        assert!(asks.belongs(&sdk, "child").await);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn asks_belongs_retries_multi_hop_chain_after_intermediate_error() {
+        let (sdk, server) = spawn_session_lookup_server(vec![
+            ("leaf", Some(r#"{"id":"leaf","parent":"mid"}"#)),
+            ("mid", None),
+            ("leaf", Some(r#"{"id":"leaf","parent":"mid"}"#)),
+            ("mid", Some(r#"{"id":"mid","parent":"root"}"#)),
+        ])
+        .await;
+        let mut asks = Asks::new("root".into());
+
+        assert!(!asks.belongs(&sdk, "leaf").await);
+        assert!(!asks.in_tree.contains_key("leaf"));
+        assert!(!asks.in_tree.contains_key("mid"));
+
+        assert!(asks.belongs(&sdk, "leaf").await);
+        assert_eq!(asks.in_tree.get("leaf"), Some(&true));
+        assert_eq!(asks.in_tree.get("mid"), Some(&true));
+
+        assert!(asks.belongs(&sdk, "leaf").await);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn asks_belongs_caches_confirmed_unrelated_root_as_false() {
+        let (sdk, server) = spawn_session_lookup_server(vec![
+            (
+                "other-child",
+                Some(r#"{"id":"other-child","parent":"other-root"}"#),
+            ),
+            ("other-root", Some(r#"{"id":"other-root","parent":""}"#)),
+        ])
+        .await;
+        let mut asks = Asks::new("root".into());
+
+        assert!(!asks.belongs(&sdk, "other-child").await);
+        assert_eq!(asks.in_tree.get("other-child"), Some(&false));
+        assert_eq!(asks.in_tree.get("other-root"), Some(&false));
+
+        // Both confirmed unrelated sessions remain negatively cached.
+        assert!(!asks.belongs(&sdk, "other-child").await);
+        assert!(!asks.belongs(&sdk, "other-root").await);
+        server.await.unwrap();
     }
 }

@@ -384,13 +384,10 @@ impl Sessions<'_> {
             SessionEngine::validate_session_instructions(text.as_deref())?;
         }
         let clear_model = req.model.as_deref() == Some("");
-        let touches_meta = clear_model
-            || req.model.as_deref().is_some_and(|m| !m.is_empty())
+        let touches_meta = req.model.is_some()
             || req.agent.as_deref().is_some_and(|a| !a.is_empty())
             || req.permission_mode.is_some();
-        if req.model.as_deref().is_some_and(|m| !m.is_empty())
-            || req.agent.as_deref().is_some_and(|a| !a.is_empty())
-        {
+        if req.model.is_some() || req.agent.as_deref().is_some_and(|a| !a.is_empty()) {
             self.engine.ensure_external_turn_allowed(s).await?;
         }
         if let Some(m) = req.permission_mode.as_deref()
@@ -422,17 +419,16 @@ impl Sessions<'_> {
         }
         if let Some(m) = &model {
             self.engine.switch_model(s, m.clone()).await?;
-        }
-        if clear_model {
+        } else if clear_model {
             self.engine.clear_model(s).await?;
         }
         if let Some(a) = req.agent.filter(|a| !a.is_empty()) {
             self.engine.switch_agent(s, AgentName::new(a)).await?;
         }
-        if let Some(m) = model
+        if (model.is_some() || clear_model)
             && let Some(a) = self.proj_core(s).await?.session.agent.clone()
         {
-            self.engine.set_agent_model_override(s, a, Some(m)).await?;
+            self.engine.set_agent_model_override(s, a, model).await?;
         }
         if let Some(fb) = effort_fallback {
             self.engine.emit_effort_fallback(s, fb).await?;
