@@ -1138,10 +1138,9 @@ struct Agent {
 }
 impl Agent {
     fn reserve_session_gate(self: &Arc<Self>, id: &SessionId) -> SessionGateTicket {
-        let gate = {
-            let mut gates = lock(&self.session_gates);
-            gates.entry(id.clone()).or_default().clone()
-        };
+        // Count this ticket before the previous holder can remove the idle gate.
+        let mut gates = lock(&self.session_gates);
+        let gate = gates.entry(id.clone()).or_default().clone();
         let ticket = {
             let mut state = lock(&gate.state);
             let ticket = state.next;
@@ -1731,12 +1730,12 @@ impl Agent {
             }
         };
         let setup = async {
-            let mut info = root_session(&sdk, &id).await?;
+            let info = root_session(&sdk, &id).await?;
             if !created && Path::new(&info.workdir) != canon {
                 return Err(inv("cwd must match the session workdir"));
             }
             validate_peers(&servers)?;
-            let mut cfg = Config::read(&sdk, &info).await?;
+            let cfg = Config::read(&sdk, &info).await?;
             let stream = ok(sdk.stream_session(&id, info.last_seq).await)?;
             let (sr, ir) = (sdk.as_ref(), id.as_str());
             let raw = paginate(
@@ -1806,6 +1805,19 @@ impl Agent {
                     replay.push(plan(&todo.items, &id, plan_operations));
                 }
             }
+            Ok((
+                info, cfg, stream, cmds, names, workdir, replay, u, mirror, since,
+            ))
+        };
+        let ready = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(Error::request_cancelled()),
+            r = setup => r,
+        };
+        let res = async {
+            let (mut info, mut cfg, stream, cmds, names, workdir, replay, u, mirror, since) = ready?;
+            // Don't drop a write in flight. Use its response to roll back if the
+            // editor cancels before the new MCP lease has been acquired.
             let snapshot = (!created).then(|| SessionSnapshot::capture(&info, &cfg));
             let peers = async {
                 // Load and resume supply the full list, even when it is empty. The roots are stored
@@ -1826,6 +1838,9 @@ impl Agent {
                 }
                 // Keep this after every fallible setup step: a request that fails changes no option.
                 for option in initial {
+                    if cancel.is_cancelled() {
+                        return Err(Error::request_cancelled());
+                    }
                     if let Ok(req) = cfg.update(&id, &option.config_id.0, &option.value) {
                         info = ok(sdk.update_session(req).await)?;
                         cfg.follow(&info);
@@ -1833,6 +1848,9 @@ impl Agent {
                 }
                 // The last update step before leasing MCP peers: the daemon can still reject an
                 // option, but not instructions that passed `session_instructions`.
+                if cancel.is_cancelled() {
+                    return Err(Error::request_cancelled());
+                }
                 if let Some(text) = instructions
                     && info.instructions.as_deref() != Some(text.as_str())
                 {
@@ -1847,10 +1865,13 @@ impl Agent {
                 let has_p = !servers.is_empty();
                 if replace || has_p {
                     let model = self.model.clone().unwrap_or_default();
-                    let (g, d) =
-                        open_peers(&url, &canon, model.clone(), servers.clone(), &id, self.temp)
-                            .await
-                            .map_err(|e| peers(&e))?;
+                    let (g, d) = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(Error::request_cancelled()),
+                        r = open_peers(&url, &canon, model.clone(), servers.clone(), &id, self.temp) => {
+                            r.map_err(|e| peers(&e))?
+                        }
+                    };
                     Ok(has_p.then(|| Peers {
                         cwd: canon.clone(),
                         model,
@@ -1896,12 +1917,8 @@ impl Agent {
                 _watch: stop.clone().drop_guard(),
             });
             Ok((sess, modes, opts, replay, cmds, stream, stop, wants))
-        };
-        let res = tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(Error::request_cancelled()),
-            r = setup => r,
-        };
+        }
+        .await;
         if res.is_err() && created {
             delete_orphan(&sdk, &id, &self.shutdown).await;
         }
@@ -5035,6 +5052,603 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
+    struct LifecycleMock {
+        workdir: String,
+        created_id: Mutex<String>,
+        forked_id: Mutex<String>,
+        block_commands: AtomicBool,
+        block_messages: AtomicBool,
+        block_mcp: AtomicBool,
+        block_delete_for: Mutex<Option<String>>,
+        commands_started: Notify,
+        messages_started: Notify,
+        mcp_started: Notify,
+        delete_started: Notify,
+        gate: Notify,
+        deleted: Mutex<Vec<String>>,
+        modes_set: Mutex<Vec<(String, String)>>,
+    }
+
+    struct MockMcpSvc(Arc<LifecycleMock>);
+
+    impl tonic::server::ServerStreamingService<pb::OpenMcpSessionRequest> for MockMcpSvc {
+        type Response = pb::OpenMcpSessionResponse;
+        type ResponseStream = futures::stream::BoxStream<
+            'static,
+            std::result::Result<pb::OpenMcpSessionResponse, tonic::Status>,
+        >;
+        type Future = futures::future::BoxFuture<
+            'static,
+            std::result::Result<tonic::Response<Self::ResponseStream>, tonic::Status>,
+        >;
+
+        fn call(&mut self, _request: tonic::Request<pb::OpenMcpSessionRequest>) -> Self::Future {
+            let mock = self.0.clone();
+            Box::pin(async move {
+                if mock.block_mcp.swap(false, Relaxed) {
+                    mock.mcp_started.notify_one();
+                    mock.gate.notified().await;
+                }
+                let stream =
+                    futures::stream::once(async { Ok(pb::OpenMcpSessionResponse::default()) })
+                        .chain(futures::stream::pending());
+                Ok(tonic::Response::new(
+                    Box::pin(stream) as Self::ResponseStream
+                ))
+            })
+        }
+    }
+
+    async fn spawn_lifecycle_mock(mock: Arc<LifecycleMock>) -> String {
+        use axum::{
+            Json, Router,
+            extract::{Path as RoutePath, State},
+            routing::{get, post},
+        };
+        let app =
+            Router::new()
+                .route(
+                    "/hya.v2.Mcp/OpenMcpSession",
+                    post(
+                        |State(m): State<Arc<LifecycleMock>>,
+                         req: axum::http::Request<axum::body::Body>| async move {
+                            let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::<
+                                pb::OpenMcpSessionResponse,
+                                pb::OpenMcpSessionRequest,
+                            >::default(
+                            ));
+                            grpc.server_streaming(MockMcpSvc(m), req).await
+                        },
+                    ),
+                )
+                .route(
+                    "/v2/health",
+                    get(|| async {
+                        Json(pb::GetHealthResponse {
+                            ok: true,
+                            version: "0.68.0".into(),
+                            capabilities: vec!["steering".into()],
+                            ..Default::default()
+                        })
+                    }),
+                )
+                .route(
+                    "/v2/sessions",
+                    post(|State(m): State<Arc<LifecycleMock>>| async move {
+                        let id = lock(&m.created_id).clone();
+                        Json(json!({
+                            "session": {
+                                "id": id,
+                                "workdir": m.workdir,
+                                "permissionMode": "default",
+                            }
+                        }))
+                    }),
+                )
+                .route(
+                    "/v2/sessions/{session}/fork",
+                    post(|State(m): State<Arc<LifecycleMock>>| async move {
+                        let id = lock(&m.forked_id).clone();
+                        Json(json!({
+                            "session": {
+                                "id": id,
+                                "workdir": m.workdir,
+                                "permissionMode": "default",
+                            }
+                        }))
+                    }),
+                )
+                .route(
+                    "/v2/sessions/{session}",
+                    get(
+                        |State(m): State<Arc<LifecycleMock>>,
+                         RoutePath(session): RoutePath<String>| async move {
+                            Json(json!({
+                                "id": session,
+                                "workdir": m.workdir,
+                                "permissionMode": "default",
+                            }))
+                        },
+                    )
+                    .patch(
+                        |State(m): State<Arc<LifecycleMock>>,
+                         RoutePath(session): RoutePath<String>,
+                         Json(body): Json<Value>| async move {
+                            let mode = body
+                                .get("permissionMode")
+                                .and_then(Value::as_str)
+                                .unwrap_or("default")
+                                .to_owned();
+                            if body.get("permissionMode").is_some() {
+                                lock(&m.modes_set).push((session.clone(), mode.clone()));
+                            }
+                            Json(json!({
+                                "id": session,
+                                "workdir": m.workdir,
+                                "permissionMode": mode,
+                            }))
+                        },
+                    )
+                    .delete(
+                        |State(m): State<Arc<LifecycleMock>>,
+                         RoutePath(session): RoutePath<String>| async move {
+                            let should_block = lock(&m.block_delete_for)
+                                .as_deref()
+                                .is_some_and(|target| target == session);
+                            if should_block {
+                                m.delete_started.notify_one();
+                                m.gate.notified().await;
+                            }
+                            lock(&m.deleted).push(session);
+                            Json(json!({}))
+                        },
+                    ),
+                )
+                .route(
+                    "/v2/permission-modes",
+                    get(|| async {
+                        Json(json!({
+                            "modes": [
+                                {"id": "default", "title": "Default"},
+                                {"id": "plan", "title": "Plan"}
+                            ]
+                        }))
+                    }),
+                )
+                .route("/v2/models", get(|| async { Json(json!({"models": []})) }))
+                .route(
+                    "/v2/commands",
+                    get(|State(m): State<Arc<LifecycleMock>>| async move {
+                        if m.block_commands.swap(false, Relaxed) {
+                            m.commands_started.notify_one();
+                            m.gate.notified().await;
+                        }
+                        Json(json!({"commands": []}))
+                    }),
+                )
+                .route(
+                    "/v2/sessions/{session}/messages",
+                    get(|State(m): State<Arc<LifecycleMock>>| async move {
+                        if m.block_messages.swap(false, Relaxed) {
+                            m.messages_started.notify_one();
+                            m.gate.notified().await;
+                        }
+                        Json(json!({"messages": []}))
+                    }),
+                )
+                .route(
+                    "/v2/sessions/{session}/todo",
+                    get(|| async { Json(json!({"items": []})) }),
+                )
+                .route(
+                    "/v2/sessions/{session}/events",
+                    get(|| async { Json(json!({"events": []})) }),
+                )
+                .route("/v2/sessions/{session}/events/stream", get(|| async { "" }))
+                .route(
+                    "/v2/sessions/{session}/turns/{turn}/steer",
+                    post(
+                        |RoutePath((_session, turn)): RoutePath<(String, String)>| async move {
+                            Json(pb::SteerTurnResponse {
+                                outcome: "injected".into(),
+                                turn_id: turn,
+                                message_id: "U2".into(),
+                            })
+                        },
+                    ),
+                )
+                .with_state(mock);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    async fn slow_session_open_does_not_block_cancel_steer_or_other_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let mock = Arc::new(LifecycleMock {
+            workdir: cwd.to_string_lossy().into_owned(),
+            block_mcp: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let agent = steering_agent(spawn_lifecycle_mock(mock.clone()).await);
+        let cancel_t = CancellationToken::new();
+        lock(&agent.sessions).insert(
+            SessionId::new("T"),
+            steering_session(
+                &agent,
+                "T",
+                Some(bound_prompt(cancel_t.clone(), true, "T1")),
+            ),
+        );
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        rpc_send(
+            &editor,
+            Some(2),
+            "session/load",
+            json!({"sessionId": "S", "cwd": cwd, "mcpServers": []}),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.mcp_started.notified())
+            .await
+            .unwrap();
+
+        // While session/load("S") is blocked in MCP startup, another session stays responsive.
+        rpc_send(
+            &editor,
+            Some(3),
+            "_session/steering",
+            steering_call("T", "steer other", json!({})),
+        );
+        let steered = rpc_recv(&mut editor, 3).await;
+        assert_eq!(steered["result"]["outcome"], "injected", "{steered}");
+
+        rpc_send(
+            &editor,
+            Some(4),
+            "session/status",
+            json!({"sessionId": "T"}),
+        );
+        let status = rpc_recv(&mut editor, 4).await;
+        assert_eq!(status["result"]["status"], "open", "{status}");
+
+        rpc_send(&editor, None, "session/cancel", json!({"sessionId": "T"}));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), cancel_t.cancelled())
+                .await
+                .is_ok(),
+            "session/cancel should not wait for slow session/load"
+        );
+
+        mock.gate.notify_waiters();
+        let loaded = rpc_recv(&mut editor, 2).await;
+        assert!(loaded.get("result").is_some(), "{loaded}");
+        assert!(lock(&agent.sessions).contains_key(&SessionId::new("S")));
+        drop(editor);
+        let _ = task.await;
+        agent.shutdown.cancel();
+        agent.work.close();
+        agent.work.wait().await;
+        assert!(lock(&agent.session_gates).is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_delete_waiting_for_when_idle_does_not_block_other_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let mock = Arc::new(LifecycleMock {
+            workdir: cwd.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let agent = steering_agent(spawn_lifecycle_mock(mock.clone()).await);
+        let cancel_s = CancellationToken::new();
+        let active_s = bound_prompt(cancel_s.clone(), true, "S1");
+        let sess_s = steering_session(&agent, "S", Some(active_s.clone()));
+        let cancel_t = CancellationToken::new();
+        lock(&agent.sessions).insert(SessionId::new("S"), sess_s.clone());
+        lock(&agent.sessions).insert(
+            SessionId::new("T"),
+            steering_session(
+                &agent,
+                "T",
+                Some(bound_prompt(cancel_t.clone(), true, "T1")),
+            ),
+        );
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        rpc_send(
+            &editor,
+            Some(2),
+            "session/delete",
+            json!({"sessionId": "S"}),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), cancel_s.cancelled())
+                .await
+                .is_ok(),
+            "delete should close and cancel S before waiting for when_idle"
+        );
+        assert!(sess_s.is_closed());
+        assert!(!lock(&agent.sessions).contains_key(&SessionId::new("S")));
+
+        // While delete("S") awaits when_idle, other sessions stay responsive.
+        rpc_send(
+            &editor,
+            Some(3),
+            "session/status",
+            json!({"sessionId": "T"}),
+        );
+        let status = rpc_recv(&mut editor, 3).await;
+        assert_eq!(status["result"]["status"], "open", "{status}");
+
+        rpc_send(&editor, None, "session/cancel", json!({"sessionId": "T"}));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), cancel_t.cancelled())
+                .await
+                .is_ok(),
+            "session/cancel on T must not be blocked by delete on S"
+        );
+
+        release_active(&sess_s, &active_s);
+        let deleted = rpc_recv(&mut editor, 2).await;
+        assert!(deleted.get("result").is_some(), "{deleted}");
+        assert_eq!(*lock(&mock.deleted), vec!["S".to_owned()]);
+        drop(editor);
+        let _ = task.await;
+        agent.shutdown.cancel();
+        agent.work.close();
+        agent.work.wait().await;
+        assert!(lock(&agent.session_gates).is_empty());
+    }
+
+    #[tokio::test]
+    async fn same_session_lifecycle_requests_run_in_fifo_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let mock = Arc::new(LifecycleMock {
+            workdir: cwd.to_string_lossy().into_owned(),
+            block_messages: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let agent = steering_agent(spawn_lifecycle_mock(mock.clone()).await);
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        // Back-to-back load + delete for the same session: delete runs after load.
+        rpc_send(
+            &editor,
+            Some(2),
+            "session/load",
+            json!({"sessionId": "S1", "cwd": cwd, "mcpServers": []}),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.messages_started.notified())
+            .await
+            .unwrap();
+        rpc_send(
+            &editor,
+            Some(3),
+            "session/delete",
+            json!({"sessionId": "S1"}),
+        );
+        // Ensure the dispatcher has read and queued the delete request.
+        rpc_send(&editor, Some(4), "_unknown", json!({}));
+        let _ = rpc_recv(&mut editor, 4).await;
+        assert!(lock(&mock.deleted).is_empty(), "delete must wait for load");
+
+        mock.gate.notify_waiters();
+        let loaded = rpc_recv(&mut editor, 2).await;
+        assert!(loaded.get("result").is_some(), "{loaded}");
+        let deleted = rpc_recv(&mut editor, 3).await;
+        assert!(deleted.get("result").is_some(), "{deleted}");
+        assert!(!lock(&agent.sessions).contains_key(&SessionId::new("S1")));
+        assert_eq!(*lock(&mock.deleted), vec!["S1".to_owned()]);
+
+        // Back-to-back load + set_mode for the same session: set_mode runs after load.
+        mock.block_messages.store(true, Relaxed);
+        rpc_send(
+            &editor,
+            Some(5),
+            "session/load",
+            json!({"sessionId": "S2", "cwd": cwd, "mcpServers": []}),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.messages_started.notified())
+            .await
+            .unwrap();
+        rpc_send(
+            &editor,
+            Some(6),
+            "session/set_mode",
+            json!({"sessionId": "S2", "modeId": "plan"}),
+        );
+        rpc_send(&editor, Some(7), "_unknown", json!({}));
+        let _ = rpc_recv(&mut editor, 7).await;
+
+        mock.gate.notify_waiters();
+        let loaded2 = rpc_recv(&mut editor, 5).await;
+        assert!(loaded2.get("result").is_some(), "{loaded2}");
+        let mode_res = rpc_recv(&mut editor, 6).await;
+        assert!(mode_res.get("result").is_some(), "{mode_res}");
+        assert_eq!(
+            *lock(&mock.modes_set),
+            vec![("S2".to_owned(), "plan".to_owned())]
+        );
+
+        drop(editor);
+        let _ = task.await;
+        agent.shutdown.cancel();
+        agent.work.close();
+        agent.work.wait().await;
+        assert!(lock(&agent.session_gates).is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_reload_during_mcp_restores_session_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let mock = Arc::new(LifecycleMock {
+            workdir: cwd.to_string_lossy().into_owned(),
+            block_mcp: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let agent = steering_agent(spawn_lifecycle_mock(mock.clone()).await);
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+        rpc_send(
+            &editor,
+            Some(2),
+            "session/load",
+            json!({
+                "sessionId": "S", "cwd": cwd, "mcpServers": [],
+                "configOptions": [{"configId": "mode", "value": "plan"}]
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.mcp_started.notified())
+            .await
+            .unwrap();
+        rpc_send(&editor, None, "$/cancel_request", json!({"requestId": 2}));
+        let reply = rpc_recv(&mut editor, 2).await;
+        assert_eq!(reply["error"]["code"], -32800, "{reply}");
+        assert_eq!(
+            *lock(&mock.modes_set),
+            [("S".into(), "plan".into()), ("S".into(), "default".into())]
+        );
+        assert!(lock(&mock.deleted).is_empty());
+        mock.gate.notify_waiters();
+        drop(editor);
+        let _ = task.await;
+        agent.shutdown.cancel();
+        agent.work.close();
+        agent.work.wait().await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_in_flight_new_or_fork_removes_orphaned_daemon_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let mock = Arc::new(LifecycleMock {
+            workdir: cwd.to_string_lossy().into_owned(),
+            created_id: Mutex::new("NEW_ORPHAN".into()),
+            forked_id: Mutex::new("FORK_ORPHAN".into()),
+            block_commands: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let agent = steering_agent(spawn_lifecycle_mock(mock.clone()).await);
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        // Cancel in-flight session/new after daemon created NEW_ORPHAN.
+        rpc_send(
+            &editor,
+            Some(2),
+            "session/new",
+            json!({"cwd": cwd, "mcpServers": []}),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.commands_started.notified())
+            .await
+            .unwrap();
+        rpc_send(&editor, None, "$/cancel_request", json!({"requestId": 2}));
+        let cancelled_new = rpc_recv(&mut editor, 2).await;
+        assert_eq!(cancelled_new["error"]["code"], -32800, "{cancelled_new}");
+        assert!(!lock(&agent.sessions).contains_key(&SessionId::new("NEW_ORPHAN")));
+        assert!(lock(&mock.deleted).contains(&"NEW_ORPHAN".to_owned()));
+
+        // Cancel in-flight session/fork after daemon created FORK_ORPHAN and blocked in MCP.
+        mock.block_mcp.store(true, Relaxed);
+        rpc_send(
+            &editor,
+            Some(3),
+            "session/fork",
+            json!({"sessionId": "SRC", "cwd": cwd, "mcpServers": []}),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.mcp_started.notified())
+            .await
+            .unwrap();
+        rpc_send(&editor, None, "$/cancel_request", json!({"requestId": 3}));
+        let cancelled_fork = rpc_recv(&mut editor, 3).await;
+        assert_eq!(cancelled_fork["error"]["code"], -32800, "{cancelled_fork}");
+        assert!(!lock(&agent.sessions).contains_key(&SessionId::new("FORK_ORPHAN")));
+        assert!(lock(&mock.deleted).contains(&"FORK_ORPHAN".to_owned()));
+
+        mock.gate.notify_waiters();
+        drop(editor);
+        let _ = task.await;
+        agent.shutdown.cancel();
+        agent.work.close();
+        agent.work.wait().await;
+        assert!(lock(&agent.session_gates).is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_wait_for_held_open_or_delete_and_cleans_orphan() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let mock = Arc::new(LifecycleMock {
+            workdir: cwd.to_string_lossy().into_owned(),
+            created_id: Mutex::new("SHUTDOWN_ORPHAN".into()),
+            block_commands: AtomicBool::new(true),
+            block_mcp: AtomicBool::new(true),
+            block_delete_for: Mutex::new(Some("S_DEL".into())),
+            ..Default::default()
+        });
+        let agent = steering_agent(spawn_lifecycle_mock(mock.clone()).await);
+        let (mut editor, task) = start_rpc(agent.clone()).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        rpc_send(
+            &editor,
+            Some(2),
+            "session/new",
+            json!({"cwd": cwd, "mcpServers": []}),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.commands_started.notified())
+            .await
+            .unwrap();
+
+        rpc_send(
+            &editor,
+            Some(3),
+            "session/load",
+            json!({"sessionId": "S_LOAD", "cwd": cwd, "mcpServers": []}),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.mcp_started.notified())
+            .await
+            .unwrap();
+
+        rpc_send(
+            &editor,
+            Some(4),
+            "session/delete",
+            json!({"sessionId": "S_DEL"}),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.delete_started.notified())
+            .await
+            .unwrap();
+
+        drop(editor);
+        let _ = task.await;
+        agent.shutdown.cancel();
+        agent.work.close();
+        let ended = tokio::time::timeout(Duration::from_secs(2), agent.work.wait()).await;
+        mock.gate.notify_waiters();
+        assert!(
+            ended.is_ok(),
+            "shutdown waited for held open or delete requests"
+        );
+        assert!(lock(&mock.deleted).contains(&"SHUTDOWN_ORPHAN".to_owned()));
+        assert!(lock(&agent.session_gates).is_empty());
+    }
+
     #[tokio::test]
     async fn session_management_uses_projected_title_archive_and_status() {
         use axum::{
@@ -7058,562 +7672,6 @@ mod tests {
             }
         }
         assert_eq!(statuses, ["in_progress", "completed"]);
-    }
-
-    #[derive(Default)]
-    struct LifecycleMock {
-        workdir: String,
-        created_id: Mutex<String>,
-        forked_id: Mutex<String>,
-        block_commands: AtomicBool,
-        block_messages: AtomicBool,
-        block_mcp: AtomicBool,
-        block_delete_for: Mutex<Option<String>>,
-        commands_started: Notify,
-        messages_started: Notify,
-        mcp_started: Notify,
-        delete_started: Notify,
-        gate: Notify,
-        deleted: Mutex<Vec<String>>,
-        modes_set: Mutex<Vec<(String, String)>>,
-    }
-
-    struct MockMcpSvc(Arc<LifecycleMock>);
-
-    impl tonic::server::ServerStreamingService<pb::OpenMcpSessionRequest> for MockMcpSvc {
-        type Response = pb::OpenMcpSessionResponse;
-        type ResponseStream = futures::stream::BoxStream<
-            'static,
-            std::result::Result<pb::OpenMcpSessionResponse, tonic::Status>,
-        >;
-        type Future = futures::future::BoxFuture<
-            'static,
-            std::result::Result<tonic::Response<Self::ResponseStream>, tonic::Status>,
-        >;
-
-        fn call(&mut self, _request: tonic::Request<pb::OpenMcpSessionRequest>) -> Self::Future {
-            let mock = self.0.clone();
-            Box::pin(async move {
-                if mock.block_mcp.swap(false, Relaxed) {
-                    mock.mcp_started.notify_one();
-                    mock.gate.notified().await;
-                }
-                let stream =
-                    futures::stream::once(async { Ok(pb::OpenMcpSessionResponse::default()) })
-                        .chain(futures::stream::pending());
-                Ok(tonic::Response::new(
-                    Box::pin(stream) as Self::ResponseStream
-                ))
-            })
-        }
-    }
-
-    async fn spawn_lifecycle_mock(mock: Arc<LifecycleMock>) -> String {
-        use axum::{
-            Json, Router,
-            extract::{Path as RoutePath, State},
-            routing::{get, post},
-        };
-        let app =
-            Router::new()
-                .route(
-                    "/hya.v2.Mcp/OpenMcpSession",
-                    post(
-                        |State(m): State<Arc<LifecycleMock>>,
-                         req: axum::http::Request<axum::body::Body>| async move {
-                            let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::<
-                                pb::OpenMcpSessionResponse,
-                                pb::OpenMcpSessionRequest,
-                            >::default(
-                            ));
-                            grpc.server_streaming(MockMcpSvc(m), req).await
-                        },
-                    ),
-                )
-                .route(
-                    "/v2/health",
-                    get(|| async {
-                        Json(pb::GetHealthResponse {
-                            ok: true,
-                            version: "0.68.0".into(),
-                            capabilities: vec!["steering".into()],
-                            ..Default::default()
-                        })
-                    }),
-                )
-                .route(
-                    "/v2/sessions",
-                    post(|State(m): State<Arc<LifecycleMock>>| async move {
-                        let id = lock(&m.created_id).clone();
-                        Json(json!({
-                            "session": {
-                                "id": id,
-                                "workdir": m.workdir,
-                                "permissionMode": "default",
-                            }
-                        }))
-                    }),
-                )
-                .route(
-                    "/v2/sessions/{session}/fork",
-                    post(|State(m): State<Arc<LifecycleMock>>| async move {
-                        let id = lock(&m.forked_id).clone();
-                        Json(json!({
-                            "session": {
-                                "id": id,
-                                "workdir": m.workdir,
-                                "permissionMode": "default",
-                            }
-                        }))
-                    }),
-                )
-                .route(
-                    "/v2/sessions/{session}",
-                    get(
-                        |State(m): State<Arc<LifecycleMock>>,
-                         RoutePath(session): RoutePath<String>| async move {
-                            Json(json!({
-                                "id": session,
-                                "workdir": m.workdir,
-                                "permissionMode": "default",
-                            }))
-                        },
-                    )
-                    .patch(
-                        |State(m): State<Arc<LifecycleMock>>,
-                         RoutePath(session): RoutePath<String>,
-                         Json(body): Json<Value>| async move {
-                            let mode = body
-                                .get("permissionMode")
-                                .and_then(Value::as_str)
-                                .unwrap_or("default")
-                                .to_owned();
-                            if body.get("permissionMode").is_some() {
-                                lock(&m.modes_set).push((session.clone(), mode.clone()));
-                            }
-                            Json(json!({
-                                "id": session,
-                                "workdir": m.workdir,
-                                "permissionMode": mode,
-                            }))
-                        },
-                    )
-                    .delete(
-                        |State(m): State<Arc<LifecycleMock>>,
-                         RoutePath(session): RoutePath<String>| async move {
-                            let should_block = lock(&m.block_delete_for)
-                                .as_deref()
-                                .is_some_and(|target| target == session);
-                            if should_block {
-                                m.delete_started.notify_one();
-                                m.gate.notified().await;
-                            }
-                            lock(&m.deleted).push(session);
-                            Json(json!({}))
-                        },
-                    ),
-                )
-                .route(
-                    "/v2/permission-modes",
-                    get(|| async {
-                        Json(json!({
-                            "modes": [
-                                {"id": "default", "title": "Default"},
-                                {"id": "plan", "title": "Plan"}
-                            ]
-                        }))
-                    }),
-                )
-                .route("/v2/models", get(|| async { Json(json!({"models": []})) }))
-                .route(
-                    "/v2/commands",
-                    get(|State(m): State<Arc<LifecycleMock>>| async move {
-                        if m.block_commands.swap(false, Relaxed) {
-                            m.commands_started.notify_one();
-                            m.gate.notified().await;
-                        }
-                        Json(json!({"commands": []}))
-                    }),
-                )
-                .route(
-                    "/v2/sessions/{session}/messages",
-                    get(|State(m): State<Arc<LifecycleMock>>| async move {
-                        if m.block_messages.swap(false, Relaxed) {
-                            m.messages_started.notify_one();
-                            m.gate.notified().await;
-                        }
-                        Json(json!({"messages": []}))
-                    }),
-                )
-                .route(
-                    "/v2/sessions/{session}/todo",
-                    get(|| async { Json(json!({"items": []})) }),
-                )
-                .route(
-                    "/v2/sessions/{session}/events",
-                    get(|| async { Json(json!({"events": []})) }),
-                )
-                .route("/v2/sessions/{session}/events/stream", get(|| async { "" }))
-                .route(
-                    "/v2/sessions/{session}/turns/{turn}/steer",
-                    post(
-                        |RoutePath((_session, turn)): RoutePath<(String, String)>| async move {
-                            Json(pb::SteerTurnResponse {
-                                outcome: "injected".into(),
-                                turn_id: turn,
-                                message_id: "U2".into(),
-                            })
-                        },
-                    ),
-                )
-                .with_state(mock);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        url
-    }
-
-    #[tokio::test]
-    async fn slow_session_open_does_not_block_cancel_steer_or_other_session() {
-        let dir = tempfile::tempdir().unwrap();
-        let cwd = std::fs::canonicalize(dir.path()).unwrap();
-        let mock = Arc::new(LifecycleMock {
-            workdir: cwd.to_string_lossy().into_owned(),
-            block_mcp: AtomicBool::new(true),
-            ..Default::default()
-        });
-        let agent = steering_agent(spawn_lifecycle_mock(mock.clone()).await);
-        let cancel_t = CancellationToken::new();
-        lock(&agent.sessions).insert(
-            SessionId::new("T"),
-            steering_session(
-                &agent,
-                "T",
-                Some(bound_prompt(cancel_t.clone(), true, "T1")),
-            ),
-        );
-        let (mut editor, task) = start_rpc(agent.clone()).await;
-        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
-        let _ = rpc_recv(&mut editor, 1).await;
-
-        rpc_send(
-            &editor,
-            Some(2),
-            "session/load",
-            json!({"sessionId": "S", "cwd": cwd, "mcpServers": []}),
-        );
-        tokio::time::timeout(Duration::from_secs(5), mock.mcp_started.notified())
-            .await
-            .unwrap();
-
-        // While session/load("S") is blocked in MCP startup, another session stays responsive.
-        rpc_send(
-            &editor,
-            Some(3),
-            "_session/steering",
-            steering_call("T", "steer other", json!({})),
-        );
-        let steered = rpc_recv(&mut editor, 3).await;
-        assert_eq!(steered["result"]["outcome"], "injected", "{steered}");
-
-        rpc_send(
-            &editor,
-            Some(4),
-            "session/status",
-            json!({"sessionId": "T"}),
-        );
-        let status = rpc_recv(&mut editor, 4).await;
-        assert_eq!(status["result"]["status"], "open", "{status}");
-
-        rpc_send(&editor, None, "session/cancel", json!({"sessionId": "T"}));
-        assert!(
-            tokio::time::timeout(Duration::from_secs(2), cancel_t.cancelled())
-                .await
-                .is_ok(),
-            "session/cancel should not wait for slow session/load"
-        );
-
-        mock.gate.notify_waiters();
-        let loaded = rpc_recv(&mut editor, 2).await;
-        assert!(loaded.get("result").is_some(), "{loaded}");
-        assert!(lock(&agent.sessions).contains_key(&SessionId::new("S")));
-        drop(editor);
-        let _ = task.await;
-        agent.shutdown.cancel();
-        agent.work.close();
-        agent.work.wait().await;
-        assert!(lock(&agent.session_gates).is_empty());
-    }
-
-    #[tokio::test]
-    async fn session_delete_waiting_for_when_idle_does_not_block_other_sessions() {
-        let dir = tempfile::tempdir().unwrap();
-        let cwd = std::fs::canonicalize(dir.path()).unwrap();
-        let mock = Arc::new(LifecycleMock {
-            workdir: cwd.to_string_lossy().into_owned(),
-            ..Default::default()
-        });
-        let agent = steering_agent(spawn_lifecycle_mock(mock.clone()).await);
-        let cancel_s = CancellationToken::new();
-        let active_s = bound_prompt(cancel_s.clone(), true, "S1");
-        let sess_s = steering_session(&agent, "S", Some(active_s.clone()));
-        let cancel_t = CancellationToken::new();
-        lock(&agent.sessions).insert(SessionId::new("S"), sess_s.clone());
-        lock(&agent.sessions).insert(
-            SessionId::new("T"),
-            steering_session(
-                &agent,
-                "T",
-                Some(bound_prompt(cancel_t.clone(), true, "T1")),
-            ),
-        );
-        let (mut editor, task) = start_rpc(agent.clone()).await;
-        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
-        let _ = rpc_recv(&mut editor, 1).await;
-
-        rpc_send(
-            &editor,
-            Some(2),
-            "session/delete",
-            json!({"sessionId": "S"}),
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_secs(2), cancel_s.cancelled())
-                .await
-                .is_ok(),
-            "delete should close and cancel S before waiting for when_idle"
-        );
-        assert!(sess_s.is_closed());
-        assert!(!lock(&agent.sessions).contains_key(&SessionId::new("S")));
-
-        // While delete("S") awaits when_idle, other sessions stay responsive.
-        rpc_send(
-            &editor,
-            Some(3),
-            "session/status",
-            json!({"sessionId": "T"}),
-        );
-        let status = rpc_recv(&mut editor, 3).await;
-        assert_eq!(status["result"]["status"], "open", "{status}");
-
-        rpc_send(&editor, None, "session/cancel", json!({"sessionId": "T"}));
-        assert!(
-            tokio::time::timeout(Duration::from_secs(2), cancel_t.cancelled())
-                .await
-                .is_ok(),
-            "session/cancel on T must not be blocked by delete on S"
-        );
-
-        release_active(&sess_s, &active_s);
-        let deleted = rpc_recv(&mut editor, 2).await;
-        assert!(deleted.get("result").is_some(), "{deleted}");
-        assert_eq!(*lock(&mock.deleted), vec!["S".to_owned()]);
-        drop(editor);
-        let _ = task.await;
-        agent.shutdown.cancel();
-        agent.work.close();
-        agent.work.wait().await;
-        assert!(lock(&agent.session_gates).is_empty());
-    }
-
-    #[tokio::test]
-    async fn same_session_lifecycle_requests_run_in_fifo_order() {
-        let dir = tempfile::tempdir().unwrap();
-        let cwd = std::fs::canonicalize(dir.path()).unwrap();
-        let mock = Arc::new(LifecycleMock {
-            workdir: cwd.to_string_lossy().into_owned(),
-            block_messages: AtomicBool::new(true),
-            ..Default::default()
-        });
-        let agent = steering_agent(spawn_lifecycle_mock(mock.clone()).await);
-        let (mut editor, task) = start_rpc(agent.clone()).await;
-        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
-        let _ = rpc_recv(&mut editor, 1).await;
-
-        // Back-to-back load + delete for the same session: delete runs after load.
-        rpc_send(
-            &editor,
-            Some(2),
-            "session/load",
-            json!({"sessionId": "S1", "cwd": cwd, "mcpServers": []}),
-        );
-        tokio::time::timeout(Duration::from_secs(5), mock.messages_started.notified())
-            .await
-            .unwrap();
-        rpc_send(
-            &editor,
-            Some(3),
-            "session/delete",
-            json!({"sessionId": "S1"}),
-        );
-        // Ensure the dispatcher has read and queued the delete request.
-        rpc_send(&editor, Some(4), "_unknown", json!({}));
-        let _ = rpc_recv(&mut editor, 4).await;
-        assert!(lock(&mock.deleted).is_empty(), "delete must wait for load");
-
-        mock.gate.notify_waiters();
-        let loaded = rpc_recv(&mut editor, 2).await;
-        assert!(loaded.get("result").is_some(), "{loaded}");
-        let deleted = rpc_recv(&mut editor, 3).await;
-        assert!(deleted.get("result").is_some(), "{deleted}");
-        assert!(!lock(&agent.sessions).contains_key(&SessionId::new("S1")));
-        assert_eq!(*lock(&mock.deleted), vec!["S1".to_owned()]);
-
-        // Back-to-back load + set_mode for the same session: set_mode runs after load.
-        mock.block_messages.store(true, Relaxed);
-        rpc_send(
-            &editor,
-            Some(5),
-            "session/load",
-            json!({"sessionId": "S2", "cwd": cwd, "mcpServers": []}),
-        );
-        tokio::time::timeout(Duration::from_secs(5), mock.messages_started.notified())
-            .await
-            .unwrap();
-        rpc_send(
-            &editor,
-            Some(6),
-            "session/set_mode",
-            json!({"sessionId": "S2", "modeId": "plan"}),
-        );
-        rpc_send(&editor, Some(7), "_unknown", json!({}));
-        let _ = rpc_recv(&mut editor, 7).await;
-
-        mock.gate.notify_waiters();
-        let loaded2 = rpc_recv(&mut editor, 5).await;
-        assert!(loaded2.get("result").is_some(), "{loaded2}");
-        let mode_res = rpc_recv(&mut editor, 6).await;
-        assert!(mode_res.get("result").is_some(), "{mode_res}");
-        assert_eq!(
-            *lock(&mock.modes_set),
-            vec![("S2".to_owned(), "plan".to_owned())]
-        );
-
-        drop(editor);
-        let _ = task.await;
-        agent.shutdown.cancel();
-        agent.work.close();
-        agent.work.wait().await;
-        assert!(lock(&agent.session_gates).is_empty());
-    }
-
-    #[tokio::test]
-    async fn cancelling_in_flight_new_or_fork_removes_orphaned_daemon_session() {
-        let dir = tempfile::tempdir().unwrap();
-        let cwd = std::fs::canonicalize(dir.path()).unwrap();
-        let mock = Arc::new(LifecycleMock {
-            workdir: cwd.to_string_lossy().into_owned(),
-            created_id: Mutex::new("NEW_ORPHAN".into()),
-            forked_id: Mutex::new("FORK_ORPHAN".into()),
-            block_commands: AtomicBool::new(true),
-            ..Default::default()
-        });
-        let agent = steering_agent(spawn_lifecycle_mock(mock.clone()).await);
-        let (mut editor, task) = start_rpc(agent.clone()).await;
-        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
-        let _ = rpc_recv(&mut editor, 1).await;
-
-        // Cancel in-flight session/new after daemon created NEW_ORPHAN.
-        rpc_send(
-            &editor,
-            Some(2),
-            "session/new",
-            json!({"cwd": cwd, "mcpServers": []}),
-        );
-        tokio::time::timeout(Duration::from_secs(5), mock.commands_started.notified())
-            .await
-            .unwrap();
-        rpc_send(&editor, None, "$/cancel_request", json!({"requestId": 2}));
-        let cancelled_new = rpc_recv(&mut editor, 2).await;
-        assert_eq!(cancelled_new["error"]["code"], -32800, "{cancelled_new}");
-        assert!(!lock(&agent.sessions).contains_key(&SessionId::new("NEW_ORPHAN")));
-        assert!(lock(&mock.deleted).contains(&"NEW_ORPHAN".to_owned()));
-
-        // Cancel in-flight session/fork after daemon created FORK_ORPHAN and blocked in MCP.
-        mock.block_mcp.store(true, Relaxed);
-        rpc_send(
-            &editor,
-            Some(3),
-            "session/fork",
-            json!({"sessionId": "SRC", "cwd": cwd, "mcpServers": []}),
-        );
-        tokio::time::timeout(Duration::from_secs(5), mock.mcp_started.notified())
-            .await
-            .unwrap();
-        rpc_send(&editor, None, "$/cancel_request", json!({"requestId": 3}));
-        let cancelled_fork = rpc_recv(&mut editor, 3).await;
-        assert_eq!(cancelled_fork["error"]["code"], -32800, "{cancelled_fork}");
-        assert!(!lock(&agent.sessions).contains_key(&SessionId::new("FORK_ORPHAN")));
-        assert!(lock(&mock.deleted).contains(&"FORK_ORPHAN".to_owned()));
-
-        mock.gate.notify_waiters();
-        drop(editor);
-        let _ = task.await;
-        agent.shutdown.cancel();
-        agent.work.close();
-        agent.work.wait().await;
-        assert!(lock(&agent.session_gates).is_empty());
-    }
-
-    #[tokio::test]
-    async fn shutdown_does_not_wait_for_held_open_or_delete_and_cleans_orphan() {
-        let dir = tempfile::tempdir().unwrap();
-        let cwd = std::fs::canonicalize(dir.path()).unwrap();
-        let mock = Arc::new(LifecycleMock {
-            workdir: cwd.to_string_lossy().into_owned(),
-            created_id: Mutex::new("SHUTDOWN_ORPHAN".into()),
-            block_commands: AtomicBool::new(true),
-            block_mcp: AtomicBool::new(true),
-            block_delete_for: Mutex::new(Some("S_DEL".into())),
-            ..Default::default()
-        });
-        let agent = steering_agent(spawn_lifecycle_mock(mock.clone()).await);
-        let (mut editor, task) = start_rpc(agent.clone()).await;
-        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
-        let _ = rpc_recv(&mut editor, 1).await;
-
-        rpc_send(
-            &editor,
-            Some(2),
-            "session/new",
-            json!({"cwd": cwd, "mcpServers": []}),
-        );
-        tokio::time::timeout(Duration::from_secs(5), mock.commands_started.notified())
-            .await
-            .unwrap();
-
-        rpc_send(
-            &editor,
-            Some(3),
-            "session/load",
-            json!({"sessionId": "S_LOAD", "cwd": cwd, "mcpServers": []}),
-        );
-        tokio::time::timeout(Duration::from_secs(5), mock.mcp_started.notified())
-            .await
-            .unwrap();
-
-        rpc_send(
-            &editor,
-            Some(4),
-            "session/delete",
-            json!({"sessionId": "S_DEL"}),
-        );
-        tokio::time::timeout(Duration::from_secs(5), mock.delete_started.notified())
-            .await
-            .unwrap();
-
-        drop(editor);
-        let _ = task.await;
-        agent.shutdown.cancel();
-        agent.work.close();
-        let ended = tokio::time::timeout(Duration::from_secs(2), agent.work.wait()).await;
-        mock.gate.notify_waiters();
-        assert!(
-            ended.is_ok(),
-            "shutdown waited for held open or delete requests"
-        );
-        assert!(lock(&mock.deleted).contains(&"SHUTDOWN_ORPHAN".to_owned()));
-        assert!(lock(&agent.session_gates).is_empty());
     }
 }
 
