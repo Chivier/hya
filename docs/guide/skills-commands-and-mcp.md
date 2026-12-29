@@ -205,6 +205,8 @@ After saving the configuration, restart the Hya daemon from your terminal to loa
 hya server restart
 ```
 
+`hya server` answers while its MCP servers are still connecting. A local `hya exec` run waits for them before its first request, so the model always sees their tools. A server that fails to connect is reported on stderr and the run goes on without it. `timeout_ms` limits how long a server that does not answer can hold a run up (default 30 seconds for each step).
+
 ### Managing servers live with `/mcp`
 
 Enter `/mcp` in Hya to check connection health. Select a server and press **Enter** to confirm that the tools you expect are available.

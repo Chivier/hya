@@ -80,6 +80,9 @@ impl HeadlessRt {
             let build = crate::app::EngineBuild {
                 pure: rt.pure,
                 project_plugins: proj_plugins,
+                // A run is often a single turn, whose first request must already offer the
+                // MCP tools. Only a server can let them arrive later.
+                defer_mcp: false,
                 ..Default::default()
             };
             let built = crate::app::runtime::build_session_engine(
