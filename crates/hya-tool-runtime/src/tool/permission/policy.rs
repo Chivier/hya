@@ -197,7 +197,16 @@ impl ParsedRule {
             "mcp" => Action::Mcp,
             "skill" => Action::Skill,
             "externaldir" => Action::ExternalDirectory,
+            // Older rules and saved grants name the tool.
+            "tool" if sel == Some(TASK_TOOL) => {
+                return Ok(Self {
+                    selector: Arc::from(rule),
+                    action: Action::Task,
+                    pattern: Pattern::Any,
+                });
+            }
             "tool" => Action::Tool,
+            "task" => Action::Task,
             _ => {
                 let mcp = name.starts_with("mcp__");
                 if sel.is_some() {
@@ -374,6 +383,12 @@ impl Subject {
         };
         Self { action, target }
     }
+}
+
+/// Actions every mode allows unless a rule says otherwise. Starting a subagent changes nothing
+/// itself: what the subagent does is checked call by call.
+pub(crate) fn runs_unasked(a: &Action) -> bool {
+    matches!(a, Action::Read | Action::Grep | Action::Glob | Action::Task)
 }
 
 pub(crate) fn is_file_action(a: &Action) -> bool {
@@ -564,11 +579,15 @@ pub fn format_rule_for_grant(action: Action, pattern: &str) -> String {
         Action::Mcp => "Mcp",
         Action::ExternalDirectory => return format!("ExternalDir({})", grant_directory(pattern)),
         Action::Tool => "Tool",
+        Action::Task => "Task",
         _ if action.as_str() == "write" => "Write",
         _ => return format!("Tool({})", action.as_str()),
     };
     format!("{name}({pattern})")
 }
+
+/// The tool that starts subagents.
+const TASK_TOOL: &str = "task";
 
 /// The name that rules written before a tool was renamed use for it.
 fn former_tool_name(name: &str) -> Option<&'static str> {
@@ -598,6 +617,10 @@ impl RuleTier {
             let aliased = match &s.action {
                 Action::Grep | Action::Glob => self.for_action(&Action::Read),
                 a if a.as_str() == "write" => self.for_action(&Action::Edit),
+                // A rule on every subagent also covers the call of the tool that starts them.
+                Action::Tool if matches!(&s.target, Target::Text(t) if t == TASK_TOOL) => {
+                    self.for_action(&Action::Task)
+                }
                 _ => &[],
             };
             self.for_action(&s.action).iter().chain(aliased).find(|r| {
@@ -789,10 +812,7 @@ impl PermissionPolicy {
         {
             return Mode::Allow;
         }
-        m.fallback(
-            matches!(a, Action::Read | Action::Grep | Action::Glob),
-            *a == Action::Edit || a.as_str() == "write",
-        )
+        m.fallback(runs_unasked(a), *a == Action::Edit || a.as_str() == "write")
     }
     pub fn evaluate_resource(&self, a: &Action, r: &Resource, wd: Option<&Path>) -> Mode {
         let m = self.default_mode();
