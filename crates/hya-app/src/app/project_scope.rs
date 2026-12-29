@@ -60,6 +60,8 @@ struct ConfigPlugins {
 #[derive(Default)]
 struct ProjectSources {
     diagnostics: Vec<String>,
+    /// Project bundles that did not load, by id, and why.
+    bundle_errors: BTreeMap<String, String>,
     unsatisfied: Unsatisfied,
     base_revision: u64,
     roots: Vec<PathBuf>,
@@ -922,6 +924,7 @@ impl ProjectScopeRefresh {
             .chain(&errors[base_end..])
             .map(|(_, m)| m.clone())
             .collect();
+        state.bundle_errors = errors[base_end..].iter().cloned().collect();
         if !changed {
             return if errors.is_empty() {
                 Ok(false)
@@ -1451,6 +1454,24 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
                 );
             }
             lines
+        })
+    }
+    fn bundle_errors<'a>(
+        &'a self,
+        scope: &'a CatalogScope,
+    ) -> BoxFuture<'a, BTreeMap<String, String>> {
+        Box::pin(async move {
+            let mut errors = self.installed.bundle_errors();
+            if matches!(scope, CatalogScope::Project { .. }) {
+                let state = self.scope_state(&scope.key());
+                let state = state.lock().await;
+                // A project bundle stands in for the installed one with its id.
+                for b in state.bundles.values().filter_map(|r| r.published.as_ref()) {
+                    errors.remove(&b.catalog.bundle().identity().id);
+                }
+                errors.extend(state.bundle_errors.clone());
+            }
+            errors
         })
     }
 }

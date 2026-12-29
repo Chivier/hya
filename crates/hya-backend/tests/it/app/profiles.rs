@@ -158,6 +158,10 @@ fn rejects_forbidden_project_values_and_invalid_profile_chains() -> anyhow::Resu
         ("[plugins.bad]\ncommand = ['bad']", "plugins.bad.command"),
         ("[plugins.bad]\nenabled = false", "plugins.bad"),
         ("[bundles.builtin]\nprofile = 'bare'", "bundles.builtin"),
+        (
+            "[bundles]\nfull_tool_plane = ['acme/demo']",
+            "full_tool_plane",
+        ),
         ("profile = '../outside'", "invalid profile name"),
         ("profile = 'missing'", "must exist"),
     ] {

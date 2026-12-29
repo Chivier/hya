@@ -103,6 +103,7 @@ class Handler(BaseHTTPRequestHandler):
     stateless = False
     malformed = False
     fail5xx = False
+    authorization = None
     sessions = set()
     lock = threading.Lock()
 
@@ -148,6 +149,14 @@ class Handler(BaseHTTPRequestHandler):
             "error": {"code": code, "message": message},
         }
 
+    def _authorized(self):
+        if self.authorization in (None, self.headers.get("Authorization")):
+            return True
+        # Leave no unread body behind on a kept-alive connection.
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self._send_json(401, {"error": "unauthorized"})
+        return False
+
     def do_DELETE(self):
         if self.stateless:
             self._send_json(200, {"jsonrpc": "2.0", "result": {}})
@@ -166,6 +175,8 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def do_POST(self):
+        if not self._authorized():
+            return
         if self.path.split("?")[0] != "/mcp":
             self._send_json(404, {"error": "not found"})
             return
@@ -267,12 +278,15 @@ def main():
                         help="tools/list answers 200 with a non-JSON body")
     parser.add_argument("--fail5xx", action="store_true",
                         help="tools/list answers 500")
+    parser.add_argument("--authorization",
+                        help="answer 401 unless every request has this Authorization header")
     args = parser.parse_args()
 
     handler = Handler
     handler.stateless = args.stateless
     handler.malformed = args.malformed
     handler.fail5xx = args.fail5xx
+    handler.authorization = args.authorization
     server = LoopbackServer(("127.0.0.1", args.port), handler)
     server.daemon_threads = True
     print(server.server_address[1], flush=True)

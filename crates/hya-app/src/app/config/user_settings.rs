@@ -652,7 +652,7 @@ mod tests {
                 "command": ["npx", "server"],
                 "url": "https://x.test",
                 "env": {"A": "plain", "B": "{env:TOKEN}", "C": "{file:/k}", "D": "{env:A-B}"},
-                "headers": {"Authorization": "Bearer x"}
+                "headers": {"Authorization": "Bearer x", "X-Mixed": "{env:A}:hunter2:{env:B}"}
             }},
         });
         let mut report = v.clone();
@@ -672,7 +672,7 @@ mod tests {
                     "command": ["npx", "server"],
                     "url": "https://x.test",
                     "env": {"A": REDACTED, "B": "{env:TOKEN}", "C": "{file:/k}", "D": "{env:A-B}"},
-                    "headers": {"Authorization": REDACTED}
+                    "headers": {"Authorization": REDACTED, "X-Mixed": REDACTED}
                 }},
             })
         );

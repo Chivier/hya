@@ -1973,12 +1973,12 @@ One bundle as installed or shipped.
 | `publisher` (3) | `string` |  |
 | `scope` (4) | `string` | `user` (installed registry), `project` (`<directory>/.hya/bundles`), or `first_party` (shipped with hya). |
 | `kind` (5) | `string` | Manifest kind: `AgentBundle`, `AgentSetBundle`, `WorkflowBundle`, or `Plugin`. |
-| `state` (6) | `string` | `active`, `shadowed` (a bundle in a higher scope claims the id or namespace), `disabled`, `inactive` (unmet prerequisites), or `unreadable`. |
+| `state` (6) | `string` | `active`, `shadowed` (a bundle in a higher scope claims the id or namespace), `disabled`, `inactive` (unmet prerequisites), `failed` (this server could not load it), or `unreadable`. |
 | `enabled` (7) | `bool` | False after `SetBundleEnabled(false)` in this backend's profile. |
 | `removable` (8) | `bool` | `UninstallBundle` can remove it (not first-party). |
 | `description` (9) | `string` | Manifest description, if any. |
 | `prepared_digest` (10) | `string` | Prepared bundle digest; empty when unreadable. |
-| `error` (11) | `string` | Why the bundle is unreadable or inactive. Empty otherwise. |
+| `error` (11) | `string` | Why the bundle is unreadable, inactive or failed. Empty otherwise. |
 | `components` (12) | `BundleComponents` |  |
 
 ### `BundleComponents`

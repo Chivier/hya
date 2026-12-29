@@ -54,6 +54,7 @@ mod scheme;
 mod session_permission_mode;
 mod uri;
 pub use session_permission_mode::SessionPermissionMode;
+pub use uri::{ArtifactId, ArtifactMeta, ArtifactStore};
 mod skill;
 #[allow(clippy::module_inception)]
 pub mod tool;

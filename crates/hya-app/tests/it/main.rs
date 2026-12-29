@@ -963,8 +963,8 @@ async fn code_tool_selection_respects_the_host_before_claiming_storage() -> anyh
         assert_eq!(cfg.settings.code_mode(), CodeMode::Only);
         Ok(cfg)
     };
-    assert!(CodeMode::Normal.active_tool(false)?.is_none());
-    assert!(CodeMode::WithTools.active_tool(true)?.is_none());
+    assert!(CodeMode::Normal.active_tool(true, false)?.is_none());
+    assert!(CodeMode::WithTools.active_tool(true, true)?.is_none());
     let log = Journal::default();
     let built = PreparedServer::build(log.clone(), configured(false)?).await;
     #[cfg(feature = "code-mode")]
@@ -975,12 +975,11 @@ async fn code_tool_selection_respects_the_host_before_claiming_storage() -> anyh
                 .engine()
                 .tool_schemas()
                 .iter()
-                .any(|t| t.name.as_str() == CodeMode::TOOL)
+                .any(|t| t.name.as_str() == CodeMode::tool(true))
         );
-        assert_eq!(
-            CodeMode::WithTools.active_tool(false)?,
-            Some(CodeMode::TOOL)
-        );
+        for (repl, name) in [(true, "repl-mode__run"), (false, "code-mode__run")] {
+            assert_eq!(CodeMode::WithTools.active_tool(repl, false)?, Some(name));
+        }
         app.built.shutdown().await?;
     }
     #[cfg(not(feature = "code-mode"))]
@@ -990,7 +989,7 @@ async fn code_tool_selection_respects_the_host_before_claiming_storage() -> anyh
         };
         assert!(format!("{err:#}").contains("code-mode feature"), "{err:#}");
         assert!(log.actions().is_empty());
-        assert!(CodeMode::WithTools.active_tool(false).is_err());
+        assert!(CodeMode::WithTools.active_tool(true, false).is_err());
     }
     let mut pure = PreparedServer::build(log, configured(true)?).await?;
     assert!(
@@ -999,7 +998,7 @@ async fn code_tool_selection_respects_the_host_before_claiming_storage() -> anyh
             .engine()
             .tool_schemas()
             .iter()
-            .any(|t| t.name.as_str() == "code-mode__run")
+            .any(|t| t.name.as_str() == "repl-mode__run")
     );
     pure.built.shutdown().await?;
     Ok(())

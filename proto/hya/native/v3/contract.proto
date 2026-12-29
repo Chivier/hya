@@ -52,6 +52,11 @@ message RuntimeContext {
   bytes state_dir = 4;
   bytes profile_state_dir = 5;
   HostProcessKind process_kind = 6;
+  // Active companion files, resolved by the host (CatalogReader revision 3).
+  bytes permissions_file = 7;
+  bytes models_file = 8;
+  // Other protected inputs including the profile chain and tool priorities.
+  repeated bytes additional_config_files = 9;
 }
 
 // Zero-based index into the accompanying attachment table. An absent reference and index zero are distinct.

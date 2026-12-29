@@ -9,7 +9,6 @@
     "hya/agent-channels",
     "hya/goal",
     "hya/loop",
-    "hya/workflow",
     "hya/plan",
     "hya/basic-tui-components",
     "hya/compaction",
@@ -20,7 +19,8 @@
     "hya/provider-openai",
     "hya/provider-grok",
     "hya/direct-shell",
-    "hya/openai-oauth"
+    "hya/openai-oauth",
+    "hya/auto-review"
   ],
   "minimal": [
     "hya/core-agents",

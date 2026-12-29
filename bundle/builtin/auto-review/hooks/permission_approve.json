@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "hooks": [
+    {
+      "event": "permission.approve",
+      "handler": {
+        "kind": "native",
+        "target": "auto_review"
+      }
+    }
+  ]
+}

@@ -789,7 +789,7 @@ fn agent_catalog_private_and_first_party_agent_runs() {
             "{caller}->{target}: {err:?}"
         );
     }
-    // An all-agents caller may direct a private agent (as a workflow node),
+    // An all-agents caller may direct a private agent (as a bundle's driver does),
     // but never spawn it.
     assert!(
         cat.resolve_agent_run("hya-main", "hya-title")
@@ -797,23 +797,19 @@ fn agent_catalog_private_and_first_party_agent_runs() {
             .private
     );
 
-    for bundle_id in ["hya/goal", "hya/workflow"] {
-        let prepared = support::first_party_bundle(bundle_id);
-        let fp_cat = catalog_from_verified(&[prepared]);
-        let agents = prepared.bundles()[0].agents();
-        assert!(!agents.is_empty());
-        for a in agents {
-            assert!(a.private && fp_cat.resolve_spawn("hya-main", a.id.as_str()).is_err());
-            assert!(fp_cat.resolve_agent_run("hya-main", a.id.as_str()).is_ok());
-        }
-        if bundle_id == "hya/goal" {
-            assert!(
-                fp_cat
-                    .resolve_spawn("hya-goal-guide", "hya-goal-verifier")
-                    .is_ok()
-            );
-        }
+    let prepared = support::first_party_bundle("hya/goal");
+    let fp_cat = catalog_from_verified(&[prepared]);
+    let agents = prepared.bundles()[0].agents();
+    assert!(!agents.is_empty());
+    for a in agents {
+        assert!(a.private && fp_cat.resolve_spawn("hya-main", a.id.as_str()).is_err());
+        assert!(fp_cat.resolve_agent_run("hya-main", a.id.as_str()).is_ok());
     }
+    assert!(
+        fp_cat
+            .resolve_spawn("hya-goal-guide", "hya-goal-verifier")
+            .is_ok()
+    );
 }
 
 // ===========================================================================
@@ -1661,6 +1657,44 @@ fn all_skills_wildcard_follows_the_skill_tool() {
         skills("wild-named"),
         Err(BundleError::InvalidManifest { ref detail, .. }) if detail.contains("skill tool facade")
     ));
+}
+
+/// A third-party bundle reaches the user's skills only once the user names it.
+fn full_tool_plane_of_a_local_bundle_needs_the_users_grant() {
+    let dir = TestDir::new("full-plane-grant");
+    dir.write_skill("proj");
+    let mut prepared = prepare_package(BundleSource::new(
+        "bot",
+        vec![SourceFile::new(
+            "bundle.yaml",
+            "schema_version: 2\nkind: Bundle\nidentity: { id: acme/bot, version: 1.0.0, publisher: acme }\ntool_plane: full\nagents: [{ id: bot, role: main }]\n",
+        )],
+    ))
+    .unwrap();
+    prepared.set_verified_trust(hya_backend::bundle::TrustTier::Local);
+    let rt = local_runtime(
+        support::stand_in_registry(),
+        catalog_from_verified(&[&prepared]),
+    );
+    let sees_skill = || {
+        let binding = rt.bind_turn(dir.path()).unwrap();
+        let policy = binding.agent_resource_policy("bot").unwrap();
+        let view = binding.compile_agent_resources(&policy).unwrap();
+        view.skills().iter().any(|s| s.name == "proj")
+    };
+    // The engine caches an agent's tools by this revision, so a change must advance it.
+    let grant = |ids: &[&str]| {
+        let before = rt.binding_revision();
+        rt.set_full_plane_grants(ids.iter().map(|id| (*id).to_owned()).collect());
+        assert_ne!(rt.binding_revision(), before);
+    };
+    assert!(!sees_skill(), "the manifest alone grants nothing");
+    grant(&["acme/other"]);
+    assert!(!sees_skill());
+    grant(&["acme/bot"]);
+    assert!(sees_skill());
+    grant(&[]);
+    assert!(!sees_skill(), "a removed grant ends with the next turn");
 }
 
 async fn fenced_turn_and_its_spawns_are_limited_by_the_sessions_agent() {
@@ -5379,6 +5413,7 @@ async fn catalog_and_agents_suite_4() {
     spawner_deny_follows_a_native_tool_to_its_bundle_id().await;
     tool_view_model::inherited_refusals_follow_the_executable();
     all_skills_wildcard_follows_the_skill_tool();
+    full_tool_plane_of_a_local_bundle_needs_the_users_grant();
     fenced_turn_and_its_spawns_are_limited_by_the_sessions_agent().await;
     agent_effort_precedence_between_round_updates_and_corrupt_propagation().await;
     #[cfg(target_os = "linux")]

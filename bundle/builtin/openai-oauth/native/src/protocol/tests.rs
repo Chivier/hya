@@ -1,4 +1,10 @@
-use hya_bus::{AgentName, ModelRef, Part, PartId, ToolCallId, ToolName, ToolPartState, ToolSchema};
+use hya_bus::{
+    AgentName, BundleAuthor, ModelRef, Packet, Part, PartId, SessionId,
+    ToolCallId, ToolName, ToolPartState, ToolSchema,
+    dispatch::provider::protocol::Handler,
+    test_host::TestHost,
+    wire::provider as p,
+};
 
 use super::*;
 
@@ -62,7 +68,7 @@ fn request_shapes_tools_and_history_for_chatgpt_plan_usage() {
     let body = protocol.encode(&request).unwrap();
     assert_eq!(body["stream"], true);
     assert_eq!(body["store"], false);
-    assert_eq!(body["instructions"], "Use instructions");
+    assert!(body.get("instructions").is_none());
     assert_eq!(body["reasoning"]["effort"], "medium");
     for field in [
         "temperature",
@@ -98,11 +104,63 @@ fn request_shapes_tools_and_history_for_chatgpt_plan_usage() {
     let items = body["input"].as_array().unwrap();
     assert!(items.iter().all(|item| item["role"] != "system"));
     assert_eq!(items[0]["role"], "developer");
-    assert_eq!(items[1]["type"], "function_call");
-    assert_eq!(items[1]["name"], "read");
-    assert_eq!(items[1]["namespace"], "hya");
-    assert_eq!(items[2]["type"], "function_call_output");
+    assert_eq!(items[0]["content"], "Use instructions");
+    assert_eq!(items[2]["type"], "function_call");
+    assert_eq!(items[2]["name"], "read");
+    assert_eq!(items[2]["namespace"], "hya");
+    assert_eq!(items[3]["type"], "function_call_output");
     assert!(protocol.compaction().is_none());
+}
+
+#[tokio::test]
+async fn abi_places_system_prompt_in_input_and_sends_session_id() {
+    let bundle = crate::Bundle::new();
+    let host = TestHost::new("hya/openai-oauth");
+    let context = host.context();
+    let session_id = SessionId::new().to_string();
+    let mut request = Packet::new(p::EncodeRequest {
+        input: Some(p::EncodeInput {
+            handle: 1,
+            model: "gpt-6.2-sol".into(),
+            base_url: "https://example.test/v1".into(),
+            session: Some(session_id.clone()),
+            authority: Some(p::RequestAuthority {
+                token: 1,
+                bearer_token: Some(2),
+                purpose: p::RequestPurpose::Completion as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    request.message.segments.push(p::EncodeSegment {
+        kind: p::SegmentKind::System as i32,
+        revision: 1,
+        content: Some(p::encode_segment::Content::System(p::SystemSegment {
+            instructions: Some("stable instructions".into()),
+            ..Default::default()
+        })),
+    });
+    let reply = Handler::encode(&bundle, &context, request).await.unwrap();
+    let wire = reply.message.request.as_ref().unwrap();
+    let mut body = Vec::new();
+    for slice in &wire.body_slices {
+        if let Some(p::body_slice::Source::Bytes(reference)) = &slice.source {
+            body.extend_from_slice(&reply.attachment(reference).unwrap().bytes);
+        }
+    }
+    let body = String::from_utf8(body).unwrap();
+    assert!(!body.contains("\"instructions\""), "{body}");
+    assert!(
+        body.contains("\"input\":[{\"role\":\"developer\",\"content\":\"stable instructions\"}]")
+            || body.contains("\"input\":[{\"role\":\"developer\",\"content\":\"stable instructions\"},"),
+        "{body}"
+    );
+    assert!(wire.headers.iter().any(|header| {
+        header.name == "session-id"
+            && header.value == session_id.as_bytes()
+    }));
 }
 
 #[test]

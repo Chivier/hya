@@ -509,6 +509,8 @@ pub struct RuntimeRegistry {
     session_sources: Mutex<SessionSourceCache>,
     source_owners: Mutex<Vec<Weak<dyn RuntimeSourceOwner>>>,
     known_bundle_tools: ArcSwap<BTreeSet<String>>,
+    /// Installed bundles whose agents the user gave the full tool plane.
+    full_plane_grants: ArcSwap<BTreeSet<String>>,
 }
 #[derive(Default)]
 struct SessionSourceCache {
@@ -577,6 +579,7 @@ struct Place {
     scope: CatalogScope,
     bundles: Option<Arc<ScopedBundles>>,
     known_bundle_tools: Arc<BTreeSet<String>>,
+    full_plane_grants: Arc<BTreeSet<String>>,
     selections: Mutex<BTreeMap<String, SelectedEntry>>,
     scope_pin: Option<ScopePin>,
     skills_suppressed: bool,
@@ -940,7 +943,11 @@ impl RuntimeSource {
                 }
             }
             for dp in hook.declared_points() {
-                if !entry.admits(dp) {
+                // A bundle's own point is one that others implement, not an export.
+                let own = dp
+                    .split_once(':')
+                    .is_some_and(|(owner, _)| owner == self.id.configured_id);
+                if own || !entry.admits(dp) {
                     continue;
                 }
                 let point = format!("hya.hook/{dp}");
@@ -2043,6 +2050,7 @@ impl RuntimeRegistry {
             session_sources: Mutex::default(),
             source_owners: Mutex::default(),
             known_bundle_tools: ArcSwap::from_pointee(BTreeSet::new()),
+            full_plane_grants: ArcSwap::from_pointee(BTreeSet::new()),
         };
         registry.remember_owners(initial.sources.values());
         registry
@@ -2268,6 +2276,13 @@ impl RuntimeRegistry {
     }
     pub fn set_known_bundle_tools(&self, ts: BTreeSet<String>) {
         self.known_bundle_tools.store(Arc::new(ts));
+    }
+    /// Give the agents of these installed bundles the full tool plane from the next binding on.
+    pub fn set_full_plane_grants(&self, ids: BTreeSet<String>) {
+        if *self.full_plane_grants.swap(Arc::new(ids.clone())) != ids {
+            // Compiled agent views are cached by this revision.
+            self.invalidate_bindings();
+        }
     }
     pub fn bundle_apis(&self, bid: &str) -> Option<SourceApis> {
         snap_bundle_apis(&self.active(), bid)
@@ -2635,6 +2650,7 @@ impl RuntimeRegistry {
                 scope,
                 bundles,
                 known_bundle_tools: self.known_bundle_tools.load_full(),
+                full_plane_grants: self.full_plane_grants.load_full(),
                 selections: Mutex::default(),
                 scope_pin: pin,
                 skills_suppressed: !skills,
@@ -3015,6 +3031,7 @@ impl TurnBinding {
                 scope: self.place.scope.clone(),
                 bundles: self.place.bundles.clone(),
                 known_bundle_tools: Arc::clone(&self.place.known_bundle_tools),
+                full_plane_grants: Arc::clone(&self.place.full_plane_grants),
                 selections: Mutex::default(),
                 scope_pin: self.place.scope_pin.clone(),
                 skills_suppressed: self.place.skills_suppressed,
@@ -3386,7 +3403,10 @@ impl TurnBinding {
                     .ok_or_else(|| BE::UnknownAgentId {
                         agent_id: format!("{id}/{sid}"),
                     })?;
-                let plane = if bc.grants_full_tool_plane(bid) {
+                // The user names an installed bundle. A checkout must not claim its id.
+                let granted = self.place.full_plane_grants.contains(bid)
+                    && !self.project_bundle_dirs().contains_key(bid);
+                let plane = if granted || bc.grants_full_tool_plane(bid) {
                     AgentToolPlane::Full
                 } else {
                     AgentToolPlane::InternalPublic
@@ -6961,6 +6981,34 @@ mod tests {
             permission_modes: Vec::new(),
             tui: None,
         }
+    }
+
+    #[test]
+    fn a_hook_point_needs_a_mount_only_in_the_bundles_that_implement_it() {
+        let source = |id: &str| {
+            RuntimeSource::new(
+                RuntimeSourceId::bundle(id),
+                [1; 32],
+                Arc::new(()),
+                Vec::new(),
+            )
+            .with_explicit_mounts(true)
+            .with_native_integrations(
+                vec![HookEntry::new(Arc::new(RecordingHook {
+                    id: "hook",
+                    label: "hook",
+                    points: Vec::new(),
+                    declared: vec!["acme/owner:spawn".into()],
+                    log: Arc::default(),
+                }))],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+        let publish = |id: &str| registry().refresh(|c| c.upsert_sources(vec![source(id)]));
+        assert!(publish("acme/owner").is_ok());
+        assert!(publish("acme/implementer").is_err());
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@
 use super::locks::lock;
 use crate::core_kernel::CoreError;
 use crate::engine::attachments::PromptAttachment;
-use hya_domain::domain::{Event, MessageId, SessionId};
+use hya_domain::domain::{Event, FinishCause, MessageId, Projection, Role, SessionId};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, oneshot};
@@ -75,12 +75,13 @@ impl Detached {
 impl Drop for Detached {
     fn drop(&mut self) {
         if !self.finished {
-            self.publish(format!(
-                "{} lost: execution owner stopped; do not retry automatically",
-                self.id
-            ));
+            self.publish(lost_notice(&self.id));
         }
     }
+}
+
+fn lost_notice(id: &str) -> String {
+    format!("{id} lost: execution owner stopped; do not retry automatically")
 }
 
 /// One delivery cut. Calls that arrive after it interrupt the *next* request.
@@ -90,6 +91,66 @@ pub(super) struct Delivery {
 }
 
 impl Delivery {
+    /// The inbox dies with its lease. Replay only terminal observations that
+    /// have no matching delivery in the transcript.
+    pub(super) fn pending(proj: &Projection) -> Option<Self> {
+        let records = proj.extensions.get(BUNDLE)?.as_array()?;
+        // A stop, refusal or error also leaves undelivered completions.
+        // Only recover turns that actually lost their owner. A steered
+        // assistant segment links back to the opening prompt via turnId.
+        let mut interrupted = std::collections::HashSet::new();
+        let mut prompt = None;
+        for row in &proj.session.messages {
+            if row.role == Role::User {
+                prompt = Some(row.id);
+            } else if row.role == Role::Assistant && row.cause == Some(FinishCause::Interrupted) {
+                let assistant = row.id.to_string();
+                let segment = records
+                    .iter()
+                    .rev()
+                    .map(|r| &r["payload"])
+                    .find(|p| p["assistantId"] == assistant);
+                let turn = segment
+                    .and_then(|p| p["turnId"].as_str())
+                    .map(str::to_owned)
+                    .or_else(|| prompt.map(|id| id.to_string()));
+                interrupted.extend(turn);
+            }
+        }
+        if interrupted.is_empty() {
+            return None;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut notices = Vec::new();
+        for record in records.iter().rev() {
+            let payload = &record["payload"];
+            let Some(id) = payload["executionId"].as_str() else {
+                continue;
+            };
+            if !seen.insert(id) {
+                continue;
+            }
+            match record["kind"].as_str() {
+                Some("finished") => {
+                    if payload["turnId"]
+                        .as_str()
+                        .is_some_and(|turn| interrupted.contains(turn))
+                        && let Some(text) = payload["notice"].as_str()
+                    {
+                        notices.push((id.to_owned(), text.to_owned()));
+                    }
+                }
+                Some("lost") => notices.push((id.to_owned(), lost_notice(id))),
+                _ => {}
+            }
+        }
+        notices.reverse();
+        (!notices.is_empty()).then_some(Self {
+            inputs: Vec::new(),
+            notices,
+        })
+    }
+
     pub(super) fn acknowledge(self, turn: MessageId, result: Result<(), CoreError>) {
         for input in self.inputs {
             let outcome = result.clone().map(|()| SteerOutcome::Injected {

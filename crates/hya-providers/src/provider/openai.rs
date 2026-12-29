@@ -279,7 +279,9 @@ fn chat_body<'a>(
             effort.as_str()
         )));
     }
-    if let Some(l) = req
+    if req.reasoning == Some(ReasoningEffort::Off) && compat.disable_thinking_on_off == Some(true) {
+        body["thinking"] = json!({"type": "disabled"});
+    } else if let Some(l) = req
         .reasoning
         .and_then(|e| e.openai_label(req.model.as_str()))
     {

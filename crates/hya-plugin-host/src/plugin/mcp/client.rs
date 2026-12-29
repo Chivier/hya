@@ -289,7 +289,11 @@ fn http_client(
             .map_err(|e| McpError::Io(format!("invalid header name `{k}`: {e}")))?;
         let val = reqwest::header::HeaderValue::try_from(v.as_str())
             .map_err(|e| McpError::Io(format!("invalid value for header `{k}`: {e}")))?;
-        map.append(name, val);
+        if map.append(name, val) {
+            return Err(McpError::Io(format!(
+                "header `{k}` is set more than once (names ignore case)"
+            )));
+        }
     }
     let base = base.clone();
     reqwest::Client::builder()
