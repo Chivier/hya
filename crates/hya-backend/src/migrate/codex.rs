@@ -332,15 +332,34 @@ fn parse_codex_mcp(
                 .or_insert_with(|| format!("{{env:{name}}}"));
         }
 
-        for hdr_key in ["http_headers", "env_http_headers", "bearer_token_env_var"] {
-            if tbl.contains_key(hdr_key) {
-                out.unsupported(
-                    source_path.to_path_buf(),
-                    format!("mcp_servers.{raw_name}.{hdr_key}"),
-                    "Hya `[mcp.<name>]` does not yet support static remote HTTP headers/bearer fields"
-                            .into(),
-                    Some("The MCP server URL was imported; use MCP OAuth or a local proxy for custom headers.".into()),
-                );
+        if config.url.is_some() {
+            config.headers = out.mcp_headers(
+                source_path,
+                format_args!("mcp_servers.{raw_name}.http_headers"),
+                tbl.pairs("http_headers"),
+            );
+            let from_env = tbl
+                .pairs("env_http_headers")
+                .map(|(header, var)| (header.as_str(), "", var.trim()));
+            let bearer = tbl
+                .text("bearer_token_env_var")
+                .map(|var| ("Authorization", "Bearer ", var.trim()));
+            for (header, scheme, var) in from_env.chain(bearer) {
+                if is_env_var_name(var) {
+                    config
+                        .headers
+                        .retain(|k, _| !k.eq_ignore_ascii_case(header));
+                    config
+                        .headers
+                        .insert(header.to_owned(), format!("{scheme}{{env:{var}}}"));
+                } else {
+                    out.unsupported(
+                        source_path.to_path_buf(),
+                        format!("mcp_servers.{raw_name} header {header}"),
+                        "invalid environment variable name".into(),
+                        None,
+                    );
+                }
             }
         }
         if tbl.contains_key("cwd") {

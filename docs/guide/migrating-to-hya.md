@@ -34,7 +34,7 @@ To apply the reviewed migration, run `hya migrate --from claude`.
 
 | Source | Target in Hya | Notes |
 | --- | --- | --- |
-| `~/.claude.json` (`mcpServers`), `<project>/.mcp.json` | `[mcp.<name>]` in `config.toml` / `<project>/.hya/config.toml` | Maps stdio (`command`/`args`/`env`, converting `${VAR}` to `{env:VAR}`) and remote HTTP/SSE (`url`, `transport`). Static remote `headers` are reported as unsupported. |
+| `~/.claude.json` (`mcpServers`), `<project>/.mcp.json` | `[mcp.<name>]` in `config.toml` / `<project>/.hya/config.toml` | Maps stdio (`command`/`args`/`env`, converting `${VAR}` to `{env:VAR}`) and remote HTTP/SSE (`url`, `transport`). Remote `headers` are imported when the secret is a `${VAR}` reference, alone or as in `Bearer ${VAR}`. Other literal values are omitted and reported. |
 | `~/.claude/settings.json` + `settings.local.json` (`model`, `effortLevel`) | `default_model`, `reasoning` in `config.toml` | Bare Claude model IDs (e.g. `claude-sonnet-4-6`, `sonnet`, `opus`, `haiku`) normalize to `anthropic/<model>`. `settings.local.json` takes precedence over `settings.json`. |
 | `env.ANTHROPIC_API_KEY` / `env.ANTHROPIC_BASE_URL` | `[providers.anthropic]` in `models.toml` + `auth.json` (`0600`) | Literal API keys are saved to `auth.json` (never written to `models.toml` or printed); `${VAR}` / `{env:VAR}` references are preserved in `models.toml`. |
 | `~/.claude/CLAUDE.md`, `<project>/CLAUDE.md` | `~/.config/hya/AGENTS.md`, `<project>/AGENTS.md` | Created cleanly when missing; existing `AGENTS.md` is preserved unless `--force` is passed. |
@@ -59,7 +59,7 @@ To apply the reviewed migration, run `hya migrate --from codex`.
 | --- | --- | --- |
 | `~/.codex/config.toml`, `<project>/.codex/config.toml` (`model`, `model_provider`, `model_reasoning_effort`) | `default_model`, `reasoning` in `config.toml` / `<project>/.hya/config.toml` | Combines `<model_provider>/<model>` (defaulting to `openai/<model>`). |
 | `[model_providers.<id>]` (`base_url`, `env_key`, `http_headers`, `env_http_headers`, `wire_api`) | `[providers.<id>]` in `models.toml` | Maps `wire_api = "responses"` → `kind = "openai-response"` and `"chat"` → `kind = "openai"`, preserving `{env:<env_key>}` and `{env:VAR}` header references. |
-| `[mcp_servers.<name>]` | `[mcp.<name>]` in `config.toml` / `<project>/.hya/config.toml` | Maps stdio (`command`, `args`, `env`, `env_vars`, timeouts) and remote `url`. |
+| `[mcp_servers.<name>]` | `[mcp.<name>]` in `config.toml` / `<project>/.hya/config.toml` | Maps stdio (`command`, `args`, `env`, `env_vars`, timeouts) and remote `url` with `http_headers`, `env_http_headers` and `bearer_token_env_var`. Literal header values that can be secrets are omitted and reported. |
 | `~/.codex/auth.json` (`OPENAI_API_KEY`) | `auth.json` (`0600`) | Imports API keys into Hya's credential store. Raw OAuth session tokens (`tokens.access_token`) are **never** copied; Hya prints a hint to run `hya auth login openai --oauth chatgpt-plan`. |
 | `~/.codex/skills/`, `<project>/AGENTS.md` | *(already natively supported)* | Hya discovers `~/.codex/skills` and `AGENTS.md` directly—no copy needed. |
 | `~/.codex/AGENTS.md` | `~/.config/hya/AGENTS.md` | Imported with conflict preservation. |

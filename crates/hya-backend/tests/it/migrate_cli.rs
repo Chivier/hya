@@ -1103,6 +1103,79 @@ url = "https://mcp.example.test/sse?token={url_query_secret}#{url_frag_secret}"
 }
 
 #[test]
+fn remote_mcp_headers_keep_references_and_omit_literal_secrets() -> Result<()> {
+    let fx = EnvFixture::new()?;
+    fx.write(
+        &fx.home.join(".claude.json"),
+        r#"{ "mcpServers": { "claude-docs": {
+  "type": "http",
+  "url": "https://claude.example.test/mcp",
+  "headers": {
+    "Authorization": "Bearer ${DOCS_TOKEN}",
+    "X-Key": "${DOCS_KEY}",
+    "X-Region": "eu",
+    "X-Tenant": "${TENANT:-acme}",
+    "X-Mixed": "literal-secret-1 ${DOCS_KEY}",
+    "X-Literal": "literal-secret-2"
+  }
+} } }"#,
+    )?;
+    fx.write(
+        &fx.home.join(".codex/config.toml"),
+        r#"
+[mcp_servers.codex-docs]
+url = "https://codex.example.test/mcp"
+bearer_token_env_var = "CODEX_DOCS_TOKEN"
+http_headers = { X-Region = "us", X-Literal = "literal-secret-3" }
+env_http_headers = { X-Key = "CODEX_DOCS_KEY", authorization = "CODEX_OLD", X-Bad = "not a name" }
+"#,
+    )?;
+
+    let (report, stdout, stderr) = fx.run_ok_json(&["migrate", "--json"])?;
+    let raw = fs::read_to_string(fx.hya_home.join("config/config.toml"))?;
+    for text in [&stdout, &stderr, &raw] {
+        assert!(!text.contains("literal-secret"), "{text}");
+    }
+    let config: toml::Table = toml::from_str(&raw)?;
+    for (server, headers) in [
+        (
+            "claude-docs",
+            toml::toml! {
+                Authorization = "Bearer {env:DOCS_TOKEN}"
+                X-Key = "{env:DOCS_KEY}"
+                X-Region = "eu"
+            },
+        ),
+        (
+            "codex-docs",
+            toml::toml! {
+                Authorization = "Bearer {env:CODEX_DOCS_TOKEN}"
+                X-Key = "{env:CODEX_DOCS_KEY}"
+                X-Region = "us"
+            },
+        ),
+    ] {
+        assert_eq!(
+            config["mcp"][server]["headers"].as_table(),
+            Some(&headers),
+            "{raw}"
+        );
+    }
+    let unsupported = report["unsupported"].to_string();
+    for item in [
+        "mcpServers.claude-docs.headers.X-Tenant",
+        "mcpServers.claude-docs.headers.X-Mixed",
+        "mcpServers.claude-docs.headers.X-Literal",
+        "mcp_servers.codex-docs.http_headers.X-Literal",
+        "mcp_servers.codex-docs header X-Bad",
+    ] {
+        assert!(unsupported.contains(item), "missing {item}: {unsupported}");
+    }
+    fx.assert_config_valid()?;
+    Ok(())
+}
+
+#[test]
 fn an_unknown_effort_lists_every_supported_level() -> Result<()> {
     for (source, path, settings) in [
         (
