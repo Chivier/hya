@@ -3406,25 +3406,7 @@ return { local, localAgain: local, a, b };
             "{}",
             early.response
         );
-        let prompt = other.request(
-            "session/prompt",
-            json!({"sessionId": session, "prompt": text_blocks("WAITING")}),
-        )?;
-        other.drain_for(Duration::from_millis(500))?;
-        assert!(!other.responses.contains_key(&prompt));
-        let start = other.frames.len();
-        other.notify("session/cancel", json!({"sessionId": session}))?;
-        let response = other.wait_response(prompt, Duration::from_secs(5))?;
-        assert_eq!(response["result"]["stopReason"], "cancelled", "{response}");
-        let text = agent_text(&other.frames[start..], session);
-        assert!(
-            text.contains("not submitted")
-                && text.contains("still running")
-                && text.contains(&format!("/hya-stop-turn {turn}")),
-            "{text}"
-        );
-        assert_eq!(response_count(&other.frames, prompt), 1);
-        Ok(other)
+        cancel_waiting_prompt(other, session, turn, false)
     }
 
     #[test]
@@ -3528,11 +3510,32 @@ return { local, localAgain: local, a, b };
         )?;
         let response = other.wait_response(opened, Duration::from_secs(20))?;
         assert!(response.get("result").is_some(), "{response}");
+        cancel_waiting_prompt(other, session, turn, via_cancel_request)
+    }
+
+    fn cancel_waiting_prompt(
+        mut other: Conversation,
+        session: &str,
+        turn: &str,
+        via_cancel_request: bool,
+    ) -> ConvResult<Conversation> {
         let prompt = other.request(
             "session/prompt",
             json!({"sessionId": session, "prompt": text_blocks("WAITING")}),
         )?;
-        other.drain_for(Duration::from_millis(500))?;
+        // Cancelling before the daemon rejects admission does not cancel a wait.
+        other.wait_frame(
+            "waiting for the previous turn",
+            Duration::from_secs(5),
+            |frame| {
+                let update = &frame["params"]["update"];
+                frame["params"]["sessionId"] == session
+                    && update["sessionUpdate"] == "agent_thought_chunk"
+                    && update["content"]["text"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("Waiting for the previous turn to finish"))
+            },
+        )?;
         assert!(!other.responses.contains_key(&prompt));
         let start = other.frames.len();
         if via_cancel_request {
