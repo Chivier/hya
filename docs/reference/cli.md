@@ -93,8 +93,8 @@ Global flags work before or after core subcommands. For bundle-contributed comma
 | `acp` | yes | no | yes | yes | no |
 | `attach` | yes | no | no | no | no |
 | `config show` | yes | yes | `--bare` / `--bundles` | yes | no |
-| `auth login\|logout`, `provider add\|list`, `model list`, `doctor`, `bus *` | no | no | yes | yes | no |
-| `agent list`, `bundle list\|search`, `completions` | no | no | yes | no | no |
+| `auth login\|logout`, `provider add\|list`, `model list`, `doctor`, `bus *`, `bundle list` | no | no | yes | yes | no |
+| `agent list`, `bundle search`, `completions` | no | no | yes | no | no |
 | `config validate\|paths`, `permissions *`, `server stop\|status\|reload\|upgrade\|logs`, `relay connect\|disconnect\|status\|link\|rotate`, `auth use`, `provider remove`, `session *`, `bundle install\|upgrade\|remove\|enable\|disable\|refresh`, `update` | no | no | no | yes | no |
 | `config schema`, `profile *`, `migrate`, `server list`, `trust *`, `relay proxy\|bridge\|doctor`, `auth list`, `model default`, `abi info`, `bundle registry\|mirror\|info\|schema\|pack\|verify` | no | no | no | no | no |
 
@@ -761,7 +761,7 @@ Manage `.hyabundle` packages across `builtin`, `user` (`~/.local/share/hya/bundl
 
 | Command | Description |
 | --- | --- |
-| `hya bundle list [--scope all\|builtin\|user\|project] [--json]` | List installed bundles (`NAME VERSION AGENT STATE KIND SCOPE`). Unmet prerequisites appear as `inactive (missing ...)` or `inactive (disabled ...)`. JSON reports `state: "inactive"` with the reason in `error`. |
+| `hya bundle list [--scope all\|builtin\|user\|project] [--json]` | List installed bundles (`NAME VERSION AGENT STATE KIND SCOPE`). Unmet prerequisites appear as `inactive (missing ...)` or `inactive (disabled ...)`. A bundle that the running daemon of `--db` could not load appears as `failed (<reason>)`; without a running daemon the list shows the state from the registry. JSON reports `inactive` and `failed` in `state`, with the reason in `error`. |
 | `hya bundle info [--scope ...] [--registry <NAME_OR_URL>] [--json] <TARGET>` | Show manifest details and `trust_tier` for an installed bundle, `.hyabundle` archive, or remote ID. |
 | `hya bundle search [--scope ...] [--remote] [--installed] [--registry <NAME_OR_URL>] [--json] <QUERY>` | Search local or remote bundles, agents, skills, and tools (pass `""` with `--remote` to list all). |
 | `hya bundle schema [--scope ...] [--json] <TARGET>` | List custom URI schemes (`schemas:`) declared by a bundle. |

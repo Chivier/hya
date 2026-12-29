@@ -3,6 +3,7 @@ use crate::engine::runtime_registry::RuntimeRegistry;
 use futures::future::BoxFuture;
 pub use hya_runtime_catalog::catalog_scope::*;
 pub use hya_runtime_catalog::runtime_registry::ScopeOverlay;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub async fn resolve_project(
@@ -83,5 +84,12 @@ pub trait RuntimeCatalogRefresh: Send + Sync {
     }
     fn diagnostics<'a>(&'a self, _s: &'a CatalogScope) -> BoxFuture<'a, Vec<String>> {
         Box::pin(async { Vec::new() })
+    }
+    /// Enabled bundles that the latest refresh could not load, by id, and why.
+    fn bundle_errors<'a>(
+        &'a self,
+        _s: &'a CatalogScope,
+    ) -> BoxFuture<'a, BTreeMap<String, String>> {
+        Box::pin(async { BTreeMap::new() })
     }
 }

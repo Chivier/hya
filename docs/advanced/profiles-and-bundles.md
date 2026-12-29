@@ -347,7 +347,7 @@ Use `--no-deps` to install only the requested targets, including Git sources and
 <details class="guide-detail">
 <summary>Diagnose an inactive bundle</summary>
 
-Installing a dependency leaves its existing disabled state intact. Check `hya bundle list`, `hya bundle info`, or `hya doctor`. The status `inactive (missing ...)` or `inactive (disabled ...)` names the dependency at the end of the chain. Invoking an inactive bundle's command also reports unmet prerequisites.
+Installing a dependency leaves its existing disabled state intact. Check `hya bundle list`, `hya bundle info`, or `hya doctor`. The status `inactive (missing ...)` or `inactive (disabled ...)` names the dependency at the end of the chain. Invoking an inactive bundle's command also reports unmet prerequisites. The status `failed (...)` means that the running daemon could not load the bundle, and gives its reason. After you fix the cause, run `hya bundle refresh`.
 
 Install the missing package or run `hya bundle enable <BUNDLE_ID>` in the intended profile.
 
