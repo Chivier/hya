@@ -36,7 +36,7 @@ hya bundle install --profile default -y
 <details class="guide-detail">
 <summary>What the default collection includes</summary>
 
-**20** official first-party bundles (core agents/skills/commands, TUI components, Anthropic/Google/OpenAI/Grok providers + OpenAI OAuth, coding extras, workspace files, multi-agent, network, agent channels, goal, loop, plan, compaction, session title, and direct shell).
+**21** official first-party bundles (core agents/skills/commands, TUI components, Anthropic/Google/OpenAI/Grok providers + OpenAI OAuth, coding extras, workspace files, multi-agent, network, agent channels, goal, loop, plan, compaction, session title, direct shell, and auto review).
 
 `hya/hashline` is temporarily deprecated and disabled, including for existing installations. The built-in file tools remain available without a bundle.
 

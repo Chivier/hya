@@ -19,7 +19,8 @@
     "hya/provider-openai",
     "hya/provider-grok",
     "hya/direct-shell",
-    "hya/openai-oauth"
+    "hya/openai-oauth",
+    "hya/auto-review"
   ],
   "minimal": [
     "hya/core-agents",

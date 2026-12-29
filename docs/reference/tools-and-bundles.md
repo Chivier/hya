@@ -827,12 +827,12 @@ Replace `minimal` with the desired profile name. Each built-in bundle can be ena
 
 | Profile | Count | Included bundles |
 | --- | ---: | --- |
-| **`default`** | **20** | All 20 first-party bundles listed in [the catalog below](#all-20-bundles-in-default). |
+| **`default`** | **21** | All 21 first-party bundles listed in [the catalog below](#all-21-bundles-in-default). |
 | **`minimal`** | **11** | `hya/core-agents`, `hya/core-skills`, `hya/core-commands`, `hya/basic-tui-components`, `hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`, `hya/openai-oauth`, `hya/coding-extras`, `hya/workspace-files`. |
 | **`providers`** | **5** | `hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`, `hya/openai-oauth`. |
 | **`tui`** | **4** | `hya/core-agents`, `hya/core-skills`, `hya/core-commands`, `hya/basic-tui-components`. |
 
-### All 20 bundles in `default`
+### All 21 bundles in `default`
 
 <div class="docs-tabs" data-label="Default bundle catalog">
 
@@ -846,6 +846,7 @@ Replace `minimal` with the desired profile name. Each built-in bundle can be ena
 | `hya/workspace-files` | Native ABI v3 | Workspace file search, Git diff/worktree APIs, and `references` directory mounts. |
 | `hya/session-title` | Native ABI v3 | Automatic root session titling from the first prompt via `hya-title`. |
 | `hya/direct-shell` | Native ABI v3 | Interactive `!<command>` user shell execution hook. |
+| `hya/auto-review` | Native ABI v3 | [Auto permission mode](../guide/auto-review.md) uses a reviewer model to assess tool calls that would prompt you. Installing it does not select the mode. Switch with `/permissions Auto`. |
 
 </div>
 
@@ -906,7 +907,6 @@ Install a selected package with `hya bundle install <id> -y`. See [Authoring & P
 
 | Bundle ID | Runtime | What it adds |
 | --- | --- | --- |
-| `hya/auto-review` | Native ABI v3 | [Auto permission mode](../guide/auto-review.md) uses a reviewer model to assess tool calls that would prompt you. Install separately and enable with `/permissions Auto`. |
 | `hya-extra/zvec-grep` | Static | `zvec-grep` semantic code search MCP configuration and usage skill. |
 | `hya-extra/scout` | Static | Read-only `scout` subagent combining `zvec-grep` with `read`, `grep`, and `glob`. |
 | `hya-extra/orchestrator` | JS | `orchestrator` lead agent coordinating `orchestrator-scout`, `orchestrator-editor`, and `orchestrator-runner` via traced JS programs. |

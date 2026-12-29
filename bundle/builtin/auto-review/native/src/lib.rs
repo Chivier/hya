@@ -688,7 +688,7 @@ fn clip(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
-hya_bus::export_native_bundle_v3!(AutoReview, id = "hya/auto-review", version = "0.1.0");
+hya_bus::export_native_bundle_v3!(AutoReview, id = "hya/auto-review", version = "0.1.1");
 
 #[cfg(test)]
 mod tests {

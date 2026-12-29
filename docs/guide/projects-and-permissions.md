@@ -110,7 +110,7 @@ Press **Shift+Tab** to cycle modes or enter `/permissions` to choose one directl
 | `plan` | Explore and plan with read-only tools. Ask before making changes. |
 | `dont_ask` | Allow read-only tools and explicitly allowed actions. Deny anything that would prompt. |
 | `bypass` | Confirm once when switching in, then skip prompts. Explicit denies still apply by default. |
-| [Auto](auto-review.md) | Use the optional `hya/auto-review` bundle to decide tool requests that would prompt you. Choose the reviewer in `config.toml`. |
+| [Auto](auto-review.md) | Let the `hya/auto-review` bundle decide tool requests that would prompt you. Choose the reviewer in `config.toml`. |
 
 **Headless runs can edit files and run commands without a prompt.** Fresh local runs start in `bypass` when no mode, `allow` rule, or `ask` rule applies. Set `default_mode = "dont_ask"` to decline actions that would require approval. This leaves [checkout trust](../advanced/automation.md#headless-checkout-trust-and-permissions) unchanged.
 

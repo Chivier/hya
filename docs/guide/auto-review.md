@@ -13,8 +13,10 @@ and use an isolated environment for untrusted work.
 
 ## Enable Auto
 
-Install the optional `hya/auto-review` bundle separately. Installing it adds
-an option to the permission picker and leaves the current mode unchanged.
+The `default` bundle profile includes `hya/auto-review`. It adds an option to
+the permission picker and leaves the current mode unchanged. `hya update` does
+not add it to an existing installation. To add it there, or to a smaller
+profile, run:
 
 ```sh
 hya bundle install hya/auto-review -y
@@ -32,9 +34,9 @@ instead of the registry ID.
 hya exec --permission-mode Auto --json "Fix the failing parser tests"
 ```
 
-Auto requires a host with CatalogReader revision 3 to identify the active
-configuration, permissions and model files. Upgrade the host if the bundle
-reports an unsupported interface.
+Auto requires Hya 0.68.4 or later, which provides the CatalogReader revision 3
+that identifies the active configuration, permissions and model files. Upgrade
+the host if the bundle reports an unsupported interface.
 
 Both commands accept `Auto`, `auto` and the full mode ID
 `hya/auto-review/auto`. Hya records the full ID in the session.
