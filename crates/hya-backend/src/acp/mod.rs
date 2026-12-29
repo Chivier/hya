@@ -7594,102 +7594,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reattached_turn_completes_its_compaction() {
-        let (client, mut peer) = Channel::duplex();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let _agent = tokio::spawn(async move {
-            agent_client_protocol::Agent
-                .v1()
-                .name("capture-editor")
-                .on_receive_request(
-                    async move |_: InitializeRequest, rp, cx| {
-                        let _ = tx.send(cx.clone());
-                        rp.respond(InitializeResponse::new(ProtocolVersion::V1))
-                    },
-                    agent_client_protocol::on_receive_request!(),
-                )
-                .connect_to(client)
-                .await
-        });
-        rpc_send(&peer, Some(1), "initialize", json!({"protocolVersion":1}));
-        let editor: Editor = rx.recv().await.unwrap();
-        let backend = Arc::new(Backend {
-            spec: None,
-            url: Mutex::new("http://127.0.0.1:1".into()),
-            no_follow: AtomicBool::new(true),
-        });
-        let sdk = Arc::new(Sdk::for_local_daemon("http://127.0.0.1:1", "").unwrap());
-        let session = Session {
-            backend,
-            sdk: Mutex::new(("http://127.0.0.1:1".into(), sdk)),
-            id: "S".into(),
-            workdir: "/w".into(),
-            observed: Mutex::new((
-                SessionMirror::default(),
-                Updates("/w".into(), HashMap::new(), HashMap::new()),
-            )),
-            replayed_users: HashSet::new(),
-            active: Mutex::default(),
-            interrupted: Mutex::default(),
-            closed: AtomicBool::default(),
-            steer_order: Mutex::default(),
-            steer_wake: Notify::new(),
-            idle: Arc::default(),
-            seen: AtomicU64::default(),
-            plan_operations: false,
-            stopping: AtomicBool::default(),
-            peers: None,
-            config: Mutex::default(),
-            commands: Vec::new(),
-            stop_target: Mutex::default(),
-            _watch: CancellationToken::new().drop_guard(),
-        };
-        let mut out = Output::new(&session, editor, "U1".into(), 0, 2);
-        (out.3, out.18) = (Phase::Active, true);
-        let progress = |active| {
-            P::CompactionProgress(pb::CompactionProgress {
-                active,
-                ..Default::default()
-            })
-        };
-        let applied = P::CompactionApplied(pb::CompactionApplied {
-            message: "C".into(),
-            ..Default::default()
-        });
-        let next = P::MessageStarted(pb::MessageStarted {
-            message: "A2".into(),
-            role: Role::Assistant as i32,
-            ..Default::default()
-        });
-        for (seq, payload) in [
-            (0, progress(true)),
-            (5, applied),
-            (0, progress(false)),
-            (6, next),
-        ] {
-            let ev = pb::StreamEvent {
-                seq,
-                session: "S".into(),
-                payload: Some(payload),
-                ..Default::default()
-            };
-            out.event(ev).await.unwrap();
-        }
-        let mut statuses = Vec::new();
-        while let Ok(Some(message)) =
-            tokio::time::timeout(Duration::from_millis(200), peer.rx.next()).await
-        {
-            let wire = format!("{message:?}");
-            for status in ["in_progress", "completed", "cancelled"] {
-                if wire.contains("compaction_update") && wire.contains(status) {
-                    statuses.push(status);
-                }
-            }
-        }
-        assert_eq!(statuses, ["in_progress", "completed"]);
-    }
-
-    #[tokio::test]
     async fn load_session_deduplicates_seeded_user_prompts_during_catchup_and_streams_later_turns()
     {
         use axum::{Json, Router, extract::Query, routing::get};
@@ -7883,6 +7787,102 @@ mod tests {
             "list_session_commands should run before stream_session: {calls:?}"
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_reattached_turn_completes_its_compaction() {
+        let (client, mut peer) = Channel::duplex();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _agent = tokio::spawn(async move {
+            agent_client_protocol::Agent
+                .v1()
+                .name("capture-editor")
+                .on_receive_request(
+                    async move |_: InitializeRequest, rp, cx| {
+                        let _ = tx.send(cx.clone());
+                        rp.respond(InitializeResponse::new(ProtocolVersion::V1))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(client)
+                .await
+        });
+        rpc_send(&peer, Some(1), "initialize", json!({"protocolVersion":1}));
+        let editor: Editor = rx.recv().await.unwrap();
+        let backend = Arc::new(Backend {
+            spec: None,
+            url: Mutex::new("http://127.0.0.1:1".into()),
+            no_follow: AtomicBool::new(true),
+        });
+        let sdk = Arc::new(Sdk::for_local_daemon("http://127.0.0.1:1", "").unwrap());
+        let session = Session {
+            backend,
+            sdk: Mutex::new(("http://127.0.0.1:1".into(), sdk)),
+            id: "S".into(),
+            workdir: "/w".into(),
+            observed: Mutex::new((
+                SessionMirror::default(),
+                Updates("/w".into(), HashMap::new(), HashMap::new()),
+            )),
+            replayed_users: HashSet::new(),
+            active: Mutex::default(),
+            interrupted: Mutex::default(),
+            closed: AtomicBool::default(),
+            steer_order: Mutex::default(),
+            steer_wake: Notify::new(),
+            idle: Arc::default(),
+            seen: AtomicU64::default(),
+            plan_operations: false,
+            stopping: AtomicBool::default(),
+            peers: None,
+            config: Mutex::default(),
+            commands: Vec::new(),
+            stop_target: Mutex::default(),
+            _watch: CancellationToken::new().drop_guard(),
+        };
+        let mut out = Output::new(&session, editor, "U1".into(), 0, 2);
+        (out.3, out.18) = (Phase::Active, true);
+        let progress = |active| {
+            P::CompactionProgress(pb::CompactionProgress {
+                active,
+                ..Default::default()
+            })
+        };
+        let applied = P::CompactionApplied(pb::CompactionApplied {
+            message: "C".into(),
+            ..Default::default()
+        });
+        let next = P::MessageStarted(pb::MessageStarted {
+            message: "A2".into(),
+            role: Role::Assistant as i32,
+            ..Default::default()
+        });
+        for (seq, payload) in [
+            (0, progress(true)),
+            (5, applied),
+            (0, progress(false)),
+            (6, next),
+        ] {
+            let ev = pb::StreamEvent {
+                seq,
+                session: "S".into(),
+                payload: Some(payload),
+                ..Default::default()
+            };
+            out.event(ev).await.unwrap();
+        }
+        let mut statuses = Vec::new();
+        while let Ok(Some(message)) =
+            tokio::time::timeout(Duration::from_millis(200), peer.rx.next()).await
+        {
+            let wire = format!("{message:?}");
+            for status in ["in_progress", "completed", "cancelled"] {
+                if wire.contains("compaction_update") && wire.contains(status) {
+                    statuses.push(status);
+                }
+            }
+        }
+        assert_eq!(statuses, ["in_progress", "completed"]);
     }
 }
 
