@@ -368,9 +368,15 @@ impl Config {
         self.set_model(s.model.as_ref());
     }
     fn set_model(&mut self, model: Option<&pb::ModelRef>) {
-        if let Some(m) = model {
-            self.3 = format!("{}/{}", m.provider_id, m.model_id);
-            self.4.clone_from(&m.variant);
+        match model {
+            Some(m) => {
+                self.3 = format!("{}/{}", m.provider_id, m.model_id);
+                self.4.clone_from(&m.variant);
+            }
+            None => {
+                self.3.clear();
+                self.4.clear();
+            }
         }
     }
     fn cur(&self) -> Option<&pb::ModelSummary> {
@@ -4811,6 +4817,101 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn session_snapshot_restore_clears_originally_unset_model() {
+        use axum::{Json, Router, extract::State, routing::patch};
+
+        let recorded: Arc<Mutex<Vec<pb::UpdateSessionRequest>>> = Arc::default();
+        let app = Router::new()
+            .route(
+                "/v2/sessions/{id}",
+                patch(
+                    |State(log): State<Arc<Mutex<Vec<pb::UpdateSessionRequest>>>>,
+                     Json(req): Json<pb::UpdateSessionRequest>| async move {
+                        let id = req.session.clone();
+                        lock(&log).push(req);
+                        Json(pb::SessionInfo {
+                            id,
+                            ..Default::default()
+                        })
+                    },
+                ),
+            )
+            .with_state(recorded.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let sdk = Sdk::for_local_daemon(&url, "").unwrap();
+
+        // Case 1: originally unset model mutated to non-empty -> restore sends model: Some("").
+        let info = pb::SessionInfo {
+            id: "s1".into(),
+            permission_mode: "default".into(),
+            model: None,
+            ..Default::default()
+        };
+        let mut cfg = Config::default();
+        cfg.follow(&info);
+        assert_eq!(cfg.model_ref(), None);
+        let snapshot = SessionSnapshot::capture(&info, &cfg);
+
+        let mutated = pb::SessionInfo {
+            model: Some(pb::ModelRef {
+                provider_id: "fake".into(),
+                model_id: "wrong".into(),
+                variant: String::new(),
+            }),
+            ..info.clone()
+        };
+        cfg.follow(&mutated);
+        assert_eq!(cfg.model_ref().as_deref(), Some("fake/wrong"));
+
+        snapshot.restore(&sdk, "s1", &mutated, &cfg).await;
+        {
+            let calls = lock(&recorded);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].session, "s1");
+            assert_eq!(calls[0].model.as_deref(), Some(""));
+        }
+
+        // Config::follow with model: None clears the cached model_ref.
+        cfg.follow(&info);
+        assert_eq!(cfg.model_ref(), None);
+
+        // Case 2: originally set model with effort variant -> restore sends original ref.
+        lock(&recorded).clear();
+        let with_model = pb::SessionInfo {
+            id: "s2".into(),
+            permission_mode: "default".into(),
+            model: Some(pb::ModelRef {
+                provider_id: "fake".into(),
+                model_id: "orig".into(),
+                variant: "high".into(),
+            }),
+            ..Default::default()
+        };
+        cfg.follow(&with_model);
+        let snapshot = SessionSnapshot::capture(&with_model, &cfg);
+        let mutated2 = pb::SessionInfo {
+            model: Some(pb::ModelRef {
+                provider_id: "fake".into(),
+                model_id: "other".into(),
+                variant: String::new(),
+            }),
+            ..with_model.clone()
+        };
+        cfg.follow(&mutated2);
+        snapshot.restore(&sdk, "s2", &mutated2, &cfg).await;
+        {
+            let calls = lock(&recorded);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].session, "s2");
+            assert_eq!(calls[0].model.as_deref(), Some("fake/orig#high"));
+        }
+
+        server.abort();
     }
 
     #[test]
