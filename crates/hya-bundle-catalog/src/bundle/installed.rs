@@ -26,6 +26,22 @@ pub struct VerifiedRegistrySnapshot<T = Arc<PreparedCatalog>> {
     pub profile_overrides: BundleProfileOverrides,
 }
 
+/// Bundles that no longer load in any scope, also when an earlier release
+/// installed them.
+const RETIRED: [&str; 2] = [
+    // Temporarily: it must not override the core file tools while large
+    // stale-anchor edits exceed turn deadlines.
+    "hya/hashline",
+    // Removed: scripts in REPL Mode run multi-stage agent work.
+    "hya/workflow",
+];
+
+/// Whether this version of Hya refuses to load `id`.
+#[must_use]
+pub fn is_retired(id: &str) -> bool {
+    RETIRED.contains(&id)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BundleProfileOverrides {
     pub enabled: BTreeSet<String>,
@@ -33,9 +49,7 @@ pub struct BundleProfileOverrides {
 }
 impl BundleProfileOverrides {
     pub fn allows(&self, profile: &str, id: &str, dedicated: Option<&str>) -> bool {
-        // Temporarily retired in every scope: an existing installation must not override
-        // the core file tools while large stale-anchor edits exceed turn deadlines.
-        id != "hya/hashline"
+        !is_retired(id)
             && !self.disabled.contains(id)
             && (dedicated.is_none_or(|name| name == profile) || self.enabled.contains(id))
     }

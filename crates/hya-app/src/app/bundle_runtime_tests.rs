@@ -36,6 +36,7 @@ runtime:
         &catalog,
         BundleRuntimeParts {
             reads: None,
+            host_runtime: None,
             official: false,
             preload_process: None,
         },

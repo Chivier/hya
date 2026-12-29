@@ -29,9 +29,10 @@ macro_rules! reg_doc {
 
 mod snapshot;
 const OFFICIAL_CATALOG: &str =
-    "https://raw.githubusercontent.com/chrono-foundry/hya/main/bundle/registry.json";
-pub(crate) const OFFICIAL_REGISTRY_URL: &str =
-    "https://raw.githubusercontent.com/chrono-foundry/hya-registry/main";
+    "https://raw.githubusercontent.com/chrono-foundry/hya/catalog/registry.json";
+/// The official registry before Hya published its own catalog. It is no longer
+/// updated, so configurations that still name it read the catalog instead.
+const RETIRED_REGISTRY: &str = "https://raw.githubusercontent.com/chrono-foundry/hya-registry/main";
 const METADATA_LIMIT: usize = 8 * 1024 * 1024;
 const MANIFEST_CONCURRENCY: usize = 12;
 type Extra = Map<String, Value>;
@@ -197,6 +198,14 @@ impl RegistryEntry {
     }
 }
 
+fn current_url(url: String) -> String {
+    if url.trim_end_matches('/') == RETIRED_REGISTRY {
+        OFFICIAL_CATALOG.into()
+    } else {
+        url
+    }
+}
+
 impl RegistryConfig {
     pub(crate) fn load() -> anyhow::Result<Self> {
         let p = cfg_path();
@@ -223,7 +232,7 @@ impl RegistryConfig {
             let url = std::env::var("HYA_REGISTRY_URL")
                 .ok()
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| OFFICIAL_REGISTRY_URL.into());
+                .unwrap_or_else(|| OFFICIAL_CATALOG.into());
             out.insert(
                 0,
                 RegistryEntry {
@@ -231,6 +240,9 @@ impl RegistryConfig {
                     url,
                 },
             );
+        }
+        for e in &mut out {
+            e.url = current_url(std::mem::take(&mut e.url));
         }
         out
     }
@@ -259,18 +271,16 @@ impl RegistryConfig {
     }
     pub(crate) fn clients(&self, sel: Option<&str>) -> anyhow::Result<Vec<RegistryClient>> {
         if let Some(u) = sel.filter(|s| s.contains("://")) {
-            let name = if u.trim_end_matches('/') == OFFICIAL_REGISTRY_URL {
+            let u = current_url(u.into());
+            let name = if u == OFFICIAL_CATALOG {
                 "official".into()
             } else {
                 format!(
                     "direct-{}",
-                    hex::encode(Sha256::digest(Url::parse(u)?.as_str()))
+                    hex::encode(Sha256::digest(Url::parse(&u)?.as_str()))
                 )
             };
-            return Ok(vec![RegistryClient::new(RegistryEntry {
-                name,
-                url: u.into(),
-            })?]);
+            return Ok(vec![RegistryClient::new(RegistryEntry { name, url: u })?]);
         }
         let entries = self.entries();
         if let Some(name) = sel {
@@ -481,6 +491,21 @@ impl RegistryClient {
             Fetch::Unchanged => bail!("unexpected 304 for {url}"),
         }
     }
+    /// The Sigstore proof of `bytes`, which were read from `url`. A CDN caches a
+    /// catalog file and its sidecar apart, so just after a release it can pair the
+    /// old one with the new one. A catalog also keeps each proof under the digest
+    /// it signs, and that one always matches.
+    async fn proof(&self, url: &Url, bytes: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
+        if self.is_snapshot() {
+            let digest = hex::encode(Sha256::digest(bytes));
+            let by_digest = url.join(&format!("proofs/{digest}.sigstore.json"))?;
+            // Copies of a catalog may lack it, and some hosts answer 403 for that.
+            if let Ok(Some(proof)) = self.bytes(&by_digest, METADATA_LIMIT).await {
+                return Ok(Some(proof));
+            }
+        }
+        self.bytes(&sigstore_sidecar(url), METADATA_LIMIT).await
+    }
     async fn json<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<Option<T>> {
         let url = self.url(path)?;
         self.bytes(&url, METADATA_LIMIT)
@@ -503,10 +528,6 @@ impl RegistryClient {
                     check_ver(d.protocol_version, 2)?;
                     return Ok(d);
                 }
-                ensure!(
-                    self.root.as_str().trim_end_matches('/') != OFFICIAL_REGISTRY_URL,
-                    "official registry requires /.well-known/hya-registry-v2.json"
-                );
                 Ok(default_discovery(self.name.clone()))
             })
             .await
@@ -612,29 +633,18 @@ impl RegistryClient {
                         .as_deref()
                         .unwrap_or("v2/advisories.json"),
                 )?;
-                let (bytes_opt, sig_raw) = if disc.advisories_url.is_some() {
-                    let sig_url = sigstore_sidecar(&url);
-                    tokio::try_join!(
-                        self.bytes(&url, METADATA_LIMIT),
-                        self.bytes(&sig_url, METADATA_LIMIT)
-                    )?
-                } else {
-                    let bytes_opt = self.bytes(&url, METADATA_LIMIT).await?;
-                    let sig_raw = if bytes_opt.is_some() {
-                        self.bytes(&sigstore_sidecar(&url), METADATA_LIMIT).await?
-                    } else {
-                        None
-                    };
-                    (bytes_opt, sig_raw)
-                };
-                let Some(bytes) = bytes_opt else {
+                let Some(bytes) = self.bytes(&url, METADATA_LIMIT).await? else {
                     ensure!(
                         disc.advisories_url.is_none(),
                         "declared advisories are missing: {url}"
                     );
                     return Ok(None);
                 };
-                let sig = sig_raw.map(String::from_utf8).transpose()?;
+                let sig = self
+                    .proof(&url, &bytes)
+                    .await?
+                    .map(String::from_utf8)
+                    .transpose()?;
                 let list = if let Some(s) = &sig {
                     let (verifier, _) = cached_bundle_verifier()?;
                     let catalog = self.catalog_advisories(disc);
@@ -1970,10 +1980,47 @@ mod tests {
     }
 
     #[test]
+    fn retired_registry_reads_the_official_catalog() {
+        let saved = |name: &str, url: &str| RegistryConfig {
+            official_disabled: false,
+            registries: vec![RegistryEntry {
+                name: name.into(),
+                url: url.into(),
+            }],
+        };
+        for url in [
+            RETIRED_REGISTRY.to_owned(),
+            RETIRED_REGISTRY.to_owned() + "/",
+        ] {
+            let direct = RegistryConfig::default().clients(Some(&url)).unwrap();
+            let official = saved("official", &url).clients(None).unwrap();
+            let named = saved("mine", &url).clients(Some("mine")).unwrap();
+            for (client, name) in [
+                (direct, "official"),
+                (official, "official"),
+                (named, "mine"),
+            ] {
+                assert_eq!(client.len(), 1);
+                assert_eq!(client[0].root_url(), OFFICIAL_CATALOG);
+                assert_eq!(client[0].name(), name);
+                assert!(client[0].is_official());
+            }
+        }
+        // A pinned commit of the retired registry is a different, fixed source.
+        let pinned = RETIRED_REGISTRY.replace("/main", "/5c6b5cf06d139a20e0db0e1b0401b3e46ee20cbd");
+        let client = RegistryConfig::default().clients(Some(&pinned)).unwrap();
+        assert!(client[0].root_url().starts_with(&pinned) && !client[0].is_official());
+    }
+
+    #[test]
     fn official_catalog_and_v2_registry_keep_separate_advisory_state() {
         let cfg = RegistryConfig::default();
         let catalog = cfg.clients(Some(OFFICIAL_CATALOG)).unwrap().remove(0);
-        let v2 = cfg.clients(Some(OFFICIAL_REGISTRY_URL)).unwrap().remove(0);
+        let v2 = RegistryClient::new(RegistryEntry {
+            name: "official".into(),
+            url: "https://example.org/v2-mirror".into(),
+        })
+        .unwrap();
         assert!(catalog.is_official() && v2.is_official());
         // Their advisory feeds are signed apart, so neither may roll the other back.
         assert_ne!(catalog.cache_dir().unwrap(), v2.cache_dir().unwrap());
@@ -1981,7 +2028,7 @@ mod tests {
         // any URL spelling. Its label stays the configured name, so it selects it.
         for url in [
             OFFICIAL_CATALOG,
-            "https://raw.githubusercontent.com/chrono-foundry/hya/refs/heads/main/bundle/registry.json",
+            "https://raw.githubusercontent.com/chrono-foundry/hya/refs/heads/catalog/registry.json",
         ] {
             let cfg = RegistryConfig {
                 official_disabled: false,

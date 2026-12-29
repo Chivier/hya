@@ -75,9 +75,56 @@ pub(crate) fn resolve_secret(raw: &str) -> anyhow::Result<String> {
     }
 }
 
+/// Like [`resolve_secret`], but references may also stand inside the value, as
+/// in `Bearer {env:TOKEN}`. Replaced text is not scanned again.
+pub(crate) fn resolve_embedded_secrets(raw: &str) -> anyhow::Result<String> {
+    let (mut out, mut rest) = (String::new(), raw);
+    while let Some(start) = ["{env:", "{file:"]
+        .iter()
+        .filter_map(|p| rest.find(p))
+        .min()
+    {
+        let (before, tail) = rest.split_at(start);
+        // The value can hold a literal secret, so the error does not show it.
+        let end = tail
+            .find('}')
+            .context("config value has an unterminated `{env:` or `{file:` reference")?;
+        out.push_str(before);
+        out.push_str(&resolve_secret(&tail[..=end])?);
+        rest = &tail[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_references_resolve_once_and_must_be_closed() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("value");
+        let expr = format!("{{file:{}}}", file.display());
+        std::fs::write(&file, b"{env:NOT_SCANNED_AGAIN}\n")?;
+        for (raw, resolved) in [
+            ("plain {value}".to_owned(), "plain {value}"),
+            (expr.clone(), "{env:NOT_SCANNED_AGAIN}"),
+            (
+                format!("Bearer {expr}, {expr}!"),
+                "Bearer {env:NOT_SCANNED_AGAIN}, {env:NOT_SCANNED_AGAIN}!",
+            ),
+        ] {
+            assert_eq!(resolve_embedded_secrets(&raw)?, resolved, "{raw}");
+        }
+        assert!(resolve_embedded_secrets("Bearer {env:HYA_TEST_UNSET_REFERENCE}").is_err());
+        let open = resolve_embedded_secrets("hunter2 {env:TOKEN").map_err(|e| e.to_string());
+        assert!(
+            matches!(&open, Err(e) if e.contains("unterminated") && !e.contains("hunter2")),
+            "{open:?}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn literals_and_bounded_files_do_not_depend_on_a_provider() -> anyhow::Result<()> {

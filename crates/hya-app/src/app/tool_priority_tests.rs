@@ -610,7 +610,24 @@ fn a_provider_that_is_installed_but_not_running_keeps_its_place() {
 #[test]
 fn protected_and_private_tools_are_not_listed() {
     let mut h = Host::new();
-    h.install("acme/a", 1, "read");
+    // A native bundle declaring canonical `read` without `overrides: hya/bare` is ignored by
+    // `default_tool_order`, while aliasing `read` is rejected statically at preparation time.
+    let native_read = prepare_package(BundleSource::new(
+        "acme/a",
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                "kind: Bundle\nschema_version: 2\nidentity: { id: acme/a, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 3, crate_dir: native, capabilities: [tools] }\nresources:\n  tools: [{ id: read, path: tools/read.json }]\n",
+            ),
+            SourceFile::new(
+                "tools/read.json",
+                r#"{"schema_version":1,"name":"read","description":"Unoverridden read"}"#,
+            ),
+        ],
+    ))
+    .unwrap();
+    h.installed.bundles.push(Arc::new(native_read));
+    h.installed.installed_at.insert("acme/a".into(), 1);
     let private = "agents: [{ id: lead, role: main, prompt: tool.json }]\n";
     let private = bundle("acme/b", "grep", private);
     h.installed.bundles.push(Arc::new(private));

@@ -270,6 +270,32 @@ describe("slash command feedback", () => {
     expect(app.store.state.dividers.some((d) => d.text.includes("Agent → hya-main"))).toBe(false)
   })
 
+  test("/permissions selects Auto by its short name and keeps the reviewer in config", async () => {
+    const id = "hya/auto-review/auto"
+    app = await renderApp({ seed: {
+      sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", permissionMode: "default" }],
+      permissionModes: [
+        { id: "default", title: "Default", source: "builtin" },
+        { id, title: "Auto review", source: "hya/auto-review", description: "Review tool calls using the model in config.toml." },
+      ],
+    } })
+    await app.controller.submit("/permissions", "command")
+    await app.waitForText("Review tool calls")
+    expect(app.store.state.picker?.rows.map(r => r.label)).toEqual(["Default", "Auto"])
+    expect(app.store.completionContext().permissionModes).toEqual(["default", "Auto"])
+    await app.type("auto")
+    await app.press("RETURN")
+    await app.waitFor(() => app!.store.state.selected?.permissionMode === id, "auto selected")
+    expect(app.store.state.picker).toBeUndefined()
+    expect(app.store.state.dividers.at(-1)?.text).toBe("Permission mode → Auto")
+    await app.controller.submit("/permissions auto", "command")
+    expect(app.store.state.status).toBe("Permission mode is already Auto")
+    await app.controller.submit("/permissions default", "command")
+    expect(app.store.state.selected?.permissionMode).toBe("default")
+    await app.controller.submit("/permissions Auto", "command")
+    expect(app.store.state.selected?.permissionMode).toBe(id)
+  })
+
   test("/permissions reports one mode change once", async () => {
     app = await renderApp({ seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] } })
     await app.controller.submit("/permissions plan", "command")

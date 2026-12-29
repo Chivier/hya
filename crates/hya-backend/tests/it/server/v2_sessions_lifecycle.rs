@@ -204,6 +204,20 @@ async fn session_instructions_create_update_and_clear_over_v2() {
     assert!(ok_get(&app, &uri).await.get("instructions").is_none());
 }
 
+#[tokio::test]
+async fn session_model_update_with_empty_value_clears_the_override() {
+    let app = router(state_with_provider(TextProvider).await.build());
+    let session = create_session(&app, &std::env::temp_dir()).await;
+    let uri = format!("/v2/sessions/{session}");
+
+    let set = ok_patch(&app, &uri, json!({"model": "fake/alpha"})).await;
+    assert_eq!(set["model"]["providerId"], "fake");
+    assert_eq!(set["model"]["modelId"], "alpha");
+
+    let cleared = ok_patch(&app, &uri, json!({"model": ""})).await;
+    assert!(cleared.get("model").is_none(), "{cleared}");
+}
+
 // ---- Archive ----
 
 async fn session_archive_filters_inflight_unarchive_and_grpc_parity() {

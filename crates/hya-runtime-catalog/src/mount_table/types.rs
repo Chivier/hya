@@ -267,6 +267,12 @@ pub enum MountDiagnostic {
         ceiling: EffectClass,
         resolved_provider: Option<String>,
     },
+    /// A bundle or plugin source failed runtime validation or conflict checks and was isolated as a whole.
+    SourceIsolated {
+        provider_id: String,
+        point: String,
+        reason: String,
+    },
 }
 
 impl MountDiagnostic {
@@ -291,7 +297,8 @@ impl MountDiagnostic {
             | Self::PipelineCycle { point, .. }
             | Self::UnlockedPipelineOrder { point, .. }
             | Self::TopologyMismatch { point, .. }
-            | Self::EffectCeilingSkipped { point, .. } => point,
+            | Self::EffectCeilingSkipped { point, .. }
+            | Self::SourceIsolated { point, .. } => point,
         }
     }
 }

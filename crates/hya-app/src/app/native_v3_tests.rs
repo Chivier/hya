@@ -172,7 +172,12 @@ impl Fixture {
             registry,
             Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()),
         ));
-        let permission = PermissionPlane::new(PermissionPolicy::default()).0;
+        // Starting a subagent prompts only by rule; the hook tests need that prompt.
+        let policy = PermissionPolicy::compile(crate::tool::PermissionRuleSpec {
+            ask: vec!["Task".into()],
+            ..Default::default()
+        });
+        let permission = PermissionPlane::new(policy.unwrap()).0;
         let mut engine = SessionEngine::new(
             store.clone(),
             router,
@@ -703,6 +708,63 @@ async fn installed_refresh_stops_pinned_native_services_on_upgrade_and_disable()
         // The fixture returns an error if teardown sends a second STOP.
         assert!(report.as_ref().unwrap().service_errors.is_empty());
     }
+}
+
+// A killed process leaves its claims active. The next process recovers them in an
+// eager START, which must read folded state although nothing is published yet.
+#[tokio::test]
+async fn eager_service_start_reads_folded_state_before_publication() {
+    use crate::tool::host_runtime::BundleClaimRequest;
+
+    let f = Fixture::build_without_direct_load().await;
+    let path = f._dir.path().join("registry.sqlite3");
+    let registry = test_registry::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let host = f.host.ports();
+    host.commits
+        .publish_extension(f.root, ID, "tick", Value::Null)
+        .await
+        .unwrap();
+    host.claims
+        .acquire_claim(BundleClaimRequest {
+            bundle: ID.into(),
+            resource_key: f.session(),
+            owner_id: "killed-process".into(),
+            ttl_millis: 60_000,
+            metadata: Value::Null,
+        })
+        .await
+        .unwrap();
+    // A new process has no pin on the session.
+    f.store.unpin_session_reducers(&[f.root]);
+    let refresh = InstalledBundleRefresh::new(test_registry::source(path))
+        .with_config_file(f._dir.path().join("config.toml"))
+        .with_host_runtime(f.host.clone());
+    let runtime = f.engine.runtime_registry();
+
+    // The fixture fails START unless it reads a fold with one tick.
+    install_host_peer(&registry, host_catalog(), 1).await;
+    assert!(refresh.refresh_explicit(&runtime).await.unwrap());
+    let folded = f.store.read_projection(f.root).await.unwrap();
+    assert_eq!(folded.extensions[ID]["count"], 1);
+
+    // A START that fails does not leave its reducer registered.
+    registry
+        .set_bundle_enabled("default", ID, false)
+        .await
+        .unwrap();
+    assert!(refresh.refresh_explicit(&runtime).await.unwrap());
+    host.commits
+        .publish_extension(f.root, ID, "tick", Value::Null)
+        .await
+        .unwrap();
+    registry
+        .set_bundle_enabled("default", ID, true)
+        .await
+        .unwrap();
+    assert!(refresh.refresh_explicit(&runtime).await.is_err());
+    assert!(f.store.current_reducer_registry().is_empty());
 }
 
 #[tokio::test]

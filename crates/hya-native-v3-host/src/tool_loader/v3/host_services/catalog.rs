@@ -34,6 +34,20 @@ helpers! {
     };
 }
 
+/// Encode a prepared manifest for another bundle to read. SDKs before 4.0.0
+/// reject unknown fields, so one bundle with `mounts` would break every older
+/// bundle that reads the catalog. Mounts are host wiring; peers do not use them.
+fn peer_manifest<M>(r: &mut Request<M>, v: &p::bundle::Bundle) -> Result<w::AttachmentRef> {
+    if v.mounts().is_none() {
+        return json(r, v);
+    }
+    let mut value = serde_json::to_value(v).map_err(|e| invalid(e.to_string()))?;
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("mounts");
+    }
+    json(r, &value)
+}
+
 wire_conv! {
     bundle_desc<M>(r: &mut Request<M>, v: &p::bundle::Bundle, f: &HashSet<&str>) -> Result<h::BundleDescriptor> => {
         let id = v.identity();
@@ -43,7 +57,7 @@ wire_conv! {
             publisher: if f.contains("publisher") { id.publisher.clone() } else { String::new() },
             digest: if f.contains("digest") { v.digest().into() } else { String::new() },
             enabled: f.contains("enabled"),
-            manifest: f.contains("manifest").then(|| json(r, v)).transpose()?,
+            manifest: f.contains("manifest").then(|| peer_manifest(r, v)).transpose()?,
             agents: if f.contains("agents") { v.agents().iter().map(|a| agent_desc(a, &HashSet::new())).collect() } else { vec![] },
             ..Default::default()
         })
@@ -84,6 +98,9 @@ rpc_impl! { catalog_reader for CatalogReader {
         ok(w::RuntimeContext {
             profile: context.profile,
             config_file: path_bytes(&context.config_file),
+            permissions_file: path_bytes(&context.permissions_file),
+            models_file: path_bytes(&context.models_file),
+            additional_config_files: context.additional_config_files.iter().map(|p| path_bytes(p)).collect(),
             config_dir: path_bytes(&context.config_dir),
             state_dir: path_bytes(&context.state_dir),
             profile_state_dir: path_bytes(&context.profile_state_dir),

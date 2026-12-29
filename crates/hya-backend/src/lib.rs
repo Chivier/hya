@@ -19,6 +19,10 @@ pub mod migrate;
 #[cfg(test)]
 #[path = "../../../tests/fixtures/provider_test_support.rs"]
 pub(crate) mod provider_test_support;
+#[cfg(test)]
+#[path = "../../../tests/fixtures/registry.rs"]
+#[allow(clippy::unwrap_used)]
+mod registry_fixture;
 pub mod server;
 #[cfg(test)]
 #[path = "../../../tests/fixtures/sigstore.rs"]
@@ -221,9 +225,6 @@ async fn run_bundle_command(
     );
     cli_args::reject_bare_only_flags(&cli)?;
     validate_flag_caps(&cli, label, route.flag_caps())?;
-    if matches!(&route, bundle_cli::Route::Api { bundle, .. } if bundle == "hya/workflow") {
-        headless::preflight_project_trust(&cli)?;
-    }
     let flags = cli.run_flags()?;
     if let bundle_cli::Route::Api {
         bundle,
@@ -339,6 +340,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
             trust_override: cli.trust.is_some(),
             session: None,
             continue_session: false,
+            permission_mode: None,
         };
         return headless::exec_entry(run, &db()?, cli.run_flags()?).await;
     }
@@ -438,8 +440,13 @@ async fn run_async(mut cli: Cli) -> Result<()> {
             continue_session,
             session,
             ephemeral,
+            permission_mode,
             actions,
         })) => {
+            ensure!(
+                !(cli.yolo && permission_mode.is_some()),
+                "--permission-mode conflicts with --yolo"
+            );
             ensure!(
                 actions.is_none() || (ephemeral && cli.bare && !cli.pure),
                 "--actions requires --bare --ephemeral and project instructions enabled"
@@ -464,6 +471,7 @@ async fn run_async(mut cli: Cli) -> Result<()> {
                 trust_override: cli.trust.is_some(),
                 session,
                 continue_session,
+                permission_mode,
             };
             let path = if ephemeral { String::new() } else { db()? };
             headless::exec_entry(run, &path, cli.run_flags()?).await

@@ -89,8 +89,9 @@ fn check_offers(offers: Vec<Offer>, is_bundle: bool) -> Result<Arc<[Offer]>, &'s
 }
 
 impl TurnBinding {
-    /// Source selection for the legacy declared chain. Only the named bundle
-    /// entries use the active set. Keep native and global sources unfiltered.
+    /// Source selection for the declared hook chain. Preserves visibility and
+    /// process-prefix rules while ordering bus-mounted providers strictly by
+    /// `BusMountTable` for `hya.hook/<point>` and skipping cyclic peers.
     pub fn declared_hook_chain(&self, process: &HookChain, agent: &str, point: &str) -> HookChain {
         let owner = point.split_once(':').map(|(o, _)| o);
         let is_owner = self
@@ -110,14 +111,16 @@ impl TurnBinding {
         let last = owner
             .into_iter()
             .flat_map(|o| self.bundle_hook_entries(o).iter().cloned());
-        process.with_distinct_hooks(
-            self.native_hooks()
-                .cloned()
-                .chain(self.global_plugin_hooks())
-                .chain(agentless)
-                .chain(selected)
-                .chain(last),
-        )
+        process
+            .with_distinct_hooks(
+                self.native_hooks()
+                    .cloned()
+                    .chain(self.global_plugin_hooks())
+                    .chain(agentless)
+                    .chain(selected)
+                    .chain(last),
+            )
+            .resolved_for_point(point)
     }
 
     /// Return the native bus instance ID for an active bundle provider in this pinned snapshot, or `0`.

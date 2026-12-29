@@ -799,7 +799,6 @@ describe("UI Sessions, Prompts, Permissions, Trust, Revert, and Extensions", () 
       seed: {
         bundles: [],
         tuiExtensions: [],
-        workflowsUnavailable: true,
         sessions: [{ id: "s_bare", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }],
       },
     })

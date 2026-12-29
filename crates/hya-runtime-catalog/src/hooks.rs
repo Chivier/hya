@@ -20,7 +20,7 @@ pub use hya_domain::domain::hook_matcher::{HookMatcher, HookMode};
 use hya_domain::domain::{Envelope, ModelRef, SessionId};
 use serde_json::Value;
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 #[cfg(test)]
@@ -170,6 +170,14 @@ macro_rules! entry_setters {
 }
 
 #[derive(Clone)]
+pub(crate) struct HookMountContext {
+    pub(crate) provider_id: Arc<str>,
+    pub(crate) mount_table: Arc<crate::mount_table::BusMountTable>,
+    pub(crate) generation: u64,
+    pub(crate) explicit_mounts: bool,
+}
+
+#[derive(Clone)]
 pub struct HookEntry {
     hook: Arc<dyn NativeHook>,
     admits: Option<Arc<BTreeSet<String>>>,
@@ -180,6 +188,7 @@ pub struct HookEntry {
     chat_params_hook: Option<Arc<dyn ChatParamsHook>>,
     tool_hooks: Option<Arc<[HostToolHook]>>,
     scoped_hook: Option<Arc<dyn ScopedHook>>,
+    mount: Option<HookMountContext>,
 }
 impl HookEntry {
     /// Identity only for comparisons while the entries remain alive. Like
@@ -199,6 +208,7 @@ impl HookEntry {
             chat_params_hook: None,
             tool_hooks: None,
             scoped_hook: None,
+            mount: None,
         }
     }
     pub(crate) fn scoped(hook: Arc<dyn NativeHook>, refs: &[String]) -> Self {
@@ -241,20 +251,13 @@ impl HookEntry {
         pub fn with_chat_params_hook(v: Arc<dyn ChatParamsHook>) { chat_params_hook = Some(v) }
         pub fn with_tool_hooks(v: Arc<[HostToolHook]>) { tool_hooks = Some(v) }
         pub fn with_scoped_hook(v: Arc<dyn ScopedHook>) { scoped_hook = Some(v) }
+        pub(crate) fn with_mount_context(v: HookMountContext) { mount = Some(v) }
     }
-    fn admits(&self, n: &str) -> bool {
+    pub(crate) fn admits(&self, n: &str) -> bool {
         self.admits.as_ref().is_none_or(|s| s.contains(n))
     }
     fn handles(&self, pt: HookPoint) -> bool {
         self.admits(pt.name()) && self.hook.hook_points().contains(&pt)
-    }
-    fn observes(&self, live: bool) -> bool {
-        self.events
-            && (!live || self.live_events)
-            && self.scoped_hook.as_ref().map_or_else(
-                || self.handles(HookPoint::EventObserve),
-                |h| h.observes(&|n| self.admits(n)),
-            )
     }
     fn declares(&self, pt: &str) -> bool {
         self.admits(pt) && self.hook.declared_points().iter().any(|p| p == pt)
@@ -308,7 +311,7 @@ impl HookChain {
         point: &str,
         input: &Value,
     ) {
-        for entry in self.entries.iter().filter(|e| e.admits(point)) {
+        for entry in self.ordered_entries_for(point, |e| e.admits(point)) {
             if let Some(hook) = &entry.scoped_hook {
                 hook.observe_interaction(session, point, input).await;
             }
@@ -338,6 +341,166 @@ impl HookChain {
         entries.extend(extra.filter(|entry| seen.insert(entry.identity())));
         Self::new(entries)
     }
+    pub(crate) fn resolved_for_point(self, point: &str) -> Self {
+        let pin = self.scope_pin.clone();
+        let entries: Vec<HookEntry> = self
+            .ordered_entries_for(point, |_| true)
+            .into_iter()
+            .cloned()
+            .collect();
+        Self::new(entries).with_scope_pin(pin)
+    }
+    fn authoritative_mount_table(&self) -> Option<&Arc<crate::mount_table::BusMountTable>> {
+        let mut best: Option<(u64, &Arc<crate::mount_table::BusMountTable>)> = None;
+        for entry in &self.entries {
+            if let Some(ctx) = &entry.mount
+                && best.is_none_or(|(g, _)| ctx.generation >= g)
+            {
+                best = Some((ctx.generation, &ctx.mount_table));
+            }
+        }
+        best.map(|(_, t)| t)
+    }
+    fn has_mount_resolution(&self, point_name: &str) -> bool {
+        let mp = format!("hya.hook/{point_name}");
+        self.authoritative_mount_table()
+            .is_some_and(|t| t.get(&mp).is_some())
+    }
+    fn mount_allows(&self, entry: &HookEntry, point_name: &str) -> bool {
+        use crate::mount_table::ResolvedMount;
+        let Some(ctx) = &entry.mount else {
+            return true;
+        };
+        let table = self.authoritative_mount_table().unwrap_or(&ctx.mount_table);
+        let mp = format!("hya.hook/{point_name}");
+        let pid = ctx.provider_id.as_ref();
+        match table.get(&mp) {
+            Some(ResolvedMount::Pipeline(pipeline)) => {
+                if pipeline
+                    .rejected_cyclic
+                    .iter()
+                    .any(|n| n.provider_id == pid)
+                {
+                    false
+                } else if pipeline.chain.iter().any(|n| n.provider_id == pid) {
+                    true
+                } else if ctx.explicit_mounts || Arc::ptr_eq(&ctx.mount_table, table) {
+                    false
+                } else {
+                    ctx.mount_table
+                        .pipeline(&mp)
+                        .is_none_or(|p| !p.rejected_cyclic.iter().any(|n| n.provider_id == pid))
+                }
+            }
+            Some(ResolvedMount::FanOut(fan_out)) => {
+                if fan_out.providers.iter().any(|n| n.provider_id == pid) {
+                    true
+                } else {
+                    !(ctx.explicit_mounts || Arc::ptr_eq(&ctx.mount_table, table))
+                }
+            }
+            Some(ResolvedMount::Exclusive(_)) => false,
+            None => !ctx.explicit_mounts,
+        }
+    }
+    fn ordered_entries_for<'a>(
+        &'a self,
+        point_name: &str,
+        filter: impl Fn(&HookEntry) -> bool,
+    ) -> Vec<&'a HookEntry> {
+        use crate::mount_table::ResolvedMount;
+        let eligible: Vec<(usize, &'a HookEntry)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| filter(e))
+            .collect();
+        if eligible.is_empty() {
+            return Vec::new();
+        }
+        let Some(table) = self.authoritative_mount_table() else {
+            return eligible.into_iter().map(|(_, e)| e).collect();
+        };
+        let mp = format!("hya.hook/{point_name}");
+        match table.get(&mp) {
+            Some(ResolvedMount::Pipeline(pipeline)) => {
+                let rank: HashMap<&str, usize> = pipeline
+                    .chain
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (n.provider_id.as_str(), i))
+                    .collect();
+                let rejected: HashSet<&str> = pipeline
+                    .rejected_cyclic
+                    .iter()
+                    .map(|n| n.provider_id.as_str())
+                    .collect();
+                let mut keyed: Vec<((u8, usize, usize), &'a HookEntry)> =
+                    eligible
+                        .into_iter()
+                        .filter_map(|(orig_idx, entry)| {
+                            let Some(ctx) = &entry.mount else {
+                                return Some(((0, orig_idx, orig_idx), entry));
+                            };
+                            let pid = ctx.provider_id.as_ref();
+                            if rejected.contains(pid) {
+                                return None;
+                            }
+                            if let Some(&r) = rank.get(pid) {
+                                return Some(((1, r, orig_idx), entry));
+                            }
+                            if ctx.explicit_mounts || Arc::ptr_eq(&ctx.mount_table, table) {
+                                return None;
+                            }
+                            if ctx.mount_table.pipeline(&mp).is_some_and(|p| {
+                                p.rejected_cyclic.iter().any(|n| n.provider_id == pid)
+                            }) {
+                                return None;
+                            }
+                            Some(((2, orig_idx, orig_idx), entry))
+                        })
+                        .collect();
+                keyed.sort_by_key(|(k, _)| *k);
+                keyed.into_iter().map(|(_, e)| e).collect()
+            }
+            Some(ResolvedMount::FanOut(fan_out)) => {
+                let rank: HashMap<&str, usize> = fan_out
+                    .providers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (n.provider_id.as_str(), i))
+                    .collect();
+                let mut keyed: Vec<((u8, usize, usize), &'a HookEntry)> = eligible
+                    .into_iter()
+                    .filter_map(|(orig_idx, entry)| {
+                        let Some(ctx) = &entry.mount else {
+                            return Some(((0, orig_idx, orig_idx), entry));
+                        };
+                        let pid = ctx.provider_id.as_ref();
+                        if let Some(&r) = rank.get(pid) {
+                            return Some(((1, r, orig_idx), entry));
+                        }
+                        if ctx.explicit_mounts || Arc::ptr_eq(&ctx.mount_table, table) {
+                            return None;
+                        }
+                        Some(((2, orig_idx, orig_idx), entry))
+                    })
+                    .collect();
+                keyed.sort_by_key(|(k, _)| *k);
+                keyed.into_iter().map(|(_, e)| e).collect()
+            }
+            Some(ResolvedMount::Exclusive(_)) => eligible
+                .into_iter()
+                .filter(|(_, e)| e.mount.is_none())
+                .map(|(_, e)| e)
+                .collect(),
+            None => eligible
+                .into_iter()
+                .filter(|(_, e)| !e.mount.as_ref().is_some_and(|ctx| ctx.explicit_mounts))
+                .map(|(_, e)| e)
+                .collect(),
+        }
+    }
     pub fn of_hooks(hooks: impl IntoIterator<Item = Arc<dyn NativeHook>>) -> Self {
         Self::new(hooks.into_iter().map(HookEntry::new).collect())
     }
@@ -359,38 +522,61 @@ impl HookChain {
         self.entries.is_empty()
     }
     fn matching(&self, pt: HookPoint) -> impl Iterator<Item = &Arc<dyn NativeHook>> {
-        self.entries
-            .iter()
-            .filter(move |e| e.handles(pt))
+        self.ordered_entries_for(pt.name(), move |e| e.handles(pt))
+            .into_iter()
             .map(HookEntry::hook)
     }
     pub fn handles(&self, pt: HookPoint) -> bool {
         self.matching(pt).next().is_some()
     }
     pub fn observes(&self, live: bool) -> bool {
-        self.entries.iter().any(|e| e.observes(live))
+        self.entries.iter().any(|e| {
+            e.events
+                && (!live || e.live_events)
+                && e.scoped_hook.as_ref().map_or_else(
+                    || {
+                        e.handles(HookPoint::EventObserve)
+                            && self.mount_allows(e, HookPoint::EventObserve.name())
+                    },
+                    |h| h.observes(&|n| e.admits(n) && self.mount_allows(e, n)),
+                )
+        })
     }
     pub fn dispatch_event(&self, env: &Envelope) {
         self.enqueue_scoped_events(env);
         self.dispatch_legacy_event(env);
     }
     pub fn enqueue_scoped_events(&self, env: &Envelope) -> bool {
-        let mut legacy = false;
-        for e in self.entries.iter().filter(|e| e.observes(env.seq.0 == 0)) {
+        let live = env.seq.0 == 0;
+        let legacy = !self
+            .ordered_entries_for(HookPoint::EventObserve.name(), |e| {
+                e.events
+                    && (!live || e.live_events)
+                    && e.scoped_hook.is_none()
+                    && e.handles(HookPoint::EventObserve)
+            })
+            .is_empty();
+        for e in self.entries.iter().filter(|e| {
+            e.events
+                && (!live || e.live_events)
+                && e.scoped_hook
+                    .as_ref()
+                    .is_some_and(|h| h.observes(&|n| e.admits(n) && self.mount_allows(e, n)))
+        }) {
             if let Some(h) = &e.scoped_hook {
-                h.observe(env, &|n| e.admits(n));
-            } else {
-                legacy = true;
+                h.observe(env, &|n| e.admits(n) && self.mount_allows(e, n));
             }
         }
         legacy
     }
     pub fn dispatch_legacy_event(&self, env: &Envelope) {
-        for e in self
-            .entries
-            .iter()
-            .filter(|e| e.scoped_hook.is_none() && e.observes(env.seq.0 == 0))
-        {
+        let live = env.seq.0 == 0;
+        for e in self.ordered_entries_for(HookPoint::EventObserve.name(), |e| {
+            e.scoped_hook.is_none()
+                && e.events
+                && (!live || e.live_events)
+                && e.handles(HookPoint::EventObserve)
+        }) {
             e.hook.on_event(env);
         }
     }
@@ -404,6 +590,15 @@ impl HookChain {
             if !e.admits(HookPoint::PermissionAsk.name()) {
                 return None;
             }
+        }
+        let entries = if self.has_mount_resolution(HookPoint::PermissionAsk.name()) {
+            self.ordered_entries_for(HookPoint::PermissionAsk.name(), |e| {
+                e.handles(HookPoint::PermissionAsk)
+            })
+        } else {
+            self.entries.iter().collect()
+        };
+        for e in entries {
             b.extend_from_slice(&e.hook.permission_identity()?);
         }
         Some(Sha256::digest(b).into())
@@ -443,8 +638,17 @@ impl HookChain {
     chain_dispatch! { notify
         pub async fn compaction_after(input: NativeCompactionAfterInput) [CompactionAfter, "compaction.after"] |h| h.compaction_after(input.clone());
         pub async fn session_start(session: SessionId) [SessionStart, "session.start"] |h| h.session_start(NativeSessionLifecycleInput { session });
-        pub async fn session_end(session: SessionId) [SessionEnd, "session.end"] |h| h.session_end(NativeSessionLifecycleInput { session });
         pub async fn provider_attempt(input: NativeProviderAttemptObservation) [ProviderAttempt, "provider.attempt"] |h| h.provider_attempt(input.clone());
+    }
+    pub async fn session_end(&self, session: SessionId) {
+        for entry in &self.entries {
+            entry.hook.evict_session(session);
+        }
+        for h in self.matching(HookPoint::SessionEnd) {
+            if let Err(e) = h.session_end(NativeSessionLifecycleInput { session }).await {
+                warn_id(h.id(), "session.end", &e);
+            }
+        }
     }
     chain_dispatch! { collect_some
         pub async fn headless_run(input: NativeHeadlessRunInput) -> Vec<String> [HeadlessRun, "run.headless"] |h| h.headless_run(input.clone());
@@ -535,11 +739,9 @@ impl HookChain {
         req: &mut crate::provider::CompletionRequest,
     ) -> chat_params::ChatParamsEdits {
         let mut st = ChatParamsState::new(req);
-        for e in self
-            .entries
-            .iter()
-            .filter(|e| e.handles(HookPoint::ChatParams))
-        {
+        for e in self.ordered_entries_for(HookPoint::ChatParams.name(), |e| {
+            e.handles(HookPoint::ChatParams)
+        }) {
             if let Some(h) = e
                 .chat_params_hook
                 .as_deref()
@@ -584,11 +786,9 @@ impl HookChain {
         wd: &Path,
     ) -> NativeToolBeforeOutcome {
         let mut shared = Arc::new(input);
-        for e in self
-            .entries
-            .iter()
-            .filter(|e| e.handles(HookPoint::ToolExecuteBefore))
-        {
+        for e in self.ordered_entries_for(HookPoint::ToolExecuteBefore.name(), |e| {
+            e.handles(HookPoint::ToolExecuteBefore)
+        }) {
             if let Some(hooks) = &e.tool_hooks {
                 for h in hooks.iter() {
                     if !h.handles(HookPoint::ToolExecuteBefore)
@@ -624,11 +824,14 @@ impl HookChain {
         }
     }
     pub fn needs_before_effects(&self, n: &str, par: bool) -> bool {
-        self.entries.iter().any(|e| {
+        self.ordered_entries_for(HookPoint::ToolExecuteBefore.name(), |e| {
             e.handles(HookPoint::ToolExecuteBefore)
-                && e.tool_hooks
-                    .as_ref()
-                    .map_or(par, |hs| hs.iter().any(|h| h.needs_before_effects(n, par)))
+        })
+        .into_iter()
+        .any(|e| {
+            e.tool_hooks
+                .as_ref()
+                .map_or(par, |hs| hs.iter().any(|h| h.needs_before_effects(n, par)))
         })
     }
     pub fn has_tool_after(&self, n: &str, eff: Option<EffectClass>) -> bool {
@@ -646,25 +849,26 @@ impl HookChain {
         eff: Option<EffectClass>,
         notices: Option<bool>,
     ) -> impl Iterator<Item = AfterEntry<'a>> {
-        self.entries
-            .iter()
-            .filter(|e| e.handles(HookPoint::ToolExecuteAfter))
-            .flat_map(move |e| {
-                let explicit = e
-                    .tool_hooks
-                    .as_deref()
-                    .into_iter()
-                    .flatten()
-                    .filter(move |h| {
-                        h.handles(HookPoint::ToolExecuteAfter) && h.matches(n, eff, notices)
-                    })
-                    .map(AfterEntry::Host);
-                e.tool_hooks
-                    .is_none()
-                    .then_some(AfterEntry::Native(&e.hook))
-                    .into_iter()
-                    .chain(explicit)
-            })
+        self.ordered_entries_for(HookPoint::ToolExecuteAfter.name(), |e| {
+            e.handles(HookPoint::ToolExecuteAfter)
+        })
+        .into_iter()
+        .flat_map(move |e| {
+            let explicit = e
+                .tool_hooks
+                .as_deref()
+                .into_iter()
+                .flatten()
+                .filter(move |h| {
+                    h.handles(HookPoint::ToolExecuteAfter) && h.matches(n, eff, notices)
+                })
+                .map(AfterEntry::Host);
+            e.tool_hooks
+                .is_none()
+                .then_some(AfterEntry::Native(&e.hook))
+                .into_iter()
+                .chain(explicit)
+        })
     }
     pub async fn tool_execute_after(&self, input: NativeToolAfterInput) -> NativeToolResult {
         self.dispatch_tool_after(input.clone(), None)
@@ -716,12 +920,11 @@ impl HookChain {
     }
     chain_dispatch! { fold_or pub async fn turn_stop(input: NativeTurnStopInput) [TurnStop, "turn.stop"]; }
     pub async fn session_close(&self, input: NativeSessionCloseInput) -> Result<(), HostError> {
-        for h in self
-            .matching(HookPoint::SessionClose)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-        {
+        let mut hooks: Vec<_> = self.matching(HookPoint::SessionClose).collect();
+        if !self.has_mount_resolution(HookPoint::SessionClose.name()) {
+            hooks.reverse();
+        }
+        for h in hooks {
             h.session_close(input.clone()).await?;
         }
         Ok(())
@@ -737,7 +940,7 @@ impl HookChain {
         first.map_or(Ok(()), Err)
     }
     pub fn declares(&self, pt: &str) -> bool {
-        self.entries.iter().any(|e| e.declares(pt))
+        !self.ordered_entries_for(pt, |e| e.declares(pt)).is_empty()
     }
     #[cfg(test)]
     pub(crate) async fn invoke_declared(&self, pt: &str, input: Value) -> Option<Value> {
@@ -749,7 +952,11 @@ impl HookChain {
         pt: &str,
         input: Value,
     ) -> Option<Value> {
-        for e in self.entries.iter().rev().filter(|e| e.declares(pt)) {
+        let mut entries = self.ordered_entries_for(pt, |e| e.declares(pt));
+        if !self.has_mount_resolution(pt) {
+            entries.reverse();
+        }
+        for e in entries {
             let r = match &e.scoped_hook {
                 Some(h) => h.invoke_declared(session, pt, input.clone()).await,
                 None => e.hook.invoke_declared(pt, input.clone()).await,

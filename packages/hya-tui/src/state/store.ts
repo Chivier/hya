@@ -64,7 +64,11 @@ export const builtinModes: readonly PermissionModeInfo[] = [
   { id: "dont_ask", title: "Don't ask", description: "Reject actions that require prompting.", source: "builtin" },
   { id: "bypass", title: "Bypass", description: "Skip permission prompts. Policy controls explicit denials.", source: "builtin" },
 ]
-export const canonicalMode = (m: string) => !m || m === "manual" ? defaultMode : m === "yolo" ? "bypass" : m
+// Keep the bundle ID on the wire and use the same short name on every surface.
+const autoMode = "hya/auto-review/auto"
+export const modeWireId = (id: string) => id === "auto" || id === "Auto" ? autoMode : id
+const modeName = (id: string) => modeWireId(id) === autoMode ? "Auto" : id
+export const canonicalMode = (m: string) => !m || m === "manual" ? defaultMode : m === "yolo" ? "bypass" : modeName(m)
 export const effectiveMode = (s: { selected?: { permissionMode?: string }; pendingMode?: string }) => (s.selected ? s.selected.permissionMode : s.pendingMode) || defaultMode
 const listedModes = (l: readonly PermissionModeInfo[]) => !l.length ? builtinModes : [...builtinModes.flatMap((m) => l.find((r) => r.id === m.id) ?? l.find((r) => canonicalMode(r.id) === m.id) ?? []), ...l.filter((r) => r.id && !builtinModes.some((b) => b.id === canonicalMode(r.id)))]
 export const modeCycle = (l: readonly PermissionModeInfo[]) => [...new Set(listedModes(l).map((m) => m.id))]
@@ -75,7 +79,7 @@ export { isShiftTab }
 export const confirmKey = (k: KeyLike, c: ModeConfirm, cycle: readonly string[]): { type: "confirm" | "cancel" | "pass" } | { type: "advance"; mode: string } => !k.ctrl && !k.meta && !k.shift && isEnter(k) ? { type: "confirm" } : k.name === "escape" ? { type: "cancel" } : isShiftTab(k) ? (() => { const n = nextMode(c.target, cycle); return canonicalMode(n) === canonicalMode(c.from) ? { type: "cancel" } : { type: "advance", mode: n } })() : { type: "pass" }
 export const modeDisplay = (mode: string, l: readonly PermissionModeInfo[]): { text: string; tone: "normal" | "error" | "accent" } => { const id = canonicalMode(mode); return id === defaultMode ? { text: defaultMode, tone: "normal" } : id === "bypass" ? { text: "⚠ bypass", tone: "error" } : { text: l.find((r) => r.id === id)?.title || builtinModes.find((r) => r.id === id)?.title || id, tone: "accent" } }
 export const modeNotice = (mode: string, l: readonly PermissionModeInfo[]) => { const id = canonicalMode(mode), t = l.find((r) => r.id === id)?.title; return `Permission mode → ${id !== defaultMode && id !== "bypass" && t && t !== id ? `${t} (${id})` : id}` }
-export const modeRows = (l: readonly PermissionModeInfo[], cur: string): PickerRow[] => { const eff = canonicalMode(cur); return listedModes(l).map((m) => ({ id: m.id, label: m.title || m.id, tag: m.source || "", detail: m.description ?? "", current: canonicalMode(m.id) === eff })) }
+export const modeRows = (l: readonly PermissionModeInfo[], cur: string): PickerRow[] => { const eff = canonicalMode(cur); return listedModes(l).map((m) => ({ id: m.id, label: m.id === autoMode ? modeName(m.id) : m.title || m.id, tag: m.id === autoMode ? "bundle" : m.source || "", detail: m.description ?? "", current: canonicalMode(m.id) === eff })) }
 
 export const noProjectStatus = "No project is open · choose a project or start a temporary session"
 const trimSlashes = (p: string) => p.length > 1 ? p.replace(/\/+$/, "") || "/" : p
@@ -453,7 +457,7 @@ export function startupLines(input: StartupInput, opts: { resources: "compact" |
     skills: input.skills ? { title: "[Skills]", items: input.skills.map((sk) => ({ name: sk.name, group: skillGroup(sk, env) })), problems: (input.skillDiagnostics ?? []).map((d) => `${tildeHome(d.message, env)} · /skills`) } : undefined,
     commands: input.commands ? { title: "[Slash commands]", items: input.commands.filter((c) => (c.source ?? "command") === "command").map((c) => ({ name: `/${c.name.replace(/^\//, "")}`, group: c.scope && c.scope !== "builtin" ? `${c.scope} commands` : "commands", detail: c.description })), problems: [...(input.commandDiagnostics ?? []).map((d) => tildeHome(d.message, env)), ...(input.shadowedCommands ?? []).map((c) => `/${c.name}: the TUI's own /${c.name} hides this ${c.scope ? `${c.scope} ` : ""}command; rename its file to run it`)] } : undefined,
     mcp: input.mcp ? { title: "[MCP]", items: input.mcp.map((s) => ({ name: s.name, group: "servers", detail: [ms(s), s.tools?.length ? `${s.tools.length} tools` : ""].filter(Boolean).join(" · "), ...(ms(s) === "desired" ? { note: "(connecting)" } : ms(s) === "disconnected" ? { note: "(disconnected)" } : {}) })), problems: input.mcp.flatMap((s) => s.authRequired ? [`${s.name}: needs login · /mcp to connect`] : ms(s) === "failed" ? [`${s.name}: failed${s.error ? `: ${s.error}` : ""} · /mcp to fix`] : []) } : undefined,
-    bundles: input.bundles ? { title: "[Bundles]", items: input.bundles.filter((b) => b.state !== "unreadable").map((b) => ({ name: b.id, group: b.scope ?? "bundles", detail: [b.version, b.state].filter(Boolean).join(" · "), ...(b.state === "disabled" || b.enabled === false ? { note: "(disabled)" } : b.state === "shadowed" ? { note: "(shadowed)" } : b.state === "inactive" ? { note: "(inactive)" } : {}) })), problems: input.bundles.flatMap((b) => b.state === "unreadable" ? [`${b.id}: unreadable${b.error ? `: ${b.error}` : ""} · /bundles`] : b.state === "inactive" ? [`${b.id}: inactive${b.error ? ` (${b.error})` : ""} · /bundles`] : []) } : undefined,
+    bundles: input.bundles ? { title: "[Bundles]", items: input.bundles.filter((b) => b.state !== "unreadable").map((b) => ({ name: b.id, group: b.scope ?? "bundles", detail: [b.version, b.state].filter(Boolean).join(" · "), ...(b.state === "disabled" || b.enabled === false ? { note: "(disabled)" } : b.state === "shadowed" ? { note: "(shadowed)" } : b.state === "inactive" ? { note: "(inactive)" } : b.state === "failed" ? { note: "(failed)" } : {}) })), problems: input.bundles.flatMap((b) => b.state === "unreadable" || b.state === "failed" ? [`${b.id}: ${b.state}${b.error ? `: ${b.error}` : ""} · /bundles`] : b.state === "inactive" ? [`${b.id}: inactive${b.error ? ` (${b.error})` : ""} · /bundles`] : []) } : undefined,
     extensions: input.extensions || input.extensionsError ? { title: "[Extensions]", items: (input.extensions ?? []).filter((e) => e.state !== "failed" && e.state !== "blocked").map((e) => ({ name: e.id, group: "extensions", detail: [e.version, e.state].filter(Boolean).join(" · "), ...(e.state === "disabled" ? { note: "(disabled)" } : e.state === "starting" ? { note: "(starting)" } : {}) })), problems: [...(input.extensionsError ? [input.extensionsError] : []), ...(input.extensions ?? []).flatMap((e) => e.state === "failed" || e.state === "blocked" ? [`${e.id}: ${e.state}${e.reason ? `: ${e.reason}` : ""} · /extensions`] : e.warnings.map((w) => `${e.id}: ${w}`))] } : undefined,
   }
   const lines: { text: string; tone: LineTone; label?: string }[] = input.notices.map((text) => ({ text, tone: "warning" }))
@@ -559,7 +563,29 @@ export class TranscriptOverlay {
     }
   }
   prune(projection: MessageInfo[]) { for (const m of projection) if (m.finish) this.byId.delete(m.id) }
-  messages(projection = emptyProjection): MessageInfo[] { if (!this.byId.size) return projection; const out = projection.map((r) => { const live = this.byId.get(r.id); return live && !r.finish ? publishMessage(live, r) : r }), ids = new Set(projection.map((r) => r.id)); for (const [id, live] of this.byId) if (!ids.has(id)) out.push(publishMessage(live, undefined)); return out }
+  messages(projection = emptyProjection): MessageInfo[] {
+    if (!this.byId.size) return projection
+    // Preserve the projection's positions. Only the live rows can add IDs or change markers.
+    const base = transcriptIndex(projection), out = projection.slice(), appended = new Map<string, number>()
+    let markers = base.markers, shells = base.shells
+    for (const [id, live] of this.byId) {
+      const at = base.position(id), row = at === undefined ? undefined : projection[at]
+      if (row?.finish) continue
+      const next = publishMessage(live, row)
+      if (at === undefined) appended.set(id, out.length)
+      out[at ?? out.length] = next
+      shells += Number(isShellStart(next)) - Number(isShellStart(row))
+      const marker = isHistoryMarker(next)
+      if (marker !== markers.has(id)) {
+        if (markers === base.markers) markers = new Set(markers)
+        if (marker) markers.add(id)
+        else markers.delete(id)
+      }
+    }
+    const position = appended.size ? (id: string) => appended.get(id) ?? base.position(id) : base.position
+    Object.defineProperty(out, liveIndex, { value: { position, markers, shells } satisfies TranscriptIndex })
+    return out
+  }
   lastMessageId(projection: MessageInfo[]) { const ids = new Set(projection.map((m) => m.id)); let last = projection.at(-1)?.id ?? ""; for (const id of this.byId.keys()) if (!ids.has(id)) last = id; return last }
   private msg(id: string, role: string | undefined) { let m = this.byId.get(id); if (!m) { m = { id, role, parts: new Map(), dirtyParts: new Set() }; this.byId.set(id, m) }; return m }
   private part(mid: string, pid: string) { const m = this.byId.get(mid), part = m?.parts.get(pid); return m && part ? { m, part } : undefined }
@@ -711,27 +737,62 @@ export const lastReplyText = (views: readonly MessageView[]) => { for (let i = v
 export const speakerLabel = (v: MessageView) => v.role !== "assistant" ? v.role : v.model ? `${v.agent || "assistant"} · ${v.model}` : v.agent || "assistant"
 /** Whether `next` continues `view`'s run: both model output with the same `agent · model` label. */
 export const sameRun = (view: MessageView, next: MessageView) => { const out = (r: Role) => r !== "user" && r !== "system" && r !== "divider"; return out(view.role) && out(next.role) && speakerLabel(view) === speakerLabel(next) }
-export function transcriptViews(state: AppState): MessageView[] {
+// Divider views keep their identity while their source does, so a window can reuse its entries.
+const dividerViews = new WeakMap<object, MessageView>()
+const cachedDividerView = (key: object, d: { id: string; text: string }, tone?: "warning") => {
+  const v = dividerViews.get(key), b = v?.blocks[0]
+  if (v && v.id === d.id && b?.kind === "text" && b.text === d.text) return v
+  const next = tone ? { ...dividerView(d), tone } : dividerView(d); dividerViews.set(key, next); return next
+}
+const isHistoryMarker = (m: MessageInfo) => m.role === "ROLE_SYSTEM" && Boolean(m.parts?.some((p) => p.text?.text?.startsWith(compactedMarker)))
+const isShellStart = (m?: MessageInfo) => m?.role === "ROLE_USER" && m.parts?.[0]?.text?.text === shellMarker
+interface TranscriptIndex { position: (id: string) => number | undefined; markers: Set<string>; shells: number }
+// Live snapshots carry their index through reactive wrappers. Keep caller-owned projections untouched.
+const liveIndex = Symbol("transcriptIndex")
+const projectionIndexes = new WeakMap<readonly MessageInfo[], TranscriptIndex & { length: number }>()
+function transcriptIndex(rows: readonly MessageInfo[] & { [liveIndex]?: TranscriptIndex }): TranscriptIndex {
+  if (rows[liveIndex]) return rows[liveIndex]
+  const cached = projectionIndexes.get(rows)
+  if (cached?.length === rows.length) return cached
+  const ids = new Map<string, number>(), markers = new Set<string>()
+  let shells = 0
+  for (let i = 0; i < rows.length; i++) {
+    const m = rows[i]!
+    if (!ids.has(m.id)) ids.set(m.id, i)
+    if (isHistoryMarker(m)) markers.add(m.id)
+    if (isShellStart(m)) shells++
+  }
+  const index = { length: rows.length, position: (id: string) => ids.get(id), markers, shells }
+  projectionIndexes.set(rows, index)
+  return index
+}
+
+// A divider anchored before the window stays hidden. A missing anchor still appends at the end.
+function transcriptTail(state: AppState, start: number, index: TranscriptIndex, anchored: ReadonlySet<string>): MessageView[] {
+  const offscreen = (id: string) => (index.position(id) ?? start) < start
   const session = state.selected, fallback = { agent: session?.agent ?? "", model: session ? modelReference(session) : "" }
   const messages = state.mergedTranscript
   const pendingShell = state.pendingShell?.session === session?.id ? state.pendingShell?.text : undefined
   const hasShell = state.shellCommands.size > 0 || pendingShell !== undefined, hasCmdDisplay = state.commandDisplay.size > 0
   const commands = hasShell ? new Map(state.shellCommands) : state.shellCommands
-  let pendingUser = -1
-  if (pendingShell !== undefined) { const last = messages.findLastIndex((m) => roleMap[m.role] === "user"), reply = messages[last + 1]; if (messages[last]?.parts?.map((p) => p.text?.text ?? "").join("") === shellMarker && !(reply && commands.has(reply.id))) { pendingUser = last; if (reply) (commands as Map<string, string>).set(reply.id, pendingShell) } }
   const markerAt = (i: number) => { const m = messages[i]; return m !== undefined && roleMap[m.role] === "user" && m.parts?.map((p) => p.text?.text ?? "").join("") === shellMarker }
-  const views = new Array<MessageView>(messages.length)
+  let pendingUser = -1
+  if (pendingShell !== undefined) {
+    let last = messages.length - 1; while (last >= Math.max(0, start - 1) && roleMap[messages[last]!.role] !== "user") last--
+    const reply = messages[last + 1]; if (last >= start - 1 && markerAt(last) && !(reply && commands.has(reply.id))) { pendingUser = last; if (reply) (commands as Map<string, string>).set(reply.id, pendingShell) }
+  }
+  const views = new Array<MessageView>(Math.max(0, messages.length - start))
   let hasHistoryMarker = false, hasUser = false
-  for (let i = 0; i < messages.length; i++) {
+  for (let i = start; i < messages.length; i++) {
     const m = messages[i]!, v = messageView(m, fallback, hasShell ? commands.get(m.id) : undefined, hasShell ? (commands.has(m.id) || markerAt(i - 1)) : markerAt(i - 1))
-    views[i] = v
+    views[i - start] = v
     if (v.role === "user") hasUser = true
     else if (v.compaction || v.handoffGeneration !== undefined) hasHistoryMarker = true
   }
-  const shown = hasUser && (hasShell || hasCmdDisplay || messages.some((m) => roleMap[m.role] === "user" && m.parts?.[0]?.text?.text === shellMarker)) ? views.map((v, i) => {
+  const shown = hasUser && (hasShell || hasCmdDisplay || index.shells) ? views.map((v, j) => {
     if (v.role !== "user") return v
-    const inv = state.commandDisplay.get(v.id), next = messages[i + 1], known = i === pendingUser ? pendingShell : next ? commands.get(next.id) : undefined
-    const text = v.blocks.length === 1 && v.blocks[0]!.kind === "text" ? v.blocks[0]!.text : undefined, nextTool = views[i + 1]?.role === "assistant" ? views[i + 1]!.blocks.find((b) => b.kind === "tool") : undefined
+    const i = start + j, inv = state.commandDisplay.get(v.id), next = messages[i + 1], known = i === pendingUser ? pendingShell : next ? commands.get(next.id) : undefined
+    const text = v.blocks.length === 1 && v.blocks[0]!.kind === "text" ? v.blocks[0]!.text : undefined, nextTool = views[j + 1]?.role === "assistant" ? views[j + 1]!.blocks.find((b) => b.kind === "tool") : undefined
     const replace = inv ?? ((known ?? (text === shellMarker && nextTool?.kind === "tool" ? nextTool.card.command : undefined)) !== undefined ? `!${known ?? (nextTool as Extract<Block, { kind: "tool" }>).card.command}` : undefined)
     if (replace === undefined) return v; const c = userWrapCache.get(v); if (c?.key === replace) return c.view
     const r = { ...v, blocks: [{ kind: "text" as const, id: v.blocks[0]?.id ?? v.id, text: replace }] }; userWrapCache.set(v, { key: replace, view: r }); return r
@@ -742,12 +803,45 @@ export function transcriptViews(state: AppState): MessageView[] {
     let sv = steeredViews.get(v); if (!sv) steeredViews.set(v, sv = { ...v, steered: true }); return sv
   }) : list
   if (!hasHistoryMarker && !state.dividers.length && !session?.revert && !state.queued.length) return withSteers(shown)
-  const anchored = state.dividers.length ? new Set(state.dividers.flatMap((d) => d.beforeMessageId ? [d.beforeMessageId] : [])) : emptySet
-  const history = hasHistoryMarker ? shown.filter((v) => (v.compaction || v.handoffGeneration !== undefined) && !anchored.has(v.id)).map((v) => ({ id: `${v.compaction ? "compaction" : "handoff"}-${v.id}`, text: v.handoffGeneration !== undefined ? `resumed from handoff (generation ${v.handoffGeneration})` : historyCompactionText, beforeMessageId: v.id })) : []
-  const divs: readonly { id: string; text: string; afterMessageId?: string; beforeMessageId?: string }[] = history.length ? [...history, ...state.dividers] : state.dividers
+  const history = hasHistoryMarker ? shown.filter((v) => (v.compaction || v.handoffGeneration !== undefined) && !anchored.has(v.id)).map((v) => ({ key: v as object, id: `${v.compaction ? "compaction" : "handoff"}-${v.id}`, text: v.handoffGeneration !== undefined ? `resumed from handoff (generation ${v.handoffGeneration})` : historyCompactionText, beforeMessageId: v.id })) : []
+  const divs: readonly { key?: object; id: string; text: string; afterMessageId?: string; beforeMessageId?: string }[] = history.length ? [...history, ...state.dividers] : state.dividers
   const result = divs.length ? [...shown] : shown, after = new Map<unknown, string>(); let leading = 0
-  for (const d of divs) { const dv = dividerView(d), before = d.beforeMessageId ? result.findIndex((c) => c.id === d.beforeMessageId) : -1; if (before >= 0) result.splice(before, 0, dv); else if (d.afterMessageId === "") result.splice(leading++, 0, dv); else { let at = d.afterMessageId ? result.findIndex((c) => c.id === d.afterMessageId) : -1; if (at < 0) { result.push(dv); continue }; while (after.get(result[at + 1]) === d.afterMessageId) at++; after.set(dv, d.afterMessageId!); result.splice(at + 1, 0, dv) } }
-  return withSteers([...result, ...(session?.revert ? [{ ...dividerView({ id: revertIndicatorId, text: revertIndicator(session.revert) }), tone: "warning" as const }] : []), ...state.queued.filter((q) => q.state === "queued").map(queuedView)])
+  for (const d of divs) {
+    if (d.beforeMessageId && offscreen(d.beforeMessageId)) continue
+    const dv = cachedDividerView(d.key ?? d, d), before = d.beforeMessageId ? result.findIndex((c) => c.id === d.beforeMessageId) : -1
+    if (before >= 0) result.splice(before, 0, dv)
+    else if (d.afterMessageId === "") { if (start === 0) result.splice(leading++, 0, dv) }
+    else if (!d.afterMessageId || !offscreen(d.afterMessageId)) { let at = d.afterMessageId ? result.findIndex((c) => c.id === d.afterMessageId) : -1; if (at < 0) { result.push(dv); continue }; while (after.get(result[at + 1]) === d.afterMessageId) at++; after.set(dv, d.afterMessageId!); result.splice(at + 1, 0, dv) }
+  }
+  return withSteers([...result, ...(session?.revert ? [cachedDividerView(session.revert, { id: revertIndicatorId, text: revertIndicator(session.revert) }, "warning")] : []), ...state.queued.filter((q) => q.state === "queued").map(queuedView)])
+}
+const anchoredDividers = (state: AppState) => state.dividers.length ? new Set(state.dividers.flatMap((d) => d.beforeMessageId ? [d.beforeMessageId] : [])) : emptySet
+export function transcriptViews(state: AppState): MessageView[] { return transcriptTail(state, 0, transcriptIndex(state.mergedTranscript), anchoredDividers(state)) }
+
+export interface TranscriptEntry { readonly id: string; readonly view: MessageView; readonly gap: boolean; readonly footer: boolean }
+export interface TranscriptWindow { readonly entries: readonly TranscriptEntry[]; readonly total: number; readonly hidden: number }
+/**
+ * The last `windowSize` views of `transcriptViews(state)` with their run gap and footer, and the full count.
+ * Only the window's rows are mapped; rows before it are read through a per-projection index. Entries of
+ * `prev` are reused when unchanged, and `prev` itself when every entry is reused in place.
+ */
+export function transcriptWindow(state: AppState, windowSize: number, prev?: readonly TranscriptEntry[]): TranscriptWindow {
+  const messages = state.mergedTranscript, cap = Math.max(0, Math.floor(windowSize))
+  const trailing = (state.selected?.revert ? 1 : 0) + state.queued.filter((q) => q.state === "queued").length
+  const start = Math.max(0, messages.length - Math.max(0, cap - trailing))
+  const index = transcriptIndex(messages), anchored = anchoredDividers(state)
+  let markers = index.markers.size
+  for (const id of anchored) if (index.markers.has(id)) markers--
+  const tail = transcriptTail(state, start, index, anchored)
+  const views = tail.length <= cap ? tail : tail.slice(tail.length - cap)
+  let prevById: Map<string, TranscriptEntry> | undefined
+  const entries = views.map((view, i): TranscriptEntry => {
+    const gap = i > 0 && !sameRun(views[i - 1]!, view), footer = i === views.length - 1 || !sameRun(view, views[i + 1]!)
+    const old = prev?.[i]?.id === view.id ? prev[i] : prev && (prevById ??= new Map(prev.map((e) => [e.id, e]))).get(view.id)
+    return old && old.view === view && old.gap === gap && old.footer === footer ? old : { id: view.id, view, gap, footer }
+  })
+  const total = messages.length + markers + state.dividers.length + trailing
+  return { entries: prev?.length === entries.length && entries.every((e, i) => e === prev[i]) ? prev : entries, total, hidden: total - entries.length }
 }
 export const toolExpanded = (s: Pick<AppState, "tools" | "toolToggles">, b: Extract<Block, { kind: "tool" }>, def = false) => s.toolToggles.get(b.id) ?? s.tools ?? (def || b.shell === true)
 export const reasoningExpanded = (s: Pick<AppState, "thinking" | "reasoningToggles">, id: string) => s.reasoningToggles.get(id) ?? s.thinking
@@ -1216,7 +1310,7 @@ export function createAppStore() {
     setProviderCatalog: (p: ProviderSummary[], m: ModelSummary[]) => batch(() => { set("providers", p); set("models", m) }), setSkills: (l: SkillListing) => batch(() => { set("skills", l.skills); set("skillDiagnostics", l.diagnostics) }),
     setProjects: (v: ProjectInfo[]) => { set("projects", v); set("projectsError", undefined) },
     setProjectsFocus: (focus: boolean) => { const ls = paneLeaves(state.paneLayout.root), act = ls.find((p) => p.id === state.paneLayout.active), target = focus ? ls.find((p) => p.kind === "projects") : act?.kind === "projects" ? ls.find((p) => p.kind === "composer") : undefined; if (target) set("paneLayout", { ...state.paneLayout, active: target.id }) },
-    completionContext: (): CompletionContext => ({ panes: paneLeaves(state.paneLayout.root).map(({ id, kind }) => ({ id, kind })), layoutContainers: paneNodes(state.paneLayout.root).flatMap((n) => n.type === "pane" ? [] : [{ id: n.id, children: n.children.map((c) => c.node.id), removable: paneLeaves(n).every((p) => p.kind !== "conversation" && p.kind !== "composer") }]), backendCommands: state.backendCommands.map((c) => c.name), models: state.models.map((m) => m.id), sessions: state.sessions.map((s) => ({ id: s.id, title: s.title })), interactions: state.interactions.map((i) => i.id), agents: state.agents.map((a) => a.name), apiOperations: apiOperationNames, permissionModes: modeCycle(state.permissionModes), webTab: state.webTab }),
+    completionContext: (): CompletionContext => ({ panes: paneLeaves(state.paneLayout.root).map(({ id, kind }) => ({ id, kind })), layoutContainers: paneNodes(state.paneLayout.root).flatMap((n) => n.type === "pane" ? [] : [{ id: n.id, children: n.children.map((c) => c.node.id), removable: paneLeaves(n).every((p) => p.kind !== "conversation" && p.kind !== "composer") }]), backendCommands: state.backendCommands.map((c) => c.name), models: state.models.map((m) => m.id), sessions: state.sessions.map((s) => ({ id: s.id, title: s.title })), interactions: state.interactions.map((i) => i.id), agents: state.agents.map((a) => a.name), apiOperations: apiOperationNames, permissionModes: modeCycle(state.permissionModes).map(modeName), webTab: state.webTab }),
   }
 }
 export type AppStore = ReturnType<typeof createAppStore>

@@ -1,4 +1,4 @@
-// A scenario for `bun run dev` in the hya repo (docs/contributing/tui-dev.md):
+// A scenario for `bun run dev` in the hya repo (docs/developers/contributing.md#tui-development):
 // `task` cards that embed a child session's transcript. Each prompt starts a
 // child session, streams its work, and finishes the card.
 import { defineScenario } from "@hya/tui-dev";

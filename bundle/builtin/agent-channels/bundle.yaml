@@ -65,7 +65,7 @@ mounts:
     - point: hya.hook/turn.admit
       topology: pipeline
       mode: scoped
-    - point: hya.hook/headless.run
+    - point: hya.hook/run.headless
       topology: pipeline
       mode: scoped
     - point: hya.hook/session.end

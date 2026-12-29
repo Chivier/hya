@@ -289,7 +289,11 @@ fn http_client(
             .map_err(|e| McpError::Io(format!("invalid header name `{k}`: {e}")))?;
         let val = reqwest::header::HeaderValue::try_from(v.as_str())
             .map_err(|e| McpError::Io(format!("invalid value for header `{k}`: {e}")))?;
-        map.append(name, val);
+        if map.append(name, val) {
+            return Err(McpError::Io(format!(
+                "header `{k}` is set more than once (names ignore case)"
+            )));
+        }
     }
     let base = base.clone();
     reqwest::Client::builder()
@@ -405,7 +409,8 @@ impl HttpTransport {
                         }
                     }
                 } else if let Some(parsed) = sse_response(&ev)
-                    && let Some(tx) = stream_pending.take(parsed.id)
+                    && let Some(id) = parsed.id.as_u64()
+                    && let Some(tx) = stream_pending.take(id)
                 {
                     let _ = tx.send(response_result(parsed, false));
                 }
@@ -600,7 +605,9 @@ mod tests {
             for _ in 0..2 {
                 let request: JsonRpcRequest =
                     serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-                sw.write_all(reply(request.id).as_bytes()).await.unwrap();
+                sw.write_all(reply(request.id.as_u64().unwrap()).as_bytes())
+                    .await
+                    .unwrap();
             }
         });
         for _ in 0..2 {

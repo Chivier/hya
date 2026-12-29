@@ -387,6 +387,12 @@
             "null"
           ]
         },
+        "disable_thinking_on_off": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "max_tokens_field": {
           "anyOf": [
             {
