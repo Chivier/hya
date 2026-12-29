@@ -1,0 +1,42 @@
+---
+import PageTitle from '@astrojs/starlight/components/PageTitle.astro';
+
+const { sidebar, entry } = Astro.locals.starlightRoute;
+const section = sidebar.find((group) =>
+  group.type === 'link' ? group.isCurrent : group.entries.some((item) => item.type === 'link' && item.isCurrent)
+);
+const label = section?.label ?? (entry.id.startsWith('developers/') ? 'Developers' : '');
+---
+
+{label && <div class="section-label" data-pagefind-ignore>{label}</div>}
+<div class="title-row">
+  <PageTitle />
+  {entry.body && (
+    <button class="copy-page" type="button" data-pagefind-ignore
+      data-markdown={entry.body} title="Copy this page as Markdown">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+        stroke-width="1.65" stroke-linejoin="round" aria-hidden="true">
+        <rect x="8" y="3" width="8" height="5" rx="1.5" />
+        <path d="M8 5H6a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/>
+      </svg>
+      <span aria-live="polite">Copy page</span>
+    </button>
+  )}
+</div>
+
+<script>
+  for (const button of document.querySelectorAll<HTMLButtonElement>('.copy-page[data-markdown]')) {
+    const label = button.querySelector('span')!;
+    let reset: number;
+    button.addEventListener('click', async () => {
+      window.clearTimeout(reset);
+      try {
+        await navigator.clipboard.writeText(button.dataset.markdown!);
+        label.textContent = 'Copied!';
+      } catch {
+        label.textContent = 'Copy failed';
+      }
+      reset = window.setTimeout(() => { label.textContent = 'Copy page'; }, 2200);
+    });
+  }
+</script>

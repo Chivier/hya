@@ -25,10 +25,10 @@
     tab.addEventListener('click', () => {
       installTabs.forEach((t) => {
         t.classList.remove('active');
-        t.setAttribute('aria-selected', 'false');
+        t.setAttribute('aria-pressed', 'false');
       });
       tab.classList.add('active');
-      tab.setAttribute('aria-selected', 'true');
+      tab.setAttribute('aria-pressed', 'true');
       tab.closest('.install-wrap').classList.toggle('has-choices', tab.hasAttribute('data-choices'));
       if (heroCmd) heroCmd.textContent = tab.getAttribute('data-cmd');
     });
@@ -72,35 +72,132 @@
     });
   });
 
-  // Theme toggle
-  const themeToggle = document.getElementById('themeToggle');
-  if (themeToggle) {
-    themeToggle.addEventListener('click', () => {
-      const dark = root.getAttribute('data-theme') !== 'dark';
-      if (dark) root.setAttribute('data-theme', 'dark');
-      else root.removeAttribute('data-theme');
-      store('hya:theme', dark ? 'dark' : 'light');
+  // Blog category filter tabs
+  const blogFilters = document.querySelectorAll('.blog-filter-btn');
+  if (blogFilters.length) {
+    const items = document.querySelectorAll('[data-blog-item]');
+    const empty = document.getElementById('blogEmpty');
+    blogFilters.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cat = btn.dataset.blogFilter || 'all';
+        blogFilters.forEach((b) => {
+          const on = b === btn;
+          b.classList.toggle('active', on);
+          b.setAttribute('aria-selected', String(on));
+        });
+        let shown = 0;
+        items.forEach((el) => {
+          const match = cat === 'all' || el.dataset.category === cat;
+          el.hidden = !match;
+          if (match) shown++;
+        });
+        if (empty) empty.hidden = shown > 0;
+      });
     });
   }
 
-  // Language toggle (EN / 中); the head script picked the initial language
-  const langBtns = document.querySelectorAll('.lang-btn');
+  const theme = document.querySelector('.theme-picker select');
+  if (theme) {
+    const system = matchMedia('(prefers-color-scheme: dark)');
+    try {
+      const saved = localStorage.getItem('hya:theme');
+      if (saved === 'dark' || saved === 'light') theme.value = saved;
+    } catch {}
+    const applyTheme = () => {
+      const dark = theme.value === 'dark' || (theme.value === 'auto' && system.matches);
+      if (dark) root.dataset.theme = 'dark';
+      else root.removeAttribute('data-theme');
+    };
+    theme.addEventListener('change', () => {
+      store('hya:theme', theme.value);
+      applyTheme();
+    });
+    system.addEventListener('change', applyTheme);
+    applyTheme();
+  }
+
+  const search = document.getElementById('docs-search');
+  if (search) {
+    const trigger = document.querySelector('.search-trigger');
+    const input = search.querySelector('input');
+    const list = search.querySelector('.search-results');
+    const zh = () => root.lang === 'zh-CN';
+    if (/Mac|iPhone|iPad/.test(navigator.platform)) trigger.querySelector('kbd').textContent = '⌘ K';
+    const open = () => {
+      input.placeholder = zh() ? '搜索 Hya 文档…' : 'Search Hya docs…';
+      search.showModal();
+      input.select();
+    };
+    trigger.addEventListener('click', open);
+    document.addEventListener('keydown', (event) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        open();
+      }
+    });
+    search.addEventListener('click', (event) => {
+      if (event.target === search && !search.matches(':hover')) search.close();
+    });
+    input.addEventListener('keydown', (event) => {
+      if (event.isComposing) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        search.close();
+      } else if (event.key === 'Enter') {
+        event.preventDefault();
+        list.querySelector('a')?.click();
+      } else if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        list.querySelector('a')?.focus();
+      }
+    });
+
+    let timer, generation = 0;
+    input.addEventListener('input', () => {
+      clearTimeout(timer);
+      const current = ++generation;
+      const query = input.value.trim();
+      list.textContent = query ? (zh() ? '正在搜索…' : 'Searching…') : '';
+      if (!query) return;
+      timer = setTimeout(async () => {
+        try {
+          const index = await import('./docs/pagefind/pagefind.js');
+          const { results } = await index.search(query);
+          const hits = await Promise.all(results.slice(0, 8).map(hit => hit.data()));
+          if (current !== generation) return;
+          list.replaceChildren();
+          if (!hits.length) list.textContent = zh() ? '没有找到相关文档' : 'No matching pages';
+          for (const hit of hits) {
+            const link = document.createElement('a');
+            link.href = hit.url;
+            link.textContent = hit.meta.title || hit.url;
+            const excerpt = document.createElement('small');
+            excerpt.textContent = hit.excerpt.replace(/<\/?mark>/g, '');
+            link.append(excerpt);
+            list.append(link);
+          }
+        } catch {
+          if (current === generation) list.textContent = zh() ? '暂时无法搜索，请浏览文档。' : 'Search unavailable. Browse the docs below.';
+        }
+      }, 140);
+    });
+  }
+
+  const language = document.querySelector('.language-picker select');
   const setLang = (lang) => {
+    if (language) language.value = lang;
     root.dataset.lang = lang;
     root.lang = lang === 'zh' ? 'zh-CN' : 'en';
-    langBtns.forEach((b) => {
-      const on = b.getAttribute('data-lang') === lang;
-      b.classList.toggle('active', on);
-      b.setAttribute('aria-pressed', String(on));
-    });
   };
   setLang(root.dataset.lang === 'zh' ? 'zh' : 'en');
-  langBtns.forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const lang = btn.getAttribute('data-lang');
-      setLang(lang);
-      store('hya:lang', lang);
-    });
+  language?.addEventListener('change', () => {
+    setLang(language.value);
+    store('hya:lang', language.value);
+    const url = new URL(location.href);
+    if (url.searchParams.has('lang')) {
+      url.searchParams.set('lang', language.value);
+      history.replaceState(history.state, '', url);
+    }
   });
 })();
 
@@ -323,12 +420,13 @@
   const range = (a, b) => a + rnd() * (b - a);
   const pick = (a) => a[Math.floor(rnd() * a.length)];
 
-  let H = 16, helpers = [], pulses = [], feed = [], clock = 0, hands = 0, feedAt = 0, turn = false;
+  const helperCount = () => stage.clientWidth < 520 ? 8 : 13;
+  let H = helperCount(), helpers = [], pulses = [], feed = [], clock = 0, hands = 0, feedAt = 0, turn = false;
   const helperName = (g) => `hya-task-${pad(g + 1)}`;
   const memberName = (g, m) => `${roles[(g + m) % 2]}-${pad(g * TEAM + m + 1)}`;
 
   function reset() {
-    H = stage.clientWidth < 560 ? 8 : 16;
+    H = helperCount();
     helpers = Array.from({ length: H }, (_, g) => ({
       g, state: 'idle', t: 0.25 + g * 0.22, queue: [], spawnT: 0, members: Array.from({ length: TEAM }, () => ({ state: 'idle', t: 0, wake: -1 })),
     }));
@@ -404,22 +502,25 @@
   const readColors = () => {
     const cs = getComputedStyle(document.documentElement);
     const v = (n) => cs.getPropertyValue(n).trim();
-    C = { run: v('--state-running'), hand: v('--compaction'), sleep: v('--muted-mono'), ink: v('--ink'), rule: v('--rule-panel') };
+    C = { run: v('--state-running'), hand: v('--state-handoff'), sleep: v('--muted-mono'), ink: v('--ink'), rule: v('--rule-panel') };
   };
   function layout() {
     const w = stage.clientWidth;
-    if ((w < 560 ? 8 : 16) !== H) reset();
+    if (helperCount() !== H) reset();
     const p = w / (H * 3 - 1);
     const top = 22, mainS = 2.2 * p;
-    const helperY = top + mainS + 3.4 * p, helperS = 1.6 * p;
-    const teamY = helperY + helperS + 2.6 * p;
-    const h = Math.ceil(teamY + 6 * p + 2);
+    // Distribute spare height between levels without stretching the nodes.
+    const minH = Math.ceil(top + 15.8 * p + 2);
+    stage.style.minHeight = minH + 'px';
+    const h = stage.clientHeight;
+    const extra = Math.max(0, h - minH);
+    const helperY = top + mainS + 3.4 * p + extra * 0.55, helperS = 1.6 * p;
+    const teamY = helperY + helperS + 2.6 * p + extra * 0.45;
     const dpr = window.devicePixelRatio || 1;
     cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
-    cv.style.height = h + 'px';
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     L = { w, h, p, top, mainS, helperY, helperS, teamY, mx: w / 2 };
-    const tops = [0, helperY - 18, teamY - 18];
+    const tops = [0, helperY - 25, teamY - 25];
     stage.querySelectorAll('.sw-depth').forEach((el) => { el.style.top = tops[+el.dataset.depth] + 'px'; });
   }
   const hx = (g) => (g * 3 + 1) * L.p;

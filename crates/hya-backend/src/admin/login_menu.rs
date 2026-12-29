@@ -4,7 +4,7 @@ use std::io::{self, IsTerminal as _, Write as _};
 
 use anyhow::{Context as _, Result, bail};
 
-use super::providers::{normalize_base_url, suggested_id, sync_running_backend};
+use super::providers::{ask_base_url, suggested_id, sync_running_backend};
 use crate::app::config;
 use crate::app::config::SavedProviderKey;
 use crate::app::provider_control::persist_provider_upsert;
@@ -175,13 +175,10 @@ fn custom_endpoint(kinds: &ProviderKinds) -> Result<(&str, String)> {
         .map(|(label, p)| (label, p.description(), label))
         .collect();
     let protocol = choose("Protocol", &protocols)?;
-    let url = loop {
-        let url = answer("Base URL (e.g. https://api.example.com/v1): ")?;
-        match normalize_base_url(url) {
-            Ok(url) => break url,
-            Err(e) => eprintln!("{e}"),
-        }
-    };
+    let url = ask_base_url(
+        "Base URL (e.g. https://api.example.com/v1): ",
+        "login cancelled",
+    )?;
     Ok((protocol, url))
 }
 
@@ -242,7 +239,8 @@ fn masked_key(prompt: &str) -> Result<String> {
     #[cfg(unix)]
     {
         let mut input = io::stdin().lock();
-        let _guard = crate::cli_io::EchoOff::new(true).context("disable terminal echo")?;
+        let _guard =
+            crate::cli_io::TerminalGuard::echo_off(true).context("disable terminal echo")?;
         let mut output = io::stderr().lock();
         write!(output, "{prompt}")?;
         output.flush()?;

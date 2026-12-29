@@ -50,6 +50,7 @@ pub(super) struct Registry {
 type Children = HashMap<OsString, u64>;
 pub(super) struct Snapshot {
     pub rev: u64,
+    pub first: bool,
     pub delta: Option<BTreeMap<PathBuf, u64>>,
     pub own: HashMap<String, (u64, FileStamp)>,
     pub poll: BTreeSet<String>,
@@ -483,6 +484,7 @@ impl Registry {
             .transpose()?;
         Ok(Snapshot {
             rev,
+            first: r.cut.is_none(),
             delta,
             own: r.own.clone(),
             poll: r.poll.clone(),

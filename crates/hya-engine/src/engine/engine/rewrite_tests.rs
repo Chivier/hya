@@ -40,6 +40,88 @@ impl SessionLog for StoredLog<'_> {
     }
 }
 
+#[tokio::test]
+async fn slow_summary_respects_turn_cancellation_and_the_run_budget() {
+    use super::turn::rewrite_host::{HostErrors, TurnModels};
+    use crate::provider::{
+        Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
+    };
+    use crate::provider_test_support::{FakeProvider, FakeStep};
+    use crate::tool::deadline::RunContext;
+    use futures::{StreamExt as _, stream};
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    struct SlowSummary(TokenUsage);
+    #[async_trait::async_trait]
+    impl Provider for SlowSummary {
+        fn id(&self) -> &str {
+            "slow"
+        }
+        fn capabilities(&self, _: &ModelRef) -> Option<Capabilities> {
+            Some(Capabilities::default())
+        }
+        async fn stream(
+            &self,
+            _: CompletionRequest,
+            session: SessionId,
+            message: MessageId,
+        ) -> Result<EventStream, ProviderError> {
+            let steps = [
+                FakeStep::Text("handoff".into()),
+                FakeStep::Usage(self.0),
+                FakeStep::Finish(hya_domain::domain::FinishReason::Stop),
+            ];
+            let events = FakeProvider::materialize(&steps, session, message);
+            Ok(stream::once(async move {
+                tokio::time::sleep(Duration::from_secs(146)).await;
+                stream::iter(events.into_iter().map(Ok))
+            })
+            .flatten()
+            .boxed())
+        }
+    }
+
+    let engine = engine().await;
+    tokio::time::pause();
+    let usage = TokenUsage {
+        output: 14,
+        ..Default::default()
+    };
+    let router = ProviderRouter::new().with(Arc::new(SlowSummary(usage)));
+    let model = ModelRef::new("slow/model");
+    let route = router.route(&model);
+    let cancel = CancellationToken::new();
+    let models = TurnModels {
+        engine: &engine,
+        depth: 0,
+        router: &router,
+        resolved: Some((&model, route.as_deref())),
+        cancel: Some(&cancel),
+        errors: &HostErrors::default(),
+    };
+    let summarize = || models.summarize_window(&model, "system", "history");
+    for budget in [None, Some(Duration::from_secs(800))] {
+        let summary = RunContext::new(budget).scope(summarize()).await.unwrap();
+        assert_eq!(summary, (Some("handoff".into()), Some(usage)));
+    }
+
+    for (budget, wait) in [(40, 10), (16, 0)] {
+        let limited = RunContext::new(Some(Duration::from_secs(budget)));
+        let start = tokio::time::Instant::now();
+        assert_eq!(limited.scope(summarize()).await.unwrap(), (None, None));
+        assert_eq!(start.elapsed().as_secs(), wait);
+    }
+
+    let mut pending = summarize();
+    assert!(futures::poll!(&mut pending).is_pending());
+    cancel.cancel();
+    assert!(matches!(
+        futures::poll!(&mut pending),
+        std::task::Poll::Ready(Ok((None, None)))
+    ));
+}
+
 struct StalledSummarizer;
 impl ModelHost for StalledSummarizer {
     fn compact_window<'a>(

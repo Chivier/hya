@@ -1,7 +1,7 @@
 //! One immutable metadata view per command. Keep the v2 resolver and package checks.
 use super::{
     Catalog, METADATA_LIMIT, OfficialPolicy, RegistryClient, atomic_json, cached_bundle_verifier,
-    check_ver, decode, qualified_id, segment, sigstore_sidecar,
+    check_ver, decode, qualified_id, segment,
 };
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -42,7 +42,7 @@ impl RegistryClient {
                 let mut signed_ref = None;
                 if signed {
                     let proof = self
-                        .bytes(&sigstore_sidecar(url), METADATA_LIMIT)
+                        .proof(url, &bytes)
                         .await?
                         .context("bundle catalog signature missing")?;
                     let (verifier, _) = cached_bundle_verifier()?;

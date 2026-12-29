@@ -1,41 +1,192 @@
 # Extending Hya
 
-You can customize almost every part of Hya—its repo rules, slash commands, tools, subagents, multi-step workflows, approval policies, HTTP APIs, and terminal UI—without forking or recompiling Hya itself.
+Customize how Hya works in a repository, connect tools, or build your own client without recompiling Hya.
 
-Most customizations take nothing more than a Markdown file or a few lines of TOML. Write code only when you need custom runtime behavior.
+[Try a slash command](#extend-command) · [Package an extension](#extend-package) · [Import a Claude Code plugin](#extend-claude)
 
 ## Choose the Lightest Tool for the Job
 
-| Goal | Mechanism | What you write | Guide |
-| --- | --- | --- | --- |
-| Connect two native plugins through a versioned contract | hya-bus | A capability provider and a session-scoped consumer | [hya-bus](hya-bus.md) |
-| Set rules that apply to **every** chat in a repo | `AGENTS.md` | Markdown in `<repo>/AGENTS.md` or `~/.config/hya/AGENTS.md` | [Context, Memory & AGENTS.md](../guide/context-and-memory.md) |
-| Share domain playbooks loaded **only when needed** | `SKILL.md` | Markdown in `.hya/skills/<name>/SKILL.md` | [Authoring Skills, Commands & Workflows](authoring-skills-and-workflows.md#writing-skills-skillmd) |
-| Save a reusable prompt shortcut like `/review-pr` | Slash Commands | Markdown template in `.hya/commands/<name>.md` | [Authoring Skills, Commands & Workflows](authoring-skills-and-workflows.md#custom-slash-commands-hyacommandsnamemd) |
-| Run a repeatable multi-agent pipeline (`plan → code → review`) | Workflows | `*.hya.md` with a `flowchart TD` graph in `.hya/workflows/` | [Authoring Skills, Commands & Workflows](authoring-skills-and-workflows.md#multi-stage-workflows-hyamd) |
-| Connect existing external tools (GitHub, DBs, browsers) | MCP Servers | `[mcp.<name>]` in `~/.config/hya/config.toml` | [Skills, Commands & MCP](../guide/skills-commands-and-mcp.md) |
-| Add custom tools, lifecycle hooks, or HTTP routes in a subprocess | Sidecar Plugins | Bun JS module or any stdio NDJSON JSON-RPC 2.0 binary | [Sidecar Plugins, Custom Tools & Hooks](plugins-and-hooks.md) |
-| Distribute agents, skills, commands, workflows, tools, CLI subcommands, or UI as one package | `.hyabundle` | `bundle.yaml` (`schema_version: 2`) or single-file `bundle.hya.md` | [Creating & Publishing Bundles](bundles.md) |
-| Add custom workspace panes, status badges, slash commands, or tool-call cards to the TUI | `@hya/tui-sdk` v2 | Sandboxed TypeScript (`tui:` in `bundle.yaml`) | [TUI Extensions (`@hya/tui-sdk`)](tui-extensions.md) |
-| Build compiled tools, projection reducers, hooks, conduits, services, or model providers | Native ABI v3 | Rust `cdylib` (`hya-bundle-sdk`, `abi_version: 3`) | [Native ABI v3 & Rust Bundle SDK](native-abi.md) |
-| Drive Hya sessions from your own web app, bot, or CLI | `hya.v2` API & `hya-sdk` | HTTP/JSON + SSE, WebSocket, gRPC, or Rust `hya-sdk` | [`hya.v2` Protocol & Client SDK](protocol-and-sdk.md) · [API Reference](../protocol/api-reference.md) |
+<div class="docs-tabs" data-label="Extension options by task">
+
+<div id="extend-prompts" data-tab="Markdown">
+
+Use Markdown for instructions, reusable prompts and multi-stage tasks.
+
+| Extension | When to use it |
+| --- | --- |
+| [`AGENTS.md`](../guide/context-and-memory.md) | Set conventions for a repository in `<repo>/AGENTS.md` or personal defaults in `~/.config/hya/AGENTS.md`. |
+| [Slash command](authoring-skills-and-workflows.md#custom-slash-commands-hyacommandsnamemd) | Turn a prompt into a shortcut such as `/review-file` with `.hya/commands/<name>.md`. |
+| [Skill](authoring-skills-and-workflows.md#writing-skills-skillmd) | Load a playbook and its supporting files on demand from `.hya/skills/<name>/SKILL.md`. |
+| [Agent script](authoring-skills-and-workflows.md#multi-stage-agent-scripts) | Hand work between agents with a script saved in a slash command. |
+
+<details class="guide-detail">
+<summary>Which instructions belong in a skill?</summary>
+
+Keep rules that apply across tasks in `AGENTS.md`. Put a detailed release checklist in a skill so Hya can load it for releases. If a reviewer needs a separate session to check the implementation, give that review its own agent in a script.
+
+</details>
+
+</div>
+
+<div id="extend-tools" data-tab="Tools">
+
+Connect an existing server or implement behavior that runs during a session.
+
+| Extension | When to use it |
+| --- | --- |
+| [MCP server](../guide/skills-commands-and-mcp.md) | Expose existing tools from a database, browser or code host through `[mcp.<name>]` in `config.toml`. |
+| [Sidecar plugin](plugins-and-hooks.md) | Add tools, HTTP routes or lifecycle hooks in a Bun module or a subprocess using newline-delimited JSON-RPC 2.0 over stdio. |
+| [Native ABI v3](native-abi.md) | Build a Rust `cdylib` with `hya-bundle-sdk` for compiled tools, projection reducers, hooks, conduits, services or model providers. |
+| [`hya-bus`](hya-bus.md) | Connect a capability provider to a session-scoped consumer through a versioned contract. |
+
+<details class="guide-detail">
+<summary>Permissions and tool hooks</summary>
+
+For approval rules, start with [Project permissions](../guide/projects-and-permissions.md). A sidecar can inspect a call in `tool.execute.before` when the decision requires custom logic. See [plugin hooks](plugins-and-hooks.md) for the request and response formats.
+
+</details>
+
+</div>
+
+<div id="extend-ui" data-tab="UI & clients">
+
+Choose where the interface runs.
+
+| Extension | When to use it |
+| --- | --- |
+| [TUI extension](tui-extensions.md) | Register sandboxed TypeScript under `tui:` in `bundle.yaml`. Use `@hya/tui-sdk` v2 to add panes, status badges, commands or tool-call cards. |
+| [Client API](protocol-and-sdk.md) | Drive sessions from a bot, CLI or application backend with `hya.v2` over HTTP/JSON, SSE, WebSocket or gRPC. |
+| [Rust client](protocol-and-sdk.md#rust-client-sdk-hya-api--direct-grpc) | Enable the `client` feature on `hya-api` for the typed HTTP/SSE SDK and generated gRPC clients. |
+
+<details class="guide-detail">
+<summary>Connecting a browser application</summary>
+
+Call the daemon from your application backend. Hya rejects direct browser requests, including WebSocket upgrades. Review [host and directory scoping](protocol-and-sdk.md#host-allowlist--directory-scoping) and the [API reference](../protocol/api-reference.md) before opening a session.
+
+</details>
+
+</div>
+
+</div>
 
 ## Start Small, Grow Only When You Need Code
 
-1. **Start with Markdown.** Most team setups need only a concise `AGENTS.md` for repo conventions, a couple of `.hya/commands/*.md` prompt shortcuts, and a `SKILL.md` for tricky subsystems like database migrations or release checklists.
-2. **Step up to Workflows (`*.hya.md`) when one agent shouldn't grade its own homework.** Declare a stage graph where a dedicated reviewer session checks the implementer's work before signing off.
-3. **Add a Sidecar Plugin when you need live code.** Use a small Bun script or a JSON-RPC 2.0 binary in any language to expose a custom tool, block dangerous shell commands in `tool.execute.before`, or adjust model parameters per turn.
-4. **Package a `.hyabundle` when you want to share or version your setup.** One deterministic `.hyabundle` file can bundle Markdown assets, MCP configs, JS or Native ABI v3 code, CLI commands, and `@hya/tui-sdk` v2 panels—ready to install from disk or publish to a static HTTPS registry.
-5. **Drop down to Native ABI v3 or `hya.v2` when building infrastructure.** Write a Rust `cdylib` against `hya-bundle-sdk` when you need zero-overhead event conduits, durable projection state, or a custom model provider; talk to `hya.v2` directly when embedding Hya inside another application.
+For a code review, start with a prompt you can run on one file. Add a script when the task needs separate sessions. Package the result when other projects need the same setup.
+
+<div class="docs-tabs" data-label="Build and share a code review extension">
+
+<div id="extend-command" data-tab="Command">
+
+In a [trusted project](../guide/projects-and-permissions.md), save this template as `.hya/commands/review-file.md`.
+
+```markdown
+---
+description: Review a file for regressions
+argument-hint: "<file>"
+---
+Review @$1 for behavior changes and missing tests.
+Report each finding with a line number and a way to reproduce it.
+Leave the file unchanged.
+```
+
+In the TUI, run `/reload-commands`, then `/review-file src/parser.rs` with a file from your project. The command should appear in autocomplete and expand `$1` to the supplied path.
+
+<details class="guide-detail">
+<summary>If the command is missing</summary>
+
+Check that the project root contains `.hya/commands/review-file.md` and the session can load project resources. A nested file such as `.hya/commands/git/review-file.md` registers as `/git/review-file`. See [command discovery](authoring-skills-and-workflows.md#command-discovery--frontmatter).
+
+</details>
+
+</div>
+
+<div id="extend-flow" data-tab="Agent script">
+
+For independent review, write a [script](authoring-skills-and-workflows.md#multi-stage-agent-scripts) with three stages.
+
+1. **Plan** the change and list the behaviors to preserve.
+2. **Implement** the change and record the tests that ran.
+3. **Review** the diff in a separate session using the plan and test results.
+
+<details class="guide-detail">
+<summary>What to pass to the reviewer</summary>
+
+Include the intended behavior, changed paths and exact test commands. Ask the reviewer to report reproducible failures. The reviewer sees only the prompt that the script gives it.
+
+</details>
+
+</div>
+
+<div id="extend-package" data-tab="Bundle">
+
+Use [Creating & Publishing Bundles](bundles.md) to put the command in a versioned package. Start with `bundle.yaml` (`schema_version: 2`) or a single-file `bundle.hya.md`.
+
+Once you have a bundle directory, replace `./my-bundle` and the example archive name with your own. Verify it before and after packing.
+
+```sh
+hya bundle verify --strict ./my-bundle
+hya bundle pack ./my-bundle ./acme-review-1.0.0.hyabundle
+hya bundle verify --strict ./acme-review-1.0.0.hyabundle
+```
+
+<details class="guide-detail">
+<summary>What else can a bundle contain?</summary>
+
+A `.hyabundle` can also carry agents, skills, MCP configuration, JavaScript or native tools, CLI commands and TUI components. Distribute it as a file or publish it to a [static registry](bundles.md#publishing-to-a-static-registry-v2-catalog).
+
+</details>
+
+</div>
+
+</div>
 
 ## First-Party Parity & Claude Code Compatibility
 
-Extensions you write have the exact same capabilities as Hya's built-in features. First-party bundles—including subagents, workflows, plan mode, and workspace sidebar panels—load through the same public [Native ABI v3](native-abi.md) and [`@hya/tui-sdk` v2](tui-extensions.md) contracts available to every bundle author. Running `hya --bare` boots the 8-tool core with zero bundles loaded so you can test or replace any higher-level capability cleanly.
+<div class="docs-tabs" data-label="Built-in features and plugin compatibility">
 
-Already built plugins for **Claude Code**? Install them directly as a Hya bundle without rewriting your skills, commands, agents, `.mcp.json`, or hooks:
+<div id="extend-builtins" data-tab="Built-in bundles">
+
+First-party bundles use the public [Native ABI v3](native-abi.md) and [TUI SDK](tui-extensions.md) contracts. To compare a regular session with the core agent and no bundles, run
+
+```sh
+hya --bare
+```
+
+<details class="guide-detail">
+<summary>What still loads in bare mode?</summary>
+
+`--bare` keeps `AGENTS.md`, disk skills, MCP servers and plugins. Combine it with `--pure` to exclude those inputs too. See [CLI options](../reference/cli.md) and [built-in tools and bundles](../reference/tools-and-bundles.md).
+
+</details>
+
+</div>
+
+<div id="extend-claude" data-tab="Claude Code">
+
+Review the plugin and its hooks before installing it. Replace the example directory with the path to the plugin.
 
 ```sh
 hya bundle install --claude ./my-claude-plugin
 ```
 
-See [Creating & Publishing Bundles](bundles.md) for how Claude Code plugin manifests and hook events map into a `.hyabundle`.
+<details class="guide-detail">
+<summary>Imported files and hook mappings</summary>
+
+Hya imports `agents/*.md`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json` and supported command hooks.
+
+| Claude Code hook | Hya event |
+| --- | --- |
+| `PreToolUse` | `tool.execute.before` |
+| `PostToolUse` | `tool.execute.after` |
+| `PreCompact` | `compaction.before` |
+| `SessionStart` | `session.start` |
+| `SessionEnd` | `session.end` |
+| `SubagentStart` | `hya/multi-agent:spawn` |
+
+See [Importing Claude Code plugins](bundles.md#importing-claude-code-plugins) for marketplace entries and custom hook aliases.
+
+</details>
+
+</div>
+
+</div>

@@ -442,8 +442,8 @@ async fn extra_jev_router_model_fallback_and_token_summary() {
 }
 
 async fn code_mode_only_with_tools_and_default() {
-    const TOOL: &str = "code-mode__run";
-    const MARKER: &str = "CODE_MODE_FILE_MARKER";
+    const TOOL: &str = "repl-mode__run";
+    const MARKER: &str = "NOTES_FILE_MARKER";
     const READ_PROGRAM: &str = "return await tools.read({ path: 'notes.txt' });";
 
     fn offered(req: &Value) -> (Vec<String>, Option<String>) {
@@ -472,6 +472,11 @@ async fn code_mode_only_with_tools_and_default() {
     env.fake.push_scripts([
         tool_step(TOOL, json!({ "script": READ_PROGRAM })),
         tool_step("read", json!({ "path": "notes.txt" })),
+        // The REPL and the stateless tool never exist together.
+        tool_step(
+            "code-mode__run",
+            json!({ "script": "return 'FORMER' + '_NAME_RAN';" }),
+        ),
         text_step("ONLY_DONE"),
     ]);
     let s1 = env.create_session().await.unwrap();
@@ -498,7 +503,9 @@ async fn code_mode_only_with_tools_and_default() {
         f1.contains("Script completed")
             && f1.contains(MARKER)
             && f1.contains("#1 L1 tools.read")
-            && f1.contains("`read` is not offered here: call it from a `code-mode__run` program")
+            && f1.contains("unknown tool: code-mode__run")
+            && !f1.contains("FORMER_NAME_RAN")
+            && f1.contains("`read` is not offered here: call it from a `repl-mode__run` program")
     );
 
     // 2. T2.51: `with_tools` mode via config edit + reopen.
@@ -530,17 +537,66 @@ async fn code_mode_only_with_tools_and_default() {
     }
     assert!(!desc.unwrap().contains("read(args:"));
     let f2 = fake_requests_from(&reqs, before + 1);
+    // Nothing that the model gets names Code Mode: descriptions, results, paths.
+    assert!(f2.contains("trace file: ") && f2.contains("/scripting/traces/"));
+    let sent = fake_requests_from(&reqs, before).to_lowercase();
+    for name in ["code-mode", "code mode", "code_mode", "codemode"] {
+        assert!(!sent.contains(name), "a request names `{name}`: {sent}");
+    }
     assert!(
         f2.contains("#1 L1 tools.read")
             && !f2.contains("is not offered here")
             && f2.matches(MARKER).count() >= 2
     );
 
-    // 3. T2.52: default (`normal`) mode publishes no `code-mode__run` and `hya/code-mode` is no longer a bundle.
+    // `repl = false`: the stateless tool takes the place of the REPL.
     let cfg = std::fs::read_to_string(&config_path).unwrap();
     std::fs::write(
         &config_path,
-        cfg.replace("[tools.code]\nmode = \"with_tools\"\n", ""),
+        cfg.replace(
+            "mode = \"with_tools\"\n",
+            "mode = \"with_tools\"\nrepl = false\n",
+        ),
+    )
+    .unwrap();
+    env.reopen().expect("reopen without the REPL");
+    let before = env.fake.request_count();
+    env.fake.push_scripts([
+        tool_step(
+            "code-mode__run",
+            json!({ "script": "const kept = 1; return 'ONE_SHOT' + '_RAN';" }),
+        ),
+        tool_step(
+            "code-mode__run",
+            json!({ "script": "return 'kept is ' + typeof globalThis.kept;" }),
+        ),
+        text_step("STATELESS_DONE"),
+    ]);
+    let stateless = env.create_session().await.unwrap();
+    assert!(
+        env.prompt(stateless, "run two scripts")
+            .await
+            .unwrap()
+            .error_message
+            .is_empty()
+    );
+    let reqs = env.fake.requests();
+    let (names, repl) = offered(&reqs[before]);
+    assert!(names.iter().any(|n| n == "code-mode__run") && repl.is_none());
+    let sent = fake_requests_from(&reqs, before);
+    assert!(sent.contains("ONE_SHOT_RAN") && sent.contains("kept is undefined"));
+    assert!(
+        sent.contains("/scripting/traces/") && !sent.contains("REPL"),
+        "{sent}"
+    );
+    let cfg = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(&config_path, cfg.replace("repl = false\n", "")).unwrap();
+
+    // 3. T2.52: `normal` mode publishes no `repl-mode__run` and `hya/code-mode` is no longer a bundle.
+    let cfg = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(
+        &config_path,
+        cfg.replace("mode = \"with_tools\"\n", "mode = \"normal\"\n"),
     )
     .unwrap();
     env.reopen().expect("reopen normal");
@@ -557,6 +613,27 @@ async fn code_mode_only_with_tools_and_default() {
     let (names, desc) = offered(&env.fake.requests()[before]);
     assert!(names.iter().any(|n| n == "read"));
     assert_eq!(desc, None);
+
+    // Without the setting, scripts are offered next to the other tools.
+    let cfg = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(
+        &config_path,
+        cfg.replace("[tools.code]\nmode = \"normal\"\n", ""),
+    )
+    .unwrap();
+    env.reopen().expect("reopen default");
+    let before = env.fake.request_count();
+    env.fake.push_scripts([text_step("DEFAULT_DONE")]);
+    let s4 = env.create_session().await.unwrap();
+    assert!(
+        env.prompt(s4, "default mode")
+            .await
+            .unwrap()
+            .error_message
+            .is_empty()
+    );
+    let (names, desc) = offered(&env.fake.requests()[before]);
+    assert!(names.iter().any(|n| n == "read") && desc.is_some());
     let listed =
         String::from_utf8_lossy(&env.backend.bundle_cli(&["bundle", "list"]).unwrap().stdout)
             .into_owned();

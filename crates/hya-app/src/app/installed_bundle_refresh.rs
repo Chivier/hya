@@ -872,6 +872,13 @@ impl InstalledBundleRefresh {
             .map(|(id, e)| format!("installed bundle {id}: {e}"))
             .collect()
     }
+    pub(crate) fn bundle_errors(&self) -> BTreeMap<String, String> {
+        self.base_catalogs()
+            .unreadable_errors
+            .iter()
+            .cloned()
+            .collect()
+    }
     pub async fn refresh_if_changed(&self, runtime: &RuntimeRegistry) -> Result<bool, CoreError> {
         self.refresh(runtime, false, false).await
     }
@@ -1518,6 +1525,12 @@ impl RuntimeCatalogRefresh for InstalledBundleRefresh {
     }
     fn diagnostics<'a>(&'a self, _: &'a crate::engine::CatalogScope) -> BoxFuture<'a, Vec<String>> {
         Box::pin(async move { InstalledBundleRefresh::diagnostics(self) })
+    }
+    fn bundle_errors<'a>(
+        &'a self,
+        _: &'a crate::engine::CatalogScope,
+    ) -> BoxFuture<'a, BTreeMap<String, String>> {
+        Box::pin(async move { InstalledBundleRefresh::bundle_errors(self) })
     }
 }
 

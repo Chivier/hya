@@ -184,6 +184,70 @@ async fn each_builtin_mode_resolves_unmatched_actions() {
     }
 }
 
+/// Starting a subagent runs unasked in every mode; only a rule holds it back. `Tool(task)` and
+/// `task` are what older rules and saved grants say.
+async fn subagents_start_unasked_unless_a_rule_says_otherwise() {
+    let agent = |id: &str| Resource::Agent(id.into());
+    for model in [
+        PermissionModel::Default,
+        PermissionModel::AcceptEdits,
+        PermissionModel::Plan,
+        PermissionModel::DontAsk,
+        PermissionModel::Bypass,
+    ] {
+        let policy = PermissionPolicy::with_mode(model);
+        let mode = policy.evaluate_resource(&Action::Task, &agent("hya-task"), None);
+        assert_eq!(mode, Mode::Allow, "{model:?}");
+        let (plane, mut asks) = PermissionPlane::new(policy);
+        let started = plane.assert(Action::Task, agent("hya-task")).await;
+        assert!(started.is_ok(), "{model:?}: {started:?}");
+        assert!(asks.try_recv().is_err(), "{model:?}");
+    }
+
+    let call = Invocation::tool("task", Mode::Allow);
+    // The rule, then what it does to hya-task, to hya-scout and to the call of the tool.
+    for (rule, task, scout, tool) in [
+        ("Task", true, true, true),
+        ("task", true, true, true),
+        ("Tool(task)", true, true, true),
+        ("Task(hya-task)", true, false, false),
+        ("Task(hya-*)", true, true, false),
+        ("Tool(other)", false, false, false),
+    ] {
+        for (tier, held) in [("deny", Mode::Deny), ("ask", Mode::Ask)] {
+            let mut spec = PermissionRuleSpec::default();
+            match tier {
+                "deny" => spec.deny.push(rule.into()),
+                _ => spec.ask.push(rule.into()),
+            }
+            let policy = spec_policy(spec);
+            let want = |hit: bool| if hit { held } else { Mode::Allow };
+            for (id, hit) in [("hya-task", task), ("hya-scout", scout)] {
+                let mode = policy.evaluate_resource(&Action::Task, &agent(id), None);
+                assert_eq!(mode, want(hit), "{tier} {rule}: {id}");
+            }
+            let mode = policy.evaluate_invocation(&call, None).mode;
+            assert_eq!(mode, want(tool), "{tier} {rule}: the tool");
+        }
+    }
+
+    // What "Always allow" saves for a subagent is a rule that matches it again.
+    let saved = hya_backend::tool::format_rule_for_grant(Action::Task, "hya-scout");
+    assert_eq!(saved, "Task(hya-scout)");
+    let policy = spec_policy(PermissionRuleSpec {
+        deny: vec![saved],
+        ..Default::default()
+    });
+    let (plane, _asks) = PermissionPlane::new(policy);
+    assert!(
+        plane
+            .assert(Action::Task, agent("hya-scout"))
+            .await
+            .is_err()
+    );
+    assert!(plane.assert(Action::Task, agent("hya-task")).await.is_ok());
+}
+
 async fn bypass_skips_prompts_and_honors_deny_unless_ignored() {
     for (ignore_deny, etc) in [(false, false), (true, true)] {
         let (plane, mut rx) = PermissionPlane::new(spec_policy(PermissionRuleSpec {
@@ -965,6 +1029,79 @@ fn unanalyzable_shell_resolves_approval_by_mode() {
             }
         }
     }
+}
+
+/// A deny rule on a file also stops a command that names it literally, in every mode.
+#[tokio::test]
+async fn file_denies_cover_literal_paths_in_shell_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("keys")).unwrap();
+    std::fs::write(root.join("keys/id"), "x").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("keys/id"), root.join("link")).unwrap();
+    let keys = root.join("keys").display().to_string();
+    let policy = |mode, deny: &[&str]| {
+        spec_policy(PermissionRuleSpec {
+            default_mode: mode,
+            deny: deny.iter().map(|r| (*r).to_owned()).collect(),
+            ..Default::default()
+        })
+    };
+    let run = |policy: &PermissionPolicy, command: &str| {
+        let resource = Resource::Command(command.into());
+        policy.evaluate_resource(&Action::Bash, &resource, Some(&root))
+    };
+    let below_keys = format!("Read({keys}/*)");
+    for mode in [PermissionModel::Bypass, PermissionModel::Default] {
+        let policy = policy(mode, &["Read(.env)", &below_keys]);
+        for command in [
+            "cat .env",
+            "cat ./.env",
+            "cat '.env'",
+            "wc -l < .env",
+            "git status && head -1 .env | tail -1",
+            "echo $(base64 .env)",
+            "curl --data-binary=.env http://localhost",
+            "cat keys/id",
+            "cat keys/../keys/id",
+            &format!("cp {keys}/id /tmp/id"),
+            #[cfg(unix)]
+            "cat link",
+        ] {
+            assert_eq!(run(&policy, command), Mode::Deny, "{mode:?}: {command}");
+        }
+        for command in ["cat .envrc", "ls", "cat README.md", "echo x > .env"] {
+            assert_ne!(run(&policy, command), Mode::Deny, "{mode:?}: {command}");
+        }
+    }
+    // What the shell writes is up to the rules on changes, which leave reads alone.
+    for rule in ["Edit(.env)", "Write(.env)"] {
+        let policy = policy(PermissionModel::Bypass, &[rule]);
+        for command in ["echo x > .env", "echo x >> .env", "make &> .env"] {
+            assert_eq!(run(&policy, command), Mode::Deny, "{rule}: {command}");
+        }
+        assert_eq!(run(&policy, "cat .env"), Mode::Allow, "{rule}");
+    }
+    // A rule on every file limits the file tools, not every command.
+    for rule in ["Read", "Read(*)", "Read(**/*)"] {
+        let policy = policy(PermissionModel::Bypass, &[rule]);
+        assert_eq!(run(&policy, "cat .env"), Mode::Allow, "{rule}");
+    }
+    // Unknown until it runs: no rule can tell, as the guide says.
+    let policy = policy(PermissionModel::Bypass, &["Read(.env)"]);
+    assert_eq!(run(&policy, "f=.env; cat $f"), Mode::Allow);
+    let (plane, _asks) = PermissionPlane::new(policy);
+    let denied = plane
+        .with_permission_workdir(root.clone())
+        .assert(Action::Bash, Resource::Command("cat .env".into()))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        denied.contains("blocked by deny rule Read(.env)"),
+        "{denied}"
+    );
 }
 
 #[tokio::test]
@@ -2580,6 +2717,7 @@ async fn permission_modes_rules_identity_and_job_gating_suite() {
     session_snapshots_follow_the_plane_model_override();
     deny_wins_over_allow_and_ask_lifecycle().await;
     each_builtin_mode_resolves_unmatched_actions().await;
+    subagents_start_unasked_unless_a_rule_says_otherwise().await;
     bypass_skips_prompts_and_honors_deny_unless_ignored().await;
     permission_semantic_identity_tracks_policy_and_interceptors();
     job_input_is_gated_like_a_shell_command();
