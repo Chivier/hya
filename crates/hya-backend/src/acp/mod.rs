@@ -1408,7 +1408,14 @@ impl Agent {
                 run_turn(&s, c.clone(), kind, wants, &cancel, &prompt).await
             };
             tokio::pin!(run);
-            let r = tokio::select! { r = &mut run => r, () = rc.cancelled() => { cancel.cancel(); run.await } };
+            let r = tokio::select! {
+                r = &mut run => r,
+                () = rc.cancelled() => {
+                    prompt.stopping.store(true, Relaxed);
+                    cancel.cancel();
+                    run.await
+                }
+            };
             if r.as_ref().is_err_and(is_auth_required) {
                 agent.refresh_auth(&c).await;
             }

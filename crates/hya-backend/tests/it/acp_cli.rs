@@ -3514,6 +3514,142 @@ return { local, localAgain: local, a, b };
         Ok(())
     }
 
+    fn cancel_wait_with(
+        env: &Env,
+        session: &str,
+        turn: &str,
+        open_method: &str,
+        via_cancel_request: bool,
+    ) -> ConvResult<Conversation> {
+        let mut other = Conversation::start(&env._scratch, &env._scratch.0.join("acp.sqlite"))?;
+        let opened = other.request(
+            open_method,
+            json!({"sessionId": session, "cwd": env.work, "mcpServers": []}),
+        )?;
+        let response = other.wait_response(opened, Duration::from_secs(20))?;
+        assert!(response.get("result").is_some(), "{response}");
+        let prompt = other.request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_blocks("WAITING")}),
+        )?;
+        other.drain_for(Duration::from_millis(500))?;
+        assert!(!other.responses.contains_key(&prompt));
+        let start = other.frames.len();
+        if via_cancel_request {
+            other.notify("$/cancel_request", json!({"requestId": prompt}))?;
+        } else {
+            other.notify("session/cancel", json!({"sessionId": session}))?;
+        }
+        let response = other.wait_response(prompt, Duration::from_secs(5))?;
+        assert_eq!(response["result"]["stopReason"], "cancelled", "{response}");
+        let text = agent_text(&other.frames[start..], session);
+        assert!(
+            text.contains("not submitted")
+                && text.contains("still running")
+                && text.contains(&format!("/hya-stop-turn {turn}")),
+            "{text}"
+        );
+        assert_eq!(response_count(&other.frames, prompt), 1);
+        Ok(other)
+    }
+
+    #[test]
+    fn acp_recovery_cancel_request_offers_and_stops_running_turn() -> crate::common::TestResult {
+        let (mut env, session, _, turn) = recovery_session(false)?;
+        env.conv.acp.child.kill()?;
+        env.conv.acp.child.wait()?;
+        let mut other = cancel_wait_with(&env, &session, &turn, "session/load", true)?;
+        let command = format!("/hya-stop-turn {turn}");
+        let stopped = other.acp.prompt(&session, &command, None)?;
+        assert_eq!(stopped.response["result"]["stopReason"], "end_turn");
+        assert!(
+            stopped.text.contains("Cancellation requested"),
+            "{}",
+            stopped.text
+        );
+        let retry = other.request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_blocks("RETRY")}),
+        )?;
+        let response = other.wait_response(retry, Duration::from_secs(10))?;
+        assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+        assert!(agent_text(&other.frames, &session).contains("Continued"));
+        Ok(())
+    }
+
+    #[test]
+    fn acp_recovery_resumed_busy_session_stops_running_turn() -> crate::common::TestResult {
+        let (mut env, session, _, turn) = recovery_session(false)?;
+        env.conv.acp.child.kill()?;
+        env.conv.acp.child.wait()?;
+        let mut other = cancel_wait_with(&env, &session, &turn, "session/resume", false)?;
+        let command = format!("/hya-stop-turn {turn}");
+        let stopped = other.acp.prompt(&session, &command, None)?;
+        assert_eq!(stopped.response["result"]["stopReason"], "end_turn");
+        assert!(
+            stopped.text.contains("Cancellation requested"),
+            "{}",
+            stopped.text
+        );
+        let retry = other.request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": text_blocks("RETRY")}),
+        )?;
+        let response = other.wait_response(retry, Duration::from_secs(10))?;
+        assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+        assert!(agent_text(&other.frames, &session).contains("Continued"));
+        Ok(())
+    }
+
+    #[test]
+    fn acp_recovery_stop_preserves_target_across_transient_failure_until_daemon_replies()
+    -> crate::common::TestResult {
+        let (mut env, session, _, turn) = recovery_session(false)?;
+        env.conv.acp.child.kill()?;
+        env.conv.acp.child.wait()?;
+        let mut other = cancel_wait_with(&env, &session, &turn, "session/resume", true)?;
+        let command = format!("/hya-stop-turn {turn}");
+
+        // Kill the daemon so s.rebind(false, false) fails transiently.
+        let _ = env._server.child.kill();
+        let _ = env._server.child.wait();
+        let failed = other.acp.prompt(&session, &command, None)?;
+        assert!(
+            failed.response.get("error").is_some(),
+            "expected error while daemon is down: {}",
+            failed.response
+        );
+        assert_ne!(
+            failed.response["error"]["code"], -32602,
+            "transient failure must not reject with invalid params: {}",
+            failed.response
+        );
+
+        // Restart the daemon on the same DB; retrying /hya-stop-turn must still have
+        // s.stop_target intact, succeed against the rebound daemon, and then clear it.
+        let mut cmd = env._scratch.hya_with_runtime();
+        cmd.args(["server", "run", "--bind", "127.0.0.1:0", "--db"])
+            .arg(env._scratch.0.join("acp.sqlite"));
+        env._server = ForegroundServer::start(
+            cmd,
+            "hya server listening on ",
+            Some(&env._scratch.0.join("acp.sqlite.server.json")),
+        )?;
+        let retried = other.acp.prompt(&session, &command, None)?;
+        assert_eq!(
+            retried.response["result"]["stopReason"], "end_turn",
+            "{}",
+            retried.response
+        );
+        let duplicate = other.acp.prompt(&session, &command, None)?;
+        assert_eq!(
+            duplicate.response["error"]["code"], -32602,
+            "duplicate stop after successful daemon reply must fail with -32602: {}",
+            duplicate.response
+        );
+        Ok(())
+    }
+
     #[test]
     fn acp_steer_new_turn_reattaches_editor_mcp_after_daemon_restart() -> crate::common::TestResult
     {

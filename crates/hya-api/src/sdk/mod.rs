@@ -648,6 +648,7 @@ impl Sdk {
         create_turn_request(r: &pb::CreateTurnRequest) -> pb::TurnInfo : POST format!("/v2/sessions/{}/turns", enc(&r.session)), b = r => pb::CreateTurnResponse, opt.turn;
         list_messages(id: &str) -> pb::ListMessagesResponse : GET format!("/v2/sessions/{}/messages", enc(id));
         list_messages_page(id: &str, p: &pb::PageRequest) -> pb::ListMessagesResponse : GET format!("/v2/sessions/{}/messages", enc(id)), q = Some(pq(p));
+        list_messages_tail(id: &str, tail: u32, before: Option<&str>) -> pb::ListMessagesResponse : GET format!("/v2/sessions/{}/messages", enc(id)), q = jq([(tail > 0).then(|| format!("tail={tail}")), before.filter(|b| !b.is_empty()).map(|b| format!("before={}", enc(b)))]);
         fork_session(id: &str) -> pb::SessionInfo : POST format!("/v2/sessions/{}/fork", enc(id)), b = &pb::ForkSessionRequest { session: id.into(), ..Default::default() } => pb::ForkSessionResponse, opt.session;
         delete_session(id: &str) -> () : DELETE format!("/v2/sessions/{}", enc(id)) => pb::DeleteSessionResponse, drop;
         list_models(p: &pb::PageRequest) -> pb::ListModelsResponse : GET "/v2/models", q = Some(pq(p));
