@@ -58,6 +58,25 @@ or removing a crate, update its role, the crate map and affected tests together.
 - Keep TUI state, operations and views free of import cycles, including type
   imports and re-exports. Share sidecar messages through `@hya/plugin-protocol`.
 
+## Official bundles and catalog
+
+This repository is the only source of Hya's official content: the host, the SDK,
+the bundles in `bundle/` and the signed catalog on the `catalog` branch.
+
+- Put a first-party bundle in `bundle/builtin`, an optional one in
+  `bundle/extra` and a reference one in `bundle/examples`.
+- When you change a bundle or a `bundle/` crate that it is built from, bump
+  `version` in each affected `bundle.yaml`, and in its `Cargo.toml` if it has
+  one, in the same change. Check with `git fetch origin catalog` and
+  `python3 bundle/scripts/versions.py bumped`.
+- Never edit the `catalog` branch or push `bundle-v*` and `advisories-v*` tags
+  by hand. Workflows publish them. Security advisories start as entries in
+  `bundle/advisory-entries.json`.
+- A merged version bump publishes a bundle release once CI is green on main,
+  without an approval. A published version cannot be replaced.
+  Say so when you hand over the change. Follow
+  [Releasing bundles](bundle/README.md#releasing-bundles).
+
 ## Finishing a change
 
 - Run `python3 scripts/check-changed.py` against the intended base (use
@@ -92,6 +111,10 @@ or removing a crate, update its role, the crate map and affected tests together.
   Report untested configurations and any failures that passed only on retry.
 - A user-visible feature ships with its docs in the same change: what it does,
   how to use it, and its exact interface. Place pages per `docs/README.md`.
+- When adding or updating a Blog post under `public/blog/`, follow the
+  [blog-cover skill](.agents/skills/blog-cover/SKILL.md) to generate its cover
+  image with [generate.mjs](scripts/blog-cover/generate.mjs) and verify with
+  `python3 .github/scripts/check_web.py`.
 - Check TUI output in the browser, not tmux. Against the mock backend, with
   reload on save: `cd packages/hya-tui && bun run dev`
   ([docs](docs/developers/contributing.md#tui-development)). Against the real backend:
@@ -101,6 +124,7 @@ or removing a crate, update its role, the crate map and affected tests together.
 - For SDK changes, bump the SDK version and its mirror and prepend a
   `sdk/CHANGELOG.md` entry, or extend the entry of a version that has no tag
   yet, per `docs/developers/contributing.md#sdk-releases`.
+  Bundle versions follow [Official bundles and catalog](#official-bundles-and-catalog).
   Do not bump host versions or edit root `CHANGELOG.md` unless the user asks for a
   release; then follow `docs/developers/contributing.md#releasing`.
 

@@ -370,19 +370,19 @@ path = "crates/hya-e2e/tests/it/p09_exec_headless.rs"
 
 [[scenario]]
 id = "T2.50"
-title = "tools.code.mode: only offers code-mode__run, which names the hidden tools, and refuses direct hidden tool calls"
+title = "tools.code.mode: only offers repl-mode__run, which names the hidden tools, and refuses direct hidden tool calls"
 track = "P"
 path = "crates/hya-e2e/tests/it/p07_bundle_policies_and_extras.rs"
 
 [[scenario]]
 id = "T2.51"
-title = "tools.code.mode: with_tools offers code-mode__run alongside usual tools and both execute"
+title = "tools.code.mode: with_tools offers repl-mode__run alongside usual tools and both execute"
 track = "P"
 path = "crates/hya-e2e/tests/it/p07_bundle_policies_and_extras.rs"
 
 [[scenario]]
 id = "T2.52"
-title = "default tools.code.mode (normal) publishes no code-mode__run and omits hya/code-mode from bundles"
+title = "default tools.code.mode (normal) publishes no repl-mode__run and omits hya/code-mode from bundles"
 track = "P"
 path = "crates/hya-e2e/tests/it/p07_bundle_policies_and_extras.rs"
 
@@ -545,7 +545,7 @@ reason = "Scenario covers behavior owned by a bundle in chrono-foundry/hya-bundl
 
 [[scenario]]
 id = "T2.64"
-title = "MCP exposure tiers: code tools sit behind code-mode__run (listed by namespace, refused directly, describeNamespace) in with_tools and only, are offered directly in normal, and hidden tools are never registered"
+title = "MCP exposure tiers: code tools sit behind repl-mode__run (listed by namespace, refused directly, describeNamespace) in with_tools and only, are offered directly in normal, and hidden tools are never registered"
 track = "P"
 path = "crates/hya-e2e/tests/it/p08_code_mode_mcp_exposure.rs"
 

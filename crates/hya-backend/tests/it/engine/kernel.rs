@@ -4672,7 +4672,7 @@ async fn file_mutations_record_prior_blobs_in_git_and_own_stamps_without_git() {
             _ => {}
         }
     }
-    assert_eq!(sizes, [(false, 6), (false, 4), (true, 10), (false, 10)]);
+    assert_eq!(sizes, [(false, 6), (false, 4), (false, 10)]);
     assert_eq!(changes.len(), 2);
     assert_eq!(changes[0].before, FileState::Absent);
     let FileState::Stored { hash, .. } = &changes[1].before else {
@@ -4687,7 +4687,7 @@ async fn file_mutations_record_prior_blobs_in_git_and_own_stamps_without_git() {
         Some(b"hello\n".as_slice())
     );
 
-    // 2. Outside Git, the next round observes the change to the known file.
+    // 2. The next read records its own stamp, without an intermediate shell observation.
     let nogit = scripted(
         "file-shell-no-git",
         vec![
@@ -4701,10 +4701,11 @@ async fn file_mutations_record_prior_blobs_in_git_and_own_stamps_without_git() {
     nogit.finish("write, append, read").await;
     let a = nogit.dir.join("a.txt");
     let log2 = nogit.log().await;
-    assert!(log2.iter().any(|e| matches!(
-        e, Event::FilesObserved { external: true, files, .. }
-            if files.iter().any(|f| Path::new(&f.path) == a && f.size == Some(12))
-    )));
+    assert!(
+        !log2
+            .iter()
+            .any(|e| matches!(e, Event::FilesObserved { external: true, .. }))
+    );
     let own: Vec<&Path> = log2
         .iter()
         .filter_map(|e| match e {
@@ -4721,138 +4722,57 @@ async fn file_mutations_record_prior_blobs_in_git_and_own_stamps_without_git() {
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "hello\nshell\n");
 }
 
-struct ShellWithConcurrentEdit(Arc<dyn Tool>);
+struct QueryWorkspace;
 
-impl Tool for ShellWithConcurrentEdit {
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-
-    fn schema(&self) -> hya_native_v3_wire::domain::ToolSchema {
-        self.0.schema()
-    }
+impl Tool for QueryWorkspace {
+    crate::doubles::object_tool!("query_workspace", "Query the workspace revision");
 
     fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
-        input: serde_json::Value,
-    ) -> BoxFuture<'a, Result<serde_json::Value, ToolError>> {
-        Box::pin(async move {
-            if input["command"] == "sleep 0.05" {
-                let (outcome, ()) = tokio::join!(biased;
-                    self.0.execute(ctx, input),
-                    async {
-                        tokio::fs::write(ctx.workdir.join("a.txt"), "outside").await.unwrap();
-                        tokio::fs::write(ctx.workdir.join("b.txt"), "unseen").await.unwrap();
-                    },
-                );
-                outcome
-            } else {
-                self.0.execute(ctx, input).await
-            }
-        })
+        _: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move { Ok(json!({"state": ctx.nested.workspace_state().await?})) })
     }
 }
 
-async fn outside_edits_between_rounds_and_during_shell() {
-    // 1. Outside edit between rounds is logged before the next request.
-    let fx = scripted(
-        "file-between-rounds",
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn only_workspace_queries_reconcile_external_edits() {
+    let mut fx = scripted(
+        "lazy-watch",
         vec![
-            call("read", json!({"path": "a.txt"})),
-            call("read", json!({"path": "a.txt"})),
-            text("done"),
-            text("checked"),
+            text("chat"),
+            call("query_workspace", json!({})),
+            text("first"),
+            text("chat again"),
+            call("query_workspace", json!({})),
+            text("second"),
         ],
     )
     .await;
+    fx.tools.push(Arc::new(QueryWorkspace));
     let a = fx.dir.join("a.txt");
     std::fs::write(&a, "old").unwrap();
-    let publish = |envelope: Envelope| {
-        if matches!(envelope.event, Event::ToolResult { output, .. } if output["output"] == "old") {
-            std::fs::write(&a, "outside update").unwrap();
-            std::fs::write(fx.dir.join("b.txt"), "unseen").unwrap();
-        }
-    };
-    fx.turn_with_publish("read twice", &CancellationToken::new(), &publish)
-        .await
-        .unwrap();
-    let log = fx.store.replay(fx.session).await.unwrap();
-    let external: Vec<_> = log
-        .iter()
-        .filter_map(|e| match &e.event {
-            Event::FilesObserved {
-                external: true,
-                files,
-                ..
-            } => Some((e.seq, files)),
-            _ => None,
-        })
-        .collect();
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let external = {
-        let [(baseline_seq, baseline), change] = external.as_slice() else {
-            panic!("expected initial W and one incremental event: {external:?}");
-        };
-        assert!(baseline_seq < &change.0 && baseline.len() == 1 && baseline[0].size == Some(3));
-        vec![*change]
-    };
-    let [(seq, files)] = external.as_slice() else {
-        panic!("expected one external event: {external:?}");
-    };
-    assert_eq!(Path::new(&files[0].path), a);
-    assert_eq!(files[0].size, Some(14));
-    let next = log.iter().find(|e| e.seq.0 == seq.0 + 1).unwrap();
+    fx.expect_stop("chat").await;
     assert!(
-        matches!(&next.event, Event::StepStarted { step: 1, view: Some(v), .. } if v.cut == *seq)
+        fx.store
+            .read_projection_shared(fx.session)
+            .await
+            .unwrap()
+            .session
+            .files
+            .is_empty()
     );
-
-    // 2. Watches observe known files changed during a shell call.
-    let mut fx2 = scripted(
-        "file-sleep",
-        vec![
-            call("write", json!({"path": "a.txt", "content": "hello\n"})),
-            call("bash", json!({"command": "printf 'shell\\n' >> a.txt"})),
-            call("bash", json!({"command": "sleep 0.05"})),
-            call("read", json!({"path": "a.txt"})),
-            text("done"),
-        ],
-    )
-    .await;
-    init_git(&fx2.dir);
-    let bash = fx2.tools.iter_mut().find(|t| t.name() == "bash").unwrap();
-    *bash = Arc::new(ShellWithConcurrentEdit(Arc::clone(bash)));
-    fx2.finish("work").await;
-    let a2 = fx2.dir.join("a.txt");
-    let log2 = fx2.log().await;
-    let changed: Vec<Vec<&Path>> = log2
-        .iter()
-        .filter_map(|e| match e {
-            Event::FilesChanged { files, .. } => {
-                Some(files.iter().map(|f| Path::new(&f.path)).collect())
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(changed, [vec![a2.as_path()]]);
-    let outside_sizes: Vec<_> = log2
-        .iter()
-        .filter_map(|e| match e {
-            Event::FilesObserved {
-                external: true,
-                files,
-                ..
-            } => Some(files),
-            _ => None,
-        })
-        .flatten()
-        .filter(|f| Path::new(&f.path) == a2)
-        .map(|f| (Path::new(&f.path), f.size))
-        .collect();
-    assert_eq!(
-        outside_sizes,
-        [(a2.as_path(), Some(12)), (a2.as_path(), Some(7))]
-    );
+    fx.expect_stop("query").await;
+    std::fs::write(&a, "outside update").unwrap();
+    fx.expect_stop("chat again").await;
+    let observed_size = || async {
+        let view = fx.store.read_projection_shared(fx.session).await.unwrap();
+        view.session.files[a.to_str().unwrap()].size
+    };
+    assert_eq!(observed_size().await, Some(3));
+    fx.expect_stop("query again").await;
+    assert_eq!(observed_size().await, Some(14));
 }
 
 async fn file_stamps_survive_reopening_the_database() {
@@ -4867,10 +4787,13 @@ async fn file_stamps_survive_reopening_the_database() {
             call("read", json!({"path": "a.txt"})),
             text("done"),
             text("back"),
+            call("query_workspace", json!({})),
+            text("query"),
         ]),
         SessionStore::connect(db).await.unwrap(),
     )
     .await;
+    fx.tools.push(Arc::new(QueryWorkspace));
     fx.finish("read before restart").await;
     let session = fx.session;
     fx.engine = Default::default();
@@ -4879,41 +4802,14 @@ async fn file_stamps_survive_reopening_the_database() {
     std::fs::remove_file(&a).unwrap();
 
     fx.finish("resume").await;
-    let log = fx.log().await;
-    let observed: Vec<_> = log
-        .iter()
-        .filter_map(|e| match e {
-            Event::FilesObserved {
-                external: true,
-                files,
-                ..
-            } => Some(files.as_slice()),
-            _ => None,
-        })
-        .collect();
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let observed = {
-        assert_eq!(observed.len(), 2);
-        assert_eq!(observed[0][0].size, Some(3));
-        &observed[1..]
+    let stamp = || async {
+        let view = fx.store.read_projection_shared(session).await.unwrap();
+        view.session.files[a.to_str().unwrap()].clone()
     };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let observed = observed.as_slice();
-    let [[file]] = observed else {
-        panic!("expected one deletion: {observed:?}");
-    };
-    assert_eq!(Path::new(&file.path), a);
-    assert_eq!(file.mtime_ns, None);
-    assert_eq!(file.size, None);
-    assert_eq!(
-        fx.store
-            .read_projection_shared(session)
-            .await
-            .unwrap()
-            .session
-            .files[&file.path],
-        *file
-    );
+    assert_eq!(stamp().await.size, Some(3));
+    fx.finish("query").await;
+    assert_eq!(stamp().await.size, None);
+    assert_eq!(stamp().await.mtime_ns, None);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -4921,10 +4817,15 @@ async fn independent_workspace_views_reconcile_moves_same_stamp_and_cold_restart
     use std::fs::{self, FileTimes};
     use std::os::unix::fs::symlink;
 
-    let mut a = scripted("notify-readers", vec![text("ok"); 7]).await;
+    // Both sessions use the same engine and scripted provider.
+    let queries = (0..7)
+        .flat_map(|_| [call("query_workspace", json!({})), text("ok")])
+        .collect();
+    let mut a = scripted("notify-readers", queries).await;
+    a.tools.push(Arc::new(QueryWorkspace));
     let mut b = fixture_with_store(
         a.dir.clone(),
-        FakeProvider::scripted_turns(vec![text("ok"); 3]),
+        FakeProvider::scripted_turns(vec![]),
         a.store.clone(),
     )
     .await;
@@ -6099,7 +6000,8 @@ async fn kernel_suite_6() {
 async fn kernel_suite_7() {
     todo_rewrite_carryover_rollback_and_id_monotonicity().await;
     file_mutations_record_prior_blobs_in_git_and_own_stamps_without_git().await;
-    outside_edits_between_rounds_and_during_shell().await;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    only_workspace_queries_reconcile_external_edits().await;
     file_stamps_survive_reopening_the_database().await;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     independent_workspace_views_reconcile_moves_same_stamp_and_cold_restart().await;

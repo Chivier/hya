@@ -336,6 +336,7 @@ struct Encoder {
     body: Vec<Arc<[u8]>>,
     grouped: HashMap<Vec<u64>, Arc<Row>>,
     next_row: u64,
+    system_row: Option<Arc<Row>>,
     cache_breakpoint: Option<Arc<Row>>,
     route: Option<(ModelRef, bool)>,
 }
@@ -387,6 +388,7 @@ impl Encoder {
                         .is_some_and(|(rev, _)| *rev >= invalidation.from_revision)
                     {
                         self.system = None;
+                        self.system_row = None;
                     }
                 }
                 p::SegmentKind::Tools => {
@@ -488,6 +490,22 @@ impl Encoder {
         let last = entries.len().checked_sub(1);
         let mut groups: Vec<Vec<&Arc<Row>>> = Vec::new();
         let mut replayed_thinking = false;
+        if codec.system_in_input()
+            && let Some(system) = fields.system.as_deref().filter(|text| !text.is_empty())
+        {
+            let needs_update = self
+                .system_row
+                .as_ref()
+                .is_none_or(|row| row.value["content"] != system);
+            if needs_update {
+                self.next_row += 1;
+                self.system_row = Some(Arc::new(Row::new(
+                    self.next_row,
+                    serde_json::json!({"role": "developer", "content": system}),
+                )?));
+            }
+            groups.push(vec![self.system_row.as_ref().ok_or(STATUS_INTERNAL)?]);
+        }
         for (index, entry) in entries.iter_mut().enumerate() {
             let assistant = matches!(entry.message, Message::Assistant { .. });
             let replay = Replay {
@@ -576,11 +594,11 @@ impl Encoder {
                 .as_ref()
                 .filter(|patched| patched.id == row.id)
             {
-                codec.post_encode(&mut body, &mut headers, true);
+                codec.post_encode(&mut body, &mut headers, input.session.as_deref(), true);
                 *row = patched.clone();
             } else {
                 body[history] = Value::Array(vec![row.value.clone()]);
-                codec.post_encode(&mut body, &mut headers, true);
+                codec.post_encode(&mut body, &mut headers, input.session.as_deref(), true);
                 let patched = body[history]
                     .as_array_mut()
                     .and_then(Vec::pop)
@@ -589,7 +607,12 @@ impl Encoder {
                 self.cache_breakpoint = Some(row.clone());
             }
         } else {
-            codec.post_encode(&mut body, &mut headers, input.prompt_cache);
+            codec.post_encode(
+                &mut body,
+                &mut headers,
+                input.session.as_deref(),
+                input.prompt_cache,
+            );
         }
         let mut reply = Packet::new(p::EncodedRequest {
             url: codec.endpoint_url(

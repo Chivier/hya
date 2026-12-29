@@ -92,6 +92,14 @@
           "minimum": 0,
           "default": 3600
         },
+        "full_tool_plane": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$"
+          }
+        },
         "builtin": {
           "type": "object",
           "properties": {
@@ -122,7 +130,8 @@
           {
             "enum": [
               "builtin",
-              "session_idle_secs"
+              "session_idle_secs",
+              "full_tool_plane"
             ]
           },
           {
@@ -256,6 +265,15 @@
             "string",
             "null"
           ]
+        },
+        "headers": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
         },
         "transport": {
           "type": [
@@ -398,6 +416,11 @@
         "mode": {
           "$ref": "#/$defs/CodeMode"
         },
+        "repl": {
+          "type": "boolean",
+          "default": true,
+          "description": "Keep the variables of a script for the later scripts of the session (`repl-mode__run`). `false` starts every script empty (`code-mode__run`). A change applies after a restart."
+        },
         "judge": {
           "anyOf": [
             {
@@ -428,7 +451,7 @@
           "description": "The tool is the only one offered; the others are called from programs."
         }
       ],
-      "description": "`tools.code.mode`: whether built-in agents get the code-mode tool, a tool\nthat runs a JavaScript program calling the agent's other tools."
+      "description": "`tools.code.mode`: whether built-in agents get the script tool, which\nruns TypeScript programs that call the agent's other tools."
     },
     "CodeJudgeConfig": {
       "type": "object",

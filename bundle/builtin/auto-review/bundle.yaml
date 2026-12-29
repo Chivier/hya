@@ -1,0 +1,36 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya/auto-review
+  version: "0.1.1"
+  publisher: hya
+namespace: auto-review
+runtime:
+  kind: native
+  abi_version: 3
+  required_interfaces:
+    - { interface_id: 1, min_revision: 1 }
+    - { interface_id: 3, min_revision: 1 }
+    - { interface_id: 4, min_revision: 1 }
+    - { interface_id: 6, min_revision: 3 }
+  crate_dir: native
+  capabilities:
+    - hooks
+assets:
+  - { id: codex-notice, path: NOTICE }
+  - { id: codex-license, path: LICENSE-APACHE }
+resources:
+  hooks:
+    - { id: permission.approve, path: hooks/permission_approve.json }
+permission_modes:
+  - id: auto
+    title: Auto
+    description: Review tool calls using the model in config.toml.
+mounts:
+  exports:
+    - point: hya.hook/permission.approve
+      topology: pipeline
+      mode: scoped
+    - point: hya.reducer/auto-review
+      topology: exclusive
+      mode: pure

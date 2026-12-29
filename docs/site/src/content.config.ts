@@ -1,6 +1,7 @@
+import { execFileSync } from 'node:child_process';
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defineCollection } from 'astro:content';
 import { glob, type Loader } from 'astro/loaders';
 import { docsSchema } from '@astrojs/starlight/schema';
@@ -8,7 +9,7 @@ import { docsRoot, documentId, isDocumentation, repository } from './lib/paths.m
 
 // Adapt existing GitHub-friendly Markdown without copying it or adding frontmatter.
 const source = glob({
-  base: docsRoot,
+  base: pathToFileURL(docsRoot).href,
   pattern: ['**/*.md', '!changes/**', '!examples/**', '!site/**', '!templates/**'],
   generateId: ({ entry }) => documentId(entry),
 });
@@ -32,21 +33,38 @@ async function listDocEntries(dir: string, prefix = ''): Promise<string[]> {
   return out;
 }
 
-async function computeCacheSignature(generateDigest: (data: string) => string): Promise<string> {
+// GitHub redirects even a nonexistent edit target to login. Check the local
+// main tree once per build so a preview never links to an unpublished file.
+function publishedDocs() {
+  const ref = process.env.GITHUB_REF === 'refs/heads/main' ? 'HEAD' : 'refs/remotes/origin/main';
+  try {
+    const files = execFileSync('git', ['ls-tree', '-r', '--name-only', '--full-tree', ref + ':docs'], {
+      cwd: docsRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return new Set(files.split(/\r?\n/).filter(isDocumentation));
+  } catch {
+    // A source archive or shallow checkout may not have main available.
+    return new Set<string>();
+  }
+}
+
+async function computeCacheSignature(generateDigest: (data: string) => string, published: Set<string>): Promise<string> {
   // Re-render all pages if the set of doc files changes (affects `existsSync` cross-file link
   // rewriting in `paths.mjs`) or if the link/markdown adaptation modules themselves change.
   const entries = (await listDocEntries(docsRoot)).sort();
-  const [pathsSrc, remarkSrc] = await Promise.all([
+  const [pathsSrc, remarkSrc, apiSrc] = await Promise.all([
     readFile(path.join(libDir, 'paths.mjs'), 'utf8'),
     readFile(path.join(libDir, 'remark-docs.mjs'), 'utf8'),
+    readFile(path.join(libDir, 'api-reference.mjs'), 'utf8'),
   ]);
-  return generateDigest(JSON.stringify({ entries, pathsSrc, remarkSrc }));
+  return generateDigest(JSON.stringify({ entries, published: [...published], pathsSrc, remarkSrc, apiSrc }));
 }
 
 const loader: Loader = {
   name: 'hya-documentation',
   async load(context) {
-    const signature = await computeCacheSignature(context.generateDigest);
+    const published = publishedDocs();
+    const signature = await computeCacheSignature(context.generateDigest, published);
     if (context.meta.get(CACHE_SIGNATURE_KEY) !== signature) {
       context.store.clear();
     }
@@ -61,7 +79,7 @@ const loader: Loader = {
           ...entry,
           data: {
             title,
-            editUrl: `${repository}/edit/main/docs/${relativePath}`,
+            editUrl: published.has(relativePath) ? `${repository}/edit/main/docs/${relativePath}` : false,
             ...entry.data,
           },
         });

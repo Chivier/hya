@@ -39,7 +39,7 @@ use crate::provider::ProviderRouter;
 pub use agents::{agent_base_with_model, agent_with_model, category_model_fallbacks};
 pub use host::EngineBuild;
 use host::defer_sideplanes;
-pub(super) use host::resolve_host_runtime_context;
+pub(super) use host::{current_host_runtime_context, resolve_host_runtime_context};
 pub use lifecycle::BuiltSessionEngine;
 use lifecycle::{RuntimeOwnerGuard, RuntimeTaskOwner};
 pub use selection::{
@@ -145,7 +145,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
 ) -> anyhow::Result<BuiltSessionEngine<S>> {
     let (process_model, mut settings) = tool_config;
     let code_mode = settings.code_mode();
-    let code_tool = code_mode.active_tool(options.pure)?;
+    let code_tool = code_mode.active_tool(settings.code_repl(), options.pure)?;
     let startup_providers = settings.startup_providers.take();
     let store = settings
         .file
@@ -270,6 +270,7 @@ async fn build_session_engine_inner_excluding<S: ApplicationStorage>(
             .with_tool_priority_updates(whole)
             .with_config_plugins(reconciler.clone(), options.pure)?,
     );
+    runtime.set_full_plane_grants(settings.full_plane_grants().clone());
     let (interaction, questions) = InteractionPlane::new();
     let bus = EventBus::new(config::resolve_event_bus_capacity());
     let sidecar_env = Arc::new(BundleSidecarEnvironment::production(

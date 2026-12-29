@@ -169,13 +169,17 @@ struct LoopDriverConfigPayload {
 /// Native driver `hya/loop:loop`, behind `hya loop`.
 pub struct NativeLoopDriver {
     service: Arc<LoopService>,
+    session_bound: bool,
 }
 
 impl NativeLoopDriver {
     /// Create a driver backed by `service` for run health/metrics tracking.
     #[must_use]
     pub fn new(service: Arc<LoopService>) -> Self {
-        Self { service }
+        Self {
+            service,
+            session_bound: true,
+        }
     }
 }
 
@@ -443,18 +447,12 @@ impl NativeLoopDriver {
         let planner_fallback: Arc<dyn LoopPlanner + 'a> = Arc::new(
             ModelLoopPlanner::new(runtime, evaluator_model).with_system_prompt(planner_prompt),
         );
-        let verifier: Arc<dyn LoopVerifier + 'a> = Arc::new(HookLoopVerifier::new(
-            runtime,
-            request.session,
-            verifier_fallback,
-        ));
-        let planner: Arc<dyn LoopPlanner + 'a> = Arc::new(HookLoopPlanner::new(
-            runtime,
-            request.session,
-            planner_fallback,
-        ));
-        let should_stop: Arc<dyn LoopShouldStopHook + 'a> =
-            Arc::new(RuntimeShouldStopHook::new(runtime, request.session));
+        let mut verifier = HookLoopVerifier::new(runtime, request.session, verifier_fallback);
+        let mut planner = HookLoopPlanner::new(runtime, request.session, planner_fallback);
+        let mut should_stop = RuntimeShouldStopHook::new(runtime, request.session);
+        verifier.session_bound = self.session_bound;
+        planner.session_bound = self.session_bound;
+        should_stop.session_bound = self.session_bound;
 
         let _run_guard = self.service.enter_run();
         let _ = publish_extension(
@@ -477,11 +475,11 @@ impl NativeLoopDriver {
             worker_model,
             Some(workdir),
             request.target,
-            verifier,
-            planner,
+            Arc::new(verifier),
+            Arc::new(planner),
             config,
             cancel,
-            Some(should_stop),
+            Some(Arc::new(should_stop)),
         )
         .await;
 
@@ -536,7 +534,12 @@ impl LoopRunner {
     #[must_use]
     pub fn new(service: Arc<LoopService>) -> Self {
         Self {
-            driver: NativeLoopDriver::new(service),
+            // The service runs after the API callback has returned. Its host
+            // context has no live session token for exact bus contracts.
+            driver: NativeLoopDriver {
+                service,
+                session_bound: false,
+            },
         }
     }
 }

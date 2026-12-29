@@ -63,7 +63,6 @@ mod tool;
 #[cfg(unix)]
 mod update_abi;
 mod v2_no_process_cwd;
-mod workflow_cli;
 
 #[test]
 fn abi_info_reports_the_running_binary_identity() -> anyhow::Result<()> {

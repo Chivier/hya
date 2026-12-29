@@ -80,7 +80,7 @@ pub(super) fn changes(
     exclusions: Vec<PathBuf>,
     session: SessionId,
     known: &BTreeMap<String, FileStamp>,
-    inventory: bool,
+    pending: &BTreeMap<String, FileStamp>,
 ) -> io::Result<Option<Batch>> {
     let canonical = dir.canonicalize()?;
     let root = canonical.as_path();
@@ -92,20 +92,21 @@ pub(super) fn changes(
     #[cfg(target_os = "macos")]
     let macos::Snapshot {
         rev,
+        first,
         delta,
         own,
-        mut poll,
+        poll,
         initial,
     } = lock(readers).snapshot(root, dir, &ex, session, known)?;
     #[cfg(target_os = "macos")]
-    if inventory && let Some(files) = initial {
+    if let Some(files) = initial {
         return Ok(Some(Batch {
             files,
             cut: Some((readers.clone(), root.to_owned(), session, rev)),
         }));
     }
     #[cfg(target_os = "linux")]
-    let (rev, delta, own) = {
+    let (rev, first, delta, own) = {
         let Ok(hl) = HUB.as_ref() else {
             return Ok(None);
         };
@@ -135,11 +136,8 @@ pub(super) fn changes(
             let it = w.log.iter().rev().take_while(|(_, r)| **r > v);
             it.map(|(p, r)| (p.clone(), *r)).collect::<BTreeMap<_, _>>()
         });
-        (rev, d, r.own.clone())
+        (rev, r.cut.is_none(), d, r.own.clone())
     };
-    if !inventory && delta.is_none() {
-        return Ok(None);
-    }
     // FileCapture uses the session's spelling (notably /var on Darwin).
     // Keep the native watch canonical, and use one spelling in replay.
     if dir != root {
@@ -205,36 +203,6 @@ pub(super) fn changes(
             }
         }
     }
-    let mut files = Vec::new();
-    for (name, r) in cands {
-        let (p, before) = (Path::new(&name), known.get(&name));
-        let own_same = |a: &FileStamp| {
-            own.get(&name)
-                .is_some_and(|(cut, o)| r <= *cut && before == Some(o) && o == a)
-        };
-        // Follow known aliases, but retain a vnode event even when
-        // the replacement has the same timestamp and size.
-        #[cfg(target_os = "macos")]
-        if poll.remove(&name) {
-            if let Some(after) = file_stamp::stamp_sync(p)
-                && (before != Some(&after) || (!full && !own_same(&after)))
-            {
-                files.push(after);
-            }
-            continue;
-        }
-        let meta = match p.parent().map(fs::canonicalize).transpose() {
-            Ok(par) if par.as_deref() == remap(p, dir, root).parent() => fs::symlink_metadata(p),
-            Ok(_) => Err(io::ErrorKind::NotFound.into()),
-            Err(e) => Err(e),
-        };
-        if let Some(after) = file_stamp::stamp_metadata(p, meta)
-            && (after.size.is_some() || before.is_some_and(|s| s.size.is_some()))
-            && (full || !own_same(&after))
-        {
-            files.push(after);
-        }
-    }
     #[cfg(target_os = "macos")]
     let polled = poll.iter().filter_map(|name| known.get_key_value(name));
     // The watch covers a known file only when its directory resolves to
@@ -253,9 +221,33 @@ pub(super) fn changes(
                 || p.is_symlink()
         })
     };
+    let mut files = Vec::new();
+    let own_same = |rev: u64, after: &FileStamp| {
+        own.get(&after.path).is_some_and(|(cut, stamp)| {
+            rev <= *cut && stamp == after && known.get(&after.path) == Some(stamp)
+        })
+    };
+    // Follow known aliases exactly once, retaining native events even for same-stamp edits.
     for (name, before) in polled {
+        let event = cands.remove(name);
         if let Some(after) = file_stamp::stamp_sync(Path::new(name))
-            && after != *before
+            && (after != *before || (!full && event.is_some_and(|r| !own_same(r, &after))))
+        {
+            files.push(after);
+        }
+    }
+    for (name, r) in cands {
+        let (p, before) = (Path::new(&name), known.get(&name));
+        let meta = match p.parent().map(fs::canonicalize).transpose() {
+            Ok(par) if par.as_deref() == remap(p, dir, root).parent() => fs::symlink_metadata(p),
+            Ok(_) => Err(io::ErrorKind::NotFound.into()),
+            Err(e) => Err(e),
+        };
+        if let Some(after) = file_stamp::stamp_metadata(p, meta)
+            && (after.size.is_some() || before.is_some_and(|s| s.size.is_some()))
+            // A lost cursor also forces a full scan, but only the first scan is a baseline.
+            && (!first || pending.get(&name) != Some(&after))
+            && (full || !own_same(r, &after))
         {
             files.push(after);
         }

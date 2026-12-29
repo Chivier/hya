@@ -2536,7 +2536,7 @@ return { local, localAgain: local, a, b };
             {
                 responder.tool_call(
                     "call_cm",
-                    "code-mode__run",
+                    "repl-mode__run",
                     &json!({"script": script}),
                     Some((15, 5)),
                 );
@@ -3607,6 +3607,49 @@ return { local, localAgain: local, a, b };
             .filter(|event| event["messageStarted"]["role"] == "ROLE_USER")
             .count();
         assert_eq!(users, 1, "a retried key must not deliver its input again");
+        Ok(())
+    }
+
+    #[test]
+    fn acp_steer_started_new_turn_delivers_permission_prompt() -> crate::common::TestResult {
+        let model = ModelServer::start(move |request, responder| {
+            if request.is_title() {
+                responder.text("Steer perm", None);
+            } else if request.tool_results("call_perm").is_empty() {
+                responder.tool_call(
+                    "call_perm",
+                    "bash",
+                    &json!({"command": "echo STEER-PERM-RAN > perm.ran"}),
+                    None,
+                );
+            } else {
+                responder.text("STEER-PERM-DONE", None);
+            }
+        })?;
+        let rig = Rig::new("hya-acp-steer-perm", model, "default")?;
+        let _server = rig.serve()?;
+        let (mut conv, session) = rig.open()?;
+        let id = conv.request(
+            "_session/steering",
+            steer_text_params(&session, "run the gated command", None, None, None),
+        )?;
+        let response = conv.wait_response(id, Duration::from_secs(20))?;
+        assert_eq!(steer_outcome(&response), "startedNewTurn", "{response}");
+        // `Conversation::process` auto-approves `session/request_permission` frames;
+        // waiting for the final assistant text proves the permission prompt arrived,
+        // resolved, and the turn completed with full output instead of deadlocking.
+        let _ = conv.wait_frame(
+            "final reply after permission",
+            Duration::from_secs(20),
+            |frame| is_agent_text(frame, &session, "STEER-PERM-DONE"),
+        )?;
+        assert!(
+            conv.frames
+                .iter()
+                .any(|frame| frame["method"] == "session/request_permission"),
+            "steering-started turn must deliver session/request_permission to the editor"
+        );
+        wait_file(&rig.work.join("perm.ran"), Duration::from_secs(10))?;
         Ok(())
     }
 

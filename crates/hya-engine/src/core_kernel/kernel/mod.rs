@@ -162,7 +162,6 @@ pub trait Harness: ToolGate {
     }
 }
 pub struct Scope<'a> {
-    pub watches: &'a WorkspaceWatches,
     pub store: &'a dyn WorkspaceStorage,
     pub emit: &'a dyn Emit,
     pub complete: Option<&'a dyn CompleteText>,
@@ -463,20 +462,8 @@ pub async fn drive(
         if let Some(finish) = interrupt(cancel, pre) {
             return Ok(finish);
         }
-        let mut batch = scope
-            .watches
-            .changes(store, session, proj.clone(), Default::default(), true)
-            .await;
-        let files = std::mem::take(&mut batch.files);
-        if let Some(ev) = file_stamp::observation(session, true, files) {
-            drop(proj);
-            emit.emit(session, vec![ev]).await?;
-            proj = store.read_projection_shared(session).await?;
-        }
-        batch.committed();
-        if let Some(finish) = interrupt(cancel, pre) {
-            return Ok(finish);
-        }
+        // HULY-7: Should ordinary rounds ever record external edits? For now only
+        // workspace.state pays for inventory and reconciliation, even after the first query.
         let view = View { projection: &proj };
         let mut req = match harness.request(&view).await {
             Ok(req) => req,
@@ -1218,7 +1205,6 @@ mod tests {
             SessionId,
             MessageId,
             Journal,
-            WorkspaceWatches,
             FakeRouting,
             CancellationToken,
         ) {
@@ -1230,7 +1216,6 @@ mod tests {
                 session,
                 message,
                 journal,
-                WorkspaceWatches::default(),
                 FakeRouting,
                 CancellationToken::new(),
             )
@@ -1238,12 +1223,11 @@ mod tests {
 
         #[tokio::test]
         async fn preempt_during_open_reclaims_request_without_starting_a_step() {
-            let (session, message, journal, watches, routing, cancel) = fixture("open").await;
+            let (session, message, journal, routing, cancel) = fixture("open").await;
             let token = CancellationToken::new();
             let mut h = FakeHarness::new(token.clone());
             h.opens.push_back(OpenPlan::Hold { cancel: true });
             let scope = Scope {
-                watches: &watches,
                 store: &journal as &dyn WorkspaceStorage,
                 emit: &journal,
                 complete: None,
@@ -1265,7 +1249,7 @@ mod tests {
 
         #[tokio::test]
         async fn preempt_mid_stream_seals_step_and_skips_complete_call() {
-            let (session, message, journal, watches, routing, cancel) = fixture("stream").await;
+            let (session, message, journal, routing, cancel) = fixture("stream").await;
             let token = CancellationToken::new();
             let mut h = FakeHarness::new(token.clone());
             let (call_id, part) = (ToolCallId::new(), PartId::new());
@@ -1275,7 +1259,6 @@ mod tests {
                 cancel_at_end: true,
             });
             let scope = Scope {
-                watches: &watches,
                 store: &journal as &dyn WorkspaceStorage,
                 emit: &journal,
                 complete: None,
@@ -1308,7 +1291,7 @@ mod tests {
 
         #[tokio::test]
         async fn preempt_after_refusal_frame_keeps_the_refusal() {
-            let (session, message, journal, watches, routing, cancel) = fixture("refusal").await;
+            let (session, message, journal, routing, cancel) = fixture("refusal").await;
             let mut h = FakeHarness::new(CancellationToken::new());
             h.opens.push_back(OpenPlan::Stream {
                 events: vec![Ok(vec![E::MessageFinished {
@@ -1322,7 +1305,6 @@ mod tests {
                 cancel_at_end: true,
             });
             let scope = Scope {
-                watches: &watches,
                 store: &journal as &dyn WorkspaceStorage,
                 emit: &journal,
                 complete: None,
@@ -1344,7 +1326,7 @@ mod tests {
 
         #[tokio::test]
         async fn preempt_during_mixed_batch_skips_unstarted_calls() {
-            let (session, message, journal, watches, routing, cancel) = fixture("mixed").await;
+            let (session, message, journal, routing, cancel) = fixture("mixed").await;
             let token = CancellationToken::new();
             let mut h = FakeHarness::new(token.clone());
             h.execute_cancel_preempt = true;
@@ -1364,7 +1346,6 @@ mod tests {
                 cancel_at_end: false,
             });
             let scope = Scope {
-                watches: &watches,
                 store: &journal as &dyn WorkspaceStorage,
                 emit: &journal,
                 complete: None,
@@ -1382,7 +1363,7 @@ mod tests {
 
         #[tokio::test]
         async fn preempt_does_not_drop_dispatched_execute_step() {
-            let (session, message, journal, watches, routing, cancel) = fixture("inflight").await;
+            let (session, message, journal, routing, cancel) = fixture("inflight").await;
             let token = CancellationToken::new();
             let mut h = FakeHarness::new(token.clone());
             h.execute_block = true;
@@ -1400,7 +1381,6 @@ mod tests {
             );
             let token = token.clone();
             let scope = Scope {
-                watches: &watches,
                 store: &journal as &dyn WorkspaceStorage,
                 emit: &journal,
                 complete: None,
@@ -1425,7 +1405,7 @@ mod tests {
 
         #[tokio::test]
         async fn preempt_during_retry_wait_returns_stop_without_retrying() {
-            let (session, message, journal, watches, routing, cancel) = fixture("retry").await;
+            let (session, message, journal, routing, cancel) = fixture("retry").await;
             let token = CancellationToken::new();
             let mut h = FakeHarness::new(token.clone());
             h.failed_cancels = true;
@@ -1434,7 +1414,6 @@ mod tests {
                 cancel_at_end: false,
             });
             let scope = Scope {
-                watches: &watches,
                 store: &journal as &dyn WorkspaceStorage,
                 emit: &journal,
                 complete: None,
@@ -1457,7 +1436,7 @@ mod tests {
 
         #[tokio::test]
         async fn preempt_after_a_failed_round_closes_its_tool_parts() {
-            let (session, message, journal, watches, routing, cancel) = fixture("failed").await;
+            let (session, message, journal, routing, cancel) = fixture("failed").await;
             let token = CancellationToken::new();
             let mut h = FakeHarness::new(token.clone());
             // The steer lands while the harness handles a failure it does not retry.
@@ -1486,7 +1465,6 @@ mod tests {
                 cancel_at_end: false,
             });
             let scope = Scope {
-                watches: &watches,
                 store: &journal as &dyn WorkspaceStorage,
                 emit: &journal,
                 complete: None,
@@ -1527,12 +1505,11 @@ mod tests {
 
         #[tokio::test]
         async fn preempt_during_before_round_stops_before_request() {
-            let (session, message, journal, watches, routing, cancel) = fixture("compact").await;
+            let (session, message, journal, routing, cancel) = fixture("compact").await;
             let token = CancellationToken::new();
             let mut h = FakeHarness::new(token.clone());
             h.before_rounds.push_back((true, true));
             let scope = Scope {
-                watches: &watches,
                 store: &journal as &dyn WorkspaceStorage,
                 emit: &journal,
                 complete: None,
@@ -1547,7 +1524,7 @@ mod tests {
 
         #[tokio::test]
         async fn observation_ready_waits_for_end_step_and_lets_mixed_batch_finish() {
-            let (session, message, journal, watches, routing, cancel) = fixture("obs").await;
+            let (session, message, journal, routing, cancel) = fixture("obs").await;
             let token = CancellationToken::new();
             let mut h = FakeHarness::new(token);
             h.observation_after_end = true;
@@ -1567,7 +1544,6 @@ mod tests {
                 cancel_at_end: false,
             });
             let scope = Scope {
-                watches: &watches,
                 store: &journal as &dyn WorkspaceStorage,
                 emit: &journal,
                 complete: None,
@@ -1586,13 +1562,12 @@ mod tests {
 
         #[tokio::test]
         async fn cancel_takes_priority_over_preempt_at_drive_boundaries() {
-            let (session, message, journal, watches, routing, cancel) = fixture("cancel").await;
+            let (session, message, journal, routing, cancel) = fixture("cancel").await;
             let token = CancellationToken::new();
             cancel.cancel();
             token.cancel();
             let mut h = FakeHarness::new(token);
             let scope = Scope {
-                watches: &watches,
                 store: &journal as &dyn WorkspaceStorage,
                 emit: &journal,
                 complete: None,

@@ -64,6 +64,8 @@ pub struct RuntimeConfigUpdate {
     pub compact_max_context: Option<u32>,
     /// Replacement bundle session idle duration.
     pub bundle_session_idle: Option<Duration>,
+    /// Installed bundles whose agents get the full tool plane by the user's choice.
+    pub full_plane_grants: Option<std::collections::BTreeSet<String>>,
     /// Replacement code tool configuration `(name, exclusive)`.
     pub code_tool: Option<Option<(String, bool)>>,
     /// Replacement model category registry.

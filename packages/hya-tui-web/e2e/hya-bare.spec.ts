@@ -57,6 +57,26 @@ function pids(needle: string, except?: string): number[] {
 
 const browserOnly = terminalDriver === "pty" ? test.skip : test
 
+test("guided login edits the custom endpoint with arrow keys", async ({ tui, workspace }) => {
+  const term = await tui([hyaBin, "--bare", "--pure", "auth", "login"], { cwd: workspace.dir, env: workspace.env })
+  await term.waitForText("Custom API")
+  await prompt(term, "Custom API")
+  await term.waitForText("Protocol:")
+  await prompt(term, "openai")
+  await term.waitForText("Base URL")
+  await term.type("https://example.org/1")
+  await term.press("ArrowLeft")
+  await term.type("v")
+  await term.waitForText("https://example.org/v1")
+  await term.press("Enter")
+  await term.waitForText("API key (masked)")
+  await term.type("test-key")
+  await term.press("Enter")
+  await expect.poll(() => term.exitStatus(), { intervals: pollIntervals }).toBe(0)
+  const models = await readFile(join(workspace.env.XDG_CONFIG_HOME!, "hya", "models.toml"), "utf8")
+  expect(models).toContain('base_url = "https://example.org/v1"')
+})
+
 test.describe("bare hya", () => {
   test("handles attach to existing/unreachable servers, busy --web-port fallback, and missing TUI assets or Bun errors", async ({ tui, workspace }, testInfo) => {
     test.setTimeout(60_000)

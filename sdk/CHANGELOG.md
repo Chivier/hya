@@ -19,6 +19,13 @@ Migration: none.
 
 # 5.0.0 (major)
 
+- CatalogReader revision 3 adds `permissions_file`, `models_file` and `additional_config_files` to `RuntimeContext`. The host resolves both paths using the active configuration layers. Require revision 3 to rely on these fields. Rust consumers constructing the message can use `..Default::default()` for unused fields.
+
+- Reorganize the protocol, hya-bus, Native ABI and TUI extension guides. No API changes or migration required for this documentation update.
+- Document that a bundle needs no mount for a hook point that it declares for others to implement (`<bundle-id>:<point>`). Hosts 0.68.1 to 0.68.3 wrongly skip such a bundle.
+- `BundleSummary.state` can be `failed`: the server could not load the bundle, and `error` gives the reason. Hosts up to 0.68.4 report `active`. No field changes.
+- Remove the retired `hya/workflow` bundle and `*.hya.md` workflows from the examples. No API changes.
+
 Adds explicit session model clearing to the `hya.v2` update contract and the
 canonical event stream. The public `Event` enum gains `ModelCleared`, and the
 Rust SDK's `SessionMirror` now consumes seeded replay prefixes correctly. This

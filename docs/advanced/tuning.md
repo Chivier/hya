@@ -1,20 +1,31 @@
 # Concurrency, Limits & Diagnostics
 
-A single Hya daemon can host dozens of open projects, background workflows, and parallel subagent trees at once. Out of the box, Hya bounds every queue, cache, and database lane so heavy background workloads never freeze your interactive terminal or exhaust RAM and disk.
+Check the health of your Hya server, identify which limit is affecting a workload, and adjust the settings for your machine.
 
----
+| What you notice | Where to start |
+| --- | --- |
+| Hya fails to start or a bundle is inactive | [Check the environment](#cli-environment-check-hya-doctor) with `hya doctor`. |
+| A script cannot reach the daemon | [Probe the running server](#daemon-liveness-probe-v2health). |
+| Local requests queue or return `429 overloaded` | Check [concurrency limits](#default-admission-pools-by-session-depth) and memory pressure. |
+| Idle projects use too much memory | [Tune the caches](#tune-memory) for your workload. |
+| A turn reports `store is degraded` | Check [SQLite write progress](#storage-stalls-and-durability). |
 
 ## 1. What Hya bounds out of the box
 
-- **Depth-isolated turn & stream admission:** Hya separates model streams, turn steps, and leaf tool permits into three pools by session depth—**Depth 0** (your root sessions), **Depth 1** (direct subagents), and **Depth 2** (grandchild subagents). A 200-subagent fan-out at Depth 1 queues inside its own pool and can never starve a root prompt at Depth 0.
-- **Reserved interactive lane:** HTTP and gRPC reserve 32 dedicated request slots plus an isolated SQLite reader/writer lane exclusively for turn cancellation (`Esc`), single and grouped permission replies, and permission-mode switches. Even if bulk turns saturate every worker slot, cancelling a turn or answering an approval prompt stays instantaneous.
-- **Projection cache budget (`1.5 GiB` default):** Folded session state stays cached in memory so reads don't replay full event logs. Idle sessions are evicted in LRU order (and committed snapshots can spill to disk); if active pinned sessions exceed 90% of the budget, new turns return `429 overloaded` (`RESOURCE_EXHAUSTED` on gRPC) until memory pressure drops.
-- **Catalog scope cache:** Hya caches up to `1,024` lightweight Directory overlays and `32` Project overlays (which may own MCP or bundle sidecar processes), evicting idle overlays after `1,800` seconds (30 minutes) and shutting down their idle sidecars.
-- **SQLite WAL ceiling (`256 MiB`):** Background passive checkpoints run every `32 MiB` and cap the write-ahead log at `256 MiB`, preventing long-running sessions or slow readers from growing the WAL file without bound.
+Hya reserves separate capacity for main sessions, subagents, and interactive controls. A burst of subagent work can queue without occupying the slots reserved for your main chat.
+
+| Resource | Default | What happens at the limit |
+| --- | --- | --- |
+| Interactive requests | 32 reserved slots | Cancellation, permission replies, and mode switches use dedicated HTTP and gRPC capacity and a separate SQLite lane. |
+| Session projection cache | 1.5 GiB | Hya evicts the least recently used idle sessions first. Committed snapshots can move to disk. |
+| Catalog cache | 1,024 directories and 32 projects | Idle entries become eligible for eviction after 30 minutes. Evicting a project also stops its idle helper processes. |
+| SQLite write-ahead log (WAL) | 256 MiB ceiling | Hya runs passive checkpoints every 32 MiB to limit growth. |
+
+**If new turns return `429 overloaded`**, check how many sessions are still active. When pinned sessions exceed 90% of the projection cache budget, Hya can reject new turns until memory pressure drops. The corresponding gRPC status is `RESOURCE_EXHAUSTED`.
 
 ### Default admission pools by session depth
 
-Hya sizes Depth 1 and Depth 2 automatically from the logical CPUs available to the daemon (`clamp(x, min, max)`):
+Each array in `[admission]` follows the same order. Depth 0 covers main sessions, depth 1 covers direct [subagents](../guide/subagents-and-workflows.md), and depth 2 covers their children. Hya sizes the child pools using the logical CPUs available to the daemon.
 
 | Resource | Depth 0 (Root) | Depth 1 (Subagents) | Depth 2 (Grandchildren) |
 | --- | ---: | ---: | ---: |
@@ -22,45 +33,90 @@ Hya sizes Depth 1 and Depth 2 automatically from the logical CPUs available to t
 | **Turn steps** | `128` | `clamp(24 × CPUs, 400, 512)` | `clamp(12 × CPUs, 128, 256)` |
 | **Concurrent leaf tools** | `128` | `clamp(24 × CPUs, 400, 512)` | `clamp(16 × CPUs, 128, 256)` |
 
-Each session also caps concurrent leaf tools to `32` (`session_tools`), with `4,096` waiting slots per depth (`queue_capacity`) and a `30,000` ms root wait deadline (`wait_timeout_ms`). Read-only tools and non-conflicting workspace edits run in parallel automatically, while mutating calls on overlapping paths serialize safely.
+A session can run up to **32** leaf tools concurrently. Read-only calls and independent edits can run in parallel. Writes to overlapping paths run in sequence.
+
+<details class="guide-detail">
+<summary>Read the CPU formulas with an eight-CPU example</summary>
+
+`clamp(x, min, max)` keeps the calculated value between the lower and upper limits. With eight logical CPUs, depth 1 starts at `16 × 8 = 128` provider streams. The lower bound raises that to 200.
+
+| Resource | Depth 0 | Depth 1 | Depth 2 |
+| --- | --- | --- | --- |
+| Provider streams | 64 | 200 | 64 |
+| Turn steps | 128 | 400 | 128 |
+| Leaf tools | 128 | 400 | 128 |
+
+</details>
+
+<details class="guide-detail">
+<summary>Queue capacity and wait deadlines</summary>
+
+The default queue capacity is 4,096 waiting requests per pool at each depth. A full queue rejects new work. Set `queue_capacity = 0` to reject immediately when no slot is available.
+
+At the default `wait_timeout_ms = 30000`, a root request can wait for 30 seconds. Queued subagents at depths 1 and 2 can wait until admitted or cancelled. A value other than 30,000 applies the deadline at every depth.
+
+</details>
 
 ### Storage stalls and durability
 
-One writer task commits every session write to SQLite. If a write makes no commit progress for **2 s**, for example because a backup or a `sqlite3` shell holds the database write lock, the store becomes *degraded*. The writer keeps retrying in the background. Once SQLite accepts writes again and the queue drains, the store is healthy again. While the store is degraded:
+If the SQLite writer makes no commit progress for **two seconds**, Hya marks the store as degraded. Check whether a backup or an open SQLite transaction holds the write lock. The writer retries in the background and recovers when writes resume and the queue drains.
 
-| Write | Behaviour |
+**A permanent fault halts the writer.** If the database was moved, replaced, or deleted, or a commit's outcome is unknown, every write fails immediately. Check the reported reason before continuing.
+
+<details class="guide-detail">
+<summary>Which writes wait, continue, or fail during a stall?</summary>
+
+| Write type | During a temporary stall |
 | --- | --- |
-| Ordinary appends: streamed messages, plain tool results, usage records | Acknowledged from memory, so the turn continues. Hya flushes them to disk in order after the stall. |
-| Commit of a round's tool calls before the tools run, in turns without a bundle session fence | Waits until the stall clears, then commits. Tools never run before their calls are on disk. The wait ends **10 s** after it starts (5 × the 2 s write timeout) or when you cancel the turn. If the store has not recovered by then, the turn fails with `store is degraded: <reason>`. A commit attempt already blocked on the lock is never abandoned, because it could still commit. Hya waits for it to give up first, so the turn can fail or stop up to one more write timeout (2 s) later. |
-| Every other durable write: fenced commits from turns a bundle drives under a session fence, permission decisions and authorized tool results, bundle claim and state changes, administrative transactions | Fails at once with `store is degraded: <reason>`. |
+| Streamed messages, ordinary tool results, and usage records | Hya acknowledges them in memory and flushes them to disk in order after recovery. |
+| Tool calls in a turn without a bundle session fence | Hya waits for the commit before running tools. Cancellation or a 10-second deadline ends the wait. |
+| Fenced commits, permission decisions, authorized results, bundle claims and state changes, and administrative transactions | The write fails immediately with `store is degraded: <reason>`. |
 
-A permanent fault halts the writer instead. Permanent faults are a database file that was moved, replaced, or deleted, and a `COMMIT` whose outcome is unknown. After a halt, every write fails at once with `store is degraded: <reason>`, and nothing waits.
+An in-flight commit can still succeed while blocked on a lock. Hya waits for that attempt to finish before reporting cancellation or failure. This can take up to two additional seconds.
 
-When a command that owns the store exits, Hya waits up to **30 s** for queued writes to reach disk. After a stall it prints `hya: store <path> recovered after storage fault (<reason>); all events persisted` to stderr. If writes were still queued when it exited, it prints `hya: store <path> left <n> event(s) (<bytes> bytes, blobs included) unpersisted at exit: <reason>` instead.
+</details>
 
----
+<details class="guide-detail">
+<summary>How to read storage messages at exit</summary>
+
+When a command owns the store, Hya waits up to 30 seconds at exit for queued writes to reach disk. Check standard error for the outcome.
+
+| Message fragment | Meaning |
+| --- | --- |
+| `recovered after storage fault` | All events reached disk. |
+| `unpersisted at exit` | Some events remained in memory. The message gives the store path, event count, byte count including blobs, and reason. |
+
+</details>
 
 ## 2. When and how to tune `config.toml`
 
-Most workstations need zero tuning. Adjust `~/.config/hya/config.toml` (and run `hya server restart`) in two main scenarios:
+Start with the defaults. If you see a recurring bottleneck, change one setting at a time in `~/.config/hya/config.toml`. The values below are **examples**. Merge the relevant entries into existing sections.
 
-1. **Memory-constrained VMs or containers:** Lower `projection_cache_budget_bytes` (for example to `536870912` for 512 MiB) and shrink `catalog_scopes.project_max` / `idle_ttl_secs` so idle project sidecars exit sooner.
-2. **High-concurrency servers or shared CI daemons:** Raise `[admission]` root slots if dozens of independent root sessions run simultaneously, or set `queue_capacity = 0` when callers prefer immediate `429 overloaded` rejections over queueing.
+<div class="docs-tabs" data-label="Tuning scenario">
+
+<div id="tune-memory" data-tab="Low memory">
+
+On a small VM, reduce the session cache to 512 MiB and retain fewer idle projects. This example makes idle entries eligible for eviction after 10 minutes.
 
 ```toml
-#:schema https://hya.ed-aisys.com/schema/v3/config.json
-schema_version = 3
+# Place this key before the first TOML section.
+projection_cache_budget_bytes = 536870912
 
-# Cap cached session projections at 2 GiB (in bytes)
-projection_cache_budget_bytes = 2147483648
-
-# Reclaim idle Project sidecars after 10 minutes and cap retained overlays
 [catalog_scopes]
-directory_max = 2048
+directory_max = 512
 project_max = 16
 idle_ttl_secs = 600
+```
 
-# Custom [depth_0, depth_1, depth_2] concurrency pools
+A smaller cache leaves less room for active sessions. If you already see cache-related rejections, check active memory use before lowering the budget.
+
+</div>
+
+<div id="tune-ci" data-tab="Shared CI">
+
+For many independent root sessions, this example doubles the default root stream and step limits. Each array sets all three depths, replacing automatic sizing for that resource. Keep `steps` at least as large as `streams` at each depth.
+
+```toml
 [admission]
 streams = [128, 256, 128]
 steps = [256, 512, 256]
@@ -70,50 +126,176 @@ queue_capacity = 4096
 wait_timeout_ms = 30000
 ```
 
-*(Note: `projection_cache_budget_bytes` and `[catalog_scopes]` can also be overridden per environment in `~/.config/hya/profiles/<name>.toml`; set process-wide `[admission]` in your base `config.toml`.)*
+Check that your host and model provider can handle the additional requests before raising these limits.
+
+</div>
+
+<div id="tune-queue" data-tab="No queue">
+
+Use this setting when the caller can handle an immediate rejection. Existing work keeps its slots. A new request that would need to queue receives an overload error.
+
+```toml
+[admission]
+queue_capacity = 0
+```
+
+If callers should wait for a shorter period instead, keep a positive queue capacity and adjust `wait_timeout_ms`. A non-default timeout also applies to subagents.
+
+</div>
+
+</div>
+
+Keep `[admission]` in the base configuration because it applies to the daemon process. You can override `projection_cache_budget_bytes` and `[catalog_scopes]` in a [configuration profile](profiles-and-bundles.md#configuration-profiles-profilestoml).
+
+### Validate and apply changes
+
+Check the configuration and inspect the effective values before restarting the affected daemon.
+
+```sh
+hya config validate
+hya config show --effective
+```
+
+If validation succeeds, restart the server and check its status. For a named profile, put `--profile <name>` before each subcommand.
+
+```sh
+hya server restart
+hya server status
+```
 
 ### Tuning reference
+
+<div class="docs-tabs" data-label="Limit reference">
+
+<div id="limits-cache" data-tab="Caches">
 
 | Key | Default | What it controls |
 | --- | --- | --- |
 | `projection_cache_budget_bytes` | `1610612736` (1.5 GiB) | Positive integer byte budget for in-memory session projections. |
 | `catalog_scopes.directory_max` | `1024` | Max cached Directory overlays (`0` reclaims idle entries on every sweep). |
-| `catalog_scopes.project_max` | `32` | Max cached Project overlays; evicting an idle Project stops its sidecar plugins. |
+| `catalog_scopes.project_max` | `32` | Maximum cached Project overlays. Evicting an idle Project stops its sidecar plugins. |
 | `catalog_scopes.idle_ttl_secs` | `1800` | Seconds after the last active session before an overlay becomes eligible for eviction. |
-| `admission.streams` | CPU-scaled table above | 3-element array `[d0, d1, d2]` of concurrent upstream model streams. |
-| `admission.steps` | CPU-scaled table above | 3-element array `[d0, d1, d2]` of concurrent turn steps (set ≥ `streams` at each depth). |
-| `admission.tools` | CPU-scaled table above | 3-element array `[d0, d1, d2]` of concurrent leaf tool executions. |
+| `catalog_scopes.max` | Unset | Fallback capacity for a tier without an explicit limit. |
+
+</div>
+
+<div id="limits-admission" data-tab="Concurrency">
+
+The first three defaults come from the [depth table](#default-admission-pools-by-session-depth).
+
+| Key | Default | What it controls |
+| --- | --- | --- |
+| `admission.streams` | CPU-scaled | 3-element array `[d0, d1, d2]` of concurrent upstream model streams. |
+| `admission.steps` | CPU-scaled | 3-element array `[d0, d1, d2]` of concurrent turn steps (set ≥ `streams` at each depth). |
+| `admission.tools` | CPU-scaled | 3-element array `[d0, d1, d2]` of concurrent leaf tool executions. |
 | `admission.session_tools` | `32` | Max concurrent leaf tools within a single session. |
-| `admission.queue_capacity` | `4096` | Waiting slots per depth for steps and streams (`0` fails fast with `overloaded`). |
-| `admission.wait_timeout_ms` | `30000` | Max queue wait in milliseconds (at default `30000`, queued subagents at Depth 1–2 keep their slot until admitted or cancelled; setting a custom value enforces a hard deadline across all depths). |
+| `admission.queue_capacity` | `4096` | Waiting slots per depth per resource pool (`0` fails fast with `overloaded`). |
+| `admission.wait_timeout_ms` | `30000` | Queue wait in milliseconds. The default limits root requests only. Other values apply at every depth. |
+
+</div>
+
+<div id="limits-timeouts" data-tab="Tool timeouts">
+
+These timeouts apply to individual requests after a tool starts. For the time spent waiting for a slot, see [concurrency settings](#limits-admission).
+
+| Key | Default | What it controls |
+| --- | --- | --- |
 | `mcp.<server>.timeout_ms` | `30000` | Per-request timeout in ms for an MCP server (up to 64 concurrent calls per connection). |
 | `plugins.<id>.timeout_ms` | `30000` | Per-request timeout in ms for a JSON-RPC sidecar plugin. |
 
----
+</div>
+
+</div>
 
 ## 3. Health checks & diagnostics
 
+Use `hya doctor` to check the local installation and `/v2/health` to check whether a running daemon is responding.
+
 ### CLI environment check (`hya doctor`)
 
-Run `hya doctor` (or `hya doctor --json` in monitoring scripts) to validate your configuration syntax, saved provider credentials and OAuth token expiry, active bundle CLI resolution, local daemon status, and Bun frontend availability in one pass:
+Hya checks configuration, credential storage and OAuth expiry, bundle commands, the session database and daemon, and Bun frontend assets.
+
+<div class="docs-tabs" data-label="Doctor output">
+
+<div id="doctor-terminal" data-tab="Terminal">
+
+Run the diagnostic report and read the hint for each failing check.
 
 ```sh
 hya doctor
+```
+
+</div>
+
+<div id="doctor-json" data-tab="JSON">
+
+Use machine-readable output in monitoring scripts and check the process exit status.
+
+```sh
 hya doctor --json
 ```
 
-`hya doctor` exits `0` when every subsystem is healthy and `1` (with an actionable `hint` on any failing check) when something needs attention.
+</div>
+
+</div>
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | All required checks passed. Inactive bundles may still appear with a reason. |
+| `1` | A check failed. Read the associated hint before retrying. |
 
 ### Daemon liveness probe (`/v2/health`)
 
-For `systemd` watchdogs, container orchestrators, or reverse proxies fronting `hya server`, probe `GET /v2/health` (or gRPC `hya.v2.Process/GetHealth`):
+Choose the endpoint your monitoring client uses. A healthy HTTP endpoint returns `200` and a body such as `{"ok":true,"version":"..."}`. Once graceful shutdown starts, the server reports `unavailable`.
+
+<div class="docs-tabs" data-label="Daemon health check">
+
+<div id="health-local" data-tab="Local daemon">
+
+Find the detached daemon's address with `hya server status --json`. This example uses `jq` to extract the URL.
 
 ```sh
-# Against a foreground server on a known port
-curl -fsS http://127.0.0.1:8080/v2/health
-
-# Against the local detached daemon discovered via hya server status --json
 curl -fsS "$(hya server status --json | jq -r .url)/v2/health"
 ```
 
-A live server returns `{"ok":true,"version":"..."}` with HTTP `200`, and returns `unavailable` once graceful shutdown begins. Pair health checks with `hya server logs -f` and `hya config validate` whenever troubleshooting startup or overload errors—see [Configuration Reference](../reference/configuration.md) and [Troubleshooting](../reference/troubleshooting.md).
+</div>
+
+<div id="health-port" data-tab="Fixed port">
+
+For a [foreground server](daemon-and-relay.md#server-foreground), replace the example port with the one configured by `--bind`.
+
+```sh
+curl -fsS http://127.0.0.1:8080/v2/health
+```
+
+</div>
+
+<div id="health-grpc" data-tab="gRPC">
+
+Call `hya.v2.Process/GetHealth` on the server's gRPC endpoint. Use the same host and port as the Hya server. See [Protocol & SDK](../developers/protocol-and-sdk.md) for client integration.
+
+</div>
+
+</div>
+
+<details class="guide-detail">
+<summary>Investigate a failed probe or repeated overload errors</summary>
+
+Check the daemon status and configuration first.
+
+```sh
+hya server status
+hya config validate
+```
+
+Follow the server log while reproducing the problem. Press **Ctrl+C** to stop following the log.
+
+```sh
+hya server logs -f
+```
+
+For `429 overloaded`, compare [pool limits](#default-admission-pools-by-session-depth) and active cache usage before increasing concurrency. For startup failures, see [Troubleshooting](../reference/troubleshooting.md).
+
+</details>
+
+See the [Configuration Reference](../reference/configuration.md#admission) for supported values and validation rules.

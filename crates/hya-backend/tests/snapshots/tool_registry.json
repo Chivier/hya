@@ -215,14 +215,6 @@
         "prompt": "search the web",
         "protected": false
       },
-      "workflow": {
-        "origin": "hya/workflow",
-        "permission": "Tool",
-        "aliases": [],
-        "view": "ToolViewFlags { inject: None, undeniable: false }",
-        "prompt": "list, inspect, and run workflows",
-        "protected": false
-      },
       "write": {
         "origin": "hya/hashline",
         "permission": "Tool",
@@ -506,14 +498,6 @@
         ],
         "view": "ToolViewFlags { inject: None, undeniable: false }",
         "prompt": "search the web",
-        "protected": false
-      },
-      "workflow": {
-        "origin": "hya/workflow",
-        "permission": "Tool",
-        "aliases": [],
-        "view": "ToolViewFlags { inject: None, undeniable: false }",
-        "prompt": "list, inspect, and run workflows",
         "protected": false
       },
       "write": {

@@ -173,6 +173,12 @@ impl PolicyBackend {
             Self::Live { current, .. } => current().1.invocation_model(),
         }
     }
+    fn default_bundle_mode(&self) -> Option<String> {
+        match self {
+            Self::Static(p) => p.spec.default_bundle_mode.clone(),
+            Self::Snapshot(_) | Self::Live { .. } => None,
+        }
+    }
     fn invocation_decision(
         &self,
         m: PermissionModel,
@@ -393,6 +399,10 @@ impl PermissionPlane {
         *self.policy.write().unwrap_or_else(PoisonError::into_inner) =
             Arc::new(PolicyBackend::Static(Arc::new(policy)));
     }
+    /// The bundle mode in which the policy file starts new sessions.
+    pub fn default_bundle_mode(&self) -> Option<String> {
+        self.current_policy().default_bundle_mode()
+    }
     pub(crate) fn active_model(&self, b: &PolicyBackend) -> PermissionModel {
         self.policy_model.unwrap_or_else(|| b.default_mode())
     }
@@ -542,6 +552,9 @@ impl PermissionPlane {
     ) -> Result<(), PermissionError> {
         let (decision, expires_after) = self.intercept_check(a.clone(), &r).await;
         if let Some(d) = decision {
+            if let Decision::Reject { feedback } = d {
+                return Err(rejected_by_approver(a, r, feedback));
+            }
             return self.apply_decision(a, r, d);
         }
         let (reply, rx) = oneshot::channel();
@@ -687,6 +700,20 @@ pub fn denied(action: Action, resource: Resource, feedback: Option<String>) -> P
         reason: None,
         feedback,
     }
+}
+/// A refusal by an interceptor or a permission-mode approver. Its text is the
+/// approver's explanation, not the person's: the agent must not read it as an
+/// instruction from the user.
+pub(crate) fn rejected_by_approver(
+    action: Action,
+    resource: Resource,
+    feedback: Option<String>,
+) -> PermissionError {
+    let reason = match feedback.as_deref().map(str::trim) {
+        Some(f) if !f.is_empty() => format!("rejected by the session's approver: {f}"),
+        _ => "rejected by the session's approver".to_owned(),
+    };
+    denied_with_reason(action, resource, Some(reason))
 }
 fn denied_with_reason(
     action: Action,

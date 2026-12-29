@@ -330,6 +330,12 @@ impl SessionEngine {
                     );
                     self.capture_session_bundle_hooks(id, &binding, &stable_agent_id)
                         .await;
+                    let plane = binding.scoped_permission().unwrap_or(&self.permission);
+                    if let Some(mode) = plane.default_bundle_mode()
+                        && let Err(error) = self.set_permission_mode(id, &mode).await
+                    {
+                        tracing::warn!(session = %id, %mode, %error, "the default permission mode is not available; the session asks");
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(session = %id, %error, "session.start bundle hook binding failed")

@@ -33,7 +33,7 @@ use super::invocation::{ExecutionContext, TurnContext, execute_body, prepare_cap
 use super::messages::hidden_behind;
 use crate::core_kernel::CoreError;
 use crate::core_kernel::kernel::file_snapshot::{BatchBlobBudget, FileCapture, observation};
-use crate::core_kernel::kernel::{ToolCall, ToolFileCheckpoint, WorkspaceWatches};
+use crate::core_kernel::kernel::{ToolCall, ToolFileCheckpoint};
 use crate::core_kernel::output_cap::{
     cap_mcp_text, cap_tool_output_spilling, cap_tool_output_with_policy,
 };
@@ -550,27 +550,6 @@ pub(super) struct TurnToolGate<'a> {
     pub(super) state: &'a mut ToolState,
 }
 
-#[derive(Clone)]
-struct PathFence {
-    fs_gen: u64,
-    revs: Vec<(PathBuf, Option<(u64, u64)>)>,
-}
-
-impl PathFence {
-    fn new(dec: &CallApproval, wd: &Path, w: &WorkspaceWatches, fs_gen: u64) -> Self {
-        let revs = dec
-            .watched_paths(wd)
-            .map(|p| (p.clone(), w.path_revision(&p)))
-            .collect();
-        Self { fs_gen, revs }
-    }
-
-    fn current(&self, w: &WorkspaceWatches, fs_gen: u64) -> bool {
-        self.revs.is_empty()
-            || (self.fs_gen == fs_gen && self.revs.iter().all(|(p, r)| w.path_revision(p) == *r))
-    }
-}
-
 #[derive(Default)]
 struct StepEnv {
     permission: Option<ToolPermission>,
@@ -596,7 +575,7 @@ struct PreparedCall {
     void: Vec<GrantId>,
     effects: Option<ToolCallEffects>,
     reported: Option<Arc<ReportedEffects>>,
-    approval: Option<(u64, CallApproval, PathFence)>,
+    approval: Option<(u64, CallApproval)>,
 }
 
 impl PreparedCall {
@@ -747,7 +726,6 @@ struct RanCall {
 struct AuthGrant {
     plane: PermissionPlane,
     gen_id: u64,
-    paths: Option<PathFence>,
     grants: Vec<GrantId>,
     parent_roots: Option<LiveParentRoots>,
 }
@@ -784,7 +762,7 @@ impl StepEnv {
         resolved: &ResolvedTool,
         inv: &Invocation,
         input: &Value,
-        prepared: &mut Option<(u64, CallApproval, PathFence)>,
+        prepared: &mut Option<(u64, CallApproval)>,
         void: &[GrantId],
         consent: &mut CallConsent,
         deferred: &mut Option<DeferredApproval>,
@@ -799,7 +777,7 @@ impl StepEnv {
             tool: resolved.tool.name().into(),
             input: input.clone(),
         });
-        let (perm, wd, w) = (self.perm(), ctx.wd(), &ctx.engine.workspace_watches);
+        let (perm, wd) = (self.perm(), ctx.wd());
         let run = async {
             loop {
                 let (gen_id, plane, snap) = perm.step_view();
@@ -807,9 +785,8 @@ impl StepEnv {
                 if call.own_call {
                     plane = plane.approving_own_call();
                 }
-                let fs_gen = self.fs_gen.load(Ordering::Relaxed);
                 let cached = match prepared.as_ref() {
-                    Some(r) if gen_id == r.0 && r.2.current(w, fs_gen) => r,
+                    Some(r) if gen_id == r.0 && r.1.paths_current() => r,
                     _ => {
                         let dec = snap
                             .decide_step(std::slice::from_ref(&call), wd)
@@ -817,10 +794,10 @@ impl StepEnv {
                             .next()
                             .unwrap_or_else(|| unreachable!("one decision"))
                             .1;
-                        prepared.insert((gen_id, dec.clone(), PathFence::new(&dec, wd, w, fs_gen)))
+                        prepared.insert((gen_id, dec))
                     }
                 };
-                let (mut dec, paths) = (cached.1.clone(), cached.2.clone());
+                let mut dec = cached.1.clone();
                 let parent_roots = perm.live_parent_roots().await;
                 perm.apply_grants(call.call, &mut dec, parent_roots.as_ref(), void);
                 let mut ev =
@@ -867,7 +844,6 @@ impl StepEnv {
                     return Ok(AuthGrant {
                         plane,
                         gen_id,
-                        paths: Some(paths),
                         grants,
                         parent_roots,
                     });
@@ -1172,8 +1148,7 @@ impl OwnedGate {
             let (gen_id, _, snap) = perm.step_view();
             for (call, appr) in snap.decide_step(&batch, wd) {
                 if let Some(Ok(p)) = prepared.get_mut(&call) {
-                    let pf = PathFence::new(&appr, wd, &ctx.engine.workspace_watches, 0);
-                    p.approval = Some((gen_id, appr, pf));
+                    p.approval = Some((gen_id, appr));
                 }
             }
             (env.permission, env.generation) = (Some(perm), gen_id);
@@ -1933,12 +1908,10 @@ impl OwnedGate {
                     let perm = env.perm();
                     let mut stale = false;
                     let r = loop {
-                        let fs_g = env.fs_gen.load(Ordering::Relaxed);
                         if stale
-                            || auth
-                                .paths
+                            || approval
                                 .as_ref()
-                                .is_some_and(|p| !p.current(&ctx.engine.workspace_watches, fs_g))
+                                .is_some_and(|(_, dec)| !dec.paths_current())
                         {
                             ctx.validate().await?;
                             match env
@@ -1988,11 +1961,9 @@ impl OwnedGate {
                                 Err(e) => break Err(e),
                             },
                         };
-                        let fs_g = env.fs_gen.load(Ordering::Relaxed);
-                        if auth
-                            .paths
+                        if approval
                             .as_ref()
-                            .is_some_and(|p| !p.current(&ctx.engine.workspace_watches, fs_g))
+                            .is_some_and(|(_, dec)| !dec.paths_current())
                         {
                             stale = true;
                             continue;
@@ -2058,6 +2029,14 @@ impl OwnedGate {
                                         unavailable = true;
                                         lock(&leaf).take();
                                         return Err(ToolError::Cancelled);
+                                    }
+                                    // Grant admission and the execution slot can both wait. A
+                                    // charged grant cannot be replayed against a different target.
+                                    if approval.as_ref().is_none_or(|(_, dec)| !dec.paths_current()) {
+                                        lock(&leaf).take();
+                                        return Err(ToolError::Other(
+                                            "Path changed after authorization. Submit the call again.".into(),
+                                        ));
                                     }
                                     if cancel.is_cancelled()
                                         || preempt.is_cancelled()

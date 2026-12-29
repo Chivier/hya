@@ -102,6 +102,8 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: python3 .github/scripts/check_repo_text.py ${BASE_SHA:+--commits "$BASE_SHA..HEAD^2" --labels "$LABELS"}
+      - name: Changed bundles carry a new version
+        run: python3 bundle/scripts/versions.py bumped
       - name: classify changed scopes
         id: filter
         env:

@@ -69,8 +69,16 @@ async fn mode_engine(
     model: PermissionModel,
     runtime: Arc<RuntimeRegistry>,
 ) -> (Arc<SessionEngine>, UnboundedReceiver<AskRequest>) {
+    policy_engine(commands, PermissionPolicy::with_mode(model), runtime).await
+}
+
+async fn policy_engine(
+    commands: &[&str],
+    policy: PermissionPolicy,
+    runtime: Arc<RuntimeRegistry>,
+) -> (Arc<SessionEngine>, UnboundedReceiver<AskRequest>) {
     let turns = commands.iter().flat_map(|c| bash_turn(c)).collect();
-    let (permission, asks) = process_plane(model);
+    let (permission, asks) = PermissionPlane::new(policy);
     let engine = SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         FakeProvider::scripted_turns(turns).router(),
@@ -120,9 +128,19 @@ impl NativeHook for Approver {
         input: NativePermissionApproveInput,
     ) -> BoxFuture<'a, Result<Option<Decision>, hya_backend::tool::host_runtime::HostError>> {
         Box::pin(async move {
-            let allow = input.resource == hya_backend::tool::Resource::Command("printf ok".into());
+            let command =
+                |c: &str| input.resource == hya_backend::tool::Resource::Command(c.into());
+            let decision = if command("printf ok") {
+                Some(Decision::AllowOnce)
+            } else if command("printf blocked") {
+                Some(Decision::Reject {
+                    feedback: Some("too risky for this mode".into()),
+                })
+            } else {
+                None
+            };
             self.seen.lock().unwrap().push(input);
-            Ok(allow.then_some(Decision::AllowOnce))
+            Ok(decision)
         })
     }
 }
@@ -603,6 +621,82 @@ async fn bundle_mode_approver_decides_defers_and_direct_shell_bypasses() {
     assert_eq!(seen.lock().unwrap().len(), before);
 }
 
+/// A bundle mode as `default_mode` applies to new sessions. Without its bundle they ask.
+#[tokio::test]
+async fn sessions_start_in_the_default_bundle_mode() {
+    for (default, started) in [
+        ("acme/approver/careful", "acme/approver/careful"),
+        ("acme/approver/missing", "default"),
+        ("acme/absent/mode", "default"),
+    ] {
+        let dir = support::TestDir::new("perm-default-bundle-mode");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let policy = PermissionPolicy::compile(hya_backend::tool::PermissionRuleSpec {
+            default_bundle_mode: Some(default.into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let runtime = approver_runtime(Arc::clone(&seen));
+        let (engine, mut asks) = policy_engine(&["printf ok"], policy, runtime).await;
+        let root = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+        assert_eq!(engine.permission_mode(root).await.unwrap(), started);
+        let turn = spawn_mode_turn(&engine, root, dir.path());
+        if started == "default" {
+            let ask = next_ask(&mut asks).await;
+            ask.reply.send(Decision::AllowOnce).unwrap();
+        }
+        assert_eq!(join_turn(turn).await, FinishReason::Stop);
+        assert!(asks.try_recv().is_err(), "{default}");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            usize::from(started != "default")
+        );
+    }
+}
+
+/// A bundle approver's refusal reaches the agent as the approver's reason. The
+/// agent must not read it as something the user said.
+#[tokio::test]
+async fn bundle_mode_rejection_is_attributed_to_the_approver() {
+    let dir = support::TestDir::new("perm-approver-reject");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (engine, mut asks) = mode_engine(
+        &["printf blocked"],
+        PermissionModel::Default,
+        approver_runtime(Arc::clone(&seen)),
+    )
+    .await;
+    let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    engine
+        .set_permission_mode(session, "acme/approver/careful")
+        .await
+        .unwrap();
+    join_turn(spawn_mode_turn(&engine, session, dir.path())).await;
+    assert!(
+        asks.try_recv().is_err(),
+        "the approver answered, not the user"
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    let errors: Vec<String> = engine
+        .replay(session)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.event {
+            Event::ToolError { message_text, .. } => Some(message_text),
+            _ => None,
+        })
+        .collect();
+    let [error] = errors.as_slice() else {
+        panic!("expected one refused call, got {errors:?}");
+    };
+    assert!(
+        error.contains("rejected by the session's approver: too risky for this mode"),
+        "{error}"
+    );
+    assert!(!error.contains("user says"), "{error}");
+}
+
 /// The source recorded for the calls of a session that ran, in order.
 async fn authorization_sources(
     engine: &SessionEngine,
@@ -925,7 +1019,7 @@ fn nested_catalog() -> Arc<AgentCatalog> {
             resource_view: ResourceView {
                 allow: vec![
                     "harness:tool/nester".into(),
-                    "harness:tool/code-mode__run".into(),
+                    "harness:tool/repl-mode__run".into(),
                     "harness:tool/bash".into(),
                     "harness:tool/edit".into(),
                     "harness:tool/probe".into(),
@@ -1309,6 +1403,49 @@ async fn identical_overwrite_does_not_claim_a_background_write() {
 }
 
 #[tokio::test]
+async fn code_mode_variables_outlive_a_turn_but_not_a_session() {
+    let dir = support::TestDir::new("code-mode-repl");
+    let script = |s: &str| {
+        vec![
+            FakeStep::tool_round("repl-mode__run", json!({ "script": s })),
+            vec![FakeStep::Finish(FinishReason::Stop)],
+        ]
+    };
+    let provider = FakeProvider::scripted_turns(
+        [
+            script("const found = (await tools.probe({})) ? 'kept' : 'empty';"),
+            script("return `later turn sees ${found}`;"),
+            script("return `other session sees ${typeof found}`;"),
+        ]
+        .concat(),
+    );
+    let tools = nested_tools_with_code_mode(CodeModeConfig {
+        config_dir: dir.path().into(),
+        ..Default::default()
+    });
+    let engine = support::engine_with_router_and_runtime(
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        Arc::new(RuntimeRegistry::new(tools, nested_catalog())),
+        crate::common::bypass(),
+    )
+    .await;
+    let spec = support::agent_spec("nesting-agent", "fake", dir.path());
+    let first = support::create_root_session(&engine, "nesting-agent", "fake", dir.path()).await;
+    let second = support::create_root_session(&engine, "nesting-agent", "fake", dir.path()).await;
+    for session in [first, first, second] {
+        engine.admit_ok(session, "run".into()).await;
+        engine.run_turn_ok(session, &spec).await;
+    }
+    let log = async |session| {
+        let events = engine.replay(session).await.unwrap();
+        serde_json::to_string(&events).unwrap()
+    };
+    let (one, two) = (log(first).await, log(second).await);
+    assert!(one.contains("later turn sees kept"), "{one}");
+    assert!(two.contains("other session sees undefined"), "{two}");
+}
+
+#[tokio::test]
 async fn code_mode_preserves_partial_edit_without_a_shell() {
     struct PartialEdit;
     impl Tool for PartialEdit {
@@ -1338,7 +1475,7 @@ async fn code_mode_preserves_partial_edit_without_a_shell() {
     std::fs::write(&file, "original").unwrap();
     let provider = FakeProvider::scripted_turns(vec![
         FakeStep::tool_round(
-            "code-mode__run",
+            "repl-mode__run",
             json!({"script":"await tools.edit({path:'a.txt'})"}),
         ),
         vec![FakeStep::Finish(FinishReason::Stop)],
@@ -2037,6 +2174,45 @@ async fn compaction_commit_is_atomic_single_transaction() {
                 Event::ContextCompacted { message, .. } if message == marker
             ))
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn approval_does_not_follow_a_retargeted_directory_without_a_watch() {
+    let dir = support::TestDir::new("approval-no-watch");
+    let outside = support::TestDir::new("approval-outside");
+    let output = dir.path().join("output");
+    std::fs::create_dir(&output).unwrap();
+    let (permission, mut asks) = process_plane(PermissionModel::Default);
+    let engine = Arc::new(SessionEngine::new(
+        SessionStore::connect_memory().await.unwrap(),
+        FakeProvider::scripted_turns(vec![
+            FakeStep::tool_round("write", json!({"path":"output/report", "content":"data"})),
+            FakeStep::text_round("done"),
+        ])
+        .router(),
+        support::builtin_test_runtime(),
+        permission,
+        EventBus::default(),
+    ));
+    let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    let turn = spawn_mode_turn(&engine, session, dir.path());
+    let ask = next_ask(&mut asks).await;
+    std::fs::remove_dir(&output).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &output).unwrap();
+    ask.reply.send(Decision::AllowOnce).unwrap();
+    let mut external = false;
+    tokio::select! {
+        result = join_turn(turn) => assert_eq!(result, FinishReason::Stop),
+        _ = async {
+            while let Some(ask) = asks.recv().await {
+                external |= ask.action == Action::ExternalDirectory;
+                ask.reply.send(Decision::Reject { feedback: None }).unwrap();
+            }
+        } => unreachable!(),
+    }
+    assert!(external);
+    assert!(!outside.path().join("report").exists());
 }
 
 // Consolidated scenario suites.

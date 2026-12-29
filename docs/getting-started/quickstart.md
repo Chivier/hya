@@ -1,37 +1,23 @@
 # 5-Minute Quickstart
 
-Go from a fresh install to reading, editing, and undoing real code changes in five minutes. If you haven't installed `hya` yet, start with [Installation](installation.md).
+Read, edit and undo real code changes in five minutes. Before you start, [install Hya](installation.md) and [connect a model](connect-a-model.md).
 
 ## 1. Open Hya in a project
 
-Navigate into any project directory (or create an empty test folder) and run `hya`:
+If Hya is already open in your project, skip to the next step. Otherwise, open a project directory and run `hya`:
 
 ```sh
 cd ~/my-project
 hya
 ```
 
-Running `hya` does three things automatically:
+If prompted, [review project trust](../guide/projects-and-permissions.md) before continuing. For a tour of the terminal and browser, see [Interactive Mode](../guide/interactive.md).
 
-1. Starts your local background daemon (`hya server`) if it isn't already running.
-2. Opens the **Terminal TUI** in your terminal.
-3. Serves the **Browser WebUI** at `http://127.0.0.1:3250`—open that URL if you prefer working in a browser tab.
+<a id="2-connect-a-model"></a>
 
-If this is your first time opening the folder and it contains `.hya/` project files, Hya asks whether to trust repository extensions (`all` or `limited`). Before you connect a real AI provider, Hya starts on its built-in **`hya/offline`** echo model so you can test the prompt right away.
+## 2. Check your active model
 
-## 2. Connect a model
-
-Add an API key directly inside the TUI:
-
-1. Type `/key` and press **Enter** to open the Provider screen.
-2. Press **`a`** to add a provider, choose a protocol (`anthropic`, `openai-response` for OpenAI, `google` for Gemini, `grok`, or `openai` for OpenRouter, Ollama, and vLLM), and paste your API key.
-3. Pick your default model from the fetched list, then press **Esc** to return to your chat.
-
-To sign in from your shell, quit Hya (press **Ctrl+C** twice) and run `hya auth login`. Enter a provider number or name and follow the browser or CLI instructions. If you use Antigravity through the AGY bundle, choose **agy** directly. If you have a base URL and an API key, choose **Custom API**, pick the protocol, enter the base URL, then paste the key. Each character appears as `*`.
-
-Run `hya model list --refresh` to see available models.
-
-See [Models & Authentication](../guide/models-and-auth.md) for local servers, environment variables, and custom `models.toml` setups.
+Check the model in the status bar. If it says `offline`, use `/model` to select a configured model or follow [Connect a model](connect-a-model.md) to set one up.
 
 ## 3. Read and edit files with `@file`
 
@@ -78,4 +64,4 @@ Press **`?`** on an empty input box anytime to search every command and shortcut
 | `Ctrl+D` (empty input) | Detach TUI while leaving the session active in the background |
 | `Ctrl+C` twice (or `/exit`) | Exit Hya and archive the current session |
 
-Ready to go deeper? Continue to **[Interactive Mode](../guide/interactive.md)** or browse **[Slash Commands & Keybindings](../reference/commands-and-keybindings.md)**.
+Explore [Basic Usage](../guide/overview.md) for more ways to work with Hya, or go directly to [Interactive Mode](../guide/interactive.md) or [Slash Commands & Keybindings](../reference/commands-and-keybindings.md).

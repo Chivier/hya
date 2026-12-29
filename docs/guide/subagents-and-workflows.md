@@ -1,101 +1,145 @@
 # Subagents & Workflows
 
-When a task has several moving parts—searching multiple subsystems at once, implementing two modules in parallel, or running a structured *plan → code → review* pipeline—Hya doesn't have to cram everything into one giant chat thread.
+Delegate independent tasks to subagents during a conversation, or use a script to run several stages in order.
 
-You have two ways to coordinate multi-step work:
-
-- **Subagents** for flexible, ad-hoc delegation during a conversation.
-- **Workflows (`*.hya.md`)** for repeatable, multi-stage pipelines you can run from the TUI or CLI.
+| What you want to do | Where to start |
+| --- | --- |
+| Investigate two parts of a codebase at once | [Ask for parallel scouts](#delegating-to-subagents). |
+| Check progress or send a follow-up | Open [`/subagents`](#inspecting-and-steering-helpers-subagents). |
+| Plan, implement, and review a change | [Use a script](#multi-stage-work-with-scripts). |
+| Repeat the same stages later | [Save the script in a slash command](../developers/authoring-skills-and-workflows.md#multi-stage-agent-scripts). |
 
 ## Built-in agent roles
 
-Hya includes five built-in roles tailored to different jobs:
+Open `/agent` to inspect the available roles. Use `hya-main` for everyday work or enter `/agent hya-plan` to explore a change before editing.
 
-| Agent ID | Where it runs | What it does |
+| Agent ID | Where it runs | What it can do |
 | --- | --- | --- |
-| **`hya-main`** *(default)* | Main chat | Full coding lead—reads, edits, runs shell commands, and delegates to helpers. |
-| **`hya-plan`** | Main chat | **Read-only planner.** Explores code and drafts a plan without editing files or running shell commands (`/agent hya-plan`). |
-| **`hya-task`** | Subagent | General-purpose worker—reads, edits, runs tests, and can spawn one nested layer of helpers. |
-| **`hya-scout`** | Subagent | **Fast read-only researcher.** Searches and reads files so raw search logs stay out of your main chat. |
-| **`hya-reviewer`** | Subagent | **Code reviewer.** Inspects diffs and runs check commands, blocked from modifying files. |
+| `hya-main` | Main chat | Read and edit files, run commands, and delegate tasks. This is the default. |
+| `hya-plan` | Main chat | Read code and draft a plan without editing files or running shell commands. |
+| `hya-scout` | Subagent | Search and read files, then report findings. |
+| `hya-task` | Subagent | Implement changes, run tests, and delegate one more level of work. |
+| `hya-reviewer` | Subagent | Inspect diffs and run checks. File edits are blocked. |
 
-> **Tip:** Open **`/agent`**, highlight any role (like `hya-scout`), and press **`m`** to pin a fast, inexpensive model and **`t`** to set its thinking effort—while keeping `hya-main` and `hya-reviewer` on your strongest reasoning model.
+<details class="guide-detail">
+<summary>Choose a model and thinking effort for each role</summary>
+
+In `/agent`, highlight a role and press `m` to pin its default model or `t` to set its thinking effort. For example, you can assign a faster model to `hya-scout` and keep a stronger reasoning model for `hya-reviewer`.
+
+</details>
 
 ## Delegating to subagents
 
-You don't need special commands to use subagents—just ask naturally in chat:
+Describe the work in chat. Give each helper a clear question or set of files, then specify what you want back.
 
-```text
-Spin up two scout subagents in parallel: have one trace how auth tokens are minted, and have the other check rate limiting. Summarize what both find.
+<div class="docs-tabs" data-label="Delegation examples">
+
+<div id="parallel-scouts" data-tab="Investigate">
+
+Use two scouts when the questions can be answered independently. Try this prompt in a project with a password reset flow.
+
+```text title="Example" wrap
+Ask two scouts to investigate the password reset form in parallel.
+One should trace when the submit button becomes disabled.
+The other should find how the form handles a failed request.
+Summarize both findings with file paths. Leave the code unchanged.
 ```
 
-How Hya keeps helpers fast and tidy:
+</div>
 
-- **Isolated context & concise handoffs:** Each helper gets its own clean context window (named like `main/hya-scout-suzuran`) and returns a short summary report to `hya-main` when finished, keeping noisy grep outputs and build logs out of your main session.
-- **Clean parent ⇄ child channels:** Helpers report strictly to the agent that spawned them (up to two nested levels: `main` → child → grandchild) rather than talking over one another.
-- **Zero-cost sleep & instant wake:** Once a helper finishes and reports back, Hya parks it at zero token cost. If `hya-main` (or you) sends a follow-up question to that same helper later, it wakes right back up with its saved handoff memory instead of starting cold.
+<div id="implement-and-review" data-tab="Implement and review">
+
+When one task depends on another, ask the next helper to wait for the result. This prompt authorizes edits.
+
+```text title="Example" wrap
+Have a task agent fix the disabled reset button after a failed request.
+Add a regression test and run it.
+Once the patch is ready, ask a reviewer to check the diff for edge cases.
+Report the test result and any remaining concerns.
+```
+
+</div>
+
+</div>
+
+<details class="guide-detail">
+<summary>How helpers share results and resume work</summary>
+
+Each helper gets a separate context window and returns a summary to the agent that started it. Search output and build logs stay in the helper's session. Delegation supports two levels below the main chat, from child to grandchild.
+
+After reporting back, a helper sleeps without consuming model tokens. A follow-up can wake the same helper and reuse its saved handoff. See [Concurrency, Limits & Diagnostics](../advanced/tuning.md) for pool and team limits.
+
+</details>
 
 ### Inspecting and steering helpers (`/subagents`)
 
-Click any `task` card in your conversation to jump straight into a helper's session (`Esc` returns to `hya-main`), or run **`/subagents`** to open the live Subagents panes beside your chat:
+Open `/subagents` to check active helpers. You can also open a `task` card in the conversation to inspect a helper's read-only session. Press `Esc` there to return to the parent session.
 
-- **Watch live or finished runs:** Use **Up/Down** to read any helper's streaming transcript; press **`Ctrl+A`** (or `/subagents archived`) to include finished helpers.
-- **Steer a helper directly:** Press **`s`** (or run `/subagents steer <session> <message>`) to nudge an active helper—or wake a sleeping one with a follow-up instruction.
-- **Stop a runaway helper:** Press **`Esc`** on an empty composer inside the viewer (or run `/subagents interrupt <session>`) to cancel a helper turn without stopping your main chat.
+<div class="docs-tabs" data-label="Manage subagents">
 
-## Repeatable multi-stage Workflows (`*.hya.md`)
+<div id="subagent-pane" data-tab="Live pane">
 
-When you want a predictable pipeline every time—for instance, a scout investigates a bug, a task worker writes the fix and tests, and a reviewer checks for regressions—define a **Workflow**.
+With the subagent list focused, use these keys to inspect progress.
 
-Hya discovers `*.hya.md` files automatically from `<project>/.hya/workflows/` (when checkout trust is `all`), `~/.config/hya/workflows/`, and installed bundles (including the built-in `plan-impl-review` workflow). Here is a complete example you can save as `.hya/workflows/ship-fix.hya.md`:
+| Key | Action |
+| --- | --- |
+| `↑` / `↓` or `k` / `j` | Move between helpers. |
+| `Enter` | Open the selected helper's transcript. |
+| `a` | Show or hide archived helpers. |
+| `r` | Refresh the list. |
+| `Esc` | Release pane focus. |
 
-```markdown
----
-kind: Workflow
-name: ship-fix
-description: Investigate a bug, implement a tested fix, and review the diff.
-inputs:
-  bug: Short description of the bug to fix.
-nodes:
-  plan:
-    title: Investigate & plan
-    agent: hya-scout
-    directive: Investigate {{input.bug}} and write a concrete fix plan.
-  implement:
-    title: Implement & test
-    agent: hya-task
-    directive: Apply the upstream fix plan and run the relevant test suite.
-  review:
-    title: Review patch
-    agent: hya-reviewer
-    directive: Review the diff against {{input.bug}} and flag any edge cases.
----
-flowchart TD
-  plan --> implement
-  implement --> review
-```
+</div>
 
-Stages connected with `-->` pass their handoff output forward automatically, and stages linked with `&` (such as `plan --> backend & frontend`) run **in parallel**.
+<div id="subagent-commands" data-tab="Slash commands">
 
-### Running Workflows in Hya or from the terminal
+Enter these commands in Hya. Replace `<session>` with the helper's session ID.
 
-Inside the TUI, browse and launch Workflows with **`/workflow`** (or `/workflows`):
+| Command | Action |
+| --- | --- |
+| `/subagents list` | List helpers and their status. |
+| `/subagents view <session>` | Open the helper's transcript. |
+| `/subagents archived show` | Include archived helpers. |
+| `/subagents close` | Close the subagent panes. |
+
+To follow up with an active or sleeping helper, send a specific instruction.
 
 ```text
-/workflow list
-/workflow select ship-fix
-/workflow run bug="Reset password button stays disabled after error"
-/workflow state
+/subagents steer <session> Check the timeout path too.
 ```
 
-From your terminal or CI scripts, use `hya workflow`:
+</div>
 
-```sh
-hya workflow list
-hya workflow info ship-fix
-hya workflow run ship-fix --input bug="Reset password button stays disabled"
+</div>
+
+## Multi-stage work with scripts
+
+For work with several stages, let Hya write a script that starts the subagents. A script can run agents in parallel, branch on their results, and repeat a stage until a reviewer accepts it. It runs in [REPL Mode](../reference/tools-and-bundles.md#repl-mode-scripts), which is on by default.
+
+Describe the stages in chat. The agents can edit files, so check the working directory first.
+
+```text title="Example" wrap
+Use a script for this. Have a scout plan the fix for the disabled reset button,
+a task agent implement it, and a reviewer check the diff.
+Repeat the fix with the reviewer's findings until it accepts, at most three times.
 ```
 
-Add `--json` to `hya workflow run` for machine-readable output, or install the multi-stage showcase bundle with `hya bundle install hya/argus-example -y` to see parallel review and verification gates in action.
+To repeat the same stages later, save the script in a [slash command](../developers/authoring-skills-and-workflows.md#multi-stage-agent-scripts).
 
-To author custom Workflows with loop verifiers, conditional edges, and per-stage model overrides, see [Authoring Skills, Commands & Workflows](../developers/authoring-skills-and-workflows.md). For subagent concurrency pools and team limits, see [Concurrency, Limits & Diagnostics](../advanced/tuning.md).
+<details class="guide-detail">
+<summary>Moving from *.hya.md workflows</summary>
+
+Hya no longer includes the `hya/workflow` bundle. The `workflow` tool, `hya workflow`, `/workflow`, and the `plan-impl-review` workflow are gone, and Hya ignores `*.hya.md` files in `.hya/workflows/` and `~/.config/hya/workflows/`. An installed copy no longer loads after you update Hya, and `hya update` names it. To delete it, run `hya bundle remove hya/workflow`.
+
+| In the workflow file | In a script |
+| --- | --- |
+| A node with `agent` and `directive` | `await agents.run({agent, prompt})` |
+| `inputs` | The `args` of the call |
+| `a --> b` | Put `a`'s `report` in the prompt of `b` |
+| `a & b --> c` | `await Promise.all([...])` before `c` |
+| `mode: loop` with `verify` | A loop that runs a reviewer and checks its `result` |
+| `model` on a node | `model` and `effort` in `agents.run` |
+
+A script does not resume after Hya restarts. Neither persistent actors (`actor`) nor ordered fallback models (`fallback`) have a script option.
+
+</details>
