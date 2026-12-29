@@ -2,7 +2,7 @@
 use crate::core_kernel::CoreError;
 use crate::engine::{BundleRefresh, CatalogScope, TurnBinding};
 use hya_api::v2 as pb;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Published state of the currently bound bundles, including builtin provenance.
 pub fn active(binding: &TurnBinding) -> Vec<pb::BundleSummary> {
@@ -30,6 +30,21 @@ pub fn active(binding: &TurnBinding) -> Vec<pb::BundleSummary> {
             }
         })
         .collect()
+}
+
+/// Add the bundles that did not load. One whose earlier generation still runs stays `active`.
+pub fn add_failed(bundles: &mut Vec<pb::BundleSummary>, errors: BTreeMap<String, String>) {
+    for (id, error) in errors {
+        if !bundles.iter().any(|b| b.id == id) {
+            bundles.push(pb::BundleSummary {
+                id,
+                state: "failed".into(),
+                enabled: true,
+                error,
+                ..Default::default()
+            });
+        }
+    }
 }
 
 /// Summarize the refresh and its per-bundle diagnostics. The refresh API

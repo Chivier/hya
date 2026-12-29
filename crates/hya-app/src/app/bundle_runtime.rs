@@ -974,6 +974,12 @@ pub(crate) async fn prepare_source(
                         "`description`, `exposure`, and `tool_exposure` belong to `[mcp.<server>]` in the user's config",
                     ));
                 }
+                if mc.headers.is_some() {
+                    return Err(invalid(
+                        "decode bundle MCP",
+                        "`headers` can carry credentials and belongs to `[mcp.<server>]` in the user's config",
+                    ));
+                }
                 mc.command = argv_vars(&mc.command, root, eff.file(), eff.dir());
                 let mut env = eff.env();
                 if let Some(d) = mc.env.take() {

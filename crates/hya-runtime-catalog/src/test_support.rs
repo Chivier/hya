@@ -14,7 +14,6 @@ pub(crate) fn first_party_declared_tools() -> std::collections::BTreeSet<String>
         "hya/agent-channels",
         "hya/network",
         "hya/plan",
-        "hya/workflow",
     ]
     .iter()
     .flat_map(|id| stand_ins::fixture_catalog(id).bundles())

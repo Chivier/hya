@@ -1,0 +1,39 @@
+name: Release changed bundles
+# When main is green and a bundle version differs from the newest bundle-v* tag,
+# tag the commit and start release-bundle.yml, which publishes without an approval.
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: bundle-release-tag
+  cancel-in-progress: false
+jobs:
+  tag:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.repository == 'chrono-foundry/hya' &&
+      vars.BUNDLE_PUBLISH_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          tag=$(python3 bundle/scripts/versions.py next-tag)
+          if [[ -z "$tag" ]]; then echo 'Every bundle version is already tagged.'; exit; fi
+          git tag "$tag"
+          git push origin "refs/tags/$tag"
+          # A tag pushed with this token starts no workflow, so dispatch it.
+          gh workflow run release-bundle.yml --ref "$tag"

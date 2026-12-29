@@ -329,6 +329,7 @@ async fn mcp_custom_resources_plugins() {
 
 async fn mcp_and_custom_slash_skill_expansion_and_reload() {
     let env = E2eEnvBuilder::new()
+        .code_mode("normal")
         .with_mcp_echo()
         .skill_file(
             SKILL_PATH,

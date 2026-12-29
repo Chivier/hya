@@ -285,7 +285,9 @@ impl OfflineCatalogRead for ReadOnlyCliHostRuntime {
         })
     }
     fn runtime_context(&self) -> BoxFuture<'_, Result<Option<HostRuntimeContext>, HostError>> {
-        Box::pin(async move { Ok(self.runtime_context.clone()) })
+        Box::pin(async move {
+            crate::app::runtime::current_host_runtime_context(self.runtime_context.as_ref())
+        })
     }
     fn resolve_scope_catalog<'a>(
         &'a self,

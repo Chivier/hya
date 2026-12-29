@@ -353,6 +353,9 @@ impl Protocol for ChatGptProtocol {
         let wire_reasoning = self.resolve_wire_reasoning(&request.model, request.reasoning)?;
         let mut base_request = request.clone();
         base_request.reasoning = None;
+        // ChatGPT plan requests keep the stable system prompt in the ordered
+        // input prefix so it participates in prompt-cache affinity.
+        base_request.system = None;
         let mut body = OpenAiResponsesProtocol.encode_fields(&base_request, limit, replayed)?;
         if let Some(fields) = body.as_object_mut() {
             for field in UNSUPPORTED_FIELDS {
@@ -370,6 +373,22 @@ impl Protocol for ChatGptProtocol {
         }
         namespace_tools(&mut body["tools"]);
         Ok(body)
+    }
+
+    fn post_encode(
+        &self,
+        _body: &mut Value,
+        headers: &mut std::collections::BTreeMap<String, String>,
+        session: Option<&str>,
+        _prompt_caching: bool,
+    ) {
+        if let Some(session) = session.filter(|value| !value.trim().is_empty()) {
+            headers.insert("session-id".into(), session.to_owned());
+        }
+    }
+
+    fn system_in_input(&self) -> bool {
+        true
     }
 
     fn decoder(

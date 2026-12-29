@@ -20,6 +20,7 @@ mkdirSync(pagesDist, { recursive: true });
 cpSync(publicRoot, pagesDist, { recursive: true });
 fingerprintPublicAssets(pagesDist, publicRoot);
 cpSync(docsDist, path.join(pagesDist, 'docs'), { recursive: true });
+cpSync(path.join(docsDist, 'install.md'), path.join(pagesDist, 'install.md'));
 
 // Publish the release installer verbatim, independent of the custom domains.
 cpSync(path.join(repoRoot, 'scripts/hya-install.sh'), path.join(pagesDist, 'install.sh'));

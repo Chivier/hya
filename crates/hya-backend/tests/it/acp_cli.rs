@@ -2536,7 +2536,7 @@ return { local, localAgain: local, a, b };
             {
                 responder.tool_call(
                     "call_cm",
-                    "code-mode__run",
+                    "repl-mode__run",
                     &json!({"script": script}),
                     Some((15, 5)),
                 );

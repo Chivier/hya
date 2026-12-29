@@ -570,19 +570,11 @@ fn parse_mcp_servers(
             None
         };
 
-        if let Some(headers) = obj.get("headers").and_then(Value::as_object)
-            && !headers.is_empty()
-        {
-            let keys: Vec<&str> = headers.keys().map(String::as_str).collect();
-            out.unsupported(
-                source_path.to_path_buf(),
-                format!("mcpServers.{raw_name}.headers ({})", keys.join(", ")),
-                "Hya `[mcp.<name>]` does not yet support static HTTP `headers` fields"
-                    .into(),
-                Some(
-                    "The server URL was imported; configure authentication via MCP OAuth or a local proxy if required."
-                        .into(),
-                ),
+        if config.url.is_some() {
+            config.headers = out.mcp_headers(
+                source_path,
+                format_args!("mcpServers.{raw_name}.headers"),
+                obj.pairs("headers"),
             );
         }
 

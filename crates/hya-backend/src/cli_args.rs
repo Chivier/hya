@@ -45,9 +45,6 @@ impl FlagCaps {
     pub(crate) const ATTACH: Self = Self(Self::MODEL);
     pub(crate) const CONFIG_SHOW: Self =
         Self(Self::MODEL | Self::YOLO | Self::BUNDLES | Self::BARE | Self::DB);
-    pub(crate) fn with_trust(self, on: bool) -> Self {
-        Self(self.0 | if on { Self::TRUST } else { 0 })
-    }
 }
 
 fn parse_fwd(t: &str) -> Result<ForwardedHeader, String> {
@@ -122,6 +119,7 @@ cli_structs! {
         #[arg(short = 'c', long = "continue", conflicts_with_all = ["session", "ephemeral"])] continue_session: bool,
         #[arg(short = 's', long, value_name = "SESSION_ID", conflicts_with = "ephemeral")] session: Option<String>,
         #[arg(long)] ephemeral: bool,
+        #[arg(long = "permission-mode", value_name = "ID", help = "Run the session in this permission mode, such as `plan` or `Auto` (requires hya/auto-review). Conflicts with --yolo")] permission_mode: Option<String>,
         #[arg(long, requires = "ephemeral", num_args = 0..=1, require_equals = true, default_missing_value = "json", value_enum, help = "Offer foreground bash and file writing (requires --bare --ephemeral). Use --actions=tables for experimental table packing")] actions: Option<ActionOutput>,
     }
     RelayFlags [Args, Clone, Debug, Default, PartialEq, Eq] {
@@ -384,7 +382,7 @@ root_commands! {
         Abi { command: AbiCommand },
         Migrate(MigrateArgs),
         Attach(AttachArgs), Exec(ExecArgs), Acp(AcpArgs), Doctor(JsonFlag),
-        #[command(after_help = "Bundle co-upgrade policy: pass --bundles <profile|compat|all|none> (default: profile) or --no-bundles.")]
+        #[command(after_help = "Bundle co-upgrade policy: pass --bundles <profile|compat|all|none> or --no-bundles. The default, profile, upgrades every installed official bundle.")]
         Update(ReleaseInstallArgs),
     ;
         #[command(hide = true)] UpdatePreflight(UpdatePreflightArgs),
@@ -436,7 +434,7 @@ pub(crate) fn command_caps(cmd: &Command) -> Option<(&'static str, FlagCaps)> {
         Command::Model { command: M::Default { .. } } => "hya model default": NONE, Command::Model { command: M::List { .. } } => "hya model list": BUNDLES_AND_DB,
         Command::Session { .. } => "hya session": DB_ONLY, Command::Agent { .. } => "hya agent list": BUNDLES_ONLY,
         Command::Bus { .. } => "hya bus": BUNDLES_AND_DB,
-        Command::Bundle { command: B::List { .. } } => "hya bundle list": BUNDLES_ONLY, Command::Bundle { command: B::Search { .. } } => "hya bundle search": BUNDLES_ONLY,
+        Command::Bundle { command: B::List { .. } } => "hya bundle list": BUNDLES_AND_DB, Command::Bundle { command: B::Search { .. } } => "hya bundle search": BUNDLES_ONLY,
         Command::Bundle { command: B::Install { .. } } => "hya bundle install": DB_ONLY, Command::Bundle { command: B::Upgrade { .. } } => "hya bundle upgrade": DB_ONLY,
         Command::Bundle { command: B::Remove { .. } } => "hya bundle remove": DB_ONLY, Command::Bundle { command: B::Enable { .. } } => "hya bundle enable": DB_ONLY,
         Command::Bundle { command: B::Disable { .. } } => "hya bundle disable": DB_ONLY, Command::Bundle { command: B::Refresh } => "hya bundle refresh": DB_ONLY,
@@ -606,7 +604,7 @@ pub(crate) fn merge_model_effort(
 /// Bundle co-upgrade policy for `hya update --bundles <profile|compat|all|none>`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum UpdateBundlesMode {
-    /// Upgrade ABI-incompatible native bundles plus official profile/first-party bundles.
+    /// Upgrade ABI-incompatible native bundles plus every installed official bundle.
     #[default]
     Profile,
     /// Only replace ABI/host-incompatible native bundles.

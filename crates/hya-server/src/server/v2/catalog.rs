@@ -270,11 +270,22 @@ pub(crate) async fn bundle_summaries(
     dir: Option<&Path>,
 ) -> Result<Vec<pb::BundleSummary>, V2Error> {
     let inv = dir.map(|d| d.join(".hya/bundles"));
+    let scope = st.engine.catalog_scope_for_directory(dir).await?;
+    let mut failed = st.engine.bundle_errors(&scope).await;
     Ok(bundles_mgr(st)?
         .list(inv.as_deref())
         .await
         .map_err(bundle_err)?
         .into_iter()
+        .map(|mut l| {
+            // The registry does not know whether this server could load the bundle.
+            if l.state == "active"
+                && let Some(error) = failed.remove(&l.id)
+            {
+                (l.state, l.error) = ("failed".into(), error);
+            }
+            l
+        })
         .map(|l| pb::BundleSummary {
             id: l.id,
             version: l.version,
@@ -623,7 +634,9 @@ ep!(list_agents(st, query req: pb::ListAgentsRequest) -> pb::ListAgentsResponse 
 ep!(list_bundles(st, query req: pb::ListBundlesRequest) -> pb::ListBundlesResponse {
     if let Some(sid) = scope_session(&st, &req.session).await? {
         let binding = st.engine.acquire_session_catalog(sid).await?;
-        let bundles = bundle_view::active(&binding);
+        let (scope, _) = st.engine.catalog_place_for_session(sid).await?;
+        let mut bundles = bundle_view::active(&binding);
+        bundle_view::add_failed(&mut bundles, st.engine.bundle_errors(&scope).await);
         return Ok(Json(pb::ListBundlesResponse { bundles }));
     }
     pb::ListBundlesResponse { bundles: bundle_summaries(&st, request_scope(&req.directory)?.as_deref()).await? }

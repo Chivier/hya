@@ -127,7 +127,7 @@ fn collect_text(parts: &[PartProjection]) -> String {
         .collect()
 }
 
-/// Added to the Code Mode description when the turn can run child agents.
+/// Added to the REPL description when the turn can run child agents.
 const SCRIPT_AGENTS: &str = "\n\nScripts can also run child agents: `await agent({agent, prompt, description?, result?, model?, effort?, timeout_secs?})` (or `agents.run(...)`) waits for one agent's report and resolves to `{handle, session, status, report, result}`. `result` maps field names to descriptions; the child ends its report with those fields as JSON, which comes back parsed (or `null`). A child gets 600 seconds unless you pass `timeout_secs` (at most 1800).";
 
 pub(super) fn attachment_blobs(proj: &Projection) -> impl Iterator<Item = (String, String)> + '_ {

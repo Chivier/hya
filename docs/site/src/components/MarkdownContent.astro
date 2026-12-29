@@ -1,8 +1,15 @@
 ---
 import MarkdownContent from '@astrojs/starlight/components/MarkdownContent.astro';
+import PlatformTabs from './PlatformTabs.astro';
+import ApiReference from './ApiReference.astro';
+import InstallInstructions from './InstallInstructions.astro';
+const page = Astro.locals.starlightRoute.entry.id;
 ---
 
 <MarkdownContent><slot /></MarkdownContent>
+<PlatformTabs />
+{page === 'protocol/api-reference' && <ApiReference />}
+{page === 'getting-started/installation' && <InstallInstructions />}
 
 <script>
   const diagrams = document.querySelectorAll<HTMLElement>('pre.mermaid');
