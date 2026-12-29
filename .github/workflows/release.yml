@@ -129,6 +129,18 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh: fh.write(f"version={version}\n")
           print(f"Verified tag {tag} ({sha[:12]}) is on main with green ci.yml run {admitted} and ci-gate.")
           PY
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: vars.BUNDLE_PUBLISH_ENABLED == 'true' && !contains(github.ref_name, '-')
+        with:
+          path: bundle-gate
+          sparse-checkout: bundle
+          persist-credentials: false
+      - name: Require published bundles for a stable release
+        if: vars.BUNDLE_PUBLISH_ENABLED == 'true' && !contains(github.ref_name, '-')
+        run: |
+          git -C bundle-gate fetch --depth 1 origin +refs/heads/catalog:refs/remotes/origin/catalog
+          python3 bundle-gate/bundle/scripts/versions.py published
+          rm -rf bundle-gate
       - name: Validate release metadata
         shell: bash
         env:

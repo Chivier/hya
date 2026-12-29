@@ -147,8 +147,9 @@ impl ServerReloader {
             global_reasoning: Some(settings.reasoning()),
             compact_max_context: Some(settings.compact_max_context()),
             bundle_session_idle: Some(settings.bundle_session_idle()),
+            full_plane_grants: Some(settings.full_plane_grants().clone()),
             code_tool: Some(
-                mode.active_tool(flags.runtime.pure)?
+                mode.active_tool(settings.code_repl(), flags.runtime.pure)?
                     .map(|name| (name.into(), mode == config::CodeMode::Only)),
             ),
         };
@@ -237,12 +238,24 @@ impl ServerReloader {
             applied,
             values,
             agent,
-            update,
+            mut update,
         } = Self::validated(&self.flags).map_err(|_| {
             V2Error::invalid_argument(
                 "invalid configuration: check config.toml, models.toml and permissions.toml",
             )
         })?;
+        // Startup registers the script tool, so a new `tools.code.repl` needs a restart. Until then
+        // the name must stay the registered one: `only` hides the other tools behind it.
+        if let Some(Some((name, _))) = &mut update.code_tool {
+            let offered = self.state.engine.tool_schemas();
+            if let Some(running) = [true, false]
+                .map(config::CodeMode::tool)
+                .into_iter()
+                .find(|tool| offered.iter().any(|s| s.name.as_str() == *tool))
+            {
+                *name = running.into();
+            }
+        }
         let config_changed = previous.digest != applied.digest;
         let mut errors: Vec<pb::BundleRefreshError> = Vec::new();
         let mut bundles_changed = false;

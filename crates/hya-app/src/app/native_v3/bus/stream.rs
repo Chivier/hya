@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use crate::engine::hya_bus::{CallContext, Error, StreamLimits};
 use crate::plugin::BUS_STREAM_RECORD_BYTES;
+#[cfg(test)]
 use crate::plugin::messages::DEFAULT_BUS_STREAM_CREDIT_WINDOW;
 use crate::tool_loader::BusContext;
 use hya_native_v3_wire::{
@@ -70,11 +71,17 @@ pub(super) fn conduit_ref(limits: &StreamLimits) -> w::ConduitRef {
     }
 }
 
-/// Frames that a process may send ahead of the caller's reads. Their largest
-/// total size stays within the stream's byte limit.
+/// Frames that a process may send ahead of the caller's reads. In-flight bytes
+/// are bounded separately by `limits.total_bytes` via dual byte + frame credit.
+#[cfg(test)]
 pub(super) fn process_credit(limits: &StreamLimits) -> u32 {
-    let records = limits.total_bytes / conduit_ref(limits).max_record_bytes;
-    records.clamp(1, DEFAULT_BUS_STREAM_CREDIT_WINDOW.into()) as u32
+    crate::app::process_bus::process_frame_credit(limits)
+}
+
+/// Byte budget advertised alongside [`process_credit`] for dual flow control.
+#[cfg(test)]
+pub(super) fn process_byte_credit(limits: &StreamLimits) -> u64 {
+    crate::app::process_bus::process_byte_credit(limits)
 }
 
 pub(super) fn lifetime(ctx: &CallContext) -> BusContext {
@@ -117,9 +124,15 @@ mod tests {
             let advertised = conduit_ref(&limits).max_record_bytes;
             assert!(advertised > 0 && advertised < limits.session_bytes);
             assert!(advertised <= BUS_STREAM_RECORD_BYTES as u64);
-            let credit = u64::from(process_credit(&limits));
-            assert!(credit >= 2 && credit * advertised <= limits.total_bytes);
+            let credit = process_credit(&limits);
+            assert!((16..=DEFAULT_BUS_STREAM_CREDIT_WINDOW).contains(&credit));
+            assert_eq!(process_byte_credit(&limits), limits.total_bytes);
+            assert!(advertised <= process_byte_credit(&limits) / 2);
         }
+        assert_eq!(
+            process_credit(&stream_limits(&h::OpenBusStreamRequest::default())),
+            DEFAULT_BUS_STREAM_CREDIT_WINDOW
+        );
         let small = h::OpenBusStreamRequest {
             session_byte_cap: 1024,
             global_byte_cap: u64::MAX,

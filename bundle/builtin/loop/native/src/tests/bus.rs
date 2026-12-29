@@ -309,3 +309,48 @@ async fn unavailable_discovery_keeps_the_legacy_path() -> Result<(), CallError> 
     assert_eq!(stub.p_calls.load(Ordering::Relaxed), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn service_uses_mount_hooks_without_exact_discovery() -> Result<(), CallError> {
+    let host = TestHost::new(LOOP_BUNDLE_ID);
+    let ctx = host.context();
+    let stub = ScriptedLoop::constant(false);
+    let session = SessionId::new();
+    let token = CancellationToken::new();
+    let mut verify = HookLoopVerifier::new(&ctx, session, stub.clone());
+    let mut plan = HookLoopPlanner::new(&ctx, session, stub.clone());
+    let mut stop = RuntimeShouldStopHook::new(&ctx, session);
+    verify.session_bound = false;
+    plan.session_bound = false;
+    stop.session_bound = false;
+
+    // Leave a denial queued for the next session-bound consult.
+    host.script(directory::DISCOVER, Err(STATUS_PERMISSION_DENIED.into()))?;
+    script_hook(&host, json!({"stop":true,"reason":"service"}))?;
+    assert_eq!(
+        stop.should_stop("target", "record").await.as_deref(),
+        Some("service")
+    );
+    script_hook(
+        &host,
+        json!({"score":90,"satisfied":true,"evidence_quality":"verified","critical_gaps":[]}),
+    )?;
+    let last = verify.grade("target", "record", &token).await?;
+    assert_eq!(last.score, 90);
+    script_hook(&host, json!({"directive":"service"}))?;
+    let step = plan.plan_next("target", &[], &last, "", &token).await?;
+    assert_eq!(step.directive, "service");
+
+    verify.session_bound = true;
+    assert_eq!(
+        verify
+            .grade("target", "record", &token)
+            .await
+            .unwrap_err()
+            .code,
+        STATUS_PERMISSION_DENIED
+    );
+    assert_eq!(stub.v_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(stub.p_calls.load(Ordering::Relaxed), 0);
+    Ok(())
+}

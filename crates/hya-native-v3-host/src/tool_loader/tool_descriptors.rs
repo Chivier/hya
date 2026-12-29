@@ -175,12 +175,13 @@ pub(crate) fn register_native_tools(
             }
         }
     }
+    let snapshot = registry.snapshot();
     let mut claimed: BTreeSet<_> = kept.iter().map(|t| t.name.clone()).collect();
     for tool in &mut kept {
         for (alias, _) in &tool.aliases {
-            if crate::tool::is_reserved_kernel_tool(alias) || !claimed.insert(alias.clone()) {
+            if snapshot.is_protected(alias) || !claimed.insert(alias.clone()) {
                 return Err(format!(
-                    "{identity}: alias `{alias}` is reserved or declared twice"
+                    "{identity}: alias `{alias}` is protected or declared twice"
                 ));
             }
         }
@@ -235,12 +236,9 @@ pub(crate) fn register_native_tools(
         } else {
             resolved.with_effect_selector(tool.effects)
         };
-        // The v3 descriptors of these two built-ins predate the host's
-        // admission metadata. Never infer it from a bare tool name.
-        if matches!(
-            (identity, tool.name.as_str()),
-            ("hya/multi-agent", "wait") | ("hya/workflow", "workflow")
-        ) {
+        // The v3 descriptor of this built-in predates the host's admission
+        // metadata. Never infer it from a bare tool name.
+        if (identity, tool.name.as_str()) == ("hya/multi-agent", "wait") {
             resolved = resolved.with_nested_execution();
         }
         resolved.effect_query = queries.remove(&tool.name);
@@ -330,9 +328,7 @@ mod tests {
     fn nested_execution_is_bound_to_the_builtin_and_its_export() {
         for (id, name, expected) in [
             ("hya/multi-agent", "wait", true),
-            ("hya/workflow", "workflow", true),
-            ("hya/workflow", "wait", false),
-            ("acme/example", "workflow", false),
+            ("hya/plan", "wait", false),
             ("acme/example", "wait", false),
         ] {
             let reg = ToolRegistry::default();

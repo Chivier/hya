@@ -632,7 +632,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let first = ResolvedTool::new(bash_tool(), ToolPermission::Command);
         let _active = gov.leaf(&first, session, 1, true).unwrap().unwrap();
-        for name in ["wait", "workflow", "code-mode__run"] {
+        for name in ["wait", "workflow", "repl-mode__run"] {
             let named = Arc::new(NamedTool::new(name, bash_tool()));
             let ordinary = ResolvedTool::new(named, ToolPermission::Tool);
             assert!(matches!(

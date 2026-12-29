@@ -153,7 +153,7 @@ def test(hya, dist, count):
     ]
     archives = {row["id"]: dist / row["filename"] for row in inventory}
     assert "hya/hashline" not in archives
-    assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 18, False: 13}
+    assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 18, False: 12}
 
     with tempfile.TemporaryDirectory(prefix="hya-native-v3-") as scratch:
         root = Path(scratch)
@@ -388,7 +388,7 @@ def test(hya, dist, count):
                 assert not errors
                 print("Disabling the network bundle removes its tools.", flush=True)
 
-STATEFUL = ["hya/goal", "hya/loop", "hya/workflow", "hya/compaction",
+STATEFUL = ["hya/goal", "hya/loop", "hya/compaction",
             "hya/session-title", "hya/agent-channels"]
 
 
@@ -454,7 +454,7 @@ def test_stateful(hya, dist):
     ]
     archives = {row["id"]: dist / row["filename"] for row in inventory}
     assert "hya/hashline" not in archives
-    assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 18, False: 13}
+    assert Counter(row["runtime_kind"] == "native" for row in inventory) == {True: 18, False: 12}
     for row in inventory:
         if row["id"] in STATEFUL:
             source = (Path(row["subdir"]) / "bundle.yaml").read_text()
@@ -498,13 +498,6 @@ def test_stateful(hya, dist):
 
         (cfg / "config.toml").write_text(
             'schema_version = 3\ndefault_model = "fake/model"\n[tools.code]\nmode = "normal"\n'
-        )
-        workflows = workdir / ".hya" / "workflows"
-        workflows.mkdir(parents=True)
-        (workflows / "stateful-check.hya.md").write_text(
-            "---\nkind: Workflow\nname: stateful-check\ndescription: Run one worker.\nnodes:\n"
-            "  check:\n    agent: hya-task\n    directive: Workflow worker marker\n"
-            "---\nflowchart TD\n  check\n"
         )
         mail_footer = "--- [NEW MAIL · answer or acknowledge via dm] --- [mail from scout] keep this result"
         lines = [f"{i:04d}: alpha beta gamma delta {i * 28377}\n" for i in range(2000)]
@@ -573,11 +566,6 @@ def test_stateful(hya, dist):
             if any(isinstance(prompt, str) and "loop test target" in prompt for prompt in prompts):
                 rounds["loop worker"] += 1
                 return done("loop worker complete")
-            if "Workflow worker marker" in joined:
-                rounds["workflow"] += 1
-                if not any(message["role"] == "tool" for message in messages):
-                    return tool_frames([("send", {"channel": "^parent", "body": "mail from workflow worker"})])
-                return done("Workflow worker complete")
             return done("interactive turn complete")
 
         with model_server(script, responses) as (model, errors):
@@ -601,10 +589,6 @@ def test_stateful(hya, dist):
             output = cli("--bundles", "full", "--yolo", "loop", "--target", "loop test target", "--until", "true")
             assert "Achieved" in output and rounds["loop worker"] == 1, (output, rounds)
             print("Loop driver ran a child session and reached its deterministic condition.", flush=True)
-
-            output = cli("--bundles", "full", "--yolo", "workflow", "run", "stateful-check")
-            assert "completed" in output and rounds["workflow"] == 2, (output, rounds)
-            print("Workflow CLI completed a v3 multi-agent member with v3 mail delivery.", flush=True)
 
             with host_server(hya, env, workdir, root / "server.log") as base:
                 project = request(f"{base}/v2/projects", {"name": "Stateful acceptance", "roots": [str(workdir)]})["id"]
@@ -687,7 +671,7 @@ def test_stateful(hya, dist):
                 assert before == after, "the first subagent changed the cached prompt prefix"
                 for _, tools in (before, temp):
                     names = {tool["function"]["name"] for tool in tools}
-                    assert {"send", "list_channel", "goal_complete", "workflow"} <= names, names
+                    assert {"send", "list_channel", "goal_complete"} <= names, names
                 print("The first subagent kept the prompt prefix, with and without a Project.", flush=True)
 
             assert not errors
@@ -906,7 +890,7 @@ def test_multi_agent(hya, dist, streams, governor_only=False):
         supervisor = "hya/multi-agent"
         channels = "hya/agent-channels"
         signature = official_test_signature(hya, root, archives[supervisor], env)
-        for bundle in [supervisor, channels, "hya/workflow", "hya/provider-openai", "hya/core-agents"]:
+        for bundle in [supervisor, channels, "hya/provider-openai", "hya/core-agents"]:
             proof = signature if bundle == supervisor else ()
             output = cli("bundle", "install", "-y", str(archives[bundle]), *proof)
             assert f"installed {bundle} " in output
@@ -919,13 +903,6 @@ def test_multi_agent(hya, dist, streams, governor_only=False):
 
         pack_sidecar_probe(root, cli)
 
-        workflows = workdir / ".hya" / "workflows"
-        workflows.mkdir(parents=True)
-        (workflows / "team-check.hya.md").write_text(
-            "---\nkind: Workflow\nname: team-check\ndescription: Check resident Workflow execution.\nnodes:\n"
-            "  check:\n    agent: hya-task\n    directive: Workflow team marker\n"
-            "---\nflowchart TD\n  check\n"
-        )
         turns = Counter()
         revival = {}
 
@@ -944,9 +921,6 @@ def test_multi_agent(hya, dist, streams, governor_only=False):
 
             if not names:
                 return finish("completed team handoff")
-            if "Workflow team marker" in prompt:
-                turns["workflow"] += 1
-                return finish("workflow result from the v3 team")
             if "Wake marker from parent" in prompt:
                 turns["wake"] += 1
                 return finish("woken resident result")
@@ -987,10 +961,6 @@ def test_multi_agent(hya, dist, streams, governor_only=False):
             (root / "data" / "hya" / "auth.json").write_text(
                 json.dumps({"fake": {"type": "api", "token": "local-test-key"}})
             )
-            output = cli("--bundles", "full", "--yolo", "workflow", "run", "team-check")
-            assert "completed" in output and turns["workflow"] == 1, (output, turns)
-            print("Workflow ran a v3 resident to completion.", flush=True)
-
             with host_server(hya, env, workdir, root / "server.log") as base:
                 project = request(f"{base}/v2/projects", {"name": "Multi-agent acceptance", "roots": [str(workdir)]})["id"]
 
@@ -1055,7 +1025,7 @@ def test_multi_agent(hya, dist, streams, governor_only=False):
                 replay_id = sid
                 projected = request(f"{base}/v2/sessions/{replay_id}")["extensions"][supervisor]
                 assert projected.get("archived") and projected.get("inboxes"), projected
-                print("Multi-agent task, report, wait, staged cursor, revive, Workflow, and TeamState passed.", flush=True)
+                print("Multi-agent task, report, wait, staged cursor, revive, and TeamState passed.", flush=True)
 
                 sid = session()
                 lease = api(sid, supervisor, "/members/root-activity", {})["id"]

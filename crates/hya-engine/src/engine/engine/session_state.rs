@@ -58,6 +58,7 @@ impl SessionEngine {
     emit_events! {
         pub async fn switch_agent(&self, session: SessionId, agent: AgentName) [ensure_external_turn_allowed] => Event::AgentSwitched { session, agent };
         pub async fn switch_model(&self, session: SessionId, model: ModelRef) [ensure_external_turn_allowed] => Event::ModelSwitched { session, model };
+        pub async fn clear_model(&self, session: SessionId) [ensure_external_turn_allowed] => Event::ModelCleared { session };
         pub async fn set_title(&self, session: SessionId, title: String) => Event::SessionTitled { session, title };
         pub async fn set_metadata(&self, session: SessionId, metadata: serde_json::Value) => Event::SessionMetadataSet { session, metadata };
         pub async fn delete_part(&self, session: SessionId, message: MessageId, part: PartId) => Event::PartDeleted { session, message, part };
@@ -329,6 +330,12 @@ impl SessionEngine {
                     );
                     self.capture_session_bundle_hooks(id, &binding, &stable_agent_id)
                         .await;
+                    let plane = binding.scoped_permission().unwrap_or(&self.permission);
+                    if let Some(mode) = plane.default_bundle_mode()
+                        && let Err(error) = self.set_permission_mode(id, &mode).await
+                    {
+                        tracing::warn!(session = %id, %mode, %error, "the default permission mode is not available; the session asks");
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(session = %id, %error, "session.start bundle hook binding failed")

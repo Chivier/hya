@@ -254,6 +254,9 @@ pub enum HostProcessKind {
 pub struct HostRuntimeContext {
     pub profile: String,
     pub config_file: PathBuf,
+    pub permissions_file: PathBuf,
+    pub models_file: PathBuf,
+    pub additional_config_files: Vec<PathBuf>,
     pub config_dir: PathBuf,
     pub state_dir: PathBuf,
     pub profile_state_dir: PathBuf,
@@ -789,6 +792,9 @@ pub trait NativeHook: Send + Sync {
     fn permission_identity(&self) -> Option<[u8; 32]> {
         None
     }
+    /// Clear any per-session host-side cache entries when a session ends,
+    /// independent of whether the hook explicitly subscribes to `session.end`.
+    fn evict_session(&self, _session: SessionId) {}
     fn on_event(&self, _: &Envelope) {}
     async_defaults! { HostError;
         fn tool_execute_before(i: NativeToolBeforeInput) -> NativeToolBeforeOutcome => Ok(NativeToolBeforeOutcome::Continue { input: i.input });

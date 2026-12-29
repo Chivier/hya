@@ -282,11 +282,11 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
     assert_eq!(starts(&cfg_root).len(), 1);
     assert_eq!(
         user_text(&b_in, inside, "hi").await,
-        "[alpha] [configured] hi"
+        "[configured] [alpha] hi"
     );
     assert!(matches!(
         permission(&b_in, inside).await,
-        Some(Decision::Reject { feedback: Some(ref f) }) if f == "configured says no"
+        Some(Decision::AllowOnce)
     ));
     let b_out = engine
         .bind_session_runtime(outside, &other_root)

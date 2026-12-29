@@ -323,6 +323,7 @@ impl LoopPlanner for ModelLoopPlanner<'_> {
 pub struct HookLoopVerifier<'a> {
     runtime: &'a CallContext<'a>,
     session: SessionId,
+    pub(super) session_bound: bool,
     fallback: Arc<dyn LoopVerifier + 'a>,
 }
 
@@ -337,6 +338,7 @@ impl<'a> HookLoopVerifier<'a> {
         Self {
             runtime,
             session,
+            session_bound: true,
             fallback,
         }
     }
@@ -354,11 +356,13 @@ impl LoopVerifier for HookLoopVerifier<'_> {
             return Err(hya_bus::status::STATUS_CANCELLED.into());
         }
         #[cfg(hya_bus)]
-        if let Some(verdict) = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
-            result = crate::via_bus::verify(self.runtime, target, transcript) => result?,
-        } {
+        if self.session_bound
+            && let Some(verdict) = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
+                result = crate::via_bus::verify(self.runtime, target, transcript) => result?,
+            }
+        {
             return Ok(verdict);
         }
         let hook_result = tokio::select! {
@@ -393,6 +397,7 @@ impl LoopVerifier for HookLoopVerifier<'_> {
 pub struct HookLoopPlanner<'a> {
     runtime: &'a CallContext<'a>,
     session: SessionId,
+    pub(super) session_bound: bool,
     fallback: Arc<dyn LoopPlanner + 'a>,
 }
 
@@ -407,6 +412,7 @@ impl<'a> HookLoopPlanner<'a> {
         Self {
             runtime,
             session,
+            session_bound: true,
             fallback,
         }
     }
@@ -426,11 +432,13 @@ impl LoopPlanner for HookLoopPlanner<'_> {
             return Err(hya_bus::status::STATUS_CANCELLED.into());
         }
         #[cfg(hya_bus)]
-        if let Some(directive) = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
-            result = crate::via_bus::plan(self.runtime, target, history, last, planner_notes) => result?,
-        } {
+        if self.session_bound
+            && let Some(directive) = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(hya_bus::status::STATUS_CANCELLED.into()),
+                result = crate::via_bus::plan(self.runtime, target, history, last, planner_notes) => result?,
+            }
+        {
             return Ok(directive);
         }
         let input = crate::types::PlanHookInput {
@@ -480,13 +488,18 @@ impl LoopPlanner for HookLoopPlanner<'_> {
 pub struct RuntimeShouldStopHook<'a> {
     runtime: &'a CallContext<'a>,
     session: SessionId,
+    pub(super) session_bound: bool,
 }
 
 impl<'a> RuntimeShouldStopHook<'a> {
     /// Create a fail-open `hya/loop:should_stop` consult bound to `session`.
     #[must_use]
     pub fn new(runtime: &'a CallContext<'a>, session: SessionId) -> Self {
-        Self { runtime, session }
+        Self {
+            runtime,
+            session,
+            session_bound: true,
+        }
     }
 }
 
@@ -495,12 +508,14 @@ impl LoopShouldStopHook for RuntimeShouldStopHook<'_> {
     async fn should_stop(&self, target: &str, transcript: &str) -> Option<String> {
         // The enclosing LoopGate cancels this consult with the full judgment.
         #[cfg(hya_bus)]
-        match crate::via_bus::should_stop(self.runtime, target, transcript).await {
-            Ok(Some(reply)) => return stop_reason(reply.stop, reply.reason),
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(%error, "loop.should_stop bus consult failed; continuing loop");
-                return None;
+        if self.session_bound {
+            match crate::via_bus::should_stop(self.runtime, target, transcript).await {
+                Ok(Some(reply)) => return stop_reason(reply.stop, reply.reason),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "loop.should_stop bus consult failed; continuing loop");
+                    return None;
+                }
             }
         }
         match invoke_hook(

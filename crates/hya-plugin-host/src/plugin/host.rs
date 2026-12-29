@@ -4,15 +4,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
-use crate::plugin::bus_stream::BusStreamHandle;
+use crate::plugin::bus_stream::{
+    BusCallLayer, BusCallScope, BusStreamHandle, ProcessBusFrame, current_deadline_mono_ns,
+};
 use crate::plugin::child_io::{io_tasks, lock};
 use crate::plugin::client::{
-    ChildGuard, DEFAULT_CALL_TIMEOUT, HostCapabilityHandler, PluginClient, ProviderStreamHandle,
+    BusReverseHandler, ChildGuard, DEFAULT_CALL_TIMEOUT, HostCapabilityHandler, PluginClient,
+    ProviderStreamHandle,
 };
 use crate::plugin::config::{PluginSpec, ProcessLaunch};
 use crate::plugin::messages::{
-    ApiInfo, ApiRequestParams, ApiRequestResult, BusStreamOpenParams, ChatParamsScope,
-    EventNotificationParams, FULL_HISTORY_FRAME_BYTES, HookId, HookName, HostInfo,
+    ApiInfo, ApiRequestParams, ApiRequestResult, BusInvokeParams, BusStreamOpenParams,
+    ChatParamsScope, EventNotificationParams, FULL_HISTORY_FRAME_BYTES, HookId, HookName, HostInfo,
     InitializeResult, METHOD_EVENT, PROTOCOL_VERSION, PluginContributionSet, PluginKindWire,
     ProviderKindInfo, ProviderModelsParams, ProviderModelsResult, ProviderOAuthExchangeParams,
     ProviderOAuthRefreshParams, ProviderOAuthResult, ProviderOAuthRevokeParams,
@@ -81,6 +84,7 @@ pub struct PluginConn {
     event_clones: AtomicU64,
     event_task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     host_reads: Option<SessionUsageReader>,
+    bus_binding: StdMutex<Option<(String, Arc<dyn BusReverseHandler>)>>,
 }
 
 impl Drop for PluginConn {
@@ -221,12 +225,15 @@ impl PluginConn {
             .as_ref()
             .map(|l| l.client.clone())
             .ok_or_else(|| PluginError::Closed.to_string())?;
-        let p = serde_json::to_value(params).map_err(|e| e.to_string())?;
-        client
+        let mut p = serde_json::to_value(params).map_err(|e| e.to_string())?;
+        let lease = self.hook_bus_lease(&client, &mut p);
+        let res = client
             .call_observation(&hook.method(), p, self.timeout)
             .await
             .map(drop)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+        drop(lease);
+        res
     }
 
     pub async fn notify_hook(&self, hook: HookName, params: impl Serialize) {
@@ -273,10 +280,51 @@ impl PluginConn {
         res
     }
 
+    /// Attach a reverse `bus/*` dispatcher and canonical provider ID (e.g.
+    /// `acme/bundle`) to this process connection and any future restarts.
+    pub fn set_bus_handler(&self, provider_id: String, handler: Arc<dyn BusReverseHandler>) {
+        *lock(&self.bus_binding) = Some((provider_id, Arc::clone(&handler)));
+        if let Some(live) = self.lock_live().as_ref() {
+            live.client.set_bus_handler(handler);
+        }
+    }
+
+    fn hook_bus_lease(
+        &self,
+        client: &PluginClient,
+        params: &mut Value,
+    ) -> Option<crate::plugin::bus_stream::BusScopeLease> {
+        if !client.has_bus_handler() && !self.spec.has_capabilities() {
+            return None;
+        }
+        let frame = ProcessBusFrame::current();
+        let session = frame.as_ref().and_then(|f| f.session).or_else(|| {
+            params
+                .get("session")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<SessionId>().ok())
+        });
+        let scope = BusCallScope {
+            session,
+            call_chain: frame
+                .as_ref()
+                .map_or_else(Default::default, |f| f.call_chain.clone()),
+            layer: None,
+            deadline_mono_ns: frame.map_or_else(current_deadline_mono_ns, |f| f.deadline_mono_ns),
+            cancel: CancellationToken::new(),
+        };
+        let lease = client.register_bus_scope(scope).ok()?;
+        if let Some(obj) = params.as_object_mut() {
+            obj.entry("host_capability".to_owned())
+                .or_insert_with(|| Value::String(lease.token().to_owned()));
+        }
+        Some(lease)
+    }
+
     pub(crate) async fn call_hook_value(
         &self,
         hook: impl Into<HookId>,
-        params: Value,
+        mut params: Value,
     ) -> Result<Value, PluginError> {
         let hook = hook.into();
         let lim = if hook == HookName::ChatParams.into()
@@ -287,8 +335,12 @@ impl PluginConn {
             crate::plugin::child_io::codec::MAX_LINE_BYTES
         };
         self.with_client(|c| async move {
-            c.call_with_limit(&hook.method(), params, self.timeout, lim)
-                .await
+            let lease = self.hook_bus_lease(&c, &mut params);
+            let res = c
+                .call_with_limit(&hook.method(), params, self.timeout, lim)
+                .await;
+            drop(lease);
+            res
         })
         .await
     }
@@ -305,8 +357,20 @@ impl PluginConn {
             Arc::new(BundleCapability::tool_call(ctx, self.host_reads.clone()))
                 as Arc<dyn HostCapabilityHandler>
         });
+        let frame = ProcessBusFrame::current();
+        let bus_scope = self.spec.has_capabilities().then(|| BusCallScope {
+            session: Some(session),
+            call_chain: frame
+                .as_ref()
+                .map_or_else(Default::default, |f| f.call_chain.clone()),
+            layer: Some(BusCallLayer::Tool {
+                nested: ctx.nested.clone(),
+            }),
+            deadline_mono_ns: frame.map_or_else(current_deadline_mono_ns, |f| f.deadline_mono_ns),
+            cancel: ctx.cancel.child_token(),
+        });
         self.with_client(|c| async move {
-            c.call_tool(tool, session, call, input, cap, self.timeout)
+            c.call_tool_scoped(tool, session, call, input, cap, bus_scope, self.timeout)
                 .await
         })
         .await
@@ -340,6 +404,18 @@ impl PluginConn {
         client.cancel_provider_stream(stream_id).await
     }
 
+    /// Invoke a bus mount point or typed contract on this process with a
+    /// scoped `host_capability` token bound for the call duration.
+    pub async fn bus_invoke(
+        &self,
+        params: BusInvokeParams,
+        scope: BusCallScope,
+        timeout: Duration,
+    ) -> Result<Value, PluginError> {
+        self.with_client(|c| async move { c.bus_invoke_scoped(params, scope, timeout).await })
+            .await
+    }
+
     /// Ask this process to accept a bus stream. The stream ends with the
     /// connection that accepted it.
     pub async fn open_bus_stream(
@@ -348,8 +424,27 @@ impl PluginConn {
         record_bytes: usize,
         timeout: Duration,
     ) -> Result<BusStreamHandle, PluginError> {
-        self.with_client(|c| async move { c.open_bus_stream(params, record_bytes, timeout).await })
+        let byte_window = params.initial_byte_credit;
+        self.open_bus_stream_scoped(params, None, record_bytes, byte_window, timeout)
             .await
+    }
+
+    /// Ask this process to accept a bus stream with a scoped `host_capability`
+    /// token (kept alive for the full stream lifetime) and dual frame + byte
+    /// flow control.
+    pub async fn open_bus_stream_scoped(
+        &self,
+        params: BusStreamOpenParams,
+        scope: Option<BusCallScope>,
+        record_bytes: usize,
+        byte_window: Option<u64>,
+        timeout: Duration,
+    ) -> Result<BusStreamHandle, PluginError> {
+        self.with_client(|c| async move {
+            c.open_bus_stream_scoped(params, scope, record_bytes, byte_window, timeout)
+                .await
+        })
+        .await
     }
 
     async fn request_api(&self, req: ApiRequestParams) -> Result<ApiRequestResult, PluginError> {
@@ -364,8 +459,40 @@ impl PluginConn {
             req.call,
             self.host_reads.clone(),
         ));
-        self.with_client(|c| async move { c.request_api(req, cap, self.timeout).await })
-            .await
+        let frame = ProcessBusFrame::current();
+        let provider_id = lock(&self.bus_binding).as_ref().map(|(id, _)| id.clone());
+        let (layer, session, call_chain, deadline_mono_ns) = match frame {
+            Some(f) => {
+                let matched = match (&f.api_layer, provider_id.as_deref()) {
+                    (Some((id, layer)), Some(own)) if id == own => Some(layer.clone()),
+                    _ => None,
+                };
+                let session = if matched.is_some() {
+                    req.session.or(f.session)
+                } else {
+                    req.session
+                };
+                (matched, session, f.call_chain, f.deadline_mono_ns)
+            }
+            None => (
+                None,
+                req.session,
+                Default::default(),
+                current_deadline_mono_ns(),
+            ),
+        };
+        let bus_scope = Some(BusCallScope {
+            session,
+            call_chain,
+            layer,
+            deadline_mono_ns,
+            cancel: CancellationToken::new(),
+        });
+        self.with_client(|c| async move {
+            c.request_api_scoped(req, cap, bus_scope, self.timeout)
+                .await
+        })
+        .await
     }
 
     async fn status(&self) -> PluginStatus {
@@ -435,6 +562,9 @@ impl PluginConn {
         if self.stopped.load(Ordering::Relaxed) {
             let _ = started.guard.terminate().await;
             return Err(PluginError::Closed);
+        }
+        if let Some((_, handler)) = lock(&self.bus_binding).as_ref() {
+            started.client.set_bus_handler(Arc::clone(handler));
         }
         let client = started.client.clone();
         *self.lock_live() = Some(started);
@@ -598,6 +728,7 @@ async fn connect_one(
         #[cfg(test)]
         event_clones: AtomicU64::new(0),
         event_task: StdMutex::new(None),
+        bus_binding: StdMutex::new(None),
     });
     if has_event {
         let weak: Weak<PluginConn> = Arc::downgrade(&conn);
@@ -716,6 +847,13 @@ impl PluginHost {
         pub fn tools(&self) -> Vec<Arc<dyn Tool>> { self.plugins.iter().flat_map(PluginConn::tools).collect() }
         pub fn prepared_plugins(&self) -> Vec<PreparedPlugin> { self.plugins.clone() }
         pub fn plugins(&self) -> &[Arc<PluginConn>] { &self.plugins }
+    }
+
+    /// Attach a reverse `bus/*` dispatcher to every process connection in this host.
+    pub fn set_bus_handler(&self, provider_id: &str, handler: Arc<dyn BusReverseHandler>) {
+        for c in &self.plugins {
+            c.set_bus_handler(provider_id.to_owned(), Arc::clone(&handler));
+        }
     }
 
     /// Whether a process will not be started again: its restart budget is spent

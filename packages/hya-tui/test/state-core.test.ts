@@ -276,7 +276,7 @@ describe("ScrollFollow, formatting, statusline, dock, and startup lines", () => 
         skills: [{ name: "review", source: "workspace" }],
         commands: [{ name: "help", description: "Help" }],
         mcp: [{ name: "docs", state: "MCP_SERVER_STATE_CONNECTED" }],
-        bundles: [{ id: "hya/demo", state: "inactive", error: "missing hya/network", enabled: true }],
+        bundles: [{ id: "hya/demo", state: "inactive", error: "missing hya/network", enabled: true }, { id: "acme/dead", state: "failed", error: "start bundle process", enabled: true }],
         extensions: [],
         notices: ["Tip"],
       },
@@ -286,6 +286,7 @@ describe("ScrollFollow, formatting, statusline, dock, and startup lines", () => 
     expect(lines.some((l) => l.text.includes("AGENTS.md"))).toBe(true)
     expect(lines.some((l) => l.text.includes("review"))).toBe(true)
     expect(lines).toContainEqual({ text: "  hya/demo: inactive (missing hya/network) · /bundles", tone: "warning" })
+    expect(lines).toContainEqual({ text: "  acme/dead: failed: start bundle process · /bundles", tone: "warning" })
   })
 
   test("createAppStore updates reactive fields, notices, messages, and completionContext", () => {

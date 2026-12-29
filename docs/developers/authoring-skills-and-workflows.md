@@ -1,17 +1,16 @@
 # Authoring Skills, Commands & Workflows
 
-Skills, slash commands, and multi-stage workflows let you teach Hya domain procedures, save parameterized prompt shortcuts, and orchestrate multi-agent pipelines using plain Markdown files. Drop them into `.hya/`, reload, and use them immediately—no build step required.
+Write a [skill](#writing-skills-skillmd) for a procedure Hya can load on demand, a [slash command](#custom-slash-commands-hyacommandsnamemd) for a reusable prompt, or a [script](#multi-stage-agent-scripts) for work that passes between agents.
+
+The examples use a [trusted project](../guide/projects-and-permissions.md#checkout-trust-on-new-folders). For personal use, save files under `~/.config/hya/` instead of the project’s `.hya/` directory. You can also [change how goal and loop runs are evaluated](#customizing-goal--loop-evaluators).
 
 ## Writing Skills (`SKILL.md`)
 
-A **Skill** is a directory containing a `SKILL.md` playbook plus any reference files you want Hya to read on demand:
+Save this playbook as `.hya/skills/db-migrations/SKILL.md`. The description helps the model decide when to load the instructions.
 
-```text
-.hya/skills/
-└── db-migrations/
-    ├── SKILL.md
-    └── checklist.sql     # optional reference file relative to the skill directory
-```
+<div class="docs-tabs" data-label="Create and try a skill">
+
+<div id="author-skill" data-tab="SKILL.md">
 
 ```markdown
 ---
@@ -23,27 +22,74 @@ disable-model-invocation: false
 # Database Migration Checklist
 
 1. Never rename or drop an existing column in the same deploy that stops reading it.
-2. Read `checklist.sql` in this skill folder before writing `ALTER TABLE` statements.
-3. Run `cargo sqlx prepare --check` after editing queries.
+2. If this skill includes `checklist.sql`, read it before drafting the migration.
+3. For SQLx projects, run `cargo sqlx prepare --check` after editing queries.
+```
+
+</div>
+
+<div id="author-resources" data-tab="Files">
+
+```text
+.hya/skills/
+└── db-migrations/
+    ├── SKILL.md
+    └── checklist.sql     # optional reference file relative to the skill directory
+```
+
+When `/skill:db-migrations add an index on users.email` runs, Hya wraps the playbook in a `<skill name="db-migrations" location="...">` block and tells the model that relative file references (like `checklist.sql`) resolve against that skill folder.
+
+</div>
+
+<div id="author-invoke" data-tab="Try it">
+
+Run `/reload-skills` after saving. Open `/skills` and confirm that `db-migrations` points to the expected directory. Then enter this request in chat.
+
+```text
+/skill:db-migrations Review the risks of adding an index on users.email. Do not edit files.
 ```
 
 At session startup, Hya puts only each skill's `name` and `description` into the model's catalog so your context window stays lean. Hya loads the full `SKILL.md` body only when the model calls the `skill` tool or when you invoke `/skill:db-migrations` directly.
 
+</div>
+
+</div>
+
 ### Frontmatter Fields
 
-Every `SKILL.md` must begin with a `---` YAML frontmatter block declaring `name` and `description`:
+Start the file with YAML between two `---` lines. Only `name` and `description` are required.
 
-| Field | Required | Default | Purpose |
-| --- | --- | --- | --- |
-| `name` | **Yes** | — | Lowercase letters, digits, and single hyphens (`a-z0-9-`, max 64 chars). |
-| `description` | **Yes** | — | Up to 1,024 chars explaining *what* the skill covers and *when* the model should load it. |
-| `disable` | No | `false` | Set `true` to skip the skill completely. |
-| `disable-model-invocation` | No | `false` | Set `true` to hide the skill from automatic model selection so it runs only when invoked via `/skill:<name>`. |
-| `allowed-tools`, `model`, `license` | No | — | Accepted for compatibility with Agent Skills / Claude skill files (stored as catalog metadata, not enforced as runtime overrides). Unknown frontmatter keys are ignored cleanly. |
+<div class="docs-tabs" data-label="Skill frontmatter">
+
+<div id="author-required" data-tab="Required">
+
+| Field | Rules |
+| --- | --- |
+| `name` | Use up to 64 lowercase letters, digits and single hyphens. For example, `db-migrations`. |
+| `description` | Explain what the skill covers and when to use it in up to 1,024 characters. |
+
+</div>
+
+<div id="author-optional" data-tab="Optional">
+
+| Field | Behavior |
+| --- | --- |
+| `disable` | Defaults to `false`. Set it to `true` to skip the skill entirely. |
+| `disable-model-invocation` | Defaults to `false`. Set it to `true` to require an explicit `/skill:<name>` invocation. |
+| `allowed-tools`, `model`, `license` | Hya stores these compatibility fields as metadata. They do not change runtime permissions or model selection. Unknown keys are ignored. |
+
+</div>
+
+</div>
 
 ### Discovery Precedence & Bundled Files
 
-Hya scans **immediate subdirectories** of each skill root (including directory symlinks bounded to the repository for project roots). When two roots define the same `name`, the first match wins:
+Hya checks the immediate subdirectories of each skill root. Across roots, the first matching name wins.
+
+<details class="guide-detail">
+<summary>Search order and directory symlinks</summary>
+
+For project skills, Hya follows directory symlinks only within the repository.
 
 1. `<workdir>/.hya/skills` (followed by additional roots in your multi-root Project)
 2. `~/.config/hya/skills`
@@ -53,17 +99,22 @@ Hya scans **immediate subdirectories** of each skill root (including directory s
 6. `~/.agents/skills`
 7. Built-in fallback skills (`agent-bundle-authoring` and `secure-self-update`)
 
-When `/skill:db-migrations add an index on users.email` runs, Hya wraps the playbook in a `<skill name="db-migrations" location="...">` block and tells the model that relative file references (like `checklist.sql`) resolve against that skill folder.
+</details>
+
+<details class="guide-detail">
+<summary>A skill is missing or points to the wrong file</summary>
 
 If a `SKILL.md` has broken frontmatter or collides with another skill in the **same** root, Hya surfaces a clear warning at startup and at the top of `/skills`. Run `/reload-skills` after editing a skill on disk.
 
----
+</details>
 
 ## Custom Slash Commands (`.hya/commands/<name>.md`)
 
-Custom commands turn Markdown prompt templates into `/name` shortcuts in the TUI composer.
+Save the prompt below as `.hya/commands/write-tests.md`. The filename creates the `/write-tests` shortcut.
 
-Create `.hya/commands/write-tests.md`:
+<div class="docs-tabs" data-label="Create and test a slash command">
+
+<div id="author-template" data-tab="Template">
 
 ```markdown
 ---
@@ -76,12 +127,22 @@ Focus areas: ${2:-happy path, boundary values, and error cases}.
 Run the test suite after writing them and fix any failures.
 ```
 
-Reload and run it in Hya:
+</div>
+
+<div id="author-run-command" data-tab="Run in Hya">
+
+Run these lines separately in chat. Replace the sample path with a file in your project. This prompt asks Hya to write and run tests.
 
 ```text
 /reload-commands
 /write-tests src/parser.rs "malformed UTF-8 and empty inputs"
 ```
+
+The quoted phrase becomes one argument. Omit it to use the default focus areas in the template.
+
+</div>
+
+</div>
 
 ### Command Discovery & Frontmatter
 
@@ -90,144 +151,158 @@ Hya walks command directories **recursively** (first match wins):
 1. **Project commands:** `<workdir>/.hya/commands/**/*.md` (and `.hya/command/**/*.md`), then each additional Project root.
 2. **User commands:** `~/.config/hya/commands/**/*.md` (and `~/.config/hya/command/**/*.md`).
 
+<details class="guide-detail">
+<summary>Nested folders and reserved names</summary>
+
 Nested folders become slash-separated command names: `.hya/commands/git/release-notes.md` registers `/git/release-notes`. Names starting with `skill:` are reserved for skills.
+
+</details>
+
+<details class="guide-detail">
+<summary>Optional command metadata</summary>
 
 Frontmatter is optional and supports `description` (shown in autocomplete), `argument-hint` (or `hints`), `name` (explicit command override), and `subtask` (`true` to delegate execution).
 
+</details>
+
 ### Argument Substitution
+
+For `/write-tests src/parser.rs "malformed UTF-8 and empty inputs"`, `$1` expands to `src/parser.rs` and `$2` contains the entire quoted phrase.
+
+<div class="docs-tabs" data-label="Command argument syntax">
+
+<div id="author-args" data-tab="Arguments">
 
 | Placeholder | Expansion |
 | --- | --- |
 | `$1`, `$2`, … | Positional argument (quoted strings like `"foo bar"` count as a single argument; empty if omitted). |
 | `$ARGUMENTS` or `$@` | Raw argument string exactly as typed after the command name. |
+
+</div>
+
+<div id="author-defaults" data-tab="Defaults">
+
+| Placeholder | Expansion |
+| --- | --- |
 | `${1:-fallback}` | Value of `$1` when provided and non-empty, otherwise `fallback`. |
 | `${@:-fallback}` | All arguments if any were passed, otherwise `fallback`. |
+
+</div>
+
+<div id="author-slice" data-tab="Slices">
+
+| Placeholder | Expansion |
+| --- | --- |
 | `${@:2}` / `${@:2:3}` | Slice of positional arguments starting at `$2` (optionally capped at length `3`). |
 
+Use `${@:2}` to pass all arguments after the file path to a later part of the prompt.
+
+</div>
+
+</div>
+
+## Multi-Stage Agent Scripts
+
+A [REPL Mode script](../reference/tools-and-bundles.md#repl-mode-scripts) can pass work between agents. Put one in a slash command to run the same stages again. REPL Mode is on unless [`tools.code.mode`](../reference/configuration.md#toolscode-and-toolscodejudge) is `"normal"`.
+
+Save this command as `.hya/commands/ship-fix.md`. **The `hya-task` stage edits files.**
+
+````markdown
 ---
-
-## Multi-Stage Workflows (`*.hya.md`)
-
-When a task needs multiple specialized agents, parallel branches, or an independent verification loop, write a compiled Workflow in `<project>/.hya/workflows/<name>.hya.md` or `~/.config/hya/workflows/<name>.hya.md` (project files override user and bundle workflows of the same `name`).
-
-Here is a complete workflow that plans a feature, implements code and tests in parallel, loops with an independent reviewer until code builds cleanly, and hands back to the original architect session for sign-off:
-
-```markdown
+description: Plan a fix, implement it, and repeat until a reviewer accepts
+argument-hint: "<bug>"
 ---
-kind: Workflow
-name: feature-delivery
-description: Plan, implement in parallel, and verify with a loop reviewer.
-inputs:
-  request: Feature description to implement.
-on_failure: collect_all
-nodes:
-  plan:
-    title: Produce implementation plan
-    agent: hya-scout
-    actor: architect
-    directive: Analyze the codebase and write a clear plan for {{input.request}}.
+Run the script below with `repl-mode__run`. Do not change it. Pass the bug as
+`args.request`, then report the outcome.
 
-  impl_core:
-    title: Implement feature
-    agent: hya-task
-    directive: Implement the core changes from the upstream plan for {{input.request}}.
-    mode: loop
-    verify:
-      agent: hya-reviewer
-      until: Implementation matches the plan and builds cleanly.
-      max_iterations: 3
+Bug: $ARGUMENTS
 
-  impl_tests:
-    title: Write regression tests
-    agent: hya-task
-    directive: Add focused tests covering {{input.request}}.
+```js
+const plan = await agents.run({
+  agent: "hya-scout",
+  prompt: `Investigate and write a concrete fix plan. Change nothing.\n\nBug: ${args.request}`,
+});
+if (plan.status !== "done") return plan;
 
-  signoff:
-    title: Final architectural sign-off
-    agent: hya-scout
-    actor: architect
-    directive: Check both upstream branches against your original plan.
----
-flowchart TD
-  plan --> impl_core & impl_tests
-  impl_core & impl_tests --> signoff
+let feedback = "";
+for (let round = 1; round <= 3; round++) {
+  const fix = await agents.run({
+    agent: "hya-task",
+    prompt: `Fix this bug and run the relevant tests.\n\nBug: ${args.request}\n\nPlan:\n${plan.report}\n\n${feedback}`,
+  });
+  if (fix.status !== "done") return fix;
+  const review = await agents.run({
+    agent: "hya-reviewer",
+    prompt: `Review the uncommitted diff and run the tests.\n\nBug: ${args.request}`,
+    result: { accepted: "true or false", findings: "what must change, or an empty string" },
+  });
+  if (String(review.result?.accepted) === "true") return { rounds: round, summary: fix.report };
+  feedback = `A reviewer rejected the previous attempt:\n${review.result?.findings ?? review.report}`;
+}
+return { accepted: false, feedback };
+```
+````
+
+Reload the commands and start it in chat.
+
+```text
+/reload-commands
+/ship-fix The reset button stays disabled after a failed request
 ```
 
-Inspect and run your workflow from the CLI or `/workflow` in the TUI (see [Subagents & Workflows](../guide/subagents-and-workflows.md)):
+| `agents.run` field | Meaning |
+| --- | --- |
+| `agent`, `prompt` | Required. The agent sees only this prompt, so include the request and earlier reports. |
+| `result` | Fields to return, as `{name: "what to put there"}`. They arrive parsed in `result`, which is `null` if the agent did not supply them. |
+| `model`, `effort` | Override the agent's model route for this run. |
+| `timeout_secs` | Defaults to `600`, at most `1800`. |
 
-```sh
-hya workflow list
-hya workflow info feature-delivery
-hya workflow run feature-delivery --input request="Add ETag caching to registry fetches"
-```
+Each call resolves to `{handle, session, status, report, result}`. `status` is `done`, `failed`, `cancelled` or `timeout`. Use `Promise.all` for stages that do not depend on each other. The whole script stops after 30 minutes unless its first line [raises the limit](../reference/tools-and-bundles.md#repl-mode-scripts), to at most 50 minutes.
 
-### Stage DAG, Inputs & Upstream Handoffs
+The calling agent needs the `task` tool from `hya/multi-agent` and can start only the agents it may delegate to.
 
-- **Mermaid `flowchart TD` body:** Start the Markdown body with `flowchart TD` and connect `nodes:` keys using `a --> b`, fan-out `a --> b & c`, fan-in `a & b --> c`, and `%%` comments. Cycles, self-edges, subgraphs, and Mermaid node shapes/labels are rejected at compile time so every workflow is a deterministic DAG.
-- **Required `inputs:`:** Every key under `inputs:` must be supplied at run time and expands inside `directive:` via `{{input.<name>}}`.
-- **Automatic upstream context:** Whenever `a --> b`, stage `b` automatically receives a `<workflow-upstream>` block containing up to 4,000 UTF-8 bytes of output from each direct predecessor in declared edge order.
-- **Failure policy (`on_failure`):**
-  - `fail_fast` *(default)* — Lets currently running stages finish settling, skips unstarted stages, and marks the run failed.
-  - `collect_all` — Lets independent parallel branches finish and skips only stages downstream of a failure.
+Hya can also store a script by name. Ask it to pass `save_as` with the script, and later to run that name with new `args`.
 
-### Review Loops (`mode: loop`) vs. Persistent Actors (`actor:`)
-
-- **Verified loop stages (`mode: loop`):** Adding `mode: loop` with a `verify:` block (`agent`, `until`, `max_iterations`) pairs the worker stage with a fresh, independent verifier session after every attempt. The worker cannot mark itself finished—only the verifier decides whether `until` is met.
-- **Persistent stage actors (`actor: <key>`):** By default, each stage runs in a fresh subagent session. Setting the same `actor:` key on sequential stages (like `actor: architect` on `plan` and `signoff` above) routes both stages to **the same resident subagent session**, preserving everything it read earlier. `actor:` cannot be combined with `mode: loop`, and stages sharing an actor must use the same `agent` and `model` route.
-
-### Per-Stage Model Routing & Failover
-
-Any stage—and any `verify:` block—can override its agent's default model and reasoning effort with an ordered `fallback:` list:
-
-```yaml
-nodes:
-  implement:
-    title: Implement core
-    agent: hya-task
-    directive: Implement {{input.request}}.
-    model:
-      id: openai/gpt-5
-      reasoning: high
-      fallback:
-        - id: anthropic/claude-sonnet-4-6
-          reasoning: medium
-    mode: loop
-    verify:
-      agent: hya-reviewer
-      until: All acceptance criteria pass.
-      max_iterations: 3
-      model:
-        id: anthropic/claude-sonnet-4-6
-        reasoning: low
-        fallback:
-          - id: openai/gpt-5-mini
-```
-
-Always pass a clean `provider/model` string in `id:` and set thinking effort in `reasoning:` (`#variant` suffixes are rejected inside workflow `model:` blocks). Pre-stream errors (`UnknownModel`, transport failures, HTTP `429`, HTTP `5xx`) automatically fail over to the next candidate in `fallback:`.
-
-To ship a workflow inside a `.hyabundle`, add `{ id: <name>, path: workflows/<name>.hya.md }` under `assets:` in `bundle.yaml` and declare every agent its stages reference under `agents:` (see [Creating & Publishing Bundles](bundles.md)).
-
----
+To share the command, list it under `resources.commands` in a [bundle](bundles.md). The optional [`hya-extra/orchestrator`](https://github.com/chrono-foundry/hya/tree/main/bundle/extra/orchestrator) bundle adds a lead agent that works only through such scripts and stores them by name.
 
 ## Customizing Goal & Loop Evaluators
 
-With the updated `hya/goal` bundle, the worker reports completion through `goal_complete`. The private reviewer gets the goal and a short report, then inspects the workspace in a child session. Remove old Goal evaluator registrations and CLI overrides when migrating. See [Goal mode](../advanced/automation.md#2-judge-verified-autopilot-hya-goal).
+Choose the corresponding evaluation mechanism below.
 
-For `hya loop`, you can customize the evaluation in two ways.
+<div class="docs-tabs" data-label="Goal and loop evaluation">
 
-1. Pass `--evaluator-model provider/model` on the command line, or set it in `~/.config/hya/bundles/hya/loop.toml`.
+<div id="author-goal" data-tab="Goal">
 
-   ```toml
-   [loop]
-   evaluator_model = "anthropic/claude-sonnet-4-6"
-   ```
+In `hya goal`, the worker reports completion through `goal_complete`. The private reviewer gets the goal and a short report, then inspects the workspace in a child session. Remove old Goal evaluator registrations and CLI overrides when migrating. See [Goal mode](../advanced/automation.md#2-judge-verified-autopilot-hya-goal).
 
-2. Register a [sidecar plugin or bundle](plugins-and-hooks.md) for a hook declared by `hya/loop`. Returning `null` defers to the next hook or built-in evaluator.
+</div>
 
-   | Hook point | Input payload | Expected reply |
-   | --- | --- | --- |
-   | `hya/loop:verifier` | `{ target, transcript }` | `{ score, satisfied, evidence_quality, critical_gaps, iteration_summary, reason }` |
-   | `hya/loop:planner` | `{ target, history, last, planner_notes }` | `{ directive, continuity_brief, planner_notes, strategy_change, change_note }` |
-   | `hya/loop:should_stop` | `{ target, transcript }` | `{ stop: boolean, reason: string }` (`stop: true` ends the loop immediately) |
+<div id="author-model" data-tab="Loop model">
 
-Need dynamic, runtime-generated agent graphs instead of static `flowchart TD` stages? Check out the optional [`hya-extra/orchestrator`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/extra/orchestrator) bundle, which lets an orchestrator write short async JavaScript coordination scripts across cached read-only scout, editor, and shell workers.
+Pass `--evaluator-model provider/model` to [`hya loop`](../advanced/automation.md#3-command-verified-autopilot-hya-loop) for one run. For a persistent setting, edit `~/.config/hya/bundles/hya/loop.toml`.
+
+```toml
+[loop]
+evaluator_model = "anthropic/claude-sonnet-4-6"
+```
+
+</div>
+
+<div id="author-hooks" data-tab="Loop hooks">
+
+Register a [sidecar plugin or bundle](plugins-and-hooks.md) for a hook declared by `hya/loop`. Returning `null` defers to the next hook or built-in evaluator.
+
+<details class="guide-detail">
+<summary>Hook inputs and expected replies</summary>
+
+| Hook point | Input payload | Expected reply |
+| --- | --- | --- |
+| `hya/loop:verifier` | `{ target, transcript }` | `{ score, satisfied, evidence_quality, critical_gaps, iteration_summary, reason }` |
+| `hya/loop:planner` | `{ target, history, last, planner_notes }` | `{ directive, continuity_brief, planner_notes, strategy_change, change_note }` |
+| `hya/loop:should_stop` | `{ target, transcript }` | `{ stop: boolean, reason: string }` (`stop: true` ends the loop immediately) |
+
+</details>
+
+</div>
+
+</div>

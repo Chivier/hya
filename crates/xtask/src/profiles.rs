@@ -31,7 +31,6 @@ const DEFAULT: &[&str] = &[
     "hya/agent-channels",
     "hya/goal",
     "hya/loop",
-    "hya/workflow",
     "hya/plan",
     "hya/compaction",
     "hya/session-title",
@@ -85,11 +84,12 @@ mod tests {
             run(vec!["--out".into(), dir.display().to_string()])?;
         }
         let first_party: BTreeSet<_> = DEFAULT.iter().copied().collect();
-        assert_eq!(first_party.len(), 20);
+        assert_eq!(first_party.len(), 19);
         assert!(!first_party.contains("hya/hashline"));
+        assert!(!first_party.contains("hya/workflow"));
         assert_eq!(fs::read_dir(&first)?.count(), 4);
         for (name, count) in [
-            ("default", 20),
+            ("default", 19),
             ("minimal", 10),
             ("providers", 4),
             ("tui", 4),

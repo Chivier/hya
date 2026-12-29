@@ -24,7 +24,7 @@ use crate::engine::{
 };
 use crate::plugin::mcp::McpServerConfig;
 use crate::provider::ReasoningEffort;
-use crate::tool::PermissionModel as PM;
+use crate::tool::{PermissionModel as PM, SessionPermissionMode as SM};
 use anyhow::{Context as _, ensure};
 use std::{
     collections::BTreeMap,
@@ -69,8 +69,10 @@ getters!(EngineSettings {
     pub(crate) resolved_config_file -> PathBuf : |s| s.config_file.clone().unwrap_or_else(active_config_path);
     pub builtin_bundles -> &BuiltinBundleSelection : |s| &s.file.bundles.builtin;
     pub bundle_session_idle -> Duration : |s| Duration::from_secs(s.file.bundles.session_idle_secs);
+    pub full_plane_grants -> &std::collections::BTreeSet<String> : |s| &s.file.bundles.full_tool_plane;
     pub reasoning -> Option<ReasoningEffort> : |s| s.file.reasoning.as_deref().and_then(ReasoningEffort::parse);
-    pub code_mode -> CodeMode : |s| s.file.tools.as_ref().map_or_else(CodeMode::default, |t| t.code.mode);
+    pub code_mode -> CodeMode : |s| s.file.tools.as_ref().and_then(|t| t.code.mode).unwrap_or_else(|| s.default_code_mode());
+    pub code_repl -> bool : |s| s.file.tools.as_ref().and_then(|t| t.code.repl).unwrap_or(true);
     pub(crate) plugin_ids -> Vec<String> : |s| s.file.plugins.keys().cloned().collect();
     pub(crate) token_accounting -> TokenAccountingMode : |s| std::env::var("HYA_TOKEN_ACCOUNTING").ok().and_then(|v| TokenAccountingMode::parse(&v)).unwrap_or_else(|| s.file.context.as_ref().and_then(|f| f.token_accounting).unwrap_or_default());
     pub compact_max_context -> u32 : |s| std::env::var("HYA_COMPACT_MAX_CONTEXT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| s.file.context.as_ref().and_then(|f| f.compact_max_context).unwrap_or(crate::tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT));
@@ -110,6 +112,19 @@ impl EngineSettings {
             && self.config_file.is_some()
             && self.base_tools.is_none()
             && !self.bundles_overridden
+    }
+
+    /// Scripts are on by default, except in the bare kernel, for a host that
+    /// supplies its own tools, and in a build without them.
+    fn default_code_mode(&self) -> CodeMode {
+        if cfg!(feature = "code-mode")
+            && self.base_tools.is_none()
+            && !self.builtin_bundles().is_bare()
+        {
+            CodeMode::WithTools
+        } else {
+            CodeMode::Normal
+        }
     }
 
     pub(crate) fn take_base_tools(&mut self) -> Option<crate::tool::ToolRegistry> {
@@ -329,7 +344,7 @@ pub(in crate::app::config) fn validate_project_preset(
         .get(name)
         .with_context(|| format!("unknown permission preset {name:?}"))?;
     ensure!(
-        p.default_mode != Some(PM::Bypass) && p.bypass_ignores_deny != Some(true),
+        p.default_mode != Some(SM::Builtin(PM::Bypass)) && p.bypass_ignores_deny != Some(true),
         "project configuration cannot select profile {:?} with a bypass permission preset",
         profile
     );
@@ -393,6 +408,34 @@ impl EffectiveConfigReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scripts_are_on_by_default_except_in_reduced_hosts() -> anyhow::Result<()> {
+        let mode = |body: &str| -> anyhow::Result<CodeMode> {
+            Ok(EngineSettings {
+                file: parse_config(&format!("schema_version = 3\n{body}"))?,
+                ..Default::default()
+            }
+            .code_mode())
+        };
+        let on = if cfg!(feature = "code-mode") {
+            CodeMode::WithTools
+        } else {
+            CodeMode::Normal
+        };
+        assert_eq!(mode("")?, on);
+        assert_eq!(mode("[tools.code]\nrepl = false")?, on);
+        assert_eq!(mode("[tools.code]\nmode = \"normal\"")?, CodeMode::Normal);
+        let bare = "[bundles.builtin]\nprofile = \"bare\"\n";
+        assert_eq!(mode(bare)?, CodeMode::Normal);
+        assert_eq!(
+            mode(&format!("{bare}[tools.code]\nmode = \"only\""))?,
+            CodeMode::Only
+        );
+        let own = EngineSettings::default().with_base_tools(crate::tool::ToolRegistry::default());
+        assert_eq!(own.code_mode(), CodeMode::Normal);
+        Ok(())
+    }
+
     #[test]
     fn admission_validation_and_defaults() -> anyhow::Result<()> {
         let f = parse_config(

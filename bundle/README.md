@@ -1,7 +1,8 @@
 # Hya bundles
 
 This workspace builds the first-party, extra, and example bundles in Hya.
-The bundled sources follow [hya-bundles at 08cb3ea](https://github.com/chrono-foundry/hya-bundles/commit/08cb3ea8056e1296d84789be3618723972bed10f).
+`bundle/` in `chrono-foundry/hya` is the canonical source for Hya's
+first-party, extra, and example bundles.
 Keep `shared/bus-build.rs` relative to this nested workspace. When updating
 the sources, check the runtime versions against published history and use the
 matching host support for child sessions and tool permissions.
@@ -23,7 +24,7 @@ Choose the interface that corresponds to the bundle manifest.
   on the wire crate for media constants, decoding and the service model stream.
   Ordinary host calls and broadcast hooks do not need a capability directory.
 - JavaScript processes use [ProcessBus](shared/hya-bus-process/README.md)
-  over the host's process v1 JSON-RPC protocol. Source packages carry a copy
+  over the host's ProcessBus v2 JSON-RPC protocol. Source packages carry a copy
   of the adapter as an asset. The Anthropic build inlines it.
 - Resource, agent, command, TUI and MCP-only bundles use the declarative
   manifest. These have no backend entry to register or extra process to start.
@@ -59,6 +60,7 @@ python3 scripts/package.py "$XTASK" native dist .abi-sdk-v3/abi-manifest.json
 python3 scripts/check-bus.py dist
 python3 scripts/test-process-bundles.py dist
 python3 scripts/test-bus-drivers.py .. dist "$(mktemp -d)"
+python3 scripts/test-auto-review.py "$HYA_BIN" dist
 python3 scripts/test-native-v3.py "$HYA_BIN" dist
 python3 scripts/test-goal-review.py "$HYA_BIN" dist
 python3 scripts/test-loop-review.py "$HYA_BIN" dist
@@ -120,11 +122,11 @@ The TUI tests load `@hya/tui-sdk` from the parent workspace. From `bundle/`:
 bun test extra/ examples/mini-agents/tui/ builtin/
 ```
 
-To see a bundle TUI while you edit it, run `bun run dev` in the hya
-checkout's `packages/hya-tui`. It loads every bundle here, reloads a bundle
+To see a bundle TUI while you edit it, run `bun run dev` in the
+repository's `packages/hya-tui`. It loads every bundle here, reloads a bundle
 when you save one of its files, and offers each bundle's
-`tui/*.scenario.ts` scenarios on its page. See hya's
-`docs/contributing/tui-dev.md`.
+`tui/*.scenario.ts` scenarios on its page. See
+[TUI Development](../docs/developers/contributing.md#tui-development).
 
 ## Single-file installation preview
 
@@ -140,47 +142,69 @@ url="file://$PWD/dist/registry.json"
 
 This preview is local, never official. The v1 snapshot embeds a v2 `index`,
 `profiles` keyed by name and `bundles` keyed by ID. Relative artifact URLs
-resolve beside the snapshot. For a signed release, `scripts/catalog.py dist
---tag bundle-vX.Y.Z --commit FULL_SHA` consumes the three native inventories,
-portable inventory, SDKs and detached proofs and updates `bundle/registry.json`.
-HTTPS snapshots and catalogs declaring a release or official packages require a `registry.json.sigstore.json` proof from the Hya
-`release-bundle.yml` tag workflow and a signed advisory feed. The default
-client remains on v2 until a signed catalog has been published.
+resolve beside the snapshot.
 
-## Release gates (not a client cutover)
+## Releasing bundles
 
-The [distribution workflow](../.github/workflows/release-bundle.yml) runs the
-host-native test matrix on PRs and manual dispatch. Neither event publishes.
-Release jobs require the canonical repository, the `release-bundles` environment,
-`BUNDLE_PUBLISH_ENABLED=true`, protected tags and a reviewed main commit. Keep
-the variable unset until publication is explicitly authorized. Configure required
-reviewers and allow Actions to propose PRs before enabling it. A generated PR
-is not an approval: use a manual CI run if GitHub suppresses workflow events
-created by its own token.
+Bump `version` in a bundle's `bundle.yaml` (and its `Cargo.toml`) when you
+change it, then merge to main. The rest follows from that:
 
-* Review `advisory-entries.json` first. A protected `advisories-v<integer>` tag
-  produces an independently signed feed PR. The weekly check warns after 14
-  days; the installer normally rejects feeds older than 30 days. Merge that
-  feed before a bundle release. No host or bundle release is created for it.
-* The initial historical lock is derived from the v2 tree at `0169000` (v0.5.9).
-  Reconcile it with the final pre-cutover inventory, including any later releases.
-  `python3 scripts/archive-history.py --extract /path/to/v2 --out history.lock.json`
-  regenerates it from a local export. It is not a copy of the packages.
-  Supply the original packages and detached proofs under `<old-tag>/<filename>`
-  in a `bundle-history-v1` Actions artifact on this repository, selecting its
-  run with `BUNDLE_HISTORY_RUN_ID`. Original source recipes are not advertised
-  until independently migrated. Only the first catalog needs this artifact.
-* A protected `bundle-vX.Y.Z` tag signs packages and SDKs, checks historical
-  sizes, hashes and signatures, publishes with `--latest=false`, then proposes
-  the signed catalog. Review the PR independently. If publication succeeds but
-  the PR fails, recover the exact signed pair from the existing release, check
-  against main and propose it without recreating the tag or the release.
-* From this directory `python3 scripts/test-snapshot.py "$HYA_BIN" dist` tests
-  the default profile with a temporary test root. Add `--bot /path/to/bot
-  --cache /path/to/.deps` to test the Bot's exact historical pins and cached
-  offline installation. Fixture proofs must never be published.
+1. When CI is green on main, [bundle-release.yml](../.github/workflows/bundle-release.yml)
+   compares the versions with the newest `bundle-v*` tag. If any differ, it tags
+   the commit and starts [release-bundle.yml](../.github/workflows/release-bundle.yml).
+2. After the three-platform tests, the publish job runs in the `release-bundles`
+   environment without an approval: merging the version bump is the decision to
+   release. The job signs the archives, publishes a GitHub
+   Release with `--latest=false`, and commits the signed `registry.json` to the
+   `catalog` branch, which clients read at
+   `https://raw.githubusercontent.com/chrono-foundry/hya/catalog/registry.json`.
+   The proof is also kept as `proofs/<sha256>.sigstore.json`, so clients can
+   verify a file that a CDN still caches from the previous release.
 
-Before changing any default, verify the actual signed URL on all three targets,
-including existing installs, pinned mirrors, Bot and SDK source builds. A client
-cutover is a separate review. Do not retire the old distribution or lower a
-catalog revision to roll back; publish a new reviewed revision instead.
+Only workflows write to the `catalog` branch. Clients check the signature and
+refuse a lower revision, so never edit or roll back its files. To undo a
+release, publish a newer version.
+
+`scripts/versions.py` stops the two ways to forget a release:
+
+- `versions.py bumped` runs on every PR. It fails when a bundle, or a workspace
+  crate that it is built from, changed after its version was published. Tests
+  and `README.md` files do not count.
+- `versions.py published` runs before a stable host release. It fails while a
+  bundle version on that commit is missing from the catalog.
+
+A version is published once. Later releases keep its signed archive and drop
+the rebuilt one. New versions require at least the host version in the root
+`versions.toml`, because that is the host they were tested on. When a bundle
+needs a host that is not released yet, write that version to
+`bundle/min-host-version`.
+
+If a publish job fails before it creates the GitHub Release, re-run it. If the
+Release exists but the `catalog` branch was not updated, download
+`registry.json` and its proof from the Release and run
+`GITHUB_REF_NAME=<tag> bash bundle/scripts/publish.sh <directory> registry`.
+
+### Security advisories
+
+Add entries to `advisory-entries.json` and merge. The
+[advisory workflow](../.github/workflows/bundle-advisories.yml) tags main as
+`advisories-v<integer>`, signs the feed and commits it to the `catalog` branch.
+It also runs every week, because clients reject a feed older than 30 days. A
+failed run needs attention before that deadline.
+
+### Setup and earlier releases
+
+Publication requires the repository variable `BUNDLE_PUBLISH_ENABLED=true` and a
+`release-bundles` environment that only `bundle-v*` tags can deploy to. Publish
+the advisory feed before the first bundle release.
+
+`history.lock.json` lists the bundle releases before `bundle-v0.7.0`, with the
+addresses of their signed archives. The catalog includes them, so existing
+installations can still resolve those versions. Do not edit this file.
+
+### Test a signed catalog
+
+From this directory `python3 scripts/test-snapshot.py "$HYA_BIN" dist` tests
+the default profile with a temporary test root. Add `--bot /path/to/bot
+--cache /path/to/.deps` to test the Bot's exact historical pins and cached
+offline installation. Fixture proofs must never be published.

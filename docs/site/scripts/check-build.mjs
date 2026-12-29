@@ -17,25 +17,57 @@ assert.deepEqual(
   'GitHub Pages must publish the release installer unchanged',
 );
 
-// 1. Verify root landing page local asset & docs entry links
-const landingHtml = readFileSync(path.join(pagesOutput, 'index.html'), 'utf8').replace(/<!--[\s\S]*?-->/g, '');
-const brokenLanding = [];
-for (const [, rawUrl] of landingHtml.matchAll(/(?:href|src)="([^"#?]+)(?:[?#][^"]*)?"/g)) {
-  if (/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(rawUrl)) continue;
-  const rel = rawUrl.startsWith('/') ? rawUrl.slice(pagesBase.length).replace(/^\//, '') : rawUrl.replace(/^\.\//, '');
-  const target = path.join(pagesOutput, decodeURI(rel));
-  const exists = existsSync(target) && (statSync(target).isFile() || existsSync(path.join(target, 'index.html')));
-  if (!exists) brokenLanding.push(`index.html: ${rawUrl}`);
+const instructions = readFileSync(path.join(docsOutput, 'install.md'), 'utf8');
+const installer = readFileSync(path.join(repoRoot, 'scripts/hya-install.sh'), 'utf8');
+const documented = new Set(instructions.match(/\bHYA_[A-Z0-9_]+/g));
+for (const variable of new Set(installer.match(/\bHYA_[A-Z0-9_]+/g))) {
+  assert.ok(documented.has(variable), `Agent preflight missing ${variable}`);
 }
-assert.deepEqual(brokenLanding, [], `Broken root landing page links:\n${brokenLanding.join('\n')}`);
+for (const output of [pagesOutput, docsOutput]) {
+  assert.equal(readFileSync(path.join(output, 'install.md'), 'utf8'), instructions,
+    'The site and standalone docs must serve the same agent instructions');
+}
+
+// 1. Verify root landing page & public/blog HTML pages, local assets, and fingerprinting
+const publicHtmlFiles = readdirSync(pagesOutput, { recursive: true })
+  .map((f) => f.split(path.sep).join('/'))
+  .filter((f) => f.endsWith('.html') && !f.startsWith('docs/'))
+  .sort();
+assert.ok(publicHtmlFiles.includes('blog/index.html'), 'Missing Blog index page dist-pages/blog/index.html');
+
+const brokenLanding = [];
+for (const htmlRel of publicHtmlFiles) {
+  const htmlFull = path.join(pagesOutput, htmlRel);
+  const htmlDir = path.dirname(htmlFull);
+  const htmlText = readFileSync(htmlFull, 'utf8').replace(/<!--[\s\S]*?-->/g, '');
+  for (const [, rawUrl] of htmlText.matchAll(/(?:href|src)="([^"#?]+)(?:[?#][^"]*)?"/g)) {
+    if (/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(rawUrl)) continue;
+    const target = rawUrl.startsWith('/')
+      ? path.join(pagesOutput, decodeURI(rawUrl.slice(pagesBase.length).replace(/^\//, '')))
+      : path.resolve(htmlDir, decodeURI(rawUrl));
+    const exists = existsSync(target) && (statSync(target).isFile() || existsSync(path.join(target, 'index.html')));
+    if (!exists) brokenLanding.push(`${htmlRel}: ${rawUrl}`);
+  }
+}
+assert.deepEqual(brokenLanding, [], `Broken public page links:\n${brokenLanding.join('\n')}`);
+
+const landingHtml = readFileSync(path.join(pagesOutput, 'index.html'), 'utf8').replace(/<!--[\s\S]*?-->/g, '');
 assert.ok(landingHtml.includes('href="docs/"'), 'Root landing page must link to docs/');
+assert.ok(landingHtml.includes('href="blog/"'), 'Root landing page must link to blog/');
+const cssDigest = assetHash(path.join(pagesOutput, 'style.css'));
+const jsDigest = assetHash(path.join(pagesOutput, 'main.js'));
 assert.ok(
-  landingHtml.includes(`href="style.css?v=${assetHash(path.join(pagesOutput, 'style.css'))}"`),
+  landingHtml.includes(`href="style.css?v=${cssDigest}"`),
   'Root landing page must fingerprint style.css with its content hash',
 );
 assert.ok(
-  landingHtml.includes(`src="main.js?v=${assetHash(path.join(pagesOutput, 'main.js'))}"`),
+  landingHtml.includes(`src="main.js?v=${jsDigest}"`),
   'Root landing page must fingerprint main.js with its content hash',
+);
+const blogIndexHtml = readFileSync(path.join(pagesOutput, 'blog/index.html'), 'utf8');
+assert.ok(
+  blogIndexHtml.includes(`href="../style.css?v=${cssDigest}"`),
+  'Blog index page must fingerprint ../style.css with its content hash',
 );
 
 // 2. Verify Starlight documentation pages, navigation, assets, OpenAPI, and Pagefind
@@ -46,9 +78,22 @@ JSON.parse(readFileSync(path.join(docsOutput, 'protocol/openapi.json'), 'utf8'))
 
 const brokenDocs = [];
 const docsHome = readFileSync(path.join(docsOutput, 'index.html'), 'utf8');
+assert.ok(docsHome.includes(`href="${docsBase}/install.md"`), 'Missing agent guide on Docs Home');
+const previousSections = {
+  'index.html': ['get-started', 'everyday-guides', 'advanced--operations', 'reference', 'extending--developing'],
+  'getting-started/introduction/index.html': ['local-first-and-private-by-design',
+    'terminal-and-browser-backed-by-one-local-server', 'what-makes-hya-different-in-daily-work'],
+  'getting-started/quickstart/index.html': ['2-connect-a-model'],
+};
+for (const [file, ids] of Object.entries(previousSections)) {
+  const html = readFileSync(path.join(docsOutput, file), 'utf8');
+  for (const id of ids) {
+    assert.equal(html.split(` id="${id}"`).length, 2, `Missing or duplicate legacy anchor: ${file}#${id}`);
+  }
+}
 for (const file of htmlFiles) {
   if (file !== '404.html') {
-    const route = file.replace(/index\.html$/, '');
+    const route = file.split(path.sep).join('/').replace(/index\.html$/, '');
     assert.ok(docsHome.includes(`href="${docsBase}/${route}"`), `Page missing from navigation: ${file}`);
   }
   const html = readFileSync(path.join(docsOutput, file), 'utf8');

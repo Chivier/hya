@@ -306,13 +306,36 @@ impl RuntimeReconciler {
             Ok(src) => {
                 let digest = src.declaration_digest();
                 let before = self.registry.effective_manifest().generation;
-                self.registry
+                let provider_id = src.provider_label();
+                let res = self
+                    .registry
                     .refresh(|c| c.upsert_sources(vec![src]))
                     .map(|g| {
                         published = (g != before).then_some(g);
                         Some(digest)
                     })
-                    .map_err(ReconcileError::Runtime)
+                    .map_err(ReconcileError::Runtime);
+                if let Err(err) = &res
+                    && id.kind() == RuntimeSourceKind::Plugin
+                {
+                    let iso = crate::engine::IsolatedSource {
+                        id: id.clone(),
+                        provider_id: provider_id.clone(),
+                        point: format!("source/{provider_id}"),
+                        reason: err.to_string(),
+                    };
+                    tracing::warn!(
+                        source = %iso.id,
+                        provider = %iso.provider_id,
+                        reason = %iso.reason,
+                        "isolated invalid plugin source"
+                    );
+                    let _ = self.registry.refresh(|c| {
+                        c.record_isolated_source(iso);
+                        Ok(())
+                    });
+                }
+                res
             }
         };
         state.attempt.remove(&id);
@@ -575,6 +598,12 @@ async fn prepare_mcp(id: SourceId, mut config: McpServerConfig) -> PreparedResul
             Err(e) => return Err((id, format!("MCP_ENV_FAILED: {e:#}"))),
         }
     }
+    for v in config.headers.iter_mut().flat_map(|h| h.values_mut()) {
+        match crate::app::config::resolve_embedded_secrets(v) {
+            Ok(r) => *v = r,
+            Err(e) => return Err((id, format!("MCP_HEADERS_FAILED: {e:#}"))),
+        }
+    }
     let server = crate::plugin::mcp::prepare(id.configured_id().to_string(), config.clone())
         .await
         .map_err(|e| (id.clone(), format!("MCP_START_FAILED: {e}")))?;
@@ -652,6 +681,52 @@ mod tests {
             command: vec!["sleep".into(), "5".into()],
             ..McpServerConfig::default()
         }
+    }
+
+    #[tokio::test]
+    async fn remote_headers_resolve_references_and_reach_the_server() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                assert_ne!(socket.read_buf(&mut head).await.unwrap(), 0);
+            }
+            socket
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&head).into_owned()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "s3cret\n").unwrap();
+        let remote = |authorization: String| McpServerConfig {
+            url: Some(url.clone()),
+            headers: Some(BTreeMap::from([("Authorization".into(), authorization)])),
+            ..McpServerConfig::default()
+        };
+        let connect = |spec| async {
+            match prepare_mcp(SourceId::mcp("remote"), spec).await {
+                Err((_, error)) => error,
+                Ok(_) => panic!("the server refuses every request"),
+            }
+        };
+
+        let error = connect(remote("Bearer {env:HYA_TEST_UNSET_REFERENCE}".into())).await;
+        assert!(
+            error.starts_with("MCP_HEADERS_FAILED") && error.contains("HYA_TEST_UNSET_REFERENCE"),
+            "{error}"
+        );
+        let error = connect(remote(format!("Bearer {{file:{}}}", token.display()))).await;
+        assert!(
+            error.contains("401") && !error.contains("s3cret"),
+            "{error}"
+        );
+        let head = server.await.unwrap();
+        assert!(head.contains("authorization: Bearer s3cret\r\n"), "{head}");
     }
 
     #[tokio::test]

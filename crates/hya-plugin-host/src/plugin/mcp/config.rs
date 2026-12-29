@@ -21,6 +21,9 @@ pub struct McpServerConfig {
     pub env: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub url: Option<String>,
+    /// Sent with every request to `url`. The host resolves references first.
+    #[serde(default)]
+    pub headers: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub transport: Option<String>,
     #[serde(default)]

@@ -63,9 +63,13 @@ impl Audience {
             return false;
         };
         match self {
-            Settings => ["{env:", "{file:"]
-                .iter()
-                .any(|p| name.starts_with(p) && name.len() > p.len()),
+            // An inner `}` ends the reference, and literal text can follow it.
+            Settings => {
+                !name.contains('}')
+                    && ["{env:", "{file:"]
+                        .iter()
+                        .any(|p| name.starts_with(p) && name.len() > p.len())
+            }
             Report => name.strip_prefix("{env:").is_some_and(|n| {
                 !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             }),

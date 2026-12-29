@@ -71,6 +71,8 @@ pub struct ProviderDeclaration {
 pub(crate) struct BundlesConfig {
     pub builtin: BuiltinBundleSelection,
     pub session_idle_secs: u64,
+    /// Installed bundles whose agents may use every tool and skill, like Hya's own.
+    pub full_tool_plane: BTreeSet<String>,
     #[serde(flatten)]
     pub inline: BTreeMap<String, toml::Table>,
 }
@@ -79,6 +81,7 @@ impl Default for BundlesConfig {
         Self {
             builtin: Default::default(),
             session_idle_secs: 3600,
+            full_tool_plane: BTreeSet::new(),
             inline: BTreeMap::new(),
         }
     }
@@ -107,7 +110,7 @@ toml_structs! {
     }
     struct CatalogScopesFile { directory_max: Option<usize>, project_max: Option<usize>, idle_ttl_secs: Option<u64> }
     struct ToolsConfig { code: CodeToolConfig }
-    struct CodeToolConfig { mode: CodeMode, judge: Option<CodeJudgeConfig> }
+    struct CodeToolConfig { mode: Option<CodeMode>, repl: Option<bool>, judge: Option<CodeJudgeConfig> }
     struct ContextFile { token_accounting: Option<TokenAccountingMode>, compact_max_context: Option<u32> }
 }
 
@@ -134,30 +137,33 @@ fn depth3<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<[NonZeroU32;
         })
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CodeMode {
-    #[default]
     Normal,
     WithTools,
     Only,
 }
 impl CodeMode {
     #[cfg(feature = "code-mode")]
-    pub const TOOL: &'static str = hya_code_mode::code_mode::TOOL_NAME;
+    #[must_use]
+    pub fn tool(repl: bool) -> &'static str {
+        hya_code_mode::code_mode::tool_name(repl)
+    }
 
     /// Startup and reload must agree on whether to expose the code tool.
     /// Explicitly requested execution must never degrade to a different tool set.
-    pub fn active_tool(self, pure: bool) -> anyhow::Result<Option<&'static str>> {
+    pub fn active_tool(self, repl: bool, pure: bool) -> anyhow::Result<Option<&'static str>> {
         if pure || self == Self::Normal {
             return Ok(None);
         }
         #[cfg(feature = "code-mode")]
         {
-            Ok(Some(Self::TOOL))
+            Ok(Some(Self::tool(repl)))
         }
         #[cfg(not(feature = "code-mode"))]
         {
+            let _ = repl;
             anyhow::bail!(
                 "tools.code.mode requires an application built with the code-mode feature"
             )
@@ -268,7 +274,7 @@ fn parse_config_shape(raw: &str) -> anyhow::Result<FileConfig> {
         f.schema_version == Some(CONFIG_SCHEMA_VERSION),
         "config.toml requires schema_version = 3"
     );
-    for id in f.bundles.inline.keys() {
+    for id in f.bundles.inline.keys().chain(&f.bundles.full_tool_plane) {
         split_bundle_id(id)?;
     }
     if let Some(j) = f.tools.as_ref().and_then(|t| t.code.judge.as_ref()) {
@@ -460,8 +466,29 @@ pub fn validate_project(cfg: &Path, t: &toml::Table) -> anyhow::Result<()> {
 
 pub(super) struct FileLayers {
     pub(super) file: FileConfig,
+    profile_files: Vec<PathBuf>,
     table: toml::Table,
     pub(super) provenance: LayerProvenance,
+}
+
+/// Resolve the host's configuration inputs from one profile expansion.
+pub(in crate::app) fn runtime_config_files(
+    cfg: &Path,
+    profile: Option<&str>,
+) -> anyhow::Result<(PathBuf, PathBuf, Vec<PathBuf>)> {
+    let layers = load_layers_for_profile(cfg, &[], profile)?;
+    let permissions = layers.file.permissions_path(cfg, &layers.provenance);
+    let models = layers.file.models_path(cfg, &layers.provenance);
+    let mut profiles = layers.profile_files;
+    if profiles.is_empty() {
+        // Creating the optional default profile also changes configuration.
+        profiles.push(profile_path(cfg, "default")?);
+    }
+    Ok((
+        std::path::absolute(permissions)?,
+        std::path::absolute(models)?,
+        profiles,
+    ))
 }
 
 /// Read user declarations without constructing any engine bindings.
@@ -546,7 +573,11 @@ fn merge_from_base(
     if let Some(b) = base {
         merge_layer(&mut table, b, &mut prov, &base_src);
     }
+    // Keep the paths even for profiles that only declare an inheritance
+    // relationship or whose values have all been overridden by a child.
+    let mut profile_files = Vec::new();
     for (p, layer) in profile_chain(cfg, &name, true)? {
+        profile_files.push(p.path.clone());
         merge_layer(
             &mut table,
             layer,
@@ -604,6 +635,7 @@ fn merge_from_base(
 
     Ok(FileLayers {
         file,
+        profile_files,
         table,
         provenance: prov,
     })

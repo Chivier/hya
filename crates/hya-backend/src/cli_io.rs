@@ -3,7 +3,7 @@ use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 
 use anyhow::{Context as _, Result, ensure};
 #[cfg(unix)]
-pub(crate) use hidden_terminal::EchoOff;
+pub(crate) use hidden_terminal::TerminalGuard;
 
 pub(crate) fn ask(q: &str, hidden: bool) -> Result<Option<String>> {
     let (stdin, mut stderr) = (std::io::stdin(), std::io::stderr());
@@ -46,7 +46,7 @@ pub(crate) fn write_stdout_ok(bytes: &[u8], ctx: &str) -> Result<()> {
 #[cfg(unix)]
 pub(crate) fn read_secret_prompt(prompt: &str, line: &mut String) -> Result<usize> {
     let mut stdin = std::io::stdin().lock();
-    let echo = EchoOff::new(false).context("disable terminal echo")?;
+    let echo = TerminalGuard::echo_off(false).context("disable terminal echo")?;
     {
         let mut stderr = std::io::stderr().lock();
         write!(stderr, "{prompt}")?;
@@ -133,10 +133,18 @@ mod hidden_terminal {
         });
     }
 
-    pub(crate) struct EchoOff;
+    pub(crate) struct TerminalGuard;
 
-    impl EchoOff {
-        pub(crate) fn new(character_mode: bool) -> io::Result<Self> {
+    impl TerminalGuard {
+        pub(crate) fn echo_off(character_mode: bool) -> io::Result<Self> {
+            Self::install(Some(character_mode))
+        }
+
+        pub(crate) fn restore_on_signal() -> io::Result<Self> {
+            Self::install(None)
+        }
+
+        fn install(hidden: Option<bool>) -> io::Result<Self> {
             with_saved(|slot| {
                 // SAFETY: All termios and sigaction pointers refer to local
                 // storage, and cancel has the ABI of a one-argument handler.
@@ -165,6 +173,11 @@ mod hidden_terminal {
                         }
                         *previous = Some(old);
                     }
+                    let Some(character_mode) = hidden else {
+                        // The line editor manages its own terminal mode.
+                        *slot = Some(saved);
+                        return Ok(Self);
+                    };
                     termios.c_lflag &= !libc::ECHO;
                     if character_mode {
                         termios.c_lflag &= !(libc::ICANON | libc::ECHONL);
@@ -183,7 +196,7 @@ mod hidden_terminal {
         }
     }
 
-    impl Drop for EchoOff {
+    impl Drop for TerminalGuard {
         fn drop(&mut self) {
             with_saved(|saved| {
                 if let Some(saved) = saved.take() {

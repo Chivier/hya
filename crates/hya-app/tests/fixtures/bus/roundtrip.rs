@@ -294,6 +294,10 @@ mod execute_bounds;
 #[path = "layers.rs"]
 mod layers;
 
+#[cfg(feature = "builtins")]
+#[path = "process_v2.rs"]
+mod process_v2;
+
 #[path = "streams.rs"]
 mod streams;
 

@@ -55,8 +55,17 @@ const MAX_CASE_COUNT: usize = 8;
 pub(super) struct Analysis {
     pub(super) units: Vec<String>,
     pub(super) inner: Vec<String>,
+    pub(super) files: Vec<FileWord>,
     pub(super) literal: bool,
     pub(super) unanalyzable: bool,
+}
+
+/// An argument or redirection target that is literal text, so that it may name a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FileWord {
+    pub(super) text: String,
+    /// The shell itself writes it (`> file`).
+    pub(super) written: bool,
 }
 
 struct Unanalyzable;
@@ -75,6 +84,7 @@ enum Quoting {
 #[derive(Default)]
 struct Walker {
     commands: Vec<(bool, String)>,
+    files: Vec<FileWord>,
     nodes: usize,
     /// Open process substitutions around the current node.
     processes: usize,
@@ -94,6 +104,7 @@ pub(super) fn analyze(src: &str) -> Analysis {
         return Analysis {
             units: Vec::new(),
             inner: Vec::new(),
+            files: Vec::new(),
             literal: false,
             unanalyzable: true,
         };
@@ -112,6 +123,7 @@ pub(super) fn analyze(src: &str) -> Analysis {
     Analysis {
         units,
         inner,
+        files: walker.files,
         literal: literal.is_some(),
         unanalyzable: false,
     }
@@ -769,7 +781,7 @@ impl Walker {
     fn redirect(&mut self, r: &ast::IoRedirect, depth: usize) -> Scan {
         use ast::IoFileRedirectTarget as T;
         match r {
-            ast::IoRedirect::File(_, _, target) => match target {
+            ast::IoRedirect::File(_, kind, target) => match target {
                 T::Duplicate(w) => {
                     // Bash 5.2 expands a target that is no descriptor a second
                     // time, so even quoted `$(...)` runs (`>&'$(cmd)'`).
@@ -782,13 +794,20 @@ impl Walker {
                     }
                     self.word(v, depth).map(drop)
                 }
-                T::Filename(w) => self.word(&w.value, depth).map(drop),
+                T::Filename(w) => {
+                    let pieces = self.word(&w.value, depth)?;
+                    self.file(&pieces, !matches!(kind, ast::IoFileRedirectKind::Read));
+                    Ok(())
+                }
                 T::Fd(_) => Ok(()),
                 T::ProcessSubstitution(_, s) => self.process(s, depth),
             },
             ast::IoRedirect::HereDocument(_, doc) => self.heredoc(doc, depth),
-            ast::IoRedirect::HereString(_, w) | ast::IoRedirect::OutputAndError(w, _) => {
-                self.word(&w.value, depth).map(drop)
+            ast::IoRedirect::HereString(_, w) => self.word(&w.value, depth).map(drop),
+            ast::IoRedirect::OutputAndError(w, _) => {
+                let pieces = self.word(&w.value, depth)?;
+                self.file(&pieces, true);
+                Ok(())
             }
         }
     }
@@ -884,6 +903,11 @@ impl Walker {
             })
             .collect();
         self.record(false, plain.join(" "));
+        for (_, pieces) in &argv[1..] {
+            if let Some(pieces) = pieces {
+                self.file(pieces, false);
+            }
+        }
         // `shopt` is outside the subset. Bash accepts `time` where
         // `brush-parser` reads a command name (`! time cmd`, `time time cmd`,
         // `>f time cmd`) and options other than `-p` after it (`time -- cmd`);
@@ -899,6 +923,22 @@ impl Walker {
             return Err(Unanalyzable);
         }
         Ok(())
+    }
+
+    /// Notes a word that may name a file. One built at run time (`$dir/x`, `*.pem`) is unknown.
+    fn file(&mut self, pieces: &[WordPieceWithSource], written: bool) {
+        let home = matches!(
+            pieces.first().map(|p| &p.piece),
+            Some(WordPiece::TildeExpansion(word::TildeExpr::Home))
+        );
+        let Some(text) = unquoted(&pieces[usize::from(home)..]) else {
+            return;
+        };
+        let text = if home { format!("~{text}") } else { text };
+        let word = FileWord { text, written };
+        if !word.text.is_empty() && !self.files.contains(&word) {
+            self.files.push(word);
+        }
     }
 
     fn record(&mut self, top: bool, cmd: String) {

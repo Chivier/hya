@@ -223,6 +223,16 @@ impl SessionEngine {
             None => Vec::new(),
         }
     }
+    /// Enabled bundles that the latest refresh of `scope` could not load, by id, and why.
+    pub async fn bundle_errors(
+        &self,
+        scope: &CatalogScope,
+    ) -> std::collections::BTreeMap<String, String> {
+        match &self.catalog_refresh {
+            Some(r) => r.bundle_errors(scope).await,
+            None => Default::default(),
+        }
+    }
     pub fn refresh_runtime(
         &self,
         build: impl FnOnce(&mut RuntimeCandidate) -> Result<(), RuntimeRefreshError>,

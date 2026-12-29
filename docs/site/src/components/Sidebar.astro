@@ -1,0 +1,25 @@
+---
+import Sidebar from '@astrojs/starlight/components/Sidebar.astro';
+---
+
+<div class="drawer-tools">
+  <button type="button" aria-label="Close navigation" popovertarget="starlight__sidebar"
+    popovertargetaction="hide">×</button>
+</div>
+<Sidebar />
+
+<script is:inline>
+  // Starlight restores the previous page's collapsed groups while parsing the sidebar.
+  // Reveal the new page once, leaving subsequent manual toggles alone.
+  document.querySelectorAll('#starlight__sidebar details:has(a[aria-current="page"])')
+    .forEach((group) => { group.open = true; });
+</script>
+
+<script>
+  const drawer = document.querySelector<HTMLElement>('#starlight__sidebar')!;
+  drawer.addEventListener('click', (event) => {
+    if (event.target instanceof Element && event.target.closest('a') && drawer.matches(':popover-open')) {
+      drawer.hidePopover();
+    }
+  });
+</script>

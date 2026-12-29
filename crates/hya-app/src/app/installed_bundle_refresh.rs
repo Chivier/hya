@@ -120,6 +120,36 @@ impl Drop for StartingServices<'_> {
     }
 }
 
+/// Reducers registered ahead of publication for an eager START. Dropping this
+/// restores the previous registry unless publication cleared it, so an
+/// abandoned refresh leaves none behind.
+#[cfg(all(unix, feature = "native-v3"))]
+struct EarlyReducers {
+    engine: Arc<crate::engine::SessionEngine>,
+    previous: Option<crate::store::ReducerRegistry>,
+}
+#[cfg(all(unix, feature = "native-v3"))]
+impl Drop for EarlyReducers {
+    fn drop(&mut self) {
+        if let Some(previous) = &self.previous {
+            self.engine.store().set_reducer_registry(previous);
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "native-v3"))]
+fn insert_early_reducer(
+    reducers: &mut BTreeMap<String, Arc<dyn crate::store::StatefulReducer>>,
+    reducer: Arc<dyn crate::store::StatefulReducer>,
+) -> bool {
+    let namespace = reducer.target_namespace().to_owned();
+    let changed = reducers
+        .get(&namespace)
+        .is_none_or(|old| !Arc::ptr_eq(old, &reducer));
+    reducers.insert(namespace, reducer);
+    changed
+}
+
 macro_rules! opt_builders {
     ($($vis:vis fn $fn:ident($field:ident: $ty:ty);)*) => {
         $($vis fn $fn(mut self, v: $ty) -> Self { self.$field = Some(v); self })*
@@ -427,7 +457,7 @@ async fn compose_with_options(
     defer_cached_services: bool,
 ) -> Result<Composition, CoreError> {
     #[cfg(not(all(unix, feature = "native-v3")))]
-    let _ = (host_runtime, defer_cached_services);
+    let _ = defer_cached_services;
     fn is_en<'a>(c: &'a PreparedCatalog, disabled: &BTreeSet<String>) -> Option<&'a Bundle> {
         c.bundles()
             .first()
@@ -505,7 +535,6 @@ async fn compose_with_options(
                     let startup = cache.startup_providers.as_ref();
                     BundleRuntimeParts {
                         reads,
-                        #[cfg(all(unix, feature = "native-v3"))]
                         host_runtime,
                         official,
                         #[cfg(all(unix, feature = "native-v3"))]
@@ -843,6 +872,13 @@ impl InstalledBundleRefresh {
             .map(|(id, e)| format!("installed bundle {id}: {e}"))
             .collect()
     }
+    pub(crate) fn bundle_errors(&self) -> BTreeMap<String, String> {
+        self.base_catalogs()
+            .unreadable_errors
+            .iter()
+            .cloned()
+            .collect()
+    }
     pub async fn refresh_if_changed(&self, runtime: &RuntimeRegistry) -> Result<bool, CoreError> {
         self.refresh(runtime, false, false).await
     }
@@ -1095,6 +1131,8 @@ impl InstalledBundleRefresh {
         #[cfg(all(unix, feature = "native-v3"))]
         let mut deferred_services = Vec::new();
         #[cfg(all(unix, feature = "native-v3"))]
+        let mut early_reducers = None;
+        #[cfg(all(unix, feature = "native-v3"))]
         let svc_results: Vec<Option<Result<(), CoreError>>> = {
             if defer {
                 for slot in &mut resolved {
@@ -1118,6 +1156,36 @@ impl InstalledBundleRefresh {
                 .iter()
                 .any(|s| matches!(s, Slot::Ok(_, _, _, v) if !v.is_empty()))
             {
+                // An eager START may read its bundle's folded state (multi-agent recovers the
+                // claims of a killed process). Without the reducer the store returns raw events.
+                if let (Some(engine), Some(_)) = (&engine, self.host_runtime()) {
+                    let store = engine.store();
+                    let mut reducers: BTreeMap<String, _> = previous_native
+                        .values()
+                        .filter_map(|n| n.reducer.clone())
+                        .map(|r| (r.target_namespace().to_owned(), r))
+                        .collect();
+                    let mut early_reducers_changed = false;
+                    for slot in &resolved {
+                        let Slot::Ok(_, _, _, to_start) = slot else {
+                            continue;
+                        };
+                        for r in to_start.iter().filter_map(|n| n.reducer.clone()) {
+                            early_reducers_changed |= insert_early_reducer(&mut reducers, r);
+                        }
+                    }
+                    if early_reducers_changed {
+                        let reg = crate::store::ReducerRegistry::new(
+                            reducers.into_values().collect::<Vec<_>>(),
+                        )
+                        .map_err(|e| CoreError::Invalid(e.to_string()))?;
+                        early_reducers = Some(EarlyReducers {
+                            engine: Arc::clone(engine),
+                            previous: Some(store.current_reducer_registry()),
+                        });
+                        store.set_reducer_registry(&reg);
+                    }
+                }
                 self.starting_services.store(true, Ordering::Release);
                 let _guard = StartingServices(&self.starting_services);
                 futures::future::join_all(resolved.iter().map(|s| async move {
@@ -1195,13 +1263,13 @@ impl InstalledBundleRefresh {
         errors.extend(unsat);
         let bundles =
             Arc::new(BundleCatalog::from_verified_catalogs(&enabled).map_err(CoreError::bundle)?);
-        let composition = Composition {
+        let mut composition = Composition {
             bundles,
             sources,
             watched,
         };
         #[cfg(all(unix, feature = "native-v3"))]
-        let retired_native: Vec<_> = previous_native
+        let mut retired_native: Vec<_> = previous_native
             .values()
             .filter(|old| {
                 !composition
@@ -1230,19 +1298,47 @@ impl InstalledBundleRefresh {
             None => None,
         };
         let mut routes_published = false;
+        let runtime_isolated = std::cell::RefCell::new(Vec::<crate::engine::IsolatedSource>::new());
+        let isolated_ids = std::cell::RefCell::new(BTreeSet::<String>::new());
+        let pre_isolated: Vec<crate::engine::IsolatedSource> = errors
+            .iter()
+            .map(|(id, err)| crate::engine::IsolatedSource {
+                id: crate::engine::RuntimeSourceId::bundle(id),
+                provider_id: id.clone(),
+                point: format!("source/{id}"),
+                reason: err.clone(),
+            })
+            .collect();
         runtime
             .refresh_prepared(
                 |cand| {
                     cand.replace_catalog(Arc::clone(&agent_catalog));
-                    cand.replace_sources_of_kind(RuntimeSourceKind::Bundle, static_sources)
+                    let iso = cand.replace_sources_of_kind_isolating(
+                        RuntimeSourceKind::Bundle,
+                        static_sources,
+                    );
+                    let ids: BTreeSet<String> = iso
+                        .iter()
+                        .filter(|entry| entry.id.kind() == RuntimeSourceKind::Bundle)
+                        .map(|entry| entry.id.configured_id().to_owned())
+                        .collect();
+                    cand.prune_isolated_bundles(&ids);
+                    *runtime_isolated.borrow_mut() = iso;
+                    *isolated_ids.borrow_mut() = ids;
+                    for entry in pre_isolated {
+                        cand.record_isolated_source(entry);
+                    }
+                    Ok(())
                 },
                 || {
+                    let isolated_ids = isolated_ids.borrow();
                     #[cfg(all(unix, feature = "native-v3"))]
                     if let (Some(engine), Some(host)) = (&engine, self.host_runtime()) {
                         let gens: Vec<_> = composition
                             .sources
-                            .values()
-                            .filter_map(|s| s.native.as_ref())
+                            .iter()
+                            .filter(|((id, ..), _)| !isolated_ids.contains(id))
+                            .filter_map(|(_, s)| s.native.as_ref())
                             .collect();
                         let reducers: Vec<_> =
                             gens.iter().filter_map(|n| n.reducer.clone()).collect();
@@ -1253,7 +1349,8 @@ impl InstalledBundleRefresh {
                         let pub_err = |e: &dyn std::fmt::Display| {
                             crate::engine::RuntimeRefreshError::InvalidCandidate(e.to_string())
                         };
-                        let changed = reducers.len() != old_r.len()
+                        let changed = early_reducers.is_some()
+                            || reducers.len() != old_r.len()
                             || reducers.iter().zip(old_r).any(|(a, b)| !Arc::ptr_eq(a, b));
                         if changed {
                             let reg = crate::store::ReducerRegistry::new(reducers)
@@ -1263,14 +1360,36 @@ impl InstalledBundleRefresh {
                         for g in retired_native.iter().filter_map(|n| n.governor.as_ref()) {
                             g.retire();
                         }
+                        for ((id, ..), s) in &composition.sources {
+                            if isolated_ids.contains(id)
+                                && let Some(n) = &s.native
+                            {
+                                if let Some(g) = &n.governor {
+                                    g.retire();
+                                }
+                                n.retire();
+                            }
+                        }
+                        let active_bundles = if isolated_ids.is_empty() {
+                            Arc::clone(&composition.bundles)
+                        } else {
+                            let kept: Vec<_> = composition
+                                .bundles
+                                .entries()
+                                .filter(|e| !isolated_ids.contains(&e.bundle().identity().id))
+                                .collect();
+                            Arc::new(BundleCatalog::from_entries(kept).map_err(|e| pub_err(&e))?)
+                        };
                         host.governor()
-                            .retain_owner(&composition.bundles)
+                            .retain_owner(&active_bundles)
                             .map_err(|e| pub_err(&e))?;
                         for g in gens.iter().filter_map(|n| n.governor.as_ref()) {
                             host.governor().publish(g).map_err(|e| pub_err(&e))?;
                         }
                     }
-                    if let Some(p) = &provider_pub {
+                    if isolated_ids.is_empty()
+                        && let Some(p) = &provider_pub
+                    {
                         p.publish();
                         routes_published = true;
                     }
@@ -1284,6 +1403,41 @@ impl InstalledBundleRefresh {
                 },
             )
             .map_err(CoreError::runtime_refresh)?;
+        #[cfg(all(unix, feature = "native-v3"))]
+        if let Some(early) = &mut early_reducers {
+            early.previous = None;
+        }
+        let isolated_ids = isolated_ids.into_inner();
+        let runtime_isolated = runtime_isolated.into_inner();
+        if !isolated_ids.is_empty() {
+            #[cfg(all(unix, feature = "native-v3"))]
+            for ((id, ..), s) in &composition.sources {
+                if isolated_ids.contains(id)
+                    && let Some(n) = &s.native
+                {
+                    n.retire();
+                    retired_native.push(Arc::clone(n));
+                }
+            }
+            composition
+                .sources
+                .retain(|(id, ..), _| !isolated_ids.contains(id));
+            published.retain(|c| !isolated_ids.contains(&c.bundle().identity().id));
+            for iso in runtime_isolated {
+                errors.push((iso.provider_id, iso.reason));
+            }
+            if let Some(providers) = &providers {
+                let bundles: BTreeMap<String, Arc<BundleKinds>> = composition
+                    .sources
+                    .iter()
+                    .filter_map(|((id, ..), s)| Some((id.clone(), s.providers.clone()?)))
+                    .collect();
+                if let Some(pub_upd) = providers.prepare_bundle_publication(bundles).await? {
+                    pub_upd.publish();
+                    routes_published = true;
+                }
+            }
+        }
         #[cfg(all(unix, feature = "native-v3"))]
         for n in &retired_native {
             n.retire();
@@ -1372,12 +1526,98 @@ impl RuntimeCatalogRefresh for InstalledBundleRefresh {
     fn diagnostics<'a>(&'a self, _: &'a crate::engine::CatalogScope) -> BoxFuture<'a, Vec<String>> {
         Box::pin(async move { InstalledBundleRefresh::diagnostics(self) })
     }
+    fn bundle_errors<'a>(
+        &'a self,
+        _: &'a crate::engine::CatalogScope,
+    ) -> BoxFuture<'a, BTreeMap<String, String>> {
+        Box::pin(async move { InstalledBundleRefresh::bundle_errors(self) })
+    }
 }
 
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
     use crate::app::test_registry;
+
+    #[cfg(all(unix, feature = "native-v3"))]
+    struct TestReducer {
+        owner: &'static str,
+        namespace: &'static str,
+    }
+
+    #[cfg(all(unix, feature = "native-v3"))]
+    impl crate::store::StatefulReducer for TestReducer {
+        fn bundle_id(&self) -> &str {
+            self.owner
+        }
+
+        fn target_namespace(&self) -> &str {
+            self.namespace
+        }
+
+        fn schema_version(&self) -> u32 {
+            1
+        }
+
+        fn observed_bundles(&self) -> &[String] {
+            &[]
+        }
+
+        fn create_initial(
+            &self,
+            _: hya_domain::domain::SessionId,
+        ) -> Result<crate::store::ReducerState, crate::store::StoreError> {
+            Err(crate::store::StoreError::Reducer("unused".into()))
+        }
+
+        fn restore_snapshot(
+            &self,
+            _: hya_domain::domain::SessionId,
+            _: u64,
+            _: &[u8],
+        ) -> Result<crate::store::ReducerState, crate::store::StoreError> {
+            Err(crate::store::StoreError::Reducer("unused".into()))
+        }
+
+        fn apply_batch(
+            &self,
+            _: crate::store::StateHandle,
+            _: &[&hya_domain::domain::Envelope],
+        ) -> Result<crate::store::ReducerBatch, crate::store::StoreError> {
+            Err(crate::store::StoreError::Reducer("unused".into()))
+        }
+
+        fn snapshot(
+            &self,
+            _: crate::store::StateHandle,
+        ) -> Result<Arc<serde_json::value::RawValue>, crate::store::StoreError> {
+            Err(crate::store::StoreError::Reducer("unused".into()))
+        }
+
+        fn release_states(&self, _: &[crate::store::StateHandle]) {}
+    }
+
+    #[cfg(all(unix, feature = "native-v3"))]
+    #[test]
+    fn starting_reducer_replaces_previous_same_namespace() {
+        let old: Arc<dyn crate::store::StatefulReducer> = Arc::new(TestReducer {
+            owner: "old",
+            namespace: "shared",
+        });
+        let new: Arc<dyn crate::store::StatefulReducer> = Arc::new(TestReducer {
+            owner: "new",
+            namespace: "shared",
+        });
+        let mut reducers = BTreeMap::from([("shared".to_owned(), Arc::clone(&old))]);
+
+        assert!(insert_early_reducer(&mut reducers, Arc::clone(&new)));
+        assert!(
+            reducers
+                .get("shared")
+                .is_some_and(|reducer| Arc::ptr_eq(reducer, &new))
+        );
+        assert!(!insert_early_reducer(&mut reducers, Arc::clone(&new)));
+    }
 
     async fn snapshot(
         state: &mut RefreshState,

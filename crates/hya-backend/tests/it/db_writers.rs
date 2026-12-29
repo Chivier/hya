@@ -103,6 +103,15 @@ async fn routed_exec_unroutable_exit_75_and_readonly_commands_against_live_serve
     assert_eq!(first.len(), 1);
     for args in [
         &["--yolo", "exec", "-c", "yolo continued"][..],
+        &["exec", "--permission-mode", "bypass", "-c", "continued"][..],
+        &[
+            "exec",
+            "--permission-mode",
+            "danger",
+            "--session",
+            &first[0],
+            "targeted",
+        ][..],
         &["--yolo", "exec", "--session", &first[0], "yolo targeted"][..],
     ] {
         let out = s.run(args)?;
@@ -120,6 +129,7 @@ async fn routed_exec_unroutable_exit_75_and_readonly_commands_against_live_serve
         .json()
         .await?;
     assert_ne!(info["permissionMode"], "yolo", "{info}");
+    assert_ne!(info["permissionMode"], "bypass", "{info}");
 
     let json_out = s.run(&["exec", "--json", "hello routed json"])?;
     assert_success("routed json", &json_out);
@@ -292,6 +302,54 @@ fn exec_prints_effort_downgrades() -> TestResult {
     check("direct")?;
     let _server = s.start_server()?;
     check("routed")
+}
+
+/// The only turn of a run already offers the tools of an MCP server that is slow to start.
+#[test]
+fn exec_offers_mcp_tools_in_its_first_request() -> TestResult {
+    const SLOW_MCP: &str = r#"
+import json, sys, time
+for line in sys.stdin:
+    call = json.loads(line)
+    if "id" not in call:
+        continue
+    if call["method"] == "initialize":
+        time.sleep(1)
+        result = {"protocolVersion": call["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "slow", "version": "1"}}
+    elif call["method"] == "tools/list":
+        result = {"tools": [{"name": "echo", "description": "Echo", "inputSchema": {"type": "object"}}]}
+    else:
+        result = {"resources": []}
+    print(json.dumps({"jsonrpc": "2.0", "id": call["id"], "result": result}), flush=True)
+"#;
+    let s = WriterScratch::new("hya-writers-mcp")?;
+    create_db(&s.db())?;
+    let script = s.0.0.join("slow_mcp.py");
+    std::fs::write(&script, SLOW_MCP)?;
+    let lis = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/v1", lis.local_addr()?);
+    let (tx, rx) = mpsc::channel();
+    serve_mock_llm(lis, move |body| {
+        let _ = tx.send(body.contains("mcp__slow__echo"));
+        "data: {\"choices\":[{\"delta\":{\"content\":\"stub reply\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    });
+    std::fs::create_dir_all(s.0.0.join("config/hya"))?;
+    std::fs::write(
+        s.0.0.join("config/hya/config.toml"),
+        format!(
+            "schema_version = 3\ndefault_model = \"stub/m\"\n\n[mcp.slow]\ncommand = [\"python3\", {script:?}]\nexposure = \"direct\"\n"
+        ),
+    )?;
+    std::fs::write(
+        s.0.0.join("config/hya/models.toml"),
+        format!(
+            "schema_version = 1\n\n[providers.stub]\nkind = \"openai-completion\"\nbase_url = \"{url}\"\napi_key = \"test\"\nmodels = [\"m\"]\n"
+        ),
+    )?;
+    let out = s.run(&["exec", "hi"])?;
+    assert_success("exec with a slow MCP server", &out);
+    assert!(rx.try_recv()?, "the first request has no MCP tool");
+    Ok(())
 }
 
 #[test]

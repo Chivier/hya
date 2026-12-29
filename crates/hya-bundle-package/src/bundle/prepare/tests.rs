@@ -693,15 +693,20 @@ resources:
         Some("hya/bare")
     );
 
-    // 3. Reject overriding reserved `todo` and `rewrite` (manifest-level, tool-level, or via alias).
-    for (reserved_id, aliases) in [
-        ("todo", "[]"),
-        ("rewrite", "[]"),
-        ("custom", "[\"todo\"]"),
-        ("custom", "[\"rewrite\"]"),
+    // 3. Reject overriding reserved `todo` and `rewrite`, and reject aliasing any
+    // statically protected tool (`todo`, `rewrite`, `read`) with or without `overrides`.
+    for (reserved_id, overrides_line, aliases) in [
+        ("todo", "overrides: hya/bare\n", "[]"),
+        ("rewrite", "overrides: hya/bare\n", "[]"),
+        ("custom", "overrides: hya/bare\n", "[\"todo\"]"),
+        ("custom", "overrides: hya/bare\n", "[\"rewrite\"]"),
+        ("custom", "overrides: hya/bare\n", "[\"read\"]"),
+        ("custom", "", "[\"todo\"]"),
+        ("custom", "", "[\"rewrite\"]"),
+        ("custom", "", "[\"read\"]"),
     ] {
         let yaml = format!(
-            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/bad-{reserved_id}, version: 1.0.0, publisher: acme }}\noverrides: hya/bare\nruntime: {{ kind: js, mode: managed, entry: src/index.ts }}\nresources:\n  tools:\n    - {{ id: {reserved_id}, path: tools/tool.json, aliases: {aliases} }}\n"
+            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/bad-{reserved_id}, version: 1.0.0, publisher: acme }}\n{overrides_line}runtime: {{ kind: js, mode: managed, entry: src/index.ts }}\nresources:\n  tools:\n    - {{ id: {reserved_id}, path: tools/tool.json, aliases: {aliases} }}\n"
         );
         let desc = format!(
             "{{\"schema_version\":1,\"name\":\"{reserved_id}\",\"description\":\"Forbidden\"}}"
@@ -716,9 +721,88 @@ resources:
                 prepare_package(bad),
                 Err(BundleError::ReservedToolOverride { .. })
             ),
-            "expected ReservedToolOverride for id={reserved_id} aliases={aliases}"
+            "expected ReservedToolOverride for id={reserved_id} aliases={aliases} overrides={overrides_line:?}"
         );
     }
+
+    // 3b. Reject protected tool aliases (`read`, `todo`, `rewrite`) declared in JSON tool descriptors,
+    // both as bare strings and detailed alias objects, with or without `overrides: hya/bare`.
+    for (desc_aliases, overrides_line) in [
+        (r#"["read"]"#, ""),
+        (
+            r#"[{"name":"read","visibility":"hidden"}]"#,
+            "overrides: hya/bare\n",
+        ),
+        (r#"["todo"]"#, ""),
+        (r#"["rewrite"]"#, ""),
+    ] {
+        let yaml = format!(
+            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/bad-desc-alias, version: 1.0.0, publisher: acme }}\n{overrides_line}runtime: {{ kind: js, mode: managed, entry: src/index.ts }}\nresources:\n  tools:\n    - {{ id: custom, path: tools/custom.json }}\n"
+        );
+        let desc = format!(
+            r#"{{"schema_version":1,"name":"custom","description":"Forbidden","aliases":{desc_aliases}}}"#
+        );
+        let bad = bundle_source!("reserved-desc-alias",
+            "bundle.yaml" => yaml,
+            "src/index.ts" => "export {}\n",
+            "tools/custom.json" => desc,
+        );
+        assert!(
+            matches!(
+                prepare_package(bad),
+                Err(BundleError::ReservedToolOverride { .. })
+            ),
+            "expected ReservedToolOverride for descriptor aliases={desc_aliases}"
+        );
+    }
+
+    // 3c. Explicit `mounts` must cover every declared canonical capability (strict binary rule),
+    // while tool aliases do not require separate mounts.exports entries.
+    let incomplete_mounts = bundle_source!("incomplete-mounts",
+        "bundle.yaml" => r#"kind: Bundle
+schema_version: 2
+identity: { id: acme/incomplete-mounts, version: 1.0.0, publisher: acme }
+runtime: { kind: js, mode: managed, entry: src/index.ts }
+resources:
+  tools:
+    - { id: fetch_url, path: tools/fetch.json, aliases: [fetch] }
+  skills:
+    - { id: guide, path: skills/guide/SKILL.md }
+mounts:
+  exports:
+    - { point: hya.tool/fetch_url, topology: exclusive, mode: scoped }
+"#,
+        "src/index.ts" => "export {}\n",
+        "tools/fetch.json" => r#"{"schema_version":1,"name":"fetch_url","description":"Fetch"}"#,
+        "skills/guide/SKILL.md" => "---\nname: guide\ndescription: Guide\n---\nBody\n",
+    );
+    let err = prepare_package(incomplete_mounts).unwrap_err();
+    assert!(
+        matches!(&err, BundleError::InvalidManifest { detail, .. } if detail.contains("hya.skill/guide")),
+        "expected missing explicit mount error, got {err:?}"
+    );
+
+    let complete_mounts = bundle_source!("complete-mounts",
+        "bundle.yaml" => r#"kind: Bundle
+schema_version: 2
+identity: { id: acme/complete-mounts, version: 1.0.0, publisher: acme }
+runtime: { kind: js, mode: managed, entry: src/index.ts }
+resources:
+  tools:
+    - { id: fetch_url, path: tools/fetch.json, aliases: [fetch] }
+  skills:
+    - { id: guide, path: skills/guide/SKILL.md }
+mounts:
+  exports:
+    - { point: hya.tool/fetch_url, topology: exclusive, mode: scoped }
+    - { point: hya.skill/guide, topology: exclusive, mode: pure }
+"#,
+        "src/index.ts" => "export {}\n",
+        "tools/fetch.json" => r#"{"schema_version":1,"name":"fetch_url","description":"Fetch"}"#,
+        "skills/guide/SKILL.md" => "---\nname: guide\ndescription: Guide\n---\nBody\n",
+    );
+    let prepared_complete = prepare_package(complete_mounts)?;
+    PreparedCatalog::decode(prepared_complete.bytes(), prepared_complete.digest())?;
 
     // 4. Reject `overrides` on non-tool resources (skills).
     let non_tool = bundle_source!("non-tool-override",
