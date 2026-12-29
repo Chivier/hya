@@ -2273,6 +2273,14 @@ async fn start_new_turn(
             release_active(s, &state);
             return Err(Error::request_cancelled());
         }
+        () = cancel.cancelled() => {
+            release_active(s, &state);
+            return if s.is_closed() {
+                Err(unk(&s.id))
+            } else {
+                Ok(steer_failed("stopped"))
+            };
+        }
         r = read_during_turn(|| sdk.stream_session(&s.id, wm)) => match r {
             Ok(stream) => stream,
             Err(SdkError::Api { code, .. }) if code == "session_not_found" => {
@@ -2288,6 +2296,10 @@ async fn start_new_turn(
     if s.is_closed() {
         release_active(s, &state);
         return Err(unk(&s.id));
+    }
+    if state.stopped() {
+        release_active(s, &state);
+        return Ok(steer_failed("stopped"));
     }
     let kind = pb::create_turn_request::Kind::Prompt(prompt);
     let turn = match create_turn(s, &sdk, kind, client_message_id).await {
@@ -5149,6 +5161,7 @@ mod tests {
         health: AtomicBool,
         block_health: AtomicBool,
         block_session: AtomicBool,
+        block_stream: AtomicBool,
         block_first: AtomicBool,
         /// The `CreateTurnRequest` fields of an older daemon.
         create_fields: Mutex<Option<&'static [&'static str]>>,
@@ -5210,6 +5223,10 @@ mod tests {
                 "/v2/sessions/{session}/events/stream",
                 get(|State(m): State<Arc<SteerMock>>| async move {
                     lock(&m.order).push("stream");
+                    if m.block_stream.swap(false, Relaxed) {
+                        m.started.notify_one();
+                        m.gate.notified().await;
+                    }
                     if let Some((status, code, message)) = lock(&m.stream_failure).take() {
                         let status = axum::http::StatusCode::from_u16(status).unwrap();
                         return (
@@ -5766,6 +5783,41 @@ mod tests {
         assert_eq!(*lock(&mock.order), vec!["stream", "create"]);
         assert_eq!(lock(&mock.creates).len(), 1);
 
+        drop(editor);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn start_new_turn_aborts_on_session_cancel_during_stream_open() {
+        let mock = Arc::new(SteerMock::default());
+        mock.health.store(true, Relaxed);
+        mock.block_stream.store(true, Relaxed);
+        let agent = steering_agent(spawn_steer_mock(mock.clone()).await);
+        let session = steering_session(&agent, "S", None);
+        lock(&agent.sessions).insert(SessionId::new("S"), session.clone());
+        let (mut editor, task) = start_rpc(agent).await;
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+        rpc_send(
+            &editor,
+            Some(2),
+            "_session/steering",
+            steering_call("S", "start", json!({})),
+        );
+        tokio::time::timeout(Duration::from_secs(5), mock.started.notified())
+            .await
+            .unwrap();
+        assert!(session.active_prompt().is_some());
+        rpc_send(&editor, None, "session/cancel", json!({"sessionId":"S"}));
+        let wire = rpc_recv(&mut editor, 2).await;
+        assert_eq!(
+            wire["result"],
+            json!({"outcome":"failed","reason":"stopped"}),
+            "{wire}"
+        );
+        assert!(session.active_prompt().is_none());
+        assert!(lock(&mock.creates).is_empty());
+        mock.gate.notify_one();
         drop(editor);
         let _ = task.await;
     }
