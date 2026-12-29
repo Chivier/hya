@@ -66,6 +66,9 @@ pub(crate) enum Target {
 #[serde(default, deny_unknown_fields)]
 pub struct PermissionRuleSpec {
     pub default_mode: PermissionModel,
+    /// The bundle mode, as `<bundle-id>/<mode-id>`, in which new sessions start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_bundle_mode: Option<String>,
     pub bypass_ignores_deny: bool,
     pub deny: Vec<String>,
     pub ask: Vec<String>,

@@ -12,6 +12,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::tool::{
     Action, ParsedRule, PermissionModel as PM, PermissionPolicy, PermissionRuleSpec,
+    SessionPermissionMode as SM,
 };
 
 pub(crate) use crate::engine::catalog_scope::canonical_project_path as canonical_path;
@@ -23,15 +24,15 @@ super::str_enum!(pub enum RuleBucket { Deny => "deny", Ask => "ask", Allow => "a
 pub(crate) const DEFAULT_PERMISSIONS_TOML: &str =
     "#:schema https://hya.ed-aisys.com/schema/v3/permissions.json\nschema_version = 1\n";
 
-fn parse_mode<'de, D: Deserializer<'de>>(d: D) -> Result<PM, D::Error> {
+fn parse_mode<'de, D: Deserializer<'de>>(d: D) -> Result<SM, D::Error> {
     let s = String::deserialize(d)?;
-    PM::from_label(&s).ok_or_else(|| {
+    SM::parse(&s).ok_or_else(|| {
         serde::de::Error::custom(format!(
-            "invalid permission mode {s:?}; expected default, accept_edits, plan, dont_ask, or bypass"
+            "invalid permission mode {s:?}; expected default, accept_edits, plan, dont_ask, bypass, Auto, or a bundle mode <bundle-id>/<mode-id>"
         ))
     })
 }
-fn opt_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PM>, D::Error> {
+fn opt_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SM>, D::Error> {
     parse_mode(d).map(Some)
 }
 
@@ -44,7 +45,7 @@ pub struct PermissionsFile {
     pub schema_version: u32,
     // An explicit "default" must win over a non-interactive fallback.
     #[serde(default, deserialize_with = "opt_mode")]
-    pub default_mode: Option<PM>,
+    pub default_mode: Option<SM>,
     #[serde(default)]
     pub bypass_ignores_deny: bool,
     #[serde(default)]
@@ -66,7 +67,7 @@ pub struct PermissionsFile {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct PermissionPresetConfig {
     #[serde(deserialize_with = "opt_mode")]
-    pub default_mode: Option<PM>,
+    pub default_mode: Option<SM>,
     pub bypass_ignores_deny: Option<bool>,
     pub deny: Vec<String>,
     pub ask: Vec<String>,
@@ -79,7 +80,7 @@ pub struct ProjectPermissionsConfig {
     pub trust: ProjectTrustStatus,
     pub updated_at: Option<String>,
     #[serde(deserialize_with = "opt_mode")]
-    pub default_mode: Option<PM>,
+    pub default_mode: Option<SM>,
     pub bypass_ignores_deny: Option<bool>,
     pub deny: Vec<String>,
     pub ask: Vec<String>,
@@ -294,13 +295,15 @@ pub(crate) fn path_is_blocked(f: &PermissionsFile, path: &Path) -> anyhow::Resul
 }
 
 /// Restrictiveness order used when Project roots select different modes.
-fn mode_rank(m: PM) -> u8 {
+fn mode_rank(m: &SM) -> u8 {
     match m {
-        PM::DontAsk => 0,
-        PM::Plan => 1,
-        PM::Default => 2,
-        PM::AcceptEdits => 3,
-        PM::Bypass => 4,
+        SM::Builtin(PM::DontAsk) => 0,
+        SM::Builtin(PM::Plan) => 1,
+        SM::Builtin(PM::Default) => 2,
+        SM::Builtin(PM::AcceptEdits) => 3,
+        // A bundle may approve anything that would prompt.
+        SM::Bundle { .. } => 4,
+        SM::Builtin(PM::Bypass) => 5,
     }
 }
 
@@ -407,7 +410,7 @@ fn permission_spec(
             PT::Limited
         }
     });
-    let mut configured = f.default_mode;
+    let mut configured = f.default_mode.as_ref();
     let mut spec = PermissionRuleSpec {
         bypass_ignores_deny: f.bypass_ignores_deny,
         project_trust,
@@ -419,7 +422,7 @@ fn permission_spec(
             .presets
             .get(name)
             .with_context(|| format!("unknown permission preset {name:?}"))?;
-        configured = p.default_mode.or(configured);
+        configured = p.default_mode.as_ref().or(configured);
         spec.bypass_ignores_deny = p.bypass_ignores_deny.unwrap_or(spec.bypass_ignores_deny);
         ext!(spec, p);
     }
@@ -431,7 +434,7 @@ fn permission_spec(
             .unwrap_or(spec.bypass_ignores_deny);
         bypass = Some(bypass.unwrap_or(true) && rb);
         if let Some(p) = proj {
-            if let Some(m) = p.default_mode {
+            if let Some(m) = &p.default_mode {
                 p_mode = Some(p_mode.map_or(m, |prev| {
                     if mode_rank(m) < mode_rank(prev) {
                         m
@@ -445,7 +448,12 @@ fn permission_spec(
     }
     spec.bypass_ignores_deny = bypass.unwrap_or(spec.bypass_ignores_deny);
     spec.default_mode = match (mode, p_mode.or(configured)) {
-        (RuntimePermissionMode::Override(m), _) | (_, Some(m)) => m,
+        (RuntimePermissionMode::Override(m), _) | (_, Some(&SM::Builtin(m))) => m,
+        // Without its bundle such a session asks, as in the default mode.
+        (_, Some(m @ SM::Bundle { .. })) => {
+            spec.default_bundle_mode = Some(m.as_wire());
+            PM::Default
+        }
         // A rule-only allowlist or approval policy relies on the ordinary
         // fallback. Never turn an explicit ask into an implicit approval.
         (RuntimePermissionMode::Headless, None) if spec.ask.is_empty() && spec.allow.is_empty() => {
@@ -619,6 +627,33 @@ mod tests {
             PM::Default
         );
         assert!(permission_spec(&f, None, &[], Override(PM::Bypass))?.bypass_ignores_deny);
+        Ok(())
+    }
+
+    #[test]
+    fn a_bundle_mode_can_be_the_default() -> anyhow::Result<()> {
+        use RuntimePermissionMode::{Configured, Headless, Override};
+        let f = parse(
+            "schema_version = 1\ndefault_mode = 'Auto'\n[presets.own]\ndefault_mode = 'acme/policy/strict'\n[presets.plain]\ndefault_mode = 'dont_ask'\n",
+        )?;
+        for (preset, mode, bundle, builtin) in [
+            (None, Configured, Some("hya/auto-review/auto"), PM::Default),
+            // An explicit mode, so an unattended run does not fall back to bypass.
+            (None, Headless, Some("hya/auto-review/auto"), PM::Default),
+            (
+                Some("own"),
+                Headless,
+                Some("acme/policy/strict"),
+                PM::Default,
+            ),
+            (Some("plain"), Configured, None, PM::DontAsk),
+            (None, Override(PM::Bypass), None, PM::Bypass),
+        ] {
+            let spec = permission_spec(&f, preset, &[], mode)?;
+            assert_eq!(spec.default_bundle_mode.as_deref(), bundle, "{preset:?}");
+            assert_eq!(spec.default_mode, builtin, "{preset:?}");
+        }
+        assert!(parse("schema_version = 1\ndefault_mode = 'automatic'\n").is_err());
         Ok(())
     }
 

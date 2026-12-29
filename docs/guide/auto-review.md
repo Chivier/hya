@@ -29,6 +29,7 @@ instead of the registry ID.
   `/permissions Auto`. To switch back, run `/permissions default`.
 - **Headless:** Pass `--permission-mode Auto` to `hya exec`. Do not combine
   this flag with `--yolo`.
+- **Every new session:** Set `default_mode = "Auto"` in `permissions.toml`.
 
 ```sh
 hya exec --permission-mode Auto --json "Fix the failing parser tests"

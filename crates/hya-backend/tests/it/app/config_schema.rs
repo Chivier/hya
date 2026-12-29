@@ -255,6 +255,10 @@ deny = ["Read(.env)"]
 additional_directories = ["/tmp/reference"]
 [presets.review]
 default_mode = "plan"
+[presets.auto]
+default_mode = "Auto"
+[presets.own]
+default_mode = "acme/policy/strict"
 deny = ["Edit"]
 [projects."/repo"]
 trust = "all"

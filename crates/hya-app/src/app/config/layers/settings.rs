@@ -24,7 +24,7 @@ use crate::engine::{
 };
 use crate::plugin::mcp::McpServerConfig;
 use crate::provider::ReasoningEffort;
-use crate::tool::PermissionModel as PM;
+use crate::tool::{PermissionModel as PM, SessionPermissionMode as SM};
 use anyhow::{Context as _, ensure};
 use std::{
     collections::BTreeMap,
@@ -344,7 +344,7 @@ pub(in crate::app::config) fn validate_project_preset(
         .get(name)
         .with_context(|| format!("unknown permission preset {name:?}"))?;
     ensure!(
-        p.default_mode != Some(PM::Bypass) && p.bypass_ignores_deny != Some(true),
+        p.default_mode != Some(SM::Builtin(PM::Bypass)) && p.bypass_ignores_deny != Some(true),
         "project configuration cannot select profile {:?} with a bypass permission preset",
         profile
     );
