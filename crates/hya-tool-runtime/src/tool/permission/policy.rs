@@ -95,6 +95,9 @@ pub(crate) struct ShellCommand {
     pub(crate) full: String,
     pub(crate) units: Vec<String>,
     inner_units: Vec<String>,
+    /// Literal arguments and redirection targets, for `Read`, `Edit` and `Write` denies.
+    files: Vec<shell_ast::FileWord>,
+    workdir: Option<PathBuf>,
     requires_explicit_allow: bool,
     unanalyzable: bool,
 }
@@ -352,7 +355,7 @@ impl Subject {
         resolve: &mut PathResolver<'_>,
     ) -> Self {
         let target = match (&action, resource) {
-            (Action::Bash, Resource::Command(c)) => Target::Shell(ShellCommand::new(c)),
+            (Action::Bash, Resource::Command(c)) => Target::Shell(ShellCommand::new(c, wd)),
             (_, Resource::Path(p)) if is_file_action(&action) => {
                 path_candidates(Path::new(p), wd, resolve)
             }
@@ -464,7 +467,7 @@ fn path_candidates(path: &Path, wd: Option<&Path>, resolve: &mut PathResolver<'_
 }
 
 impl ShellCommand {
-    fn new(cmd: &str) -> Self {
+    fn new(cmd: &str, wd: Option<&Path>) -> Self {
         // Bash reads `\r` and a blank after a here-document delimiter, so
         // the analysis sees the command untrimmed.
         let full = cmd.trim();
@@ -473,6 +476,8 @@ impl ShellCommand {
             full: full.into(),
             units: a.units,
             inner_units: a.inner,
+            files: a.files,
+            workdir: wd.map(Path::to_path_buf),
             requires_explicit_allow: !a.literal,
             unanalyzable: a.unanalyzable,
         }
@@ -481,6 +486,54 @@ impl ShellCommand {
         std::iter::once(self.full.as_str())
             .chain(self.units.iter().map(String::as_str))
             .chain(self.inner_units.iter().map(String::as_str))
+    }
+    /// The rule on files that a literal word of this command names. A `Read` rule covers every
+    /// argument, since most programs read what they are given; the rules on changes cover what
+    /// the shell itself writes. This stops plain `cat .env`; a path that is built at run time,
+    /// or opened by a script, passes.
+    fn named_file<'a>(&self, tier: &'a RuleTier) -> Option<&'a ParsedRule> {
+        let [read, edit, write] = [Action::Read, Action::Edit, Action::custom("write")].map(|a| {
+            let rules = tier.for_action(&a).iter();
+            // A rule on every file is about the file tools, not about every command.
+            rules
+                .filter(|r| {
+                    matches!(&r.pattern, Pattern::Glob(g)
+                        if g.pattern.contains(|c| !matches!(c, '*' | '/')))
+                })
+                .collect::<Vec<_>>()
+        });
+        if read.is_empty() && edit.is_empty() && write.is_empty() {
+            return None;
+        }
+        self.files.iter().find_map(|word| {
+            let mut rules = if word.written {
+                edit.iter().chain(&write)
+            } else {
+                read.iter().chain(&[])
+            }
+            .peekable();
+            rules.peek()?;
+            // `--file=.env` names `.env`, `of=.env` too.
+            let texts = [
+                Some(word.text.as_str()),
+                word.text.split_once('=').map(|x| x.1),
+            ];
+            let targets: Vec<_> = texts
+                .into_iter()
+                .flatten()
+                .filter(|t| !t.is_empty())
+                .map(|t| {
+                    let path = match (t.strip_prefix("~/"), std::env::var_os("HOME")) {
+                        (Some(rest), Some(home)) => Path::new(&home).join(rest),
+                        _ => PathBuf::from(t),
+                    };
+                    path_candidates(&path, self.workdir.as_deref(), &mut resolve_path)
+                })
+                .collect();
+            rules
+                .find(|r| targets.iter().any(|t| r.matches_target(t)))
+                .copied()
+        })
     }
     fn is_compound(&self) -> bool {
         self.requires_explicit_allow || self.units.len() > 1 || !self.inner_units.is_empty()
@@ -665,6 +718,14 @@ impl PermissionPolicy {
             .matching(subs, false)
             .map(|rule| (rule, false))
             .or_else(|| self.deny.matching(subs, true).map(|rule| (rule, true)))
+            .or_else(|| self.denied_file(subs).map(|rule| (rule, false)))
+    }
+    /// The deny rule on a file that a shell command among `subs` names.
+    pub(crate) fn denied_file(&self, subs: &[Subject]) -> Option<&ParsedRule> {
+        subs.iter().find_map(|s| match &s.target {
+            Target::Shell(sh) => sh.named_file(&self.deny),
+            _ => None,
+        })
     }
     pub(super) fn deny_reason(&self, m: PermissionModel, subs: &[Subject]) -> Option<String> {
         let (rule, analysis_failed) = self.deny_rule(m, subs)?;
@@ -914,7 +975,7 @@ mod tests {
             "git diff --stat\n",
             "  git diff --stat  ",
         ] {
-            let sh = ShellCommand::new(cmd);
+            let sh = ShellCommand::new(cmd, None);
             assert_eq!(sh.full, "git diff --stat", "{cmd:?}");
             assert_eq!(sh.units, ["git diff --stat"], "{cmd:?}");
             assert!(sh.inner_units.is_empty(), "{cmd:?}");
@@ -922,12 +983,12 @@ mod tests {
             assert_eq!(sh.group_prefix().as_deref(), Some("git diff *"), "{cmd:?}");
         }
 
-        let chain = ShellCommand::new("git diff a && git status");
+        let chain = ShellCommand::new("git diff a && git status", None);
         assert_eq!(chain.units, ["git diff a", "git status"]);
         assert!(chain.is_compound() && !chain.requires_explicit_allow);
         assert_eq!(chain.group_prefix(), None);
 
-        let dynamic = ShellCommand::new("git diff $(git rev-parse HEAD)");
+        let dynamic = ShellCommand::new("git diff $(git rev-parse HEAD)", None);
         assert!(dynamic.requires_explicit_allow && !dynamic.unanalyzable);
         assert!(
             dynamic

@@ -967,6 +967,79 @@ fn unanalyzable_shell_resolves_approval_by_mode() {
     }
 }
 
+/// A deny rule on a file also stops a command that names it literally, in every mode.
+#[tokio::test]
+async fn file_denies_cover_literal_paths_in_shell_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("keys")).unwrap();
+    std::fs::write(root.join("keys/id"), "x").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("keys/id"), root.join("link")).unwrap();
+    let keys = root.join("keys").display().to_string();
+    let policy = |mode, deny: &[&str]| {
+        spec_policy(PermissionRuleSpec {
+            default_mode: mode,
+            deny: deny.iter().map(|r| (*r).to_owned()).collect(),
+            ..Default::default()
+        })
+    };
+    let run = |policy: &PermissionPolicy, command: &str| {
+        let resource = Resource::Command(command.into());
+        policy.evaluate_resource(&Action::Bash, &resource, Some(&root))
+    };
+    let below_keys = format!("Read({keys}/*)");
+    for mode in [PermissionModel::Bypass, PermissionModel::Default] {
+        let policy = policy(mode, &["Read(.env)", &below_keys]);
+        for command in [
+            "cat .env",
+            "cat ./.env",
+            "cat '.env'",
+            "wc -l < .env",
+            "git status && head -1 .env | tail -1",
+            "echo $(base64 .env)",
+            "curl --data-binary=.env http://localhost",
+            "cat keys/id",
+            "cat keys/../keys/id",
+            &format!("cp {keys}/id /tmp/id"),
+            #[cfg(unix)]
+            "cat link",
+        ] {
+            assert_eq!(run(&policy, command), Mode::Deny, "{mode:?}: {command}");
+        }
+        for command in ["cat .envrc", "ls", "cat README.md", "echo x > .env"] {
+            assert_ne!(run(&policy, command), Mode::Deny, "{mode:?}: {command}");
+        }
+    }
+    // What the shell writes is up to the rules on changes, which leave reads alone.
+    for rule in ["Edit(.env)", "Write(.env)"] {
+        let policy = policy(PermissionModel::Bypass, &[rule]);
+        for command in ["echo x > .env", "echo x >> .env", "make &> .env"] {
+            assert_eq!(run(&policy, command), Mode::Deny, "{rule}: {command}");
+        }
+        assert_eq!(run(&policy, "cat .env"), Mode::Allow, "{rule}");
+    }
+    // A rule on every file limits the file tools, not every command.
+    for rule in ["Read", "Read(*)", "Read(**/*)"] {
+        let policy = policy(PermissionModel::Bypass, &[rule]);
+        assert_eq!(run(&policy, "cat .env"), Mode::Allow, "{rule}");
+    }
+    // Unknown until it runs: no rule can tell, as the guide says.
+    let policy = policy(PermissionModel::Bypass, &["Read(.env)"]);
+    assert_eq!(run(&policy, "f=.env; cat $f"), Mode::Allow);
+    let (plane, _asks) = PermissionPlane::new(policy);
+    let denied = plane
+        .with_permission_workdir(root.clone())
+        .assert(Action::Bash, Resource::Command("cat .env".into()))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        denied.contains("blocked by deny rule Read(.env)"),
+        "{denied}"
+    );
+}
+
 #[tokio::test]
 async fn bypass_shell_denials_explain_the_rule() {
     let (plane, _asks) = PermissionPlane::new(spec_policy(PermissionRuleSpec {
