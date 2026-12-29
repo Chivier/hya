@@ -147,6 +147,7 @@ impl ServerReloader {
             global_reasoning: Some(settings.reasoning()),
             compact_max_context: Some(settings.compact_max_context()),
             bundle_session_idle: Some(settings.bundle_session_idle()),
+            full_plane_grants: Some(settings.full_plane_grants().clone()),
             code_tool: Some(
                 mode.active_tool(settings.code_repl(), flags.runtime.pure)?
                     .map(|name| (name.into(), mode == config::CodeMode::Only)),

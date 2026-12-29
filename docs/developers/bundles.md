@@ -191,7 +191,7 @@ my-bundle/
 | Key | Purpose |
 | --- | --- |
 | `services` | Optional `{ run_in: all \| server }` for a native runtime with the `services` capability. `all` is the default. `server` skips service startup and eager loading for services in short-lived CLI hosts. |
-| `tool_plane` | `internal_public` *(default)* or `full` (`full` requires verified `official` Sigstore provenance). |
+| `tool_plane` | `internal_public` *(default)* or `full` (`full` requires verified `official` Sigstore provenance). The agents of any other bundle get the full plane when the user names it in [`bundles.full_tool_plane`](../reference/configuration.md#bundlesfull_tool_plane). |
 | `runtime` | `{ kind: static \| js \| native, ... }`. For `js`: `mode` (`managed` \| `process` \| `claude`), `entry` or `command`, `timeout_ms`, optional `capabilities: [providers]` (requires `mode: process`). For `native`: `abi_version: 3`, `encoding` (`protobuf` \| `protojson`), `library`, `crate_dir`, `capabilities`, `required_interfaces`, `optional_interfaces`. |
 | `check` | Optional `{ command: [...], timeout_secs?: 1..600 }` self-check. Source-directory `verify` runs the check in the source directory. Archive `verify` and `install` run it in an isolated `0o700` temporary directory. A `bun` command uses a non-empty `$BUN` override first, then `<prefix>/lib/hya/bin/bun` if present, and otherwise launches bare `bun`. Relative `$BUN` paths with a directory component resolve against the invoking working directory. The OS looks up bare names on `PATH` when launching the self-check. |
 
@@ -639,7 +639,7 @@ Hya verifies provenance before assigning trust. A `trust_tier` label alone canno
 
 If you publish a feed, add `"advisories_url": "v2/advisories.json"` to the discovery document.
 
-**`local`:** Community registries, local `.hyabundle` files, `--from-source` builds, and `--scope project` bundles. Runs in `tool_plane: internal_public`. Community HTTPS registries may serve an unsigned `v2/advisories.json` (`{ "schema_version": 1, "generated_at": "...", "advisories": [{ "bundle_id", "version", "sha256", "severity", "reason" }] }`) or omit `advisories_url`. HTTPS registries can never downgrade resolved URLs to plain HTTP.
+**`local`:** Community registries, local `.hyabundle` files, `--from-source` builds, and `--scope project` bundles. Runs in `tool_plane: internal_public` unless the user names the bundle in [`bundles.full_tool_plane`](../reference/configuration.md#bundlesfull_tool_plane). Community HTTPS registries may serve an unsigned `v2/advisories.json` (`{ "schema_version": 1, "generated_at": "...", "advisories": [{ "bundle_id", "version", "sha256", "severity", "reason" }] }`) or omit `advisories_url`. HTTPS registries can never downgrade resolved URLs to plain HTTP.
 
 </details>
 

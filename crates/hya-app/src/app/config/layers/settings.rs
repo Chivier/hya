@@ -69,6 +69,7 @@ getters!(EngineSettings {
     pub(crate) resolved_config_file -> PathBuf : |s| s.config_file.clone().unwrap_or_else(active_config_path);
     pub builtin_bundles -> &BuiltinBundleSelection : |s| &s.file.bundles.builtin;
     pub bundle_session_idle -> Duration : |s| Duration::from_secs(s.file.bundles.session_idle_secs);
+    pub full_plane_grants -> &std::collections::BTreeSet<String> : |s| &s.file.bundles.full_tool_plane;
     pub reasoning -> Option<ReasoningEffort> : |s| s.file.reasoning.as_deref().and_then(ReasoningEffort::parse);
     pub code_mode -> CodeMode : |s| s.file.tools.as_ref().and_then(|t| t.code.mode).unwrap_or_else(|| s.default_code_mode());
     pub code_repl -> bool : |s| s.file.tools.as_ref().and_then(|t| t.code.repl).unwrap_or(true);

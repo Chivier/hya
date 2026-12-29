@@ -118,7 +118,7 @@ reasoning = "medium"
 | --- | --- | --- | --- |
 | `roles` | `map<name, string \| string[]>` | `{}` | Named `@role` aliases mapping to a model or ordered failover list (up to 8 alias levels). Use `roles`; top-level `categories` is not accepted. |
 | `agents` | `map<id, {model?, reasoning?}>` | `{}` | Per-agent model and reasoning effort pins. |
-| `bundles` | `table` | `{builtin = {profile = "full"}, session_idle_secs = 3600}` | Installed bundle selection, idle reload interval, and inline `[bundles."<publisher>/<name>"]` overrides. |
+| `bundles` | `table` | `{builtin = {profile = "full"}, session_idle_secs = 3600, full_tool_plane = []}` | Installed bundle selection, idle reload interval, third-party bundles with [every tool](#bundlesfull_tool_plane), and inline `[bundles."<publisher>/<name>"]` overrides. |
 | `mcp` | `map<name, Mcp>` | `{}` | Local stdio and remote HTTP/SSE MCP tool servers (`[A-Za-z0-9_-]+` server names). |
 | `plugins` | `map<id, Plugin>` | `{}` | Sidecar JSON-RPC plugins (`rust`, `bun`, `claude`, `other`) and Project plugin overrides. |
 | `tools` | `{code?: CodeToolConfig}` | `{code = {mode = "normal"}}` | Core REPL Mode (`repl-mode__run`), its stateless variant and optional Jev classifier settings. |
@@ -166,6 +166,17 @@ disable = ["hya/network", "hya/session-title"]
 ```
 
 </details>
+
+### `bundles.full_tool_plane`
+
+`bundles.full_tool_plane` (`string[]`, default `[]`) names installed third-party bundles whose agents may use the tools of your `[mcp]` servers, your skills, and the tools and skills that other bundles and plugins provide. Without it they get Hya's built-in tools and their own.
+
+```toml
+[bundles]
+full_tool_plane = ["acme/bot"]
+```
+
+**Name only bundles you trust with those tools.** Permission rules and prompts apply to them as to any other agent. The grant follows the bundle ID through upgrades. It applies to installed bundles, not to a Project bundle with the same ID, and a Project file cannot set it. A running daemon applies a change from the next turn. Official bundles that ask for these tools have them already.
 
 ### `bundles.session_idle_secs`
 

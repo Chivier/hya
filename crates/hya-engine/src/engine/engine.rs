@@ -322,6 +322,9 @@ impl SessionEngine {
     /// Atomically publish updated runtime configuration fields into a new
     /// [`RuntimeGeneration`] without disturbing pinned sessions.
     pub fn publish_config_update(&self, update: RuntimeConfigUpdate) -> GenerationId {
+        if let Some(ids) = update.full_plane_grants {
+            self.runtime.set_full_plane_grants(ids);
+        }
         let fallbacks = update.model_fallbacks.map(model_fallbacks);
         let code_tool = update.code_tool.map(|t| {
             t.map(|(n, exclusive)| CodeTool {
