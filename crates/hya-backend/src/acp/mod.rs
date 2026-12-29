@@ -814,7 +814,7 @@ impl Session {
         lock(&self.sdk).1.clone()
     }
     /// Follows the daemon to its current URL. With `peers`, also reattaches editor MCP
-    /// servers whose lease ended with a previous daemon.
+    /// servers whenever the daemon URL changes.
     async fn rebind(&self, start: bool, peers: bool) -> Result<()> {
         let url = self.backend.live(start).await?;
         {
@@ -832,12 +832,9 @@ impl Session {
             let l = lock(&p.lease);
             (l.0.clone(), l.2.is_cancelled())
         };
-        if !closed {
-            return Ok(());
-        }
         let gone = || Error::new(-32011, "Session MCP connection closed");
         if old == url {
-            return Err(gone());
+            return if closed { Err(gone()) } else { Ok(()) };
         }
         let (g, d) = open_peers(
             &url,
@@ -6914,6 +6911,162 @@ mod tests {
             }
         }
         assert_eq!(statuses, ["in_progress", "completed"]);
+    }
+
+    async fn spawn_stub_mcp_server() -> (String, Arc<std::sync::atomic::AtomicUsize>, DropGuard) {
+        use tonic::codec::ProstCodec;
+        use tonic::server::Grpc;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop = CancellationToken::new();
+        let shutdown = stop.clone();
+        let count = opens.clone();
+        let router = axum::Router::new().route(
+            "/hya.v2.Mcp/OpenMcpSession",
+            axum::routing::post(move |req: axum::extract::Request| {
+                let count = count.clone();
+                async move {
+                    let svc =
+                        tower::service_fn(move |req: tonic::Request<pb::OpenMcpSessionRequest>| {
+                            let count = count.clone();
+                            async move {
+                                count.fetch_add(1, Relaxed);
+                                let session = req.into_inner().session;
+                                let stream = futures::stream::once(async move {
+                                    Ok::<_, tonic::Status>(pb::OpenMcpSessionResponse { session })
+                                })
+                                .chain(futures::stream::pending())
+                                .boxed();
+                                Ok::<_, tonic::Status>(tonic::Response::new(stream))
+                            }
+                        });
+                    let resp = Grpc::new(ProstCodec::default())
+                        .server_streaming(svc, req)
+                        .await;
+                    resp.map(axum::body::Body::new)
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown.cancelled_owned())
+                .await;
+        });
+        (url, opens, stop.drop_guard())
+    }
+
+    fn session_with_peers(
+        backend_url: &str,
+        lease_url: &str,
+        old_stop: CancellationToken,
+        old_disc: CancellationToken,
+    ) -> Session {
+        let backend = Arc::new(Backend {
+            spec: None,
+            url: Mutex::new(backend_url.to_owned()),
+            no_follow: AtomicBool::new(true),
+        });
+        let sdk = Arc::new(Sdk::for_local_daemon(lease_url, "").unwrap());
+        Session {
+            backend,
+            sdk: Mutex::new((lease_url.to_owned(), sdk)),
+            id: "S".into(),
+            workdir: PathBuf::from("/w"),
+            observed: Mutex::new((
+                SessionMirror::default(),
+                Updates(PathBuf::from("/w"), HashMap::new(), HashMap::new()),
+            )),
+            active: Mutex::default(),
+            interrupted: Mutex::default(),
+            closed: AtomicBool::default(),
+            steer_order: Mutex::default(),
+            steer_wake: Notify::new(),
+            idle: Arc::default(),
+            seen: AtomicU64::default(),
+            plan_operations: false,
+            stopping: AtomicBool::default(),
+            peers: Some(Peers {
+                cwd: PathBuf::from("/w"),
+                model: String::new(),
+                servers: Vec::new(),
+                temp: false,
+                lease: Mutex::new((lease_url.to_owned(), old_stop.drop_guard(), old_disc)),
+            }),
+            config: Mutex::default(),
+            commands: Vec::new(),
+            stop_target: Mutex::default(),
+            _watch: CancellationToken::new().drop_guard(),
+        }
+    }
+
+    #[tokio::test]
+    async fn rebind_reattaches_peers_when_url_changes_even_if_old_lease_not_closed() {
+        let (new_url, opens, _server) = spawn_stub_mcp_server().await;
+        let old_stop = CancellationToken::new();
+        let old_disc = CancellationToken::new();
+        let session =
+            session_with_peers(&new_url, "http://127.0.0.1:1", old_stop.clone(), old_disc);
+
+        session.rebind(true, true).await.unwrap();
+
+        assert_eq!(opens.load(Relaxed), 1);
+        assert!(
+            old_stop.is_cancelled(),
+            "old lease guard must be dropped when reattaching to a new daemon"
+        );
+        assert_eq!(lock(&session.sdk).0, new_url);
+        let lease = lock(&session.peers.as_ref().unwrap().lease);
+        assert_eq!(lease.0, new_url);
+        assert!(!lease.2.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn rebind_reattaches_peers_when_url_changes_and_old_lease_closed() {
+        let (new_url, opens, _server) = spawn_stub_mcp_server().await;
+        let old_stop = CancellationToken::new();
+        let old_disc = CancellationToken::new();
+        old_disc.cancel();
+        let session =
+            session_with_peers(&new_url, "http://127.0.0.1:1", old_stop.clone(), old_disc);
+
+        session.rebind(true, true).await.unwrap();
+
+        assert_eq!(opens.load(Relaxed), 1);
+        assert!(old_stop.is_cancelled());
+        assert_eq!(lock(&session.sdk).0, new_url);
+        let lease = lock(&session.peers.as_ref().unwrap().lease);
+        assert_eq!(lease.0, new_url);
+        assert!(!lease.2.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn rebind_skips_reattachment_when_url_unchanged_and_lease_open() {
+        let (url, opens, _server) = spawn_stub_mcp_server().await;
+        let old_stop = CancellationToken::new();
+        let old_disc = CancellationToken::new();
+        let session = session_with_peers(&url, &url, old_stop.clone(), old_disc);
+
+        session.rebind(true, true).await.unwrap();
+
+        assert_eq!(opens.load(Relaxed), 0);
+        assert!(!old_stop.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn rebind_returns_mcp_closed_error_when_url_unchanged_and_lease_closed() {
+        let (url, opens, _server) = spawn_stub_mcp_server().await;
+        let old_stop = CancellationToken::new();
+        let old_disc = CancellationToken::new();
+        old_disc.cancel();
+        let session = session_with_peers(&url, &url, old_stop.clone(), old_disc);
+
+        let err = session.rebind(true, true).await.unwrap_err();
+
+        assert_eq!(err.code, agent_client_protocol::ErrorCode::from(-32011));
+        assert_eq!(opens.load(Relaxed), 0);
+        assert!(!old_stop.is_cancelled());
     }
 }
 
