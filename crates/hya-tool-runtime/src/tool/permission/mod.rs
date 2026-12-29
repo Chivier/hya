@@ -173,6 +173,12 @@ impl PolicyBackend {
             Self::Live { current, .. } => current().1.invocation_model(),
         }
     }
+    fn default_bundle_mode(&self) -> Option<String> {
+        match self {
+            Self::Static(p) => p.spec.default_bundle_mode.clone(),
+            Self::Snapshot(_) | Self::Live { .. } => None,
+        }
+    }
     fn invocation_decision(
         &self,
         m: PermissionModel,
@@ -392,6 +398,10 @@ impl PermissionPlane {
     pub fn replace_policy(&self, policy: PermissionPolicy) {
         *self.policy.write().unwrap_or_else(PoisonError::into_inner) =
             Arc::new(PolicyBackend::Static(Arc::new(policy)));
+    }
+    /// The bundle mode in which the policy file starts new sessions.
+    pub fn default_bundle_mode(&self) -> Option<String> {
+        self.current_policy().default_bundle_mode()
     }
     pub(crate) fn active_model(&self, b: &PolicyBackend) -> PermissionModel {
         self.policy_model.unwrap_or_else(|| b.default_mode())

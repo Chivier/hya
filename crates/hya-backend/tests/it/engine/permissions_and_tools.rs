@@ -69,8 +69,16 @@ async fn mode_engine(
     model: PermissionModel,
     runtime: Arc<RuntimeRegistry>,
 ) -> (Arc<SessionEngine>, UnboundedReceiver<AskRequest>) {
+    policy_engine(commands, PermissionPolicy::with_mode(model), runtime).await
+}
+
+async fn policy_engine(
+    commands: &[&str],
+    policy: PermissionPolicy,
+    runtime: Arc<RuntimeRegistry>,
+) -> (Arc<SessionEngine>, UnboundedReceiver<AskRequest>) {
     let turns = commands.iter().flat_map(|c| bash_turn(c)).collect();
-    let (permission, asks) = process_plane(model);
+    let (permission, asks) = PermissionPlane::new(policy);
     let engine = SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         FakeProvider::scripted_turns(turns).router(),
@@ -611,6 +619,39 @@ async fn bundle_mode_approver_decides_defers_and_direct_shell_bypasses() {
         assert!(asks.try_recv().is_err());
     }
     assert_eq!(seen.lock().unwrap().len(), before);
+}
+
+/// A bundle mode as `default_mode` applies to new sessions. Without its bundle they ask.
+#[tokio::test]
+async fn sessions_start_in_the_default_bundle_mode() {
+    for (default, started) in [
+        ("acme/approver/careful", "acme/approver/careful"),
+        ("acme/approver/missing", "default"),
+        ("acme/absent/mode", "default"),
+    ] {
+        let dir = support::TestDir::new("perm-default-bundle-mode");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let policy = PermissionPolicy::compile(hya_backend::tool::PermissionRuleSpec {
+            default_bundle_mode: Some(default.into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let runtime = approver_runtime(Arc::clone(&seen));
+        let (engine, mut asks) = policy_engine(&["printf ok"], policy, runtime).await;
+        let root = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+        assert_eq!(engine.permission_mode(root).await.unwrap(), started);
+        let turn = spawn_mode_turn(&engine, root, dir.path());
+        if started == "default" {
+            let ask = next_ask(&mut asks).await;
+            ask.reply.send(Decision::AllowOnce).unwrap();
+        }
+        assert_eq!(join_turn(turn).await, FinishReason::Stop);
+        assert!(asks.try_recv().is_err(), "{default}");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            usize::from(started != "default")
+        );
+    }
 }
 
 /// A bundle approver's refusal reaches the agent as the approver's reason. The

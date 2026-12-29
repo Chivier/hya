@@ -128,6 +128,8 @@ Session modes and `permissions.toml` accept these aliases. Hya reports the canon
 
 For sessions, `/permissions Auto` and `/permissions auto` select `hya/auto-review/auto`.
 
+To start every new session in a bundle mode, set `default_mode = "Auto"` or `default_mode = "<bundle-id>/<mode-id>"` in `permissions.toml`, globally, in a preset or for a Project. Sessions that already exist keep their mode. If the bundle is not installed or enabled, the session uses `default` and asks.
+
 Bundles can register `<bundle-id>/<mode-id>`. Your rules apply first. In a bundle mode, the bundle handles remaining approval decisions even if `default_mode` is `bypass` or `dont_ask`. Unresolved requests go to you or are declined in unattended runs.
 
 </details>
