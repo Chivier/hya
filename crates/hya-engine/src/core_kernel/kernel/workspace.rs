@@ -330,6 +330,64 @@ mod tests {
     }
 
     #[test]
+    fn first_inventory_follows_previously_observed_links() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let root = base.join("workspace");
+        fs::create_dir(&root)?;
+        let target = base.join("file");
+        fs::write(&target, "old")?;
+        symlink(&target, root.join("link"))?;
+        symlink(&base, root.join("dir"))?;
+        let paths = [root.join("link"), root.join("dir/file")];
+        let stamps = || paths.each_ref().map(|p| file_stamp::stamp_sync(p).unwrap());
+        let known = stamps().into_iter().map(|s| (s.path.clone(), s)).collect();
+        let (readers, session) = (Readers::default(), SessionId::new());
+        let changes = || native::changes(&readers, &root, Vec::new(), session, &known, &EMPTY);
+        let first = changes()?.unwrap();
+        assert!(first.files.is_empty(), "{:?}", first.files);
+        first.committed();
+        assert!(changes()?.unwrap().files.is_empty());
+        fs::write(&target, "updated")?;
+        let changed = changes()?.unwrap();
+        assert_eq!(changed.files.len(), 2);
+        for stamp in stamps() {
+            assert!(changed.files.contains(&stamp));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pending_stamp_only_suppresses_the_first_inventory() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let root = base.join("workspace");
+        fs::create_dir(&root)?;
+        let file = root.join("file");
+        fs::write(&file, "one")?;
+        let timestamp = fs::metadata(&file)?.modified()?;
+        let stamp = file_stamp::stamp_sync(&file).unwrap();
+        let pending = BTreeMap::from([(stamp.path.clone(), stamp.clone())]);
+        let (readers, session) = (Readers::default(), SessionId::new());
+        let changes = || native::changes(&readers, &root, Vec::new(), session, &pending, &pending);
+        let first = changes()?.unwrap();
+        assert!(first.files.is_empty());
+        first.committed();
+
+        // Replacing the root invalidates the reader's log cursor.
+        fs::rename(&root, base.join("old"))?;
+        fs::create_dir(&root)?;
+        fs::write(&file, "two")?;
+        fs::File::open(&file)?.set_modified(timestamp)?;
+        let rebuilt = changes()?.unwrap();
+        assert_eq!(rebuilt.files, [stamp]);
+        rebuilt.committed();
+        assert!(changes()?.unwrap().files.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn immediate_fences_keep_same_stamp_edits_and_replace_watches() -> io::Result<()> {
         use std::fs::FileTimes;
         let temp = tempfile::tempdir()?;
