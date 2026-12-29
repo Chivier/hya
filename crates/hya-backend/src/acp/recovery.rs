@@ -156,6 +156,7 @@ mod tests {
                 SessionMirror::default(),
                 Updates("/w".into(), HashMap::new(), HashMap::new()),
             )),
+            replayed_users: HashSet::new(),
             active: Mutex::default(),
             interrupted: Mutex::default(),
             closed: AtomicBool::default(),

@@ -795,6 +795,7 @@ struct Session {
     id: String,
     workdir: PathBuf,
     observed: Mutex<(SessionMirror, Updates)>,
+    replayed_users: HashSet<String>,
     active: Mutex<Option<Arc<ActivePrompt>>>,
     /// The turn that this open editor admitted and lost with the daemon. The
     /// next prompt looks for its restore before anything is admitted.
@@ -959,6 +960,11 @@ impl Session {
                 && m.role == Role::User as i32
                 && mirror.message(&m.message).is_none()
             {
+                // Older replayed prompts must neither clear offsets nor replace
+                // the latest user message used by busy_turn_id.
+                if self.replayed_users.contains(&m.message) {
+                    return self.publish(c, &ev);
+                }
                 *mirror = SessionMirror::default();
                 updates.1.clear();
                 updates.2.clear();
@@ -1746,14 +1752,14 @@ impl Agent {
                 r = prep => r?,
             }
         };
+        let mut replayed_users = HashSet::new();
         let setup = async {
-            let info = root_session(&sdk, &id).await?;
+            let mut info = root_session(&sdk, &id).await?;
             if !created && Path::new(&info.workdir) != canon {
                 return Err(inv("cwd must match the session workdir"));
             }
             validate_peers(&servers)?;
-            let cfg = Config::read(&sdk, &info).await?;
-            let stream = ok(sdk.stream_session(&id, info.last_seq).await)?;
+            let mut cfg = Config::read(&sdk, &info).await?;
             let (sr, ir) = (sdk.as_ref(), id.as_str());
             let raw = paginate(
                 |p| async move { sr.list_session_commands(ir, &p).await },
@@ -1778,12 +1784,17 @@ impl Agent {
             }
             names.push(recovery::COMMAND.into());
             cmds.push(recovery::command());
+            if do_replay {
+                info = root_session(&sdk, &id).await?;
+                cfg.follow(&info);
+            }
+            // Later setup writes may advance info.last_seq past events missing from the replay.
+            let since = info.last_seq;
+            let stream = ok(sdk.stream_session(&id, since).await)?;
             let workdir = PathBuf::from(&info.workdir);
             let mut replay = Vec::new();
             let mut u = Updates(workdir.clone(), HashMap::new(), HashMap::new());
             let mut mirror = SessionMirror::default();
-            // Later setup writes may advance info.last_seq past events missing from the replay.
-            let since = info.last_seq;
             if do_replay {
                 let msgs = paginate(
                     |p| async move { sr.list_messages_page(ir, &p).await },
@@ -1804,6 +1815,9 @@ impl Agent {
                     }
                 }
                 for m in &msgs {
+                    if m.role == Role::User as i32 {
+                        replayed_users.insert(m.id.clone());
+                    }
                     if markers.contains(&m.id) {
                         replay.push(completed_compaction(m.id.clone().into(), Some(m)));
                     } else {
@@ -1915,6 +1929,7 @@ impl Agent {
             let sess = Arc::new(Session {
                 workdir,
                 observed: Mutex::new((mirror, u)),
+                replayed_users,
                 backend: self.backend.clone(),
                 sdk: Mutex::new((url.clone(), sdk.clone())),
                 id: id.clone(),
@@ -6116,6 +6131,7 @@ mod tests {
                     SessionMirror::default(),
                     Updates("/w".into(), HashMap::new(), HashMap::new()),
                 )),
+                replayed_users: HashSet::new(),
                 active: Mutex::new(Some(ActivePrompt::new(cancel.clone(), true))),
                 interrupted: Mutex::default(),
                 closed: AtomicBool::default(),
@@ -6592,6 +6608,7 @@ mod tests {
                 SessionMirror::default(),
                 Updates("/w".into(), HashMap::new(), HashMap::new()),
             )),
+            replayed_users: HashSet::new(),
             active: Mutex::new(active),
             interrupted: Mutex::default(),
             closed: AtomicBool::default(),
@@ -7992,6 +8009,7 @@ mod tests {
                 SessionMirror::default(),
                 Updates("/w".into(), HashMap::new(), HashMap::new()),
             )),
+            replayed_users: HashSet::new(),
             active: Mutex::default(),
             interrupted: Mutex::default(),
             closed: AtomicBool::default(),
@@ -8390,6 +8408,7 @@ mod tests {
                 SessionMirror::default(),
                 Updates("/w".into(), HashMap::new(), HashMap::new()),
             )),
+            replayed_users: HashSet::new(),
             active: Mutex::default(),
             interrupted: Mutex::default(),
             closed: AtomicBool::default(),
@@ -9196,6 +9215,7 @@ mod tests {
                 SessionMirror::default(),
                 Updates("/w".into(), HashMap::new(), HashMap::new()),
             )),
+            replayed_users: HashSet::new(),
             active: Mutex::default(),
             interrupted: Mutex::default(),
             closed: AtomicBool::default(),
@@ -9281,6 +9301,235 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catchup_keeps_only_the_latest_replayed_user_for_busy_turn_lookup() {
+        let agent = steering_agent("http://127.0.0.1:1".into());
+        let mut session = steering_session(&agent, "S", None);
+        Arc::get_mut(&mut session).unwrap().replayed_users =
+            HashSet::from(["U1".into(), "U2".into()]);
+        lock(&session.observed).0 = SessionMirror::from_messages(
+            vec![pb::MessageInfo {
+                id: "U2".into(),
+                role: Role::User as i32,
+                ..Default::default()
+            }],
+            1,
+        );
+        let (editor, _peer) = capture_editor().await;
+        for (seq, message) in [(2, "U1"), (3, "U2")] {
+            session
+                .observe(
+                    &editor,
+                    serde_json::from_value(json!({
+                        "seq": seq.to_string(), "session": "S",
+                        "messageStarted": {"message": message, "role": "ROLE_USER"}
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let observed = lock(&session.observed);
+        assert!(observed.0.message("U1").is_none());
+        assert!(observed.0.message("U2").is_some());
+        assert_eq!(session.wm(), 3);
+    }
+
+    #[tokio::test]
+    async fn load_session_deduplicates_seeded_user_prompts_during_catchup_and_streams_later_turns()
+    {
+        use axum::{Json, Router, extract::Query, routing::get};
+
+        let dir = tempfile::tempdir().unwrap();
+        let canon = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let workdir = canon.to_str().unwrap().to_owned();
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        let info = json!({
+            "id": "S",
+            "workdir": workdir,
+            "lastSeq": "1",
+        });
+        let replay_msgs = json!({
+            "messages": [
+                {
+                    "id": "U1",
+                    "session": "S",
+                    "role": "ROLE_USER",
+                    "parts": [{"id": "p1", "text": {"text": "first"}}]
+                },
+                {
+                    "id": "U2",
+                    "session": "S",
+                    "role": "ROLE_USER",
+                    "parts": [{"id": "p2", "text": {"text": "second"}}]
+                }
+            ]
+        });
+        let catchup = json!([
+            {"seq":"2","session":"S","messageStarted":{"message":"U1","role":"ROLE_USER"}},
+            {"seq":"3","session":"S","partStarted":{"message":"U1","part":"p1","kind":"text"}},
+            {"seq":"4","session":"S","partAppended":{"message":"U1","part":"p1","textDelta":"first"}},
+            {"seq":"5","session":"S","messageStarted":{"message":"U2","role":"ROLE_USER"}},
+            {"seq":"6","session":"S","partStarted":{"message":"U2","part":"p2","kind":"text"}},
+            {"seq":"7","session":"S","partAppended":{"message":"U2","part":"p2","textDelta":"second"}}
+        ]);
+        let live_frames = [
+            json!({"seq":"8","session":"S","messageStarted":{"message":"U3","role":"ROLE_USER"}}),
+            json!({"seq":"9","session":"S","partStarted":{"message":"U3","part":"p3","kind":"text"}}),
+            json!({"seq":"10","session":"S","partAppended":{"message":"U3","part":"p3","textDelta":"later"}}),
+            json!({"seq":"11","session":"S","sessionUpdated":{"title":"done"}}),
+        ]
+        .into_iter()
+        .map(|ev| format!("data: {}\n\n", json!({"event": ev})))
+        .collect::<String>();
+
+        let info_get = info.clone();
+        let info_patch = info.clone();
+        let order_cmds = order.clone();
+        let order_stream = order.clone();
+        let app = Router::new()
+            .route(
+                "/v2/sessions/S",
+                get(move || {
+                    let info = info_get.clone();
+                    async move { Json(info) }
+                })
+                .patch(move || {
+                    let info = info_patch.clone();
+                    async move { Json(info) }
+                }),
+            )
+            .route(
+                "/v2/permission-modes",
+                get(|| async { Json(json!({"modes": []})) }),
+            )
+            .route("/v2/models", get(|| async { Json(json!({"models": []})) }))
+            .route(
+                "/v2/commands",
+                get(move || {
+                    let order = order_cmds.clone();
+                    async move {
+                        lock(&order).push("commands");
+                        Json(json!({"commands": []}))
+                    }
+                }),
+            )
+            .route(
+                "/v2/sessions/S/messages",
+                get(move || {
+                    let msgs = replay_msgs.clone();
+                    async move { Json(msgs) }
+                }),
+            )
+            .route(
+                "/v2/sessions/S/todo",
+                get(|| async { Json(json!({"items": []})) }),
+            )
+            .route(
+                "/v2/sessions/S/events",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let catchup = catchup.clone();
+                    async move {
+                        let since: u64 = q.get("since").and_then(|s| s.parse().ok()).unwrap_or(0);
+                        if since < 7 {
+                            Json(json!({"nextSeq": "7", "events": catchup}))
+                        } else {
+                            Json(json!({"nextSeq": "7", "events": []}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v2/sessions/S/events/stream",
+                get(move || {
+                    let order = order_stream.clone();
+                    let body = live_frames.clone();
+                    async move {
+                        lock(&order).push("stream");
+                        body
+                    }
+                }),
+            )
+            .route(
+                "/hya.v2.Mcp/OpenMcpSession",
+                axum::routing::post(|| async {
+                    (
+                        [("content-type", "application/grpc"), ("grpc-status", "0")],
+                        vec![0u8; 5],
+                    )
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let agent = steering_agent(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (mut editor, _task) = start_rpc(agent).await;
+
+        rpc_send(&editor, Some(1), "initialize", json!({"protocolVersion":1}));
+        let _ = rpc_recv(&mut editor, 1).await;
+
+        rpc_send(
+            &editor,
+            Some(2),
+            "session/load",
+            json!({
+                "sessionId": "S",
+                "cwd": workdir,
+                "mcpServers": []
+            }),
+        );
+
+        let mut user_chunks = Vec::new();
+        let mut loaded = false;
+        let mut done = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(TransportFrame::Single(frame)) = editor.rx.next().await {
+                let wire = serde_json::to_value(frame).unwrap();
+                if wire.get("id") == Some(&json!(2)) {
+                    assert!(wire.get("result").is_some(), "{wire}");
+                    loaded = true;
+                    continue;
+                }
+                if wire.get("method") != Some(&json!("session/update")) {
+                    continue;
+                }
+                let update = &wire["params"]["update"];
+                if update["sessionUpdate"] == "user_message_chunk" {
+                    user_chunks.push((
+                        update["messageId"].as_str().unwrap().to_owned(),
+                        update["content"]["text"].as_str().unwrap().to_owned(),
+                    ));
+                } else if update["sessionUpdate"] == "session_info_update"
+                    && update["title"] == "done"
+                {
+                    done = true;
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(loaded);
+        assert!(done);
+        assert_eq!(
+            user_chunks,
+            vec![
+                ("U1".to_owned(), "first".to_owned()),
+                ("U2".to_owned(), "second".to_owned()),
+                ("U3".to_owned(), "later".to_owned()),
+            ]
+        );
+        let calls = lock(&order).clone();
+        let cmd_pos = calls.iter().position(|&c| c == "commands").unwrap();
+        let stream_pos = calls.iter().position(|&c| c == "stream").unwrap();
+        assert!(
+            cmd_pos < stream_pos,
+            "list_session_commands should run before stream_session: {calls:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn a_reattached_turn_completes_its_compaction() {
         let (client, mut peer) = Channel::duplex();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -9315,6 +9564,7 @@ mod tests {
                 SessionMirror::default(),
                 Updates("/w".into(), HashMap::new(), HashMap::new()),
             )),
+            replayed_users: HashSet::new(),
             active: Mutex::default(),
             interrupted: Mutex::default(),
             closed: AtomicBool::default(),
@@ -9440,6 +9690,7 @@ mod tests {
                 SessionMirror::default(),
                 Updates(PathBuf::from("/w"), HashMap::new(), HashMap::new()),
             )),
+            replayed_users: HashSet::new(),
             active: Mutex::default(),
             interrupted: Mutex::default(),
             closed: AtomicBool::default(),
