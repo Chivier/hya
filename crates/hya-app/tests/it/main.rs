@@ -1211,3 +1211,95 @@ async fn base_tools_are_selected_per_application_and_survive_catalog_refresh() -
     default.built.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn sessions_update_empty_model_clears_session_model_and_override() -> anyhow::Result<()> {
+    use hya_api::v2 as pb;
+    use hya_app::app::{
+        HostControls,
+        runs::RunRegistry,
+        service_storage::ServiceStorage,
+        session_reader::{SessionIndex, SessionReader},
+        sessions::{DefaultAgent, SessionDefaults, Sessions},
+    };
+
+    let journal = Journal::default();
+    let mut app = PreparedServer::build(journal.clone(), runtime()).await?;
+    let engine = app.built.engine();
+    let services = ServiceStorage::from(journal.clone());
+    let runs = RunRegistry::default();
+    let controls = HostControls::new(services.clone());
+    let scratch = tempfile::tempdir()?;
+    let defaults = SessionDefaults {
+        fallback: &app.agent,
+        preferred: &DefaultAgent::default(),
+        models: None,
+        scratch_root: Some(scratch.path()),
+    };
+    let sessions = Sessions {
+        engine: &engine,
+        storage: &services,
+        runs: &runs,
+        controls: &controls,
+    };
+    let id = sessions
+        .create(
+            pb::CreateSessionRequest {
+                kind: pb::SessionKind::Temporary as i32,
+                ..Default::default()
+            },
+            &defaults,
+            |_| {},
+        )
+        .await
+        .unwrap();
+    let index = SessionIndex::default();
+    let reader = SessionReader::new(&sessions, &index);
+
+    sessions
+        .update(
+            id,
+            pb::UpdateSessionRequest {
+                model: Some("fake/wrong".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mutated = reader.get(id).await.unwrap();
+    assert_eq!(
+        mutated
+            .model
+            .as_ref()
+            .map(|m| format!("{}/{}", m.provider_id, m.model_id)),
+        Some("fake/wrong".into())
+    );
+    let mutated_proj = hya_domain::domain::Projection::from_events(&journal.replay(id).await?);
+    assert_eq!(
+        mutated_proj.session.model.as_ref().map(|m| m.as_str()),
+        Some("fake/wrong")
+    );
+    assert!(!mutated_proj.session.agent_model_overrides.is_empty());
+
+    sessions
+        .update(
+            id,
+            pb::UpdateSessionRequest {
+                model: Some(String::new()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let cleared = reader.get(id).await.unwrap();
+    assert!(
+        cleared.model.is_none(),
+        "empty model update should clear SessionInfo.model: {cleared:?}"
+    );
+    let replayed = hya_domain::domain::Projection::from_events(&journal.replay(id).await?);
+    assert!(replayed.session.model.is_none());
+    assert!(replayed.session.agent_model_overrides.is_empty());
+
+    app.built.shutdown().await?;
+    Ok(())
+}
