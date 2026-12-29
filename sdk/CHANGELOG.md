@@ -25,6 +25,10 @@ Migration: add a `ModelCleared` arm to exhaustive `Event` matches. No changes
 are required for wildcard matches or clients that do not consume session model
 events. Existing `SessionMirror` clients require no API changes.
 
+- `hya_api::sdk::Sdk::list_messages_tail(id, tail, before)` queries the
+  existing `GET /v2/sessions/{id}/messages` endpoint with `tail` and optional
+  `before` cursor parameters.
+
 # 4.0.2 (patch)
 
 Updates host `hya-bus` runtime behavior and documentation. No Rust declaration,
