@@ -584,25 +584,22 @@ impl Sdk {
     /// Fetch every pending interaction across all pages of `/v2/interactions`.
     pub async fn list_all_interactions(&self) -> SRes<Vec<pb::Interaction>> {
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut cursor = String::new();
         loop {
             let page = self
-                .list_interactions_page(&pb::PageRequest {
-                    cursor: cursor.clone(),
-                    limit: 0,
-                })
+                .list_interactions_page(&pb::PageRequest { cursor, limit: 0 })
                 .await?;
             out.extend(page.interactions);
-            let Some(info) = page
-                .page
-                .filter(|p| p.has_more && !p.next_cursor.is_empty())
-            else {
+            let Some(info) = page.page.filter(|p| p.has_more) else {
                 return Ok(out);
             };
-            if info.next_cursor == cursor {
-                return Ok(out);
-            }
             cursor = info.next_cursor;
+            if cursor.is_empty() || !seen.insert(cursor.clone()) {
+                return Err(
+                    api_err("invalid_response", "interaction cursor did not advance").into(),
+                );
+            }
         }
     }
 

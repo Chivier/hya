@@ -1165,3 +1165,25 @@ async fn stream_session_descendants_query_and_paginated_interactions() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn incomplete_interaction_pages_are_not_complete_snapshots() {
+    for cursor in ["", "repeated"] {
+        let app = Router::new().route(
+            "/v2/interactions",
+            axum::routing::get(move || async move {
+                axum::Json(pb::ListInteractionsResponse {
+                    interactions: vec![pb::Interaction::default()],
+                    page: Some(pb::PageInfo {
+                        has_more: true,
+                        next_cursor: cursor.into(),
+                    }),
+                })
+            }),
+        );
+        let (base, server) = serve_router(app).await;
+        let result = Sdk::new(&base, "").list_all_interactions().await;
+        assert!(result.is_err(), "incomplete page accepted: {cursor:?}");
+        server.abort();
+    }
+}
