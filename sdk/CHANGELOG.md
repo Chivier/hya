@@ -1,5 +1,9 @@
 # 5.0.0 (major)
 
+- The Rust client adds `Sdk::stream_session_with_descendants` for optional
+  descendant events and `Sdk::list_interactions_page` / `Sdk::list_all_interactions`
+  for paginated pending requests. Existing callers need no changes.
+
 - CatalogReader revision 3 adds `permissions_file`, `models_file` and `additional_config_files` to `RuntimeContext`. The host resolves both paths using the active configuration layers. Require revision 3 to rely on these fields. Rust consumers constructing the message can use `..Default::default()` for unused fields.
 
 - Reorganize the protocol, hya-bus, Native ABI and TUI extension guides. No API changes or migration required for this documentation update.
