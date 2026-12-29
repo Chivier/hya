@@ -212,6 +212,8 @@ allow = ["WebFetch(domain:docs.rs)", "mcp__github__*"]
 
 **Shell rules cannot isolate a process.** Hya cannot reliably check commands built at runtime with `$cmd` or `eval`, the contents of scripts, or every Bash syntax variation. Use a sandbox when you need isolation.
 
+**File denies also cover paths that a shell command names.** `Read(.env)` in `deny` blocks `cat .env`, `head < .env` and `cp .env copy`, in `bypass` too. `Edit(...)` and `Write(...)` block redirections such as `> .env`. Only literal paths count, resolved from the working directory of the session: `cat $file`, `cat *.env` and a script that opens the file still run. `Read`, `Read(*)` and other rules on every file limit the file tools only.
+
 <details>
 <summary>Shell patterns and approval limits</summary>
 

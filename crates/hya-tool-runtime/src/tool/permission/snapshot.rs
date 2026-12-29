@@ -207,7 +207,8 @@ impl CompiledPermissionSnapshot {
             || (d == Mode::Deny
                 && self.mode == PermissionModel::DontAsk
                 && self.trust != ProjectTrust::None
-                && !self.policy.deny.matches(&s.subjects))
+                && !self.policy.deny.matches(&s.subjects)
+                && self.policy.denied_file(&s.subjects).is_none())
     }
     pub(crate) fn invocation_decision(
         &self,
