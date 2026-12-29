@@ -1973,12 +1973,12 @@ One bundle as installed or shipped.
 | `publisher` (3) | `string` |  |
 | `scope` (4) | `string` | `user` (installed registry), `project` (`<directory>/.hya/bundles`), or `first_party` (shipped with hya). |
 | `kind` (5) | `string` | Manifest kind: `AgentBundle`, `AgentSetBundle`, `WorkflowBundle`, or `Plugin`. |
-| `state` (6) | `string` | `active`, `shadowed` (a bundle in a higher scope claims the id or namespace), `disabled`, `inactive` (unmet prerequisites), or `unreadable`. |
+| `state` (6) | `string` | `active`, `shadowed` (a bundle in a higher scope claims the id or namespace), `disabled`, `inactive` (unmet prerequisites), `failed` (this server could not load it), or `unreadable`. |
 | `enabled` (7) | `bool` | False after `SetBundleEnabled(false)` in this backend's profile. |
 | `removable` (8) | `bool` | `UninstallBundle` can remove it (not first-party). |
 | `description` (9) | `string` | Manifest description, if any. |
 | `prepared_digest` (10) | `string` | Prepared bundle digest; empty when unreadable. |
-| `error` (11) | `string` | Why the bundle is unreadable or inactive. Empty otherwise. |
+| `error` (11) | `string` | Why the bundle is unreadable, inactive or failed. Empty otherwise. |
 | `components` (12) | `BundleComponents` |  |
 
 ### `BundleComponents`
@@ -4444,7 +4444,7 @@ clears the existing roots. The same validation as for creation applies.
 |---|---|---|
 | `session` (1) | `string` | Session identifier. |
 | `title` (2) | `optional string` | New title when set. |
-| `model` (3) | `optional string` | New model reference string when set. |
+| `model` (3) | `optional string` | New model reference string when set. An explicitly empty value clears the session override. |
 | `agent` (4) | `optional string` | New agent name when set. |
 | `background` (5) | `optional bool` | New background flag when set. |
 | `permission_mode` (6) | `optional string` | New permission mode for the whole session tree. Accepts the IDs from `ListPermissionModes` and the aliases `manual` (`default`) and `yolo`, `danger`, `bypassPermissions` (`bypass`); responses report the canonical ID. Unknown or unavailable modes are rejected with `invalid_argument`. Switching to `bypass`, `accept_edits`, or `dont_ask` re-decides the tree's pending permission asks under the new mode; explicit `deny` rules still apply unless `bypass_ignores_deny` is set. |

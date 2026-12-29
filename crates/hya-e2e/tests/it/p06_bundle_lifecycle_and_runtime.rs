@@ -1107,7 +1107,7 @@ async fn example_mini_agents_task_and_code_mode() {
             text_step("CHILD_OK"),
             text_step("PARENT_DONE"),
             tool_step(
-                "code-mode__run",
+                "repl-mode__run",
                 json!({
                     "script": "const r = await agent({ agent: 'hya-bare', prompt: 'Reply CODE_MODE_CHILD_OK.' }); return { status: r.status, report: r.report, session: r.session };"
                 }),
@@ -1133,18 +1133,18 @@ async fn example_mini_agents_task_and_code_mode() {
         offered_tools(&requests[0]),
         [
             "bash",
-            "code-mode__run",
             "edit",
             "grep",
             "job",
             "read",
+            "repl-mode__run",
             "rewrite",
             "skill",
             "task",
             "todo",
             "write",
         ],
-        "bare+with_tools offers the standard tools, code-mode__run, and the example's `task`"
+        "bare+with_tools offers the standard tools, repl-mode__run, and the example's `task`"
     );
     // A turn with `task` is told that its scripts can run child agents.
     assert!(requests[0].to_string().contains("agents.run"));

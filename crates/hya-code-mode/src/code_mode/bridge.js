@@ -1,15 +1,43 @@
-(enqueue, emit, args, schemas, names, namespaces, agentRun) => {
+// Installed once per VM. Scripts can change any built-in, so the ones used here are kept.
+(enqueue, emit) => {
   const { parse, stringify } = JSON;
   const ScriptError = Error;
   const HostPromise = Promise;
-  const pending = new Map();
-  const asyncCalls = new Map();
+  const HostMap = Map;
+  const HostSet = Set;
+  const { create, defineProperty, freeze, keys, values: valuesOf } = Object;
+  const { isArray } = Array;
+  const { isInteger } = Number;
+  const { log, max } = Math;
+  const host = globalThis;
+  // The script that is running, or 0 after its end.
+  let call = 0;
+  let agentRun = false;
+  let allTools = [];
+  let schemas = [];
+  let names = [];
+  let namespaces = [];
+  let docs = [];
+  let freq = new HostMap();
+  let avg = 0;
+  let canonical = new HostMap();
+  let catalog = new HostMap();
+  const pending = new HostMap();
+  const asyncCalls = new HostMap();
   const insert = pending.set.bind(pending);
   const remove = pending.delete.bind(pending);
   const get = pending.get.bind(pending);
-  const JS = "code-mode-script.js";
-  const stackLine = /code-mode-script\.js:(\d+)/;
-  const locate = stackLine.exec.bind(stackLine);
+  const frames = /hya-script-(\d+)\.js:(\d+)/g;
+  // The line of the running script, or 0 when only code from an earlier one is on the stack.
+  const locate = (stack) => {
+    let found = false;
+    frames.lastIndex = 0;
+    for (let m; (m = frames.exec(stack)); ) {
+      if (+m[1] === call) return +m[2];
+      found = true;
+    }
+    return found ? 0 : undefined;
+  };
 
   const norm = (s) => s.trim().toLowerCase().replace(/-/g, "_");
   const tokens = (s) => {
@@ -23,33 +51,35 @@
     return out;
   };
   const argText = (v, out) => {
-    if (Array.isArray(v)) { v.forEach((x) => argText(x, out)); return; }
+    if (isArray(v)) { v.forEach((x) => argText(x, out)); return; }
     if (!v || typeof v !== "object") return;
-    if (v.properties && typeof v.properties === "object") out.push(...Object.keys(v.properties));
+    if (v.properties && typeof v.properties === "object") out.push(...keys(v.properties));
     if (typeof v.description === "string") out.push(v.description);
-    if (Array.isArray(v.enum)) out.push(...v.enum.filter((x) => typeof x === "string"));
-    Object.values(v).forEach((x) => argText(x, out));
+    if (isArray(v.enum)) out.push(...v.enum.filter((x) => typeof x === "string"));
+    valuesOf(v).forEach((x) => argText(x, out));
   };
   const summary = (d) => {
     const first = d.trim().split("\n\n")[0].replace(/\s+/g, " ");
     return first.length > 300 ? first.slice(0, 300) + "…" : first;
   };
-  const freq = new Map();
-  const docs = schemas.map((s, i) => {
-    const parts = [s.name, s.description];
-    argText(s.input_schema, parts);
-    const terms = new Map();
-    let len = 0;
-    for (const t of parts.flatMap(tokens)) { terms.set(t, (terms.get(t) ?? 0) + 1); len++; }
-    for (const t of terms.keys()) freq.set(t, (freq.get(t) ?? 0) + 1);
-    const nsIdx = s.name.lastIndexOf("__");
-    const ns = nsIdx >= 0 ? norm(s.name.slice(0, nsIdx)) : null;
-    const loc = norm(nsIdx >= 0 ? s.name.slice(nsIdx + 2) : s.name);
-    const exact = [norm(s.name), norm(names[i])];
-    if (loc.includes("_")) exact.push(loc);
-    return { terms, len, exact, ns, hit: { name: s.name, description: summary(s.description) } };
-  });
-  const avg = docs.reduce((a, d) => a + d.len, 0) / Math.max(docs.length, 1);
+  const index = () => {
+    freq = new HostMap();
+    docs = schemas.map((s, i) => {
+      const parts = [s.name, s.description];
+      argText(s.input_schema, parts);
+      const terms = new HostMap();
+      let len = 0;
+      for (const t of parts.flatMap(tokens)) { terms.set(t, (terms.get(t) ?? 0) + 1); len++; }
+      for (const t of terms.keys()) freq.set(t, (freq.get(t) ?? 0) + 1);
+      const nsIdx = s.name.lastIndexOf("__");
+      const ns = nsIdx >= 0 ? norm(s.name.slice(0, nsIdx)) : null;
+      const loc = norm(nsIdx >= 0 ? s.name.slice(nsIdx + 2) : s.name);
+      const exact = [norm(s.name), norm(names[i])];
+      if (loc.includes("_")) exact.push(loc);
+      return { terms, len, exact, ns, hit: { name: s.name, description: summary(s.description) } };
+    });
+    avg = docs.reduce((a, d) => a + d.len, 0) / max(docs.length, 1);
+  };
   const inNs = (d, w) => d.ns !== null && (d.ns === w || (d.ns.startsWith("mcp__") && d.ns.slice(5) === w));
 
   const display = (value) =>
@@ -57,16 +87,16 @@
   const schedule = (kind, name, input) => {
     // Queued arguments and results live outside the sandbox memory limit.
     if (pending.size >= 10000) throw new ScriptError("too many unfinished calls (10000); is an `await` missing?");
-    const site = locate(new ScriptError().stack);
-    if (!site) throw new ScriptError("could not locate the script call site");
+    if (!call) throw new ScriptError("the script that made this call has ended");
+    // After an `await`, code from an earlier script has no caller on the stack.
+    const line = locate(new ScriptError().stack) ?? 0;
     const raw = stringify(input);
     if (raw === undefined) parse("undefined");
-    const seq = enqueue(kind, name, +site[1], raw);
-    const promise = new HostPromise((resolve, reject) => insert(seq, [resolve, reject, +site[1]]));
+    const seq = enqueue(kind, name, line, raw);
+    const promise = new HostPromise((resolve, reject) => insert(seq, [resolve, reject, line]));
     return { seq, promise };
   };
   const invoke = (kind, name) => (input) => schedule(kind, name, input).promise;
-  const canonical = new Map(schemas.flatMap(({ name }, i) => [[names[i], name], [name, name]]));
   const resolve = (method, name) => {
     const tool = canonical.get(name);
     if (tool === undefined) throw new TypeError(`tools.${method}: unknown tool \`${String(name)}\``);
@@ -78,22 +108,28 @@
     : (async () => resolve("call", name))();
   const callAsync = (name, input) => {
     const { seq, promise } = schedule("tool", resolve("call_async", name), input);
-    const handle = `code-mode-call:${seq}`;
+    const handle = `script-call:${call}:${seq}`;
     asyncCalls.set(handle, promise);
     return handle;
   };
   const getResult = async (handle) => {
     if (!asyncCalls.has(handle)) {
-      throw new TypeError("tools.get_result needs a handle returned by tools.call_async");
+      throw new TypeError("tools.get_result needs a handle that tools.call_async returned in this script; a call is stopped when its script ends");
     }
     return asyncCalls.get(handle);
   };
-  const catalog = new Map(schemas.map(({ name, description, declaration }) => [name, { name, description, declaration }]));
-  const describeTool = catalog.get.bind(catalog);
+  const artifact = (body, mediaType = "text/plain") => {
+    if (typeof body !== "string") throw new TypeError("artifact body must be a string");
+    if (typeof mediaType !== "string" || mediaType.trim() === "") {
+      throw new TypeError("artifact media type must be a non-empty string");
+    }
+    return schedule("artifact", "artifact", {body, media_type: mediaType}).promise;
+  };
+  const describeTool = (name) => catalog.get(name);
   const searchTools = (query, options) => {
     const { limit = 8, namespace } = options ?? {};
     if (typeof query !== "string" || query.trim() === "") throw new TypeError("searchTools needs a non-empty query string");
-    if (!Number.isInteger(limit) || limit <= 0) throw new TypeError("searchTools limit must be a positive integer");
+    if (!isInteger(limit) || limit <= 0) throw new TypeError("searchTools limit must be a positive integer");
     if (namespace !== undefined && typeof namespace !== "string") throw new TypeError("searchTools namespace must be a string");
     const want = namespace !== undefined ? norm(namespace) : null;
     const ok = (i) => want === null || inNs(docs[i], want);
@@ -101,7 +137,7 @@
     for (const w of query.split(/[\s,]+/).map(norm)) {
       for (let i = 0; i < docs.length; i++) if (ok(i) && docs[i].exact.includes(w) && !ranked.includes(i)) ranked.push(i);
     }
-    const qTerms = [...new Set(tokens(query))];
+    const qTerms = [...new HostSet(tokens(query))];
     const scored = [];
     for (let i = 0; i < docs.length; i++) {
       if (!ok(i) || ranked.includes(i)) continue;
@@ -110,7 +146,7 @@
         const tf = docs[i].terms.get(t);
         if (!tf) continue;
         const df = freq.get(t);
-        const idf = Math.log(1 + (docs.length - df + 0.5) / (df + 0.5));
+        const idf = log(1 + (docs.length - df + 0.5) / (df + 0.5));
         sc += (idf * tf * 2.2) / (tf + 1.2 * (0.25 + (0.75 * docs[i].len) / avg));
       }
       if (sc > 0) scored.push([i, sc]);
@@ -129,31 +165,49 @@
     const meta = namespaces.find((n) => n.name === prefix);
     return { ...(meta ?? { name: prefix }), tools: ms.map((i) => docs[i].hit) };
   };
-  // A real tool that has a helper's name keeps it.
-  const tools = Object.assign(Object.create(null), {
-    search: searchTools,
-    call: callTool,
-    call_async: callAsync,
-    get_result: getResult,
-  });
-  for (const [id, name] of canonical) tools[id] = invoke("tool", name);
-  Object.assign(globalThis, {
-    args,
-    tools,
-    ALL_TOOLS: schemas.map(({ name, description }) => ({ name, description })),
-    describeTool,
-    searchTools,
-    describeNamespace,
-    models: { classify: invoke("classify", "models.classify") },
-    text: (value) => emit(false, display(value)),
-    console: { log: (...values) => emit(true, values.map(display).join(" ")) },
-  });
-  if (agentRun) {
-    const run = invoke("agent", "agents.run");
-    Object.assign(globalThis, { agent: run, agents: { run } });
-  }
+  const tools = create(null);
+  const fix = (name, value) => defineProperty(host, name, { value, enumerable: true });
+  const set = (name, value) => defineProperty(host, name, { value, writable: true, enumerable: true, configurable: true });
+  fix("tools", tools);
+  fix("describeTool", describeTool);
+  fix("searchTools", searchTools);
+  fix("describeNamespace", describeNamespace);
+  fix("artifact", artifact);
+  fix("models", freeze({ classify: invoke("classify", "models.classify") }));
+  fix("text", (value) => emit(false, display(value)));
+  fix("console", freeze({ log: (...values) => emit(true, values.map(display).join(" ")) }));
+  defineProperty(host, "ALL_TOOLS", { get: () => allTools, enumerable: true });
+  const run = invoke("agent", "agents.run");
+  const agents = freeze({ run });
 
-  return (seq, ok, value) => {
+  const load = (nextSchemas, nextNames, nextNamespaces, nextAgentRun) => {
+    [schemas, names, namespaces, agentRun] = [nextSchemas, nextNames, nextNamespaces, nextAgentRun];
+    index();
+    canonical = new HostMap(schemas.flatMap(({ name }, i) => [[names[i], name], [name, name]]));
+    catalog = new HostMap(schemas.map(({ name, description, declaration }) => [name, { name, description, declaration }]));
+    allTools = schemas.map(({ name, description }) => ({ name, description }));
+    // The object stays the same, so a script can keep it.
+    for (const name of keys(tools)) delete tools[name];
+    // A real tool that has a helper's name keeps it.
+    tools.search = searchTools;
+    tools.call = callTool;
+    tools.call_async = callAsync;
+    tools.get_result = getResult;
+    for (const [id, name] of canonical) tools[id] = invoke("tool", name);
+  };
+  const begin = (nextCall, args, declared) => {
+    call = nextCall;
+    set("args", args);
+    if (agentRun) {
+      set("agent", run);
+      set("agents", agents);
+    } else {
+      delete host.agent;
+      delete host.agents;
+    }
+    for (const name of declared) if (!(name in host)) set(name, undefined);
+  };
+  const settle = (seq, ok, value) => {
     const [resolve, reject, line] = get(seq);
     remove(seq);
     if (ok) {
@@ -161,9 +215,15 @@
     } else {
       const error = new ScriptError(value.error.message);
       error.error = value.error;
-      error.stack = `    at ${JS}:${line}`;
+      error.stack = line ? `    at hya-script-${call}.js:${line}` : "";
       reject(error);
       return error;
     }
   };
+  const end = () => {
+    call = 0;
+    pending.clear();
+    asyncCalls.clear();
+  };
+  return { load, begin, settle, end };
 }

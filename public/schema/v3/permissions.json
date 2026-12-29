@@ -6,19 +6,28 @@
       "const": 1
     },
     "default_mode": {
-      "enum": [
-        "default",
-        "manual",
-        "accept_edits",
-        "acceptEdits",
-        "auto_edits",
-        "plan",
-        "dont_ask",
-        "dontAsk",
-        "bypass",
-        "bypassPermissions",
-        "yolo",
-        "danger"
+      "anyOf": [
+        {
+          "enum": [
+            "default",
+            "manual",
+            "accept_edits",
+            "acceptEdits",
+            "auto_edits",
+            "plan",
+            "dont_ask",
+            "dontAsk",
+            "bypass",
+            "bypassPermissions",
+            "yolo",
+            "danger"
+          ]
+        },
+        {
+          "description": "Auto, or a bundle mode as <bundle-id>/<mode-id>",
+          "type": "string",
+          "pattern": "^([Aa]uto|[^/\\s]+/[^/\\s]+/[^/\\s]+)$"
+        }
       ],
       "default": null
     },
@@ -103,19 +112,28 @@
       "additionalProperties": false,
       "properties": {
         "default_mode": {
-          "enum": [
-            "default",
-            "manual",
-            "accept_edits",
-            "acceptEdits",
-            "auto_edits",
-            "plan",
-            "dont_ask",
-            "dontAsk",
-            "bypass",
-            "bypassPermissions",
-            "yolo",
-            "danger"
+          "anyOf": [
+            {
+              "enum": [
+                "default",
+                "manual",
+                "accept_edits",
+                "acceptEdits",
+                "auto_edits",
+                "plan",
+                "dont_ask",
+                "dontAsk",
+                "bypass",
+                "bypassPermissions",
+                "yolo",
+                "danger"
+              ]
+            },
+            {
+              "description": "Auto, or a bundle mode as <bundle-id>/<mode-id>",
+              "type": "string",
+              "pattern": "^([Aa]uto|[^/\\s]+/[^/\\s]+/[^/\\s]+)$"
+            }
           ],
           "default": null
         },
@@ -184,19 +202,28 @@
           ]
         },
         "default_mode": {
-          "enum": [
-            "default",
-            "manual",
-            "accept_edits",
-            "acceptEdits",
-            "auto_edits",
-            "plan",
-            "dont_ask",
-            "dontAsk",
-            "bypass",
-            "bypassPermissions",
-            "yolo",
-            "danger"
+          "anyOf": [
+            {
+              "enum": [
+                "default",
+                "manual",
+                "accept_edits",
+                "acceptEdits",
+                "auto_edits",
+                "plan",
+                "dont_ask",
+                "dontAsk",
+                "bypass",
+                "bypassPermissions",
+                "yolo",
+                "danger"
+              ]
+            },
+            {
+              "description": "Auto, or a bundle mode as <bundle-id>/<mode-id>",
+              "type": "string",
+              "pattern": "^([Aa]uto|[^/\\s]+/[^/\\s]+/[^/\\s]+)$"
+            }
           ],
           "default": null
         },

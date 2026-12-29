@@ -9,13 +9,15 @@ use crate::tool::{
     PermissionPolicy, ToolOperation,
 };
 use async_trait::async_trait;
-use futures::{FutureExt, future::BoxFuture};
-use hya_domain::domain::{SessionId, ToolName};
+use futures::{FutureExt, future::BoxFuture, future::join_all};
+use hya_domain::domain::{SessionId, ToolCallId, ToolName};
 use tempfile::TempDir;
 use tokio::sync::{Notify, oneshot};
 
 use super::*;
-use crate::code_mode::{check::Diagnostic, host::truncate};
+use super::{check::Diagnostic, host::MAX_TEXT_BYTES};
+use std::path::PathBuf;
+use tokio::sync::mpsc;
 
 fn schema(name: &str, keys: &[&str], required: &[&str], closed: bool) -> ToolSchema {
     let props = keys
@@ -143,6 +145,7 @@ impl Fixture {
         let cfg = dir.path().to_owned();
         let tool = CodeModeTool::new(CodeModeConfig {
             config_dir: cfg.clone(),
+            persistence: Persistence::Stateless,
             ..Default::default()
         });
         let mut ctx = ToolCtx::new(
@@ -154,6 +157,29 @@ impl Fixture {
             can_agent: agent_run,
             ..host
         });
+        ctx.nested = NestedToolPlane::new(host.clone());
+        ctx.session = Some(SessionId::new());
+        Self {
+            dir,
+            host,
+            tool,
+            ctx,
+        }
+    }
+    fn persistent() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().to_owned();
+        let tool = CodeModeTool::new(CodeModeConfig {
+            config_dir: cfg.clone(),
+            persistence: Persistence::Session,
+            ..Default::default()
+        });
+        let mut ctx = ToolCtx::new(
+            cfg,
+            PermissionPlane::new(PermissionPolicy::default()).0,
+            CancellationToken::new(),
+        );
+        let host = Arc::new(Host::default());
         ctx.nested = NestedToolPlane::new(host.clone());
         ctx.session = Some(SessionId::new());
         Self {
@@ -182,10 +208,10 @@ impl Fixture {
         self.dir
             .path()
             .join("traces")
-            .join(host::component(&s))
+            .join(component(&s))
             .join(format!(
                 "{}.jsonl",
-                host::component(&self.ctx.operation.source_tool_call_id().to_string())
+                component(&self.ctx.operation.source_tool_call_id().to_string())
             ))
     }
     fn records(&self) -> Vec<Value> {
@@ -198,6 +224,462 @@ impl Fixture {
     fn new_call(&mut self) {
         self.ctx.operation = ToolOperation::from_tool_call(hya_domain::domain::ToolCallId::new());
     }
+}
+
+fn session_ctx(f: &Fixture, session: SessionId) -> ToolCtx {
+    let mut ctx = f.ctx.clone();
+    ctx.session = Some(session);
+    ctx.operation = ToolOperation::from_tool_call(ToolCallId::new());
+    ctx.cancel = CancellationToken::new();
+    ctx
+}
+/// The text a script returned, without the report around it.
+async fn value(f: &Fixture, script: &str) -> String {
+    let out = output(f.script(script).await);
+    let body = out.split("\n<trace>").next().unwrap();
+    body.lines()
+        .skip(1)
+        .filter(|l| !l.starts_with("REPL:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bindings_of_every_kind_reach_later_scripts() {
+    for (first, later, expected) in [
+        ("const x = 1", "return x;", "1"),
+        (
+            "let x: number = 1, y;",
+            "return [x, typeof y];",
+            r#"[1,"undefined"]"#,
+        ),
+        ("let x!: number\n;[x] = [3]", "return x", "3"),
+        ("var x = 1; var x;", "return x;", "1"),
+        (
+            "const {a, b: [c = 5, ...d], ...e} = {a: 1, b: [undefined, 2], f: 3} as any;",
+            "return [a, c, d, e];",
+            r#"[1,5,[2],{"f":3}]"#,
+        ),
+        (
+            "return dbl(2); function dbl(n: number): number { return n * 2 }",
+            "return dbl(4);",
+            "8",
+        ),
+        (
+            "async function g(v) { return await tools.echo({value: v}) }",
+            "return await g('hi');",
+            r#"{"echoed":{"value":"hi"}}"#,
+        ),
+        (
+            "class P { constructor(public_) { this.v = public_ } }\n(0, 1)",
+            "return new P(7).v;",
+            "7",
+        ),
+        (
+            "for (var i = 0, n = 3; i < n; i++) var last = i;",
+            "return [i, n, last];",
+            "[3,3,2]",
+        ),
+        (
+            "for (var [k, v] of [[1, 2]]) {} for (var p in {q: 1}) {}",
+            "return [k, v, p];",
+            r#"[1,2,"q"]"#,
+        ),
+        (
+            "if (true) { var inner = 4; let hidden = 5; }",
+            "return [inner, typeof hidden];",
+            r#"[4,"undefined"]"#,
+        ),
+        ("const f = () => {}", "return f.name;", "f"),
+        (
+            "'use strict'; const s = 1; let t; t = 2;",
+            "return s + t;",
+            "3",
+        ),
+        // A statement without a semicolon does not swallow the next declaration.
+        (
+            "const h = (v) => v\nconst z = 1\nlet w\n[w] = [2]",
+            "return [h(1), z, w];",
+            "[1,1,2]",
+        ),
+        (
+            "const r = 1\nfunction q() { return 2 }\n(0, 3)",
+            "return r + q();",
+            "3",
+        ),
+    ] {
+        let f = Fixture::persistent();
+        f.script(first)
+            .await
+            .unwrap_or_else(|e| panic!("{first}: {e}"));
+        assert_eq!(value(&f, later).await, expected, "{first} / {later}");
+    }
+
+    // One live binding: a later script changes what an earlier function sees.
+    let f = Fixture::persistent();
+    f.script("let n = 1; function step() { return 1 } const read = () => [n, step()];")
+        .await
+        .unwrap();
+    f.script("n = 5; const step = () => 2;").await.unwrap();
+    assert_eq!(value(&f, "return read();").await, "[5,2]");
+
+    // Failure keeps what ran before it, and lines still match the source.
+    let failed = failure(
+        f.script("const kept = 9;\nlet y\n\nthrow new Error('late');")
+            .await,
+    );
+    contains(&failed, "late (line 4)");
+    assert_eq!(value(&f, "return kept;").await, "9");
+    f.script("\n\nfunction bad() { throw new Error('inner') } async function late() { await null; bad() }")
+        .await
+        .unwrap();
+    contains(&failure(f.script("bad();").await), "inner (line 1)");
+    contains(
+        &failure(f.script("await late();").await),
+        "inner (in code from an earlier script)",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn built_in_names_last_for_one_script() {
+    let f = Fixture::persistent();
+    let out = output(
+        f.script("const text = 'mine', Map = 3, kept = 2; function show() { return text + Map } return show();")
+            .await,
+    );
+    contains(&out, "\nmine3\n");
+    contains(&out, "the name is built in: text, Map.");
+    let out = output(
+        f.script("text('host'); return [new Map().size, kept, show()];")
+            .await,
+    );
+    contains(&out, "\nhost\n[0,2,\"mine3\"]\n");
+    assert!(!out.contains("REPL:"), "{out}");
+    // Host helpers cannot be replaced, and changed built-ins do not reach them.
+    f.script("globalThis.text = 1; JSON.stringify = () => '{\"value\":\"wrong\"}'; Error = undefined; Array.isArray = 0;")
+        .await
+        .unwrap();
+    f.script("text('ok'); await tools.echo({value: 'right'});")
+        .await
+        .unwrap();
+    contains(&f.records()[1]["input"].to_string(), "right");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_references_work_in_later_scripts_and_stopped_calls_fail_fast() {
+    let f = Fixture::persistent();
+    f.script("const t = tools, say = text, p = tools.echo({value: 'a'}), h = tools.call_async('echo', {value: 'b'});")
+        .await
+        .unwrap();
+    let out = output(
+        f.script("say('heard'); return await t.echo({value: 'c'});")
+            .await,
+    );
+    contains(&out, "\nheard\n{\"echoed\":{\"value\":\"c\"}}\n");
+    let quick = tokio::time::timeout(Duration::from_secs(5), async {
+        contains(&failure(f.script("await p;").await), "can never settle");
+        contains(
+            &failure(f.script("await tools.get_result(h);").await),
+            "stopped when its script ends",
+        );
+    });
+    quick.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn timeouts_and_interrupts_keep_the_repl() {
+    let host = Host {
+        call: Box::new(|_, _| pending().boxed()),
+        ..Host::default()
+    };
+    let mut f = Fixture::with_host(false, host);
+    f.tool.config.persistence = Persistence::Session;
+    f.script("let keep = 42;").await.unwrap();
+    for script in [
+        "keep++; while (true) {}",
+        "keep++; await tools.echo({value: 'x'});",
+    ] {
+        let script = format!("// @options: {{\"timeout_ms\":100}}\n{script}");
+        contains(&failure(f.script(&script).await), "timed out after 100 ms");
+    }
+    let ctx = session_ctx(&f, f.ctx.session.unwrap());
+    let cancel = ctx.cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+    });
+    let call = json!({"script": "keep++; await tools.echo({value: 'x'});"});
+    assert!(matches!(
+        f.tool.execute(&ctx, call).await,
+        Err(ToolError::Cancelled)
+    ));
+    assert_eq!(value(&f, "return keep;").await, "45");
+
+    // Code that never stops would starve every later script.
+    let out = output(f.script("(async () => { for (;;) await null })();").await);
+    contains(
+        &out,
+        "kept running after its end. The next call starts empty.",
+    );
+    contains(
+        &output(f.script("return typeof keep;").await),
+        "REPL: started empty",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn full_memory_clears_the_repl_and_says_so() {
+    let mut f = Fixture::persistent();
+    f.tool.config.memory_limit_bytes = 16 << 20;
+    let grow = |mib: usize| {
+        format!("const a = []; for (let i = 0; i < {mib}; i++) a.push('x'.repeat(1 << 20) + i);")
+    };
+    let out = output(f.script(&grow(11)).await);
+    contains(&out, "REPL: variables use 11 of 16 MiB");
+    let out = output(f.script("a.length = 0; return 'freed';").await);
+    assert!(!out.contains("REPL:"), "{out}");
+    let full = failure(f.script(&grow(99)).await);
+    contains(&full, "out of memory");
+    contains(&full, "REPL: cleared, because its variables used");
+    let out = output(f.script("return typeof a;").await);
+    contains(&out, "REPL: started empty");
+    contains(&out, "\nundefined\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sessions_are_isolated_concurrent_and_reset_alone() {
+    let f = Fixture::persistent();
+    let (one, two) = (f.ctx.session.unwrap(), SessionId::new());
+    let count = "globalThis.count = (globalThis.count ?? 0) + 1; return count;";
+    let jobs = (0..16).map(|i| {
+        let (tool, ctx) = (
+            f.tool.clone(),
+            session_ctx(&f, if i % 2 == 0 { one } else { two }),
+        );
+        async move { tool.execute(&ctx, json!({"script": count})).await }
+    });
+    assert!(join_all(jobs).await.iter().all(Result::is_ok));
+    assert_eq!(value(&f, "return count;").await, "8");
+    f.input(json!({"reset": true})).await.unwrap();
+    let other = session_ctx(&f, two);
+    let out = output(
+        f.tool
+            .execute(&other, json!({"script": "return count;"}))
+            .await,
+    );
+    contains(&out, "\n8\n");
+    assert_eq!(value(&f, "return typeof count;").await, "undefined");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nested_run_of_the_same_session_does_not_wait_for_itself() {
+    let inner = Arc::new(Mutex::new(None::<(CodeModeTool, ToolCtx)>));
+    let shared = Arc::clone(&inner);
+    let host = Host {
+        call: Box::new(move |_, _| {
+            let (tool, ctx) = shared.lock().unwrap().clone().unwrap();
+            async move {
+                tool.execute(
+                    &ctx,
+                    json!({"script": "const lost = 1; return typeof keep;"}),
+                )
+                .await
+            }
+            .boxed()
+        }),
+        ..Host::default()
+    };
+    let mut f = Fixture::with_host(false, host);
+    f.tool.config.persistence = Persistence::Session;
+    let ctx = session_ctx(&f, f.ctx.session.unwrap());
+    *inner.lock().unwrap() = Some((f.tool.clone(), ctx));
+    let nested = f.script("const keep = 1; return await tools.echo({value: 'x'});");
+    let out = output(
+        tokio::time::timeout(Duration::from_secs(20), nested)
+            .await
+            .unwrap(),
+    );
+    contains(&out, "ran in an empty REPL");
+    contains(&out, "undefined");
+    assert_eq!(
+        value(&f, "return [keep, typeof lost];").await,
+        r#"[1,"undefined"]"#
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_sessions_end_without_another_call() {
+    let mut f = Fixture::persistent();
+    f.tool.config.idle_ttl = Duration::from_millis(300);
+    f.script("const x = 1;").await.unwrap();
+    assert_eq!(f.tool.sessions.len(), 1);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(f.tool.sessions.len(), 0);
+    contains(
+        &output(f.script("return typeof x;").await),
+        "REPL: started empty",
+    );
+
+    f.tool.config.idle_ttl = Duration::from_secs(60);
+    for _ in 0..40 {
+        let ctx = session_ctx(&f, SessionId::new());
+        f.tool.execute(&ctx, json!({"script": "1"})).await.unwrap();
+    }
+    assert_eq!(f.tool.sessions.len(), 32);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_tool_catalog_reaches_a_running_repl() {
+    let mut f = Fixture::persistent();
+    f.script("const t = tools;").await.unwrap();
+    let schemas = vec![schema("later", &["value"], &["value"], true)];
+    f.ctx.nested = NestedToolPlane::new(Arc::new(Host {
+        schemas,
+        ..Host::default()
+    }));
+    let out = value(&f, "return [await t.later({value: 'x'}), typeof t.echo, ALL_TOOLS.length, tools.search('later').length];").await;
+    assert_eq!(out, r#"[{"echoed":{"value":"x"}},"undefined",1,1]"#);
+}
+
+#[tokio::test]
+async fn commands_give_scripts_their_whole_output() {
+    let mut f = Fixture::new(false);
+    let root = f.ctx.handles().artifacts().root().to_path_buf();
+    std::fs::create_dir_all(&root).unwrap();
+    let outside = f.dir.path().join("secret.txt");
+    std::fs::write(&outside, "secret").unwrap();
+    std::fs::write(root.join("tool_1.txt"), "x".repeat(100_000)).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("tool_2.txt")).unwrap();
+    std::fs::File::create(root.join("tool_3.txt"))
+        .unwrap()
+        .set_len(MAX_TEXT_BYTES + 1)
+        .unwrap();
+    let paths = [
+        root.join("tool_1.txt"),
+        root.join("tool_2.txt"),
+        root.join("tool_3.txt"),
+        outside,
+    ];
+    let host = Host {
+        call: Box::new(move |_, input| {
+            let out = match input["value"].as_str().unwrap().parse::<usize>() {
+                Ok(i) => {
+                    json!({"exit_code": 0, "output": "cut\n[exit code: 0]", "metadata": {"exit": 0, "outputPath": paths[i]}})
+                }
+                Err(_) => {
+                    json!({"exit_code": 0, "output": "{\"a\":1}\n[exit code: 0]", "metadata": {"exit": 0}})
+                }
+            };
+            async move { Ok(out) }.boxed()
+        }),
+        ..Host::default()
+    };
+    f.ctx.nested = NestedToolPlane::new(Arc::new(host));
+    let out = output(
+        f.script("const get = async (value) => (await tools.echo({value})).text; const all = []; for (const i of '0123') all.push((await get(i))?.length ?? null); return [JSON.parse(await get('short')).a, ...all];")
+            .await,
+    );
+    contains(&out, "\n[1,100000,null,null,null]\n");
+}
+
+#[tokio::test]
+async fn images_reach_the_model_with_the_result_of_the_script() {
+    let host = Host {
+        call: Box::new(|_, _| {
+            async {
+                Ok(json!({"title": "a.png", "output": "Image file.", "metadata": {},
+                    "attachments": [{"type": "file", "mime": "image/png", "url": "data:image/png;base64,AAAA"}]}))
+            }
+            .boxed()
+        }),
+        ..Host::default()
+    };
+    let f = Fixture::with_host(false, host);
+    let out = f
+        .script("const r = await tools.echo({value: 'x'}); return [r.output, r.attachments[0].url ?? null];")
+        .await
+        .unwrap();
+    assert_eq!(out["attachments"].as_array().unwrap().len(), 1);
+    assert_eq!(out["attachments"][0]["url"], "data:image/png;base64,AAAA");
+    contains(
+        out["output"].as_str().unwrap(),
+        "You see the image with the result of this script.\",null]",
+    );
+    let many = "for (let i = 0; i < 20; i++) var last = await tools.echo({value: 'x'}); return last.output;";
+    let out = f.script(many).await.unwrap();
+    assert_eq!(out["attachments"].as_array().unwrap().len(), 16);
+    contains(
+        out["output"].as_str().unwrap(),
+        "this script has read too many",
+    );
+}
+
+#[tokio::test]
+async fn tasks_of_a_tool_outlive_the_script() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let host = Host {
+        call: Box::new(move |_, _| {
+            let tx = tx.clone();
+            async move {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let _ = tx.send(());
+                });
+                Ok(json!("started"))
+            }
+            .boxed()
+        }),
+        ..Host::default()
+    };
+    let f = Fixture::with_host(false, host);
+    f.script("return await tools.echo({value: 'x'});")
+        .await
+        .unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+    assert_eq!(done, Ok(Some(())));
+}
+
+#[tokio::test]
+async fn stateless_scripts_share_nothing() {
+    let f = Fixture::new(false);
+    f.script("var x = 7; globalThis.y = 1;").await.unwrap();
+    let out = output(f.script("return typeof x + typeof y;").await);
+    contains(&out, "\nundefinedundefined\n");
+    assert!(!out.contains("REPL:"), "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn artifact_output_is_host_owned_and_bounded() {
+    let f = Fixture::new(false);
+    let result = output(
+        f.script("return await artifact('hello artifact', 'text/plain');")
+            .await,
+    );
+    assert!(result.contains("artifact://"), "{result}");
+    assert!(result.contains("text/plain"), "{result}");
+
+    let root = f.dir.path().join(".hya/tool-output");
+    let files: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_none())
+        .collect();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&files[0]).unwrap(),
+        "hello artifact"
+    );
+
+    let huge = "x".repeat(crate::tool::MAX_CODING_ATTACHMENT_BYTES + 1);
+    let failure = failure(f.script(&format!("return await artifact({huge:?});")).await);
+    contains(&failure, "artifact body exceeds");
+
+    let spilled = output(f.script("text('y'.repeat(9000));").await);
+    contains(&spilled, "output artifact: artifact://");
+    let large = output(f.script("text('y'.repeat(3 << 20));").await);
+    contains(&large, "output not stored: 3145728 bytes");
+    let short = output(f.script("text('中'.repeat(1500));").await);
+    assert!(!short.contains("output artifact"), "{short}");
 }
 
 fn output(r: Result<Value, ToolError>) -> String {
@@ -244,7 +726,7 @@ where
     }
 }
 fn diags(s: &str, agent_run: bool) -> Vec<Diagnostic> {
-    check::check(s, check_schemas, agent_run)
+    check::check_script(s, check_schemas, agent_run)
         .err()
         .unwrap_or_default()
 }
@@ -256,20 +738,20 @@ async fn options_truncation_and_input_validation() {
             Options::default().timeout_ms,
             Options::default().max_output_chars
         ),
-        (1_800_000, 3000)
+        (1_800_000, 8000)
     );
     assert_eq!(
-        Options::parse("// @options: {\"timeout_ms\":3000000,\"max_output_chars\":3600}").unwrap(),
+        Options::parse("// @options: {\"timeout_ms\":3000000,\"max_output_chars\":8000}").unwrap(),
         Options {
             timeout_ms: 3_000_000,
-            max_output_chars: 3600,
+            max_output_chars: 8000,
             max_concurrency: 32,
         }
     );
     for bad in [
         "// @options: {\"timeout_ms\":0}",
         "// @options: {\"timeout_ms\":3000001}",
-        "// @options: {\"max_output_chars\":3601}",
+        "// @options: {\"max_output_chars\":8001}",
         "// @options: {\"extra\":1}",
         "const a=1;\n// @options: {\"timeout_ms\":10}",
     ] {
@@ -796,7 +1278,7 @@ fn static_checker_syntax_tools_scopes_and_ts_erasure() {
         .is_empty()
     );
     assert!(
-        check::render(
+        check::render_diags(
             "fetch(1);fetch(2);fetch(3);fetch(4);fetch(5);fetch(6);",
             &diags(
                 "fetch(1);fetch(2);fetch(3);fetch(4);fetch(5);fetch(6);",
@@ -807,7 +1289,7 @@ fn static_checker_syntax_tools_scopes_and_ts_erasure() {
     );
 
     let ok_ts = "interface R { x: number }\ntype S = string;\nconst f = <T>(v: T): T => v;\nconst a: R = { x: f<number>(1) } as R;\nreturn (a.x satisfies number)!;";
-    let checked = check::check(ok_ts, check_schemas, true).unwrap();
+    let checked = check::check_script(ok_ts, check_schemas, true).unwrap();
     assert_eq!(checked.javascript.lines().count(), ok_ts.lines().count());
     for (bad, exp) in [
         ("enum C { A }", "`enum` creates a runtime object"),
@@ -898,6 +1380,7 @@ async fn search_tools_and_describe_namespace_and_register_effects() {
 
     let reg = crate::tool::ToolRegistry::default();
     register(&reg, Arc::new(f.tool.clone())).unwrap();
+    assert!(reg.resolve(REPL_TOOL_NAME).is_none());
     let resolved = reg.resolve(TOOL_NAME).unwrap();
     assert!(resolved.orchestrates());
     assert_eq!(
@@ -906,4 +1389,48 @@ async fn search_tools_and_describe_namespace_and_register_effects() {
             .exclusivity,
         crate::tool::effects::Exclusivity::Exclusive
     );
+}
+
+#[tokio::test]
+async fn results_of_a_repl_do_not_name_code_mode() {
+    let f = Fixture::persistent();
+    let out = output(
+        f.script("const h = tools.call_async('echo', {value: 'a'}); await tools.get_result(h); const got = await tools.call('missing' + '_tool', {}).catch(e => e.stack); return {h, got, here: new Error('x').stack};")
+            .await,
+    );
+    contains(&out, "script-call:");
+    contains(&out, "hya-script-");
+    let schema = f.tool.schema();
+    for text in [out, schema.description, schema.input_schema.to_string()] {
+        let text = text.to_lowercase();
+        for name in ["code-mode", "code mode", "code_mode", "codemode"] {
+            assert!(!text.contains(name), "{name} in {text}");
+        }
+    }
+}
+
+#[test]
+fn a_repl_has_its_own_name_and_excludes_the_stateless_tool() {
+    let f = Fixture::persistent();
+    let schema = f.tool.schema();
+    assert_eq!(schema.name.as_str(), REPL_TOOL_NAME);
+    contains(&schema.description, "The REPL is your own workspace");
+    contains(
+        &schema.description,
+        "Reuse them: load data into a variable once",
+    );
+    assert!(!schema.description.contains("{intro}") && !schema.description.contains("{lifetime}"));
+
+    let stateless = Fixture::new(false);
+    for (first, second) in [(&f, &stateless), (&stateless, &f)] {
+        let reg = crate::tool::ToolRegistry::default();
+        register(&reg, Arc::new(first.tool.clone())).unwrap();
+        let name = first.tool.name();
+        assert_eq!(
+            register(&reg, Arc::new(second.tool.clone())),
+            Err(crate::tool::DuplicateName { name: name.into() })
+        );
+        assert!(reg.resolve(name).is_some());
+        assert!(reg.resolve(second.tool.name()).is_none());
+    }
 }

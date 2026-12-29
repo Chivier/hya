@@ -178,7 +178,6 @@ impl SessionEngine {
             Arc::clone(&router),
         );
         let mut scope = kernel::Scope {
-            watches: &self.workspace_watches,
             store: self.store(),
             emit: &emit,
             complete: Some(self),

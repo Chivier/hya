@@ -96,6 +96,10 @@ impl AppHostRuntime {
 
 impl ports::OfflineCatalogRead for AppHostRuntime {
     host_on! { self;
+        runtime_context() -> Option<HostRuntimeContext> {
+            if self.engine().ok().is_some_and(|e| e.is_pure_context()) { return Ok(None); }
+            crate::app::runtime::current_host_runtime_context(self.runtime_context.as_ref())
+        }
         bundle_config(bundle_id: &'a str) -> Value {
             let project = if let Some(engine) = self.engine.get().and_then(Weak::upgrade) {
                 let wd = &self.default_agent.workdir;
@@ -140,10 +144,6 @@ impl ports::OfflineCatalogRead for AppHostRuntime {
         get_bundle(id: &'a str) -> Option<Bundle> {
             let Ok(b) = self.on_host(async move { self.engine()?.bind_root_runtime(&self.default_agent.workdir).await.map_err(map_core) }).await else { return Ok(None); };
             Ok(b.bundle_catalog().bundles().iter().find(|x| x.identity().id == id).map(|b| crate::bundle::without_binary_payloads(b)))
-        }
-        runtime_context() -> Option<HostRuntimeContext> {
-            if self.engine().ok().is_some_and(|e| e.is_pure_context()) { return Ok(None); }
-            Ok(self.runtime_context.clone())
         }
     }
 }

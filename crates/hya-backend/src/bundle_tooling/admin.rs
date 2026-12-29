@@ -491,6 +491,12 @@ pub(crate) async fn set_enabled(
     id: &str,
     enabled: bool,
 ) -> Result<(), BundleControlError> {
+    if enabled && crate::bundle::installed::is_retired(id) {
+        return Err(BundleControlError::new(
+            BUNDLE_INVALID_REQUEST,
+            format!("{id} is retired and this version of Hya does not load it"),
+        ));
+    }
     open_registry()
         .await?
         .set_bundle_enabled(profile, id, enabled)

@@ -202,6 +202,47 @@ impl Inspection {
         headers
     }
 
+    /// Headers of a remote MCP server. A reference may follow an authentication
+    /// scheme, as in `Bearer ${TOKEN}`. Other literals can be secrets and are left out.
+    pub(super) fn mcp_headers<'a>(
+        &mut self,
+        path: &Path,
+        field: std::fmt::Arguments<'_>,
+        pairs: impl Iterator<Item = (&'a String, &'a str)>,
+    ) -> BTreeMap<String, String> {
+        let mut headers = BTreeMap::new();
+        for (name, raw) in pairs {
+            let whole = normalize_env_placeholder(raw, false);
+            // Claude also expands forms Hya has no reference for, as in `${VAR:-default}`.
+            let literal = is_allowed_literal_header_name(name) && !whole.contains("${");
+            let value = if is_hya_secret_ref(&whole) || literal {
+                Some(whole)
+            } else {
+                raw.trim().split_once(' ').and_then(|(scheme, rest)| {
+                    let reference = normalize_env_placeholder(rest, false);
+                    (["bearer", "basic", "token"].contains(&scheme.to_ascii_lowercase().as_str())
+                        && is_hya_secret_ref(&reference))
+                    .then(|| format!("{scheme} {reference}"))
+                })
+            };
+            if let Some(value) = value {
+                headers.insert(name.clone(), value);
+            } else {
+                self.unsupported(
+                    path.to_path_buf(),
+                    format!("{field}.{name}"),
+                    "header value omitted: it is a literal that can be a secret, or an expansion Hya does not support"
+                        .into(),
+                    Some(
+                        "Add it to `headers` of the imported `[mcp.<name>]`, with an `{env:VAR}` or `{file:...}` reference for the secret."
+                            .into(),
+                    ),
+                );
+            }
+        }
+        headers
+    }
+
     pub(super) fn report_keys(
         &mut self,
         path: &Path,

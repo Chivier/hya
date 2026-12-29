@@ -1,0 +1,55 @@
+---
+const { sidebar, entry } = Astro.locals.starlightRoute;
+const group = sidebar.find((item) =>
+  item.type === 'group' && item.entries.some((link) => link.type === 'link' && link.isCurrent)
+);
+---
+
+<div class="docs-path">
+  <button id="docs-menu" aria-label="Toggle navigation" aria-controls="starlight__sidebar"
+    popovertarget="starlight__sidebar" type="button">
+    <svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true" fill="none"
+      stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+      <path d="M3 5h14M3 10h14M3 15h14" />
+    </svg>
+    {group && <><span>{group.label}</span><span aria-hidden="true">›</span></>}
+    <span class="current" title={entry.data.title}>{entry.data.title}</span>
+  </button>
+</div>
+
+<script>
+  const menu = document.querySelector<HTMLButtonElement>('#docs-menu')!;
+  const pane = document.querySelector<HTMLElement>('#starlight__sidebar')!;
+  const desktop = matchMedia('(min-width: 72rem)');
+  const root = document.documentElement;
+
+  // Starlight removes its popover at 50rem. Keep it until the full three-column layout fits.
+  function syncLayout() {
+    root.removeAttribute('data-nav-hidden');
+    pane.removeAttribute('data-reopened');
+    if (desktop.matches) {
+      pane.popover = null;
+      menu.removeAttribute('popovertarget');
+      menu.setAttribute('aria-expanded', 'true');
+    } else {
+      pane.popover = 'auto';
+      menu.setAttribute('popovertarget', pane.id);
+      menu.removeAttribute('aria-expanded');
+    }
+  }
+  customElements.whenDefined('sl-sidebar-pane').then(() => {
+    syncLayout();
+    desktop.addEventListener('change', syncLayout);
+    matchMedia('(min-width: 50em)').addEventListener('change', () => {
+      // Run after Starlight's own breakpoint handler, regardless of listener order.
+      requestAnimationFrame(syncLayout);
+    });
+  });
+  menu.addEventListener('click', () => {
+    if (desktop.matches) {
+      const hidden = root.toggleAttribute('data-nav-hidden');
+      pane.toggleAttribute('data-reopened', !hidden);
+      menu.setAttribute('aria-expanded', String(!hidden));
+    }
+  });
+</script>

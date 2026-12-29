@@ -191,6 +191,56 @@ fn revoke_by_id_removes_a_rule_from_an_unresolvable_project() -> anyhow::Result<
 }
 
 #[test]
+fn headless_exec_selects_the_requested_permission_mode() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let home = home.path();
+    let base = ["--bare", "--model", "hya/offline", "exec"];
+    let out = success(
+        home,
+        &[&base[..], &["--permission-mode", "plan", "--json", "hello"]].concat(),
+    )?;
+    let modes: Vec<Value> = String::from_utf8(out.stdout)?
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["event"]["type"] == "session_permission_mode_set")
+        .map(|v| v["event"]["mode"].clone())
+        .collect();
+    assert_eq!(modes, [serde_json::json!("plan")]);
+
+    let absent = run(
+        home,
+        &[&base[..], &["--permission-mode", "auto", "hello"]].concat(),
+    )?;
+    assert!(!absent.status.success());
+    let stderr = String::from_utf8(absent.stderr)?;
+    assert!(
+        stderr.contains("permission mode is not available"),
+        "{stderr}"
+    );
+
+    let unknown = run(
+        home,
+        &[&base[..], &["--permission-mode", "nope", "hello"]].concat(),
+    )?;
+    assert!(!unknown.status.success());
+    let stderr = String::from_utf8(unknown.stderr)?;
+    assert!(stderr.contains("unknown permission mode"), "{stderr}");
+
+    let both = run(
+        home,
+        &[
+            &["--yolo"][..],
+            &base[..],
+            &["--permission-mode", "plan", "hello"],
+        ]
+        .concat(),
+    )?;
+    assert!(!both.status.success());
+    assert!(String::from_utf8(both.stderr)?.contains("conflicts with --yolo"));
+    Ok(())
+}
+
+#[test]
 fn headless_exec_obeys_trust_and_never_saves_the_override() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let home = home.path();

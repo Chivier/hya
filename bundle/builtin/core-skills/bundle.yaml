@@ -2,7 +2,7 @@ kind: Bundle
 schema_version: 2
 identity:
   id: hya/core-skills
-  version: "0.1.2"
+  version: "0.1.3"
   publisher: hya
 namespace: core-skills
 resources:

@@ -1,0 +1,81 @@
+<script>
+  const lookup = document.querySelector('#api-lookup');
+  if (lookup) {
+    const entries: { label: string; url: string }[] = [];
+    const methods = new Set<string>();
+    for (const group of document.querySelectorAll('.api-bindings')) {
+      const panel = group.querySelector<HTMLElement>('[data-tab="HTTP"]')!;
+      const service = group.getAttribute('data-label')!.replace(/ bindings$/, '');
+      for (const row of panel.querySelectorAll<HTMLTableRowElement>('tbody tr')) {
+        const name = service + '.' + row.cells[0].textContent!.trim();
+        methods.add(name);
+        entries.push({ label: name + ' · ' + row.cells[1].textContent,
+          url: row.querySelector('a')?.hash || '#' + panel.id });
+      }
+    }
+    for (const summary of document.querySelectorAll('.api-detail:not(#api-conventions) > summary')) {
+      const label = summary.textContent!;
+      if (!methods.has(label)) entries.push({ label, url: '#' + summary.parentElement!.id });
+    }
+
+    const input = document.createElement('input');
+    input.type = 'search';
+    input.placeholder = 'Find a method, route, message or enum';
+    input.setAttribute('aria-label', input.placeholder);
+    const results = document.createElement('div');
+    results.setAttribute('aria-live', 'polite');
+    lookup.append(input, results);
+    input.addEventListener('input', () => {
+      const query = input.value.trim().toLowerCase().replace(/^hya\.v2\./, '');
+      results.replaceChildren();
+      if (!query) return;
+      const matches = entries.filter(({ label }) => label.toLowerCase().includes(query));
+      if (!matches.length) results.textContent = 'No matches. Try a service name or a shorter path.';
+      for (const { label, url } of matches.slice(0, 12)) {
+        const a = document.createElement('a');
+        a.href = url;
+        a.textContent = label;
+        results.append(a);
+      }
+      if (matches.length > 12) results.append('Showing 12 of ' + matches.length + ' matches. Refine your search.');
+    });
+  }
+</script>
+
+<style is:global>
+  .sl-markdown-content:has(#api-lookup) {
+    & .api-index ul {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+      gap: 0.45rem 1rem;
+      list-style: none;
+      padding: 0;
+    }
+    & .api-index li { margin: 0; }
+    & #api-lookup input {
+      width: 100%;
+      font: inherit;
+      color: inherit;
+      background: var(--sl-color-bg);
+      border: 1px solid var(--sl-color-hairline);
+      padding: 0.6rem 0.85rem;
+      border-radius: 0.65rem;
+    }
+    & #api-lookup a { display: block; padding-block: 0.3rem; }
+    & #api-lookup, & .api-detail, & .docs-table :is(td, th) { overflow-wrap: anywhere; }
+    & .api-detail { scroll-margin-top: calc(var(--sl-nav-height) + var(--sl-mobile-toc-height, 0rem) + 1rem); }
+    & .api-detail > summary { font-family: var(--sl-font-mono); font-size: 0.94rem; }
+    & .docs-table table { table-layout: fixed; }
+    & .docs-table th:first-child { width: 29%; }
+    & .docs-table a { text-decoration: underline; text-underline-offset: 0.2em; }
+    @media (width < 36rem) {
+      & .docs-table :is(table, thead, tbody, tr, td, th) { display: block; margin: 0; }
+      & .docs-table thead { position: absolute; clip-path: inset(50%); }
+      & .docs-table td { padding: 0.22rem 0.5rem; border: 0; }
+      & .docs-table td:first-child { padding-top: 0.7rem; }
+      & .docs-table td:last-child { padding-bottom: 0.7rem; }
+      & [data-tab="Messages"] td:nth-child(2)::before { content: "Request: "; }
+      & [data-tab="Messages"] td:nth-child(3)::before { content: "Response: "; }
+    }
+  }
+</style>

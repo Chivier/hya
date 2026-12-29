@@ -337,11 +337,11 @@ async fn grpc_bundle_api_enforces_directory_header_host_and_relay_guards() {
 }
 
 #[derive(Default)]
-struct RecordingWorkflowApiHandler {
+struct RecordingBundleApiHandler {
     seen: Mutex<Vec<Option<std::path::PathBuf>>>,
 }
 
-impl hya_backend::engine::BundleApiProvider for RecordingWorkflowApiHandler {
+impl hya_backend::engine::BundleApiProvider for RecordingBundleApiHandler {
     fn request<'a>(
         &'a self,
         request: hya_backend::engine::BundleApiRequest,
@@ -355,14 +355,14 @@ impl hya_backend::engine::BundleApiProvider for RecordingWorkflowApiHandler {
             self.seen.lock().unwrap().push(scope);
             Ok(hya_backend::engine::BundleApiReply {
                 status: 200,
-                body: json!({ "workflows": [] }),
+                body: json!({ "items": [] }),
             })
         })
     }
 }
 
-async fn catalog_mcp_vcs_workflows_pty_and_runtime_schemas() {
-    let wf_api = Arc::new(RecordingWorkflowApiHandler::default());
+async fn catalog_mcp_vcs_bundle_api_pty_and_runtime_schemas() {
+    let item_api = Arc::new(RecordingBundleApiHandler::default());
     let mcp_control =
         crate::server::mcp_fixture::TestMcpControl::new(std::collections::BTreeMap::from([
             (
@@ -379,28 +379,28 @@ async fn catalog_mcp_vcs_workflows_pty_and_runtime_schemas() {
         ]))
         .await;
     let state = hello_state().await.with_mcp_control(mcp_control).build();
-    let wf_bundle = support::fixture_catalogs::catalog("hya/workflow");
-    let wf_catalog =
-        hya_backend::bundle::BundleCatalog::from_verified_catalogs(&[wf_bundle]).unwrap();
+    let item_bundle = support::fixture_catalogs::catalog("hya/network");
+    let item_catalog =
+        hya_backend::bundle::BundleCatalog::from_verified_catalogs(&[item_bundle]).unwrap();
     let agent_catalog =
-        Arc::new(hya_backend::engine::AgentCatalog::new(Arc::new(wf_catalog)).unwrap());
+        Arc::new(hya_backend::engine::AgentCatalog::new(Arc::new(item_catalog)).unwrap());
     let source = hya_backend::engine::RuntimeSource::new(
-        hya_backend::engine::RuntimeSourceId::bundle("hya/workflow"),
+        hya_backend::engine::RuntimeSourceId::bundle("hya/network"),
         [0; 32],
         Arc::new(()),
         Vec::new(),
     )
     .with_apis(
         vec![hya_backend::engine::SourceApi {
-            id: "list_workflows".to_owned(),
+            id: "list_items".to_owned(),
             method: hya_backend::engine::ApiMethod::Get,
             scope: hya_backend::engine::ApiScope::Global,
-            path: hya_backend::engine::ApiPathTemplate::parse("/workflows").unwrap(),
-            description: "List discovered workflow sources for a directory.".to_owned(),
+            path: hya_backend::engine::ApiPathTemplate::parse("/items").unwrap(),
+            description: "List items for a directory.".to_owned(),
             request_schema: None,
             response_schema: None,
         }],
-        wf_api.clone(),
+        item_api.clone(),
     );
     state
         .engine
@@ -450,19 +450,19 @@ async fn catalog_mcp_vcs_workflows_pty_and_runtime_schemas() {
     assert!(vcs["branch"].is_null() || vcs["branch"] == json!(""));
     assert!(vcs["files"].as_array().is_none_or(Vec::is_empty));
 
-    // Workflows scope forwarding + refusal of removed x-hya-directory header.
-    let _ = ok_get(&app, "/v2/bundles/hya%2Fworkflow/api/workflows").await;
-    let field_dir = std::env::temp_dir().join("hya-v2-list-workflows-field");
-    let wf_uri = format!(
-        "/v2/bundles/hya%2Fworkflow/api/workflows?directory={}",
+    // Bundle API scope forwarding + refusal of removed x-hya-directory header.
+    let _ = ok_get(&app, "/v2/bundles/hya%2Fnetwork/api/items").await;
+    let field_dir = std::env::temp_dir().join("hya-v2-list-items-field");
+    let item_uri = format!(
+        "/v2/bundles/hya%2Fnetwork/api/items?directory={}",
         enc(&field_dir.to_string_lossy())
     );
-    let _ = ok_get(&app, &wf_uri).await;
+    let _ = ok_get(&app, &item_uri).await;
     assert_eq!(
         send_raw(
             &app,
             Method::GET,
-            &wf_uri,
+            &item_uri,
             &[("x-hya-directory", "/anywhere")],
             Value::Null
         )
@@ -471,7 +471,7 @@ async fn catalog_mcp_vcs_workflows_pty_and_runtime_schemas() {
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        wf_api.seen.lock().unwrap().as_slice(),
+        item_api.seen.lock().unwrap().as_slice(),
         &[None, Some(field_dir)]
     );
 
@@ -1516,7 +1516,7 @@ async fn v2_api_core_suite_1() {
 
 #[tokio::test]
 async fn v2_api_core_suite_2() {
-    catalog_mcp_vcs_workflows_pty_and_runtime_schemas().await;
+    catalog_mcp_vcs_bundle_api_pty_and_runtime_schemas().await;
     pagination_preserves_contents_and_cursors().await;
     refresh_bundles_activates_only_the_named_session_tree().await;
     tui_hydrate_and_tail_before_message_pagination().await;

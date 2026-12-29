@@ -371,7 +371,97 @@ async fn steer_unknown_tool_continues_and_delivers_exactly_one_readable_artifact
         let projected = engine.read_projection_shared(s).await.unwrap();
         let row = projected.session.messages.iter().find(|m| m.id.to_string()==notice_id).unwrap();
         assert_eq!(row.role, Role::System);
+        for pure in [false, true] {
+            for cut in ["normal", "finished", "pending"] {
+                check_recovered_notice(&events, s, &agent, &id, notice, cut, pure).await;
+            }
+        }
     }).await.unwrap();
+}
+
+async fn check_recovered_notice(
+    events: &[hya_domain::domain::Envelope],
+    s: SessionId,
+    agent: &AgentSpec,
+    id: &str,
+    notice: &str,
+    cut: &str,
+    pure: bool,
+) {
+    use crate::store::SessionStore;
+    use hya_domain::domain::OwnerRunId;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.db");
+    let path = path.to_str().unwrap();
+    let finished = events
+        .iter()
+        .position(|e| {
+            matches!(&e.event,
+                Event::Extension { bundle, kind, .. } if bundle == BUNDLE && kind == "finished"
+            )
+        })
+        .unwrap();
+    let end = match cut {
+        "pending" => finished,
+        "finished" => finished + 1,
+        _ => events.len(),
+    };
+    let prefix = events[..end].iter().map(|e| e.event.clone()).collect();
+    SessionStore::connect(path)
+        .await
+        .unwrap()
+        .append_events(s, prefix)
+        .await
+        .unwrap();
+    let store = SessionStore::connect(path).await.unwrap();
+    let owner = OwnerRunId::new();
+    store.claim_runtime_owner(owner).unwrap();
+    let report = store.recover_interrupted_turns(owner).await.unwrap();
+    assert_eq!(
+        report.events,
+        match cut {
+            "pending" => 2,
+            "finished" => 1,
+            _ => 0,
+        }
+    );
+    assert_eq!(
+        store.recover_interrupted_turns(owner).await.unwrap().events,
+        0
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let engine = SessionEngine::new(
+        store,
+        Arc::new(ProviderRouter::new().with(Arc::new(HeldModel(tx)))),
+        runtime(stand_in_registry()),
+        PermissionPlane::new(PermissionPolicy::default()).0,
+        EventBus::default(),
+    )
+    .with_runtime_owner(owner)
+    .with_pure_context(pure);
+    for _ in 0..2 {
+        engine.admit_user_prompt(s, "done".into()).await.unwrap();
+        engine
+            .run_turn(s, agent, CancellationToken::new())
+            .await
+            .unwrap();
+        let req = rx.recv().await.unwrap();
+        let body = serde_json::to_string(&req.messages).unwrap();
+        let texts = user_texts(&req);
+        let updates: Vec<_> = texts
+            .iter()
+            .filter(|t| t.starts_with("[Execution updates]\n"))
+            .collect();
+        assert!(body.contains("running"));
+        assert_eq!(body.matches(id).count(), 2, "{cut}");
+        assert_eq!(updates.len(), 1);
+        if cut == "pending" {
+            assert!(updates[0].contains(&format!("{id} lost")));
+        } else {
+            assert_eq!(*updates[0], notice);
+        }
+    }
 }
 
 #[tokio::test]
@@ -429,6 +519,8 @@ async fn steered_turn_ending_in_refusal_stops_its_detached_execution() {
         let detached = controls.list_detached(s);
         assert_eq!(detached.len(), 1);
         assert_eq!(detached[0].status, "cancelled");
+        let proj = engine.read_projection_shared(s).await.unwrap();
+        assert!(super::super::steering::Delivery::pending(&proj).is_none());
     })
     .await
     .unwrap();

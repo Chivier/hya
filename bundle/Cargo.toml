@@ -6,6 +6,8 @@ members = [
     "crates/hya-bus-transport",
     "builtin/agent-channels/native",
     "builtin/agent-channels/native/core",
+    "builtin/auto-review/native",
+    "builtin/auto-review/native/core",
     "builtin/coding-extras/native",
     "builtin/coding-extras/native/core",
     "builtin/compaction/native",
@@ -23,8 +25,6 @@ members = [
     "builtin/provider-openai/native",
     "builtin/provider-openai/native/core",
     "builtin/session-title/native",
-    "builtin/workflow/native",
-    "builtin/workflow/native/core",
     "builtin/workspace-files/native",
     "examples/cli-driver-example/native",
     "examples/mini-agents/native",
@@ -43,7 +43,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 hya-bus-transport = { path = "crates/hya-bus-transport" }
 hya-bundle-native-v3 = { path = "crates/hya-bundle-native-v3" }
-hya-bus = { version = "4", path = ".abi-sdk-v3/crates/hya-bus" }
+hya-bus = { version = "5", path = ".abi-sdk-v3/crates/hya-bus" }
 hya-bundle-loop-contract = { path = "shared/loop-contract" }
 hya-native-v3-wire = { path = ".abi-sdk-v3/crates/hya-native-v3-wire" }
 hya-bundle-goal-evaluation = { path = "shared/goal-evaluation" }
@@ -51,9 +51,9 @@ hya-bundle-file-diff = { path = "shared/file-diff" }
 hya-bundle-iteration-driver = { path = "shared/iteration-driver" }
 hya-bundle-team-contract = { path = "shared/team-contract" }
 hya-coding-extras-core = { path = "builtin/coding-extras/native/core" }
+hya-auto-review-core = { path = "builtin/auto-review/native/core" }
 hya-multi-agent-core = { path = "builtin/multi-agent/native/core" }
 hya-agent-channels-core = { path = "builtin/agent-channels/native/core" }
-hya-workflow-core = { path = "builtin/workflow/native/core" }
 hya-provider-openai-core = { path = "builtin/provider-openai/native/core" }
 tokio = { version = "1", features = [
     "fs",

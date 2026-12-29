@@ -2503,6 +2503,15 @@ mod tests {
     }
 
     #[test]
+    fn retired_workflow_does_not_load_from_an_existing_installation() {
+        let overrides = installed::BundleProfileOverrides {
+            enabled: ["hya/workflow".into()].into(),
+            ..Default::default()
+        };
+        assert!(!overrides.allows("default", "hya/workflow", None));
+    }
+
+    #[test]
     fn cli_validation_and_native_library_paths() {
         let (dir, upper) = (Path::new("/tmp/native-cache"), "ABCDEF0123456789".repeat(4));
         assert_eq!(

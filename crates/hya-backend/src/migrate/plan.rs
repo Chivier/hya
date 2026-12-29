@@ -211,6 +211,7 @@ pub struct MigratedMcpServer {
     pub command: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub url: Option<String>,
+    pub headers: BTreeMap<String, String>,
     pub transport: Option<String>,
     pub enabled: Option<bool>,
     pub timeout_ms: Option<u64>,
@@ -239,6 +240,14 @@ impl MigratedMcpServer {
                 .map(|(k, v)| (k.clone(), redact_secret_ref_or_mask(v)))
                 .collect();
             obj.insert("env".into(), json!(env));
+        }
+        if !self.headers.is_empty() {
+            let headers: BTreeMap<&str, String> = self
+                .headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), redact_secret_ref_or_mask(v)))
+                .collect();
+            obj.insert("headers".into(), json!(headers));
         }
         if let Some(enabled) = self.enabled {
             obj.insert("enabled".into(), json!(enabled));

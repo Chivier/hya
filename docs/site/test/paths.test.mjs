@@ -15,6 +15,23 @@ import remarkDocs from '../src/lib/remark-docs.mjs';
 
 const source = path.join(docsRoot, 'developers/contributing.md');
 
+test('Hya is bold in prose without altering headings, code, URLs or existing emphasis', () => {
+  const text = (value) => ({ type: 'text', value });
+  const brand = { type: 'strong', children: [text('Hya')] };
+  const unchanged = [
+    { type: 'heading', depth: 2, children: [text('Hya')] },
+    { type: 'inlineCode', value: 'Hya' },
+    { type: 'code', value: 'Hya' },
+    brand,
+    text('HyaClient https://example.org/Hya'),
+  ];
+  const paragraph = { type: 'paragraph', children: [text('Hya and Hya.'), text('Hya')] };
+  const tree = { type: 'root', children: [paragraph, ...structuredClone(unchanged)] };
+  remarkDocs()(tree, { path: source });
+  assert.deepEqual(paragraph.children, [brand, text(' and '), brand, text('.'), brand]);
+  assert.deepEqual(tree.children.slice(1), unchanged);
+});
+
 test('resolvePagesBase and resolveDocsBase nest Starlight under /docs', () => {
   assert.equal(resolvePagesBase({}), '');
   assert.equal(resolveDocsBase({}), '/docs');
@@ -41,6 +58,8 @@ test('README routes and links work at the root and under a Pages base path', () 
 });
 
 test('assets and the OpenAPI schema remain downloadable on subpath deployments', () => {
+  assert.equal(rewriteLink('../../public/install.md', source, '/docs'), '/docs/install.md');
+  assert.equal(rewriteLink('../../public/install.md', source, '/hya/docs'), '/hya/docs/install.md');
   assert.equal(rewriteLink('../assets/hya-architecture.svg', source, '/hya'), '/hya/hya-architecture.svg');
   assert.equal(rewriteLink('../protocol/openapi.json', source, '/hya'), '/hya/protocol/openapi.json');
 });

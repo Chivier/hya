@@ -149,7 +149,7 @@ fn to_row(l: BundleListing) -> Row {
 }
 fn row_json(r: &Row) -> Value {
     let mut doc = json!({ "name": r.name, "version": r.version, "agents": r.agents, "state": r.state, "kind": r.kind, "scope": r.scope });
-    if r.state == "inactive" {
+    if matches!(r.state.as_str(), "inactive" | "failed") {
         doc["error"] = json!(r.error);
     }
     doc
@@ -169,8 +169,8 @@ fn print_rows<'a>(rows: impl Iterator<Item = &'a Row>) {
     }
 }
 fn display_state<'a>(state: &'a str, error: &str) -> std::borrow::Cow<'a, str> {
-    if state == "inactive" {
-        format!("inactive ({error})").into()
+    if matches!(state, "inactive" | "failed") {
+        format!("{state} ({error})").into()
     } else {
         state.into()
     }
@@ -683,13 +683,51 @@ async fn scoped_rows(
     rows.sort_unstable_by(|l, r| (l.name.as_bytes(), l.scope).cmp(&(r.name.as_bytes(), r.scope)));
     Ok(rows)
 }
+/// Mark the bundles that the running server could not load. The registry cannot tell, and
+/// without an answer the rows keep the state it gives.
+async fn mark_failed(rows: &mut [Row], url: &str) {
+    let dir = std::env::current_dir().unwrap_or_default();
+    let ask = async {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()?
+            .get(format!("{url}/v2/bundles"))
+            .query(&[("directory", dir.to_string_lossy())])
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<hya_api::v2::ListBundlesResponse>()
+            .await
+    };
+    let served = match ask.await {
+        Ok(r) => r.bundles,
+        Err(e) => {
+            eprintln!("warning: cannot ask the server which bundles it loaded: {e}");
+            return;
+        }
+    };
+    for b in served.into_iter().filter(|b| b.state == "failed") {
+        if let Some(r) = rows
+            .iter_mut()
+            .find(|r| r.name == b.id && r.state == "active")
+        {
+            (r.state, r.error) = (b.state, b.error);
+        }
+    }
+}
 pub(super) async fn list(
     scope: ReadScope,
     sel: Option<&crate::bundle::BuiltinBundleSelection>,
     pure: bool,
     json: bool,
+    db: &str,
+    fb: &FindBackend,
 ) -> anyhow::Result<()> {
-    let rows = scoped_rows(scope, sel, pure).await?;
+    let mut rows = scoped_rows(scope, sel, pure).await?;
+    if !pure && let Some(found) = fb(db).await {
+        mark_failed(&mut rows, &found.url).await;
+    }
     if json {
         print_json(&rows.iter().map(row_json).collect::<Vec<_>>())
     } else {

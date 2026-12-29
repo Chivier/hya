@@ -119,7 +119,7 @@ async fn run_inner(
         BundleCommand::Enable { name } => set_enabled(&name, true, &db, fb).await,
         BundleCommand::Disable { name } => set_enabled(&name, false, &db, fb).await,
         BundleCommand::Refresh => refresh_daemon(&db, None, fb).await,
-        BundleCommand::List { scope, json } => install::list(scope, sel, pure, json).await,
+        BundleCommand::List { scope, json } => install::list(scope, sel, pure, json, &db, fb).await,
         BundleCommand::Search {
             query,
             remote,
