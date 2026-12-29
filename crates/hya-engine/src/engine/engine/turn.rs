@@ -929,6 +929,17 @@ impl SessionEngine {
                 )
                 .await?
             };
+            let mut events = Vec::new();
+            if !is_uc && let Some(batch) = super::steering::Delivery::pending(&proj) {
+                let turn = proj
+                    .session
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == Role::User)
+                    .map_or(message, |m| m.id);
+                batch.events(session, turn, Some(message), &mut events);
+            }
             let (agent_attr, model_attr) = if is_uc {
                 drop(proj);
                 (None, None)
@@ -953,13 +964,13 @@ impl SessionEngine {
             if cancel.is_cancelled() {
                 return Ok(FinishReason::Cancelled);
             }
-            let mut events = vec![Event::MessageStarted {
+            events.push(Event::MessageStarted {
                 session,
                 message,
                 role: Role::Assistant,
                 agent: agent_attr,
                 model: model_attr,
-            }];
+            });
             events.extend(before?);
             let started = self.commit_events(actor_claim, session, events).await?;
             drop(guard);
