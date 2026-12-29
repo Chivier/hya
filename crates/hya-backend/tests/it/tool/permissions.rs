@@ -184,6 +184,70 @@ async fn each_builtin_mode_resolves_unmatched_actions() {
     }
 }
 
+/// Starting a subagent runs unasked in every mode; only a rule holds it back. `Tool(task)` and
+/// `task` are what older rules and saved grants say.
+async fn subagents_start_unasked_unless_a_rule_says_otherwise() {
+    let agent = |id: &str| Resource::Agent(id.into());
+    for model in [
+        PermissionModel::Default,
+        PermissionModel::AcceptEdits,
+        PermissionModel::Plan,
+        PermissionModel::DontAsk,
+        PermissionModel::Bypass,
+    ] {
+        let policy = PermissionPolicy::with_mode(model);
+        let mode = policy.evaluate_resource(&Action::Task, &agent("hya-task"), None);
+        assert_eq!(mode, Mode::Allow, "{model:?}");
+        let (plane, mut asks) = PermissionPlane::new(policy);
+        let started = plane.assert(Action::Task, agent("hya-task")).await;
+        assert!(started.is_ok(), "{model:?}: {started:?}");
+        assert!(asks.try_recv().is_err(), "{model:?}");
+    }
+
+    let call = Invocation::tool("task", Mode::Allow);
+    // The rule, then what it does to hya-task, to hya-scout and to the call of the tool.
+    for (rule, task, scout, tool) in [
+        ("Task", true, true, true),
+        ("task", true, true, true),
+        ("Tool(task)", true, true, true),
+        ("Task(hya-task)", true, false, false),
+        ("Task(hya-*)", true, true, false),
+        ("Tool(other)", false, false, false),
+    ] {
+        for (tier, held) in [("deny", Mode::Deny), ("ask", Mode::Ask)] {
+            let mut spec = PermissionRuleSpec::default();
+            match tier {
+                "deny" => spec.deny.push(rule.into()),
+                _ => spec.ask.push(rule.into()),
+            }
+            let policy = spec_policy(spec);
+            let want = |hit: bool| if hit { held } else { Mode::Allow };
+            for (id, hit) in [("hya-task", task), ("hya-scout", scout)] {
+                let mode = policy.evaluate_resource(&Action::Task, &agent(id), None);
+                assert_eq!(mode, want(hit), "{tier} {rule}: {id}");
+            }
+            let mode = policy.evaluate_invocation(&call, None).mode;
+            assert_eq!(mode, want(tool), "{tier} {rule}: the tool");
+        }
+    }
+
+    // What "Always allow" saves for a subagent is a rule that matches it again.
+    let saved = hya_backend::tool::format_rule_for_grant(Action::Task, "hya-scout");
+    assert_eq!(saved, "Task(hya-scout)");
+    let policy = spec_policy(PermissionRuleSpec {
+        deny: vec![saved],
+        ..Default::default()
+    });
+    let (plane, _asks) = PermissionPlane::new(policy);
+    assert!(
+        plane
+            .assert(Action::Task, agent("hya-scout"))
+            .await
+            .is_err()
+    );
+    assert!(plane.assert(Action::Task, agent("hya-task")).await.is_ok());
+}
+
 async fn bypass_skips_prompts_and_honors_deny_unless_ignored() {
     for (ignore_deny, etc) in [(false, false), (true, true)] {
         let (plane, mut rx) = PermissionPlane::new(spec_policy(PermissionRuleSpec {
@@ -2653,6 +2717,7 @@ async fn permission_modes_rules_identity_and_job_gating_suite() {
     session_snapshots_follow_the_plane_model_override();
     deny_wins_over_allow_and_ask_lifecycle().await;
     each_builtin_mode_resolves_unmatched_actions().await;
+    subagents_start_unasked_unless_a_rule_says_otherwise().await;
     bypass_skips_prompts_and_honors_deny_unless_ignored().await;
     permission_semantic_identity_tracks_policy_and_interceptors();
     job_input_is_gated_like_a_shell_command();

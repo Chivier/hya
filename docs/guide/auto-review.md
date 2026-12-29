@@ -43,6 +43,9 @@ Both commands accept `Auto`, `auto` and the full mode ID
 `hya/auto-review/auto`. Hya records the full ID in the session.
 [Checkout trust and explicit rules](projects-and-permissions.md) still apply.
 An existing grant or an `allow` rule can permit a call before it reaches Auto.
+Starting a subagent never prompts, so Auto reviews what a subagent does and not
+the start. Add `ask = ["Task"]` to [permissions.toml](../reference/configuration.md#user-local-permissions-and-project-trust)
+to have Auto review the instructions of each subagent too.
 
 ## Choose a reviewer
 

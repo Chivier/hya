@@ -729,7 +729,7 @@ See [Subagents & Workflows](../guide/subagents-and-workflows.md) for usage patte
 
 | Tool | Bundle | Default permission | What it does |
 | --- | --- | --- | --- |
-| `task` | `hya/multi-agent` | Allow | Spawn one or more resident child subagents in parallel (`tasks[]`, `wait?: boolean`). |
+| `task` | `hya/multi-agent` | Allow | Spawn one or more resident child subagents in parallel (`tasks[]`, `wait?: boolean`). Restrict it with `Task(<agent>)` rules. |
 | `wait` | `hya/multi-agent` | Allow | Wait for direct child subagents (`any` or `all`) or incoming channel mail. |
 | `archive` | `hya/multi-agent` | Allow | Stop and archive a child subagent (revives automatically on follow-up mail). |
 | `report` | `hya/multi-agent` | Allow *(subagents only)* | Submit a subagent's final report (`done` or `failed`) and end its turn. |

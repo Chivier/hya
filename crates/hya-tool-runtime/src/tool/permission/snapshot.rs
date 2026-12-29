@@ -4,7 +4,7 @@ use super::{
     PermissionRules, ProjectTrust, Resource, Rule,
     policy::{
         ParsedRule, PathResolver, Pattern, Subject, Target, resolve_once,
-        resolved_invocation_subjects,
+        resolved_invocation_subjects, runs_unasked,
     },
     saved_subject,
 };
@@ -56,7 +56,7 @@ impl ResolvedSubject {
             action: a.clone(),
             resource: r.clone(),
             exact: saved_subject(a, &r.pattern()),
-            read_only: matches!(a, Action::Read | Action::Grep | Action::Glob),
+            read_only: runs_unasked(a),
             file_edit: *a == Action::Edit || a.as_str() == "write",
             own_call: false,
         }

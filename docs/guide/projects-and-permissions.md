@@ -112,6 +112,8 @@ Press **Shift+Tab** to cycle modes or enter `/permissions` to choose one directl
 | `bypass` | Confirm once when switching in, then skip prompts. Explicit denies still apply by default. |
 | [Auto](auto-review.md) | Let the `hya/auto-review` bundle decide tool requests that would prompt you. Choose the reviewer in `config.toml`. |
 
+**Every mode starts subagents without asking.** Each action of a subagent is still checked. Add `Task` or `Task(<agent>)` to `ask` or `deny` to control which subagents may start, also those started from a REPL Mode script.
+
 **Headless runs can edit files and run commands without a prompt.** Fresh local runs start in `bypass` when no mode, `allow` rule, or `ask` rule applies. Set `default_mode = "dont_ask"` to decline actions that would require approval. This leaves [checkout trust](../advanced/automation.md#headless-checkout-trust-and-permissions) unchanged.
 
 <details>
@@ -242,6 +244,7 @@ Without an active Bash deny, Hya prompts in `default`, `accept_edits`, and `plan
 | External folders | `ExternalDir(/tmp/artifacts)` |
 | Web | `WebFetch(domain:docs.rs)`, `WebSearch` |
 | Skills | `Skill(deploy)` |
+| Subagents | `Task` for all of them, `Task(hya-scout)` for one agent |
 | MCP | `mcp__github__*` for a server or `Mcp(github:list_issues)` for one tool |
 
 </details>
