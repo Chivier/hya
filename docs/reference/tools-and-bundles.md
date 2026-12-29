@@ -223,10 +223,14 @@ wait for the job and its processes to end before editing, or end them with the
 <summary>Workspace monitoring and shell changes</summary>
 
 `/undo` records structured file edits. Files changed only by foreground or background
-shell commands stay as they are when you undo a turn. Workspace watches can report
-shell changes before the next model round. Linux uses inotify and macOS uses
-kqueue. Both take an initial inventory, then reconcile changed paths per session.
-Nested tools can compare the opaque workspace state before and after a call.
+shell commands stay as they are when you undo a turn. Ordinary model rounds record files read or
+edited by structured tools without scanning the working directory.
+
+The first `workspace.state` query takes an inventory and starts monitoring
+(Linux inotify or macOS kqueue). Subsequent queries reconcile changes, including
+shell edits, and return a session-scoped token for comparison. Even after monitoring
+starts, ordinary rounds do not reconcile external edits. Changes made and undone
+before the first query have no history.
 If the workspace cannot be watched, Hya checks known file timestamps and sizes
 and returns no state token. On macOS, files beyond the descriptor budget are
 checked by metadata during reconciliation.

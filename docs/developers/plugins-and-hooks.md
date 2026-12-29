@@ -449,7 +449,7 @@ Copy the incoming `host_capability` into `params.capability` and echo the incomi
 
 | Capability `method` | Allowed in | What it does |
 | --- | --- | --- |
-| `workspace.state` | Tool only | Returns an opaque session-scoped stamp from the [workspace driver](native-abi.md#workspace-revisions-and-restore) when bound. Otherwise it uses the local file revision, or `null` without a native watch. Compare stamps only within the same session. |
+| `workspace.state` | Tool only | Returns an opaque session-scoped stamp from the [workspace driver](native-abi.md#workspace-revisions-and-restore) when bound. Otherwise it uses the local file revision, or `null` without a native watch. The first query starts local monitoring and takes an inventory. Only subsequent queries reconcile external changes. Compare stamps only within the same session. |
 | `permission.assert` | Tool only | Evaluates `{ action, resource }` against the active session's permission rules. |
 
 </div>

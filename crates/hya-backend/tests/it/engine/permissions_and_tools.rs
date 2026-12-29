@@ -2135,6 +2135,45 @@ async fn compaction_commit_is_atomic_single_transaction() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn approval_does_not_follow_a_retargeted_directory_without_a_watch() {
+    let dir = support::TestDir::new("approval-no-watch");
+    let outside = support::TestDir::new("approval-outside");
+    let output = dir.path().join("output");
+    std::fs::create_dir(&output).unwrap();
+    let (permission, mut asks) = process_plane(PermissionModel::Default);
+    let engine = Arc::new(SessionEngine::new(
+        SessionStore::connect_memory().await.unwrap(),
+        FakeProvider::scripted_turns(vec![
+            FakeStep::tool_round("write", json!({"path":"output/report", "content":"data"})),
+            FakeStep::text_round("done"),
+        ])
+        .router(),
+        support::builtin_test_runtime(),
+        permission,
+        EventBus::default(),
+    ));
+    let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    let turn = spawn_mode_turn(&engine, session, dir.path());
+    let ask = next_ask(&mut asks).await;
+    std::fs::remove_dir(&output).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &output).unwrap();
+    ask.reply.send(Decision::AllowOnce).unwrap();
+    let mut external = false;
+    tokio::select! {
+        result = join_turn(turn) => assert_eq!(result, FinishReason::Stop),
+        _ = async {
+            while let Some(ask) = asks.recv().await {
+                external |= ask.action == Action::ExternalDirectory;
+                ask.reply.send(Decision::Reject { feedback: None }).unwrap();
+            }
+        } => unreachable!(),
+    }
+    assert!(external);
+    assert!(!outside.path().join("report").exists());
+}
+
 // Consolidated scenario suites.
 #[tokio::test]
 async fn permissions_and_tools_suite_1() {
