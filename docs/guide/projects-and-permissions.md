@@ -1,74 +1,192 @@
 # Projects, Permissions & Trust
 
-Hya gives you three clear layers of safety: **checkout trust** decides whether repository `.hya/` files are allowed to load, **Projects** define which folders file tools may touch, and **permission modes & rules** control which commands ask for your approval.
-
-## Per-session workspace roots
-
-A session can add directories to its workspace without adding them to the Project. Tools see the workdir first, then Project roots (if any), then the session roots. This works in both Project sessions and temporary chats. A session-only root does not load project bundles, `AGENTS.md`, or project configuration, and a grant approved for a path there is session-scoped, not shared with other sessions in the Project. An "always" approval for a path there is recorded as a session grant: it is never saved as a Project or global rule, it survives a server restart, and `GET /v2/permissions/grants` lists it so that you can revoke it. Subagents see the root session's current roots at the start of each turn.
-
-A saved root is used only while it still resolves to the saved path. A root that was deleted, moved, or replaced by a symlink is left out of the workspace from the next turn and is never followed. Forking a session copies only the roots that still validate; the others are dropped.
-
-Over hya.v2, send `additionalRoots: ["/absolute/dir"]` on create or `additionalRoots: {"roots": ["/absolute/dir"]}` on update. Omit the wrapper in an update to preserve the saved list or send `{"roots": []}` to clear it. Roots are canonicalized, and duplicates and paths already covered by the workdir, a Project root, or another session root are dropped. Invalid roots fail with `invalid_argument`; untrusted roots fail with `project_untrusted`. `/status` shows the session roots but does not edit them.
+Choose which repository settings Hya loads, which folders it can work in, and when it needs your approval.
 
 ## Checkout trust on new folders
 
-Repositories can ship shared settings and extensions inside `.hya/`—including `.hya/config.toml`, `.hya/bundles/`, `.hya/plugins/`, `.hya/workflows/`, `.hya/commands/`, `.hya/skills/`, and `.hya/tool-priority.toml` (plus optional local overrides in `.hya/config.local.toml`).
-
-So cloning an unfamiliar repo can never run surprise plugins or hooks behind your back, Hya pauses the first time you open a folder and asks how much you trust it:
+When you open an unfamiliar checkout, start with **Limited** to inspect the project before loading its extensions. Checkout trust controls what Hya loads. Your permission mode controls what tools can do.
 
 | Trust level | What Hya loads |
 | --- | --- |
-| `all` (**Trust All**) | Your personal config and skills **plus** the repository's `.hya/` config, bundles, plugins, workflows, commands, and skills, and its [order of tool providers](../reference/configuration.md#the-order-of-a-project). |
-| `limited` (**Limited**) | Your personal config and personal skills (`~/.config/hya/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.agents/skills`) **only**—skipping everything inside the repository's `.hya/` folder. |
-| `none` | Blocks opening the folder completely. |
+| `limited` (Limited) | Your personal configuration and skills. Hya skips the repository's `.hya/` folder. |
+| `all` (Trust All) | Personal settings plus the repository's configuration, extensions, and [tool provider order](../reference/configuration.md#the-order-of-a-project). |
+| `none` | Hya blocks access to the checkout. |
 
-Headless commands (`hya exec`, `hya goal`, `hya loop`) automatically default to `limited` on undecided folders unless you pass `--trust all` for that run. You can inspect or change saved trust anytime with `/trust` in Hya or from the terminal:
+<div class="docs-tabs" data-label="Checkout trust">
+
+<div id="trust-in-hya" data-tab="In Hya">
+
+Choose a trust level when Hya first asks about a folder. Run `/trust` to review or change the saved decision later.
+
+</div>
+
+<div id="trust-terminal" data-tab="Terminal">
+
+Check the current folder and list saved decisions.
 
 ```sh
 hya trust show .
-hya trust set limited /home/alex/oss/untrusted-repo
 hya trust list
 ```
 
+To save **Limited** for the current folder, run the following command.
+
+```sh
+hya trust set limited .
+```
+
+</div>
+
+</div>
+
+**Headless runs** use `limited` for undecided folders with `hya exec`, `hya goal`, and `hya loop`. Passing `--trust all` enables repository settings for that run.
+
+<details>
+<summary>Which files does checkout trust affect?</summary>
+
+With **Trust All**, Hya can load `.hya/config.toml`, optional `.hya/config.local.toml` overrides, `.hya/tool-priority.toml`, and the `bundles/`, `plugins/`, `commands/`, and `skills/` directories under `.hya/`.
+
+Personal skills remain available in **Limited** mode from `~/.config/hya/skills`, `~/.claude/skills`, `~/.codex/skills`, and `~/.agents/skills`.
+
+</details>
+
 ## Multi-root Projects & folder boundaries (`/project`)
 
-A **Project** groups your chat history and defines the workspace boundary. Need Hya to work across a frontend repo and a shared backend repo at the same time? Combine them into one multi-root Project with **`/project`**:
+A **Project** groups your chat history and workspace folders. Use a Project for repositories you regularly work on together. Add a session root when only one conversation needs another folder.
 
-- **`Enter`** switches to the selected Project and reopens its latest session.
-- **`n`** creates a new Project with one or more folder roots (`Tab` completes paths).
-- **`e`** adds, removes, or reorders roots on an existing Project (the first path is the primary working directory).
-- **`t`** opens an isolated temporary session outside any Project.
+<div class="docs-tabs" data-label="Workspace scope">
 
-File tools (`read`, `edit`, `write`, `grep`) resolve symlinks and check every path against your active Project roots. Touching any path outside those roots requires approval (or an explicit `additional_directories` / `ExternalDir` rule). In a multi-root Project, a `none` trust rule on any root blocks the Project, and only roots marked `all` contribute repository `.hya/` files.
+<div id="project-roots" data-tab="Project">
+
+Open `/project` to manage folders shared by the Project's sessions. For a frontend and backend you maintain together, press `n` and add both paths. The first path becomes the primary working directory.
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Switch to the selected Project and reopen its latest session. |
+| `n` | Create a Project with one or more roots. Press `Tab` to complete paths. |
+| `e` | Add, remove, or reorder roots. |
+| `t` | Start a temporary session outside any Project. |
+
+A root with `none` trust blocks the entire Project. Only roots marked `all` contribute repository `.hya/` files.
+
+</div>
+
+<div id="per-session-workspace-roots" data-tab="Session">
+
+Use `/status` to inspect session roots in a Project or temporary chat. Add or change them through `hya.v2`. Session roots do not load bundles, `AGENTS.md`, or project configuration.
+
+**Approvals stay in this session.** Even an “always” approval for a path in a session-only root becomes a session grant. It survives a server restart and appears in `GET /v2/permissions/grants` for review and revocation.
+
+<details>
+<summary>Set or clear session roots through hya.v2</summary>
+
+| Operation | Request field |
+| --- | --- |
+| Create | `"additionalRoots": ["/absolute/dir"]` |
+| Replace on update | `"additionalRoots": {"roots": ["/absolute/dir"]}` |
+| Keep on update | Omit `additionalRoots`. |
+| Clear on update | `"additionalRoots": {"roots": []}` |
+
+Hya resolves paths and removes duplicates and folders already covered by another root or the working directory. Invalid paths return `invalid_argument`. Untrusted paths return `project_untrusted`.
+
+Subagents see the root session's current folders at the start of each turn. Hya skips deleted, moved, or symlink-replaced roots from the next turn. Forks copy only roots that still resolve to the saved path.
+
+</details>
+
+</div>
+
+</div>
+
+File tools such as `read`, `edit`, `write`, and `grep` resolve symlinks and check paths against the working directory, Project roots, then session roots. Access outside these folders requires approval or an explicit `additional_directories` or `ExternalDir` rule.
 
 ## Permission modes (`Shift+Tab` & `/permissions`)
 
-Press **`Shift+Tab`** anytime to cycle modes inline, or run **`/permissions`** (for example `/permissions accept_edits`) to pick directly:
+Press **Shift+Tab** to cycle modes or enter `/permissions` to choose one directly. For example, `/permissions accept_edits` lets Hya edit files inside the Project while still asking about shell commands.
 
-| Mode | What runs without asking (after explicit rules) |
+| Mode | Behavior after explicit rules |
 | --- | --- |
-| `default` | Read-only tools (`read`, `grep`) inside your Project; asks before edits, shell commands, or web fetches. |
-| `accept_edits` | Read-only tools **plus** file edits and writes inside your Project roots; still asks for shell commands. |
-| `plan` | Read-only exploration and planning; asks before any mutation. |
-| `dont_ask` | Read-only tools and actions matching an `allow` rule; automatically denies anything that would prompt. |
-| `bypass` | Skips approval prompts (asks once to confirm switching in; explicit `deny` rules still block by default). |
+| `default` | Read and search inside the Project. Ask before edits, shell commands, or web requests. |
+| `accept_edits` | Also allow edits and writes within Project roots. Ask before shell commands. |
+| `plan` | Explore and plan with read-only tools. Ask before making changes. |
+| `dont_ask` | Allow read-only tools and explicitly allowed actions. Deny anything that would prompt. |
+| `bypass` | Confirm once when switching in, then skip prompts. Explicit denies still apply by default. |
+| [Auto](auto-review.md) | Let the `hya/auto-review` bundle decide tool requests that would prompt you. Choose the reviewer in `config.toml`. |
 
-Fresh local headless runs can execute commands and edit files without prompting. When no mode, `allow` or `ask` rule applies, they start in `bypass` while enforcing explicit denies. Set `default_mode = "dont_ask"` to decline actions that require approval. This leaves checkout trust unchanged. See [Headless checkout trust and permissions](../advanced/automation.md#headless-checkout-trust-and-permissions).
+**Every mode starts subagents without asking.** Each action of a subagent is still checked. Add `Task` or `Task(<agent>)` to `ask` or `deny` to control which subagents may start, also those started from a REPL Mode script.
 
-Session modes and `permissions.toml` also accept these aliases: `manual` for `default`; `acceptEdits` and `auto_edits` for `accept_edits`; `dontAsk` for `dont_ask`; and `yolo`, `danger`, and `bypassPermissions` for `bypass`. Hya reports the canonical name and rejects any other mode. Bundles can add modes with IDs of the form `<bundle-id>/<mode-id>`. In such a mode the bundle answers what would otherwise ask you, even when `default_mode` is `bypass` or `dont_ask`. Your rules still apply first. What the bundle leaves open goes to you, and an unattended run declines it.
+**Headless runs can edit files and run commands without a prompt.** Fresh local runs start in `bypass` when no mode, `allow` rule, or `ask` rule applies. Set `default_mode = "dont_ask"` to decline actions that would require approval. This leaves [checkout trust](../advanced/automation.md#headless-checkout-trust-and-permissions) unchanged.
+
+<details>
+<summary>Mode aliases and bundle-defined modes</summary>
+
+| Mode | Accepted aliases |
+| --- | --- |
+| `default` | `manual` |
+| `accept_edits` | `acceptEdits`, `auto_edits` |
+| `dont_ask` | `dontAsk` |
+| `bypass` | `yolo`, `danger`, `bypassPermissions` |
+
+Session modes and `permissions.toml` accept these aliases. Hya reports the canonical name and rejects unknown modes.
+
+For sessions, `/permissions Auto` and `/permissions auto` select `hya/auto-review/auto`.
+
+To start every new session in a bundle mode, set `default_mode = "Auto"` or `default_mode = "<bundle-id>/<mode-id>"` in `permissions.toml`, globally, in a preset or for a Project. Sessions that already exist keep their mode. If the bundle is not installed or enabled, the session uses `default` and asks.
+
+Bundles can register `<bundle-id>/<mode-id>`. Your rules apply first. In a bundle mode, the bundle handles remaining approval decisions even if `default_mode` is `bypass` or `dont_ask`. Unresolved requests go to you or are declined in unattended runs.
+
+</details>
 
 ## Answering grouped approvals & writing `permissions.toml` rules
 
-When Hya queues several calls that share the same pattern—such as reading three files outside the repo or running `git diff` across subpackages—it combines them into one **grouped approval** above your empty composer:
+When several calls match the same pattern, Hya groups them above the empty composer. Press `Space` to expand or collapse the list, `x` to move through entries, and `PgUp` or `PgDn` to scroll.
 
-- Press **`Space`** to expand or collapse the full call list, **`x`** to page through entries, and **`PgUp`/`PgDn`** to scroll long details.
-- Press **`1`** to allow for this step, **`2`** for the rest of this turn, **`3`** for the current session, **`4`** to save a permanent rule in `permissions.toml` (when offered), **`5`** (or **`Esc`**) to deny the group, or **`6`** to review each call one by one.
-
-Want to inspect or undo a grant you approved earlier? Open **`/rules`** to see active session grants alongside saved rules—press **`d`** to revoke an active grant immediately, or **`d` then `Enter`** to delete a saved rule.
+| Key | Decision |
+| --- | --- |
+| `1` | Allow this step. |
+| `2` | Allow for the rest of the turn. |
+| `3` | Allow for this session. |
+| `4` | Save a permanent rule in `permissions.toml` when offered. Session-only paths stay session-scoped. |
+| `5` or `Esc` | Deny the group. |
+| `6` | Review each call separately. |
 
 ### Custom rules in `permissions.toml`
 
-Personal trust decisions, reusable presets, and `Tool(pattern)` rules live in `~/.config/hya/permissions.toml`. Across global, preset, and per-project scopes, Hya always evaluates **`deny` first, then `ask`, then `allow`**—so a global `deny` on `.env` cannot be accidentally overridden by a project `allow`:
+Across global, preset, and Project scopes, Hya checks **deny → ask → allow**. A global deny for `.env` takes precedence over a Project allow.
+
+<div class="docs-tabs" data-label="Manage permission rules">
+
+<div id="rules-in-hya" data-tab="In Hya">
+
+Open `/rules` to inspect active grants and saved rules. Select an active grant and press `d` to revoke it immediately. To delete a saved rule, press `d` and confirm with **Enter**.
+
+</div>
+
+<div id="rules-terminal" data-tab="Terminal">
+
+Inspect the effective settings for the current folder and list saved rules.
+
+```sh
+hya permissions show --dir .
+hya permissions list
+```
+
+For example, allow `git status` in the current Project.
+
+```sh
+hya permissions add allow 'Bash(git status)' --project .
+```
+
+To remove that rule, use its exact text or its ID from `hya permissions list`.
+
+```sh
+hya permissions revoke 'Bash(git status)' --project .
+```
+
+</div>
+
+<div id="rules-file" data-tab="Config file">
+
+Edit `~/.config/hya/permissions.toml` to combine personal rules, presets, and Project settings. Replace the example paths with your own and review the trust level before saving.
 
 ```toml
 #:schema https://hya.ed-aisys.com/schema/v3/permissions.json
@@ -79,23 +197,56 @@ bypass_ignores_deny = false
 deny = ["Read(.env)", "Read(.env.*)", "Bash(rm -rf *)"]
 ask = ["Bash(git push *)", "Bash(git reset *)"]
 allow = ["Bash(git status)", "Bash(git diff *)", "Bash(cargo test *)"]
-additional_directories = ["/home/alex/shared-specs"]
+additional_directories = ["/workspace/shared-specs"]
 
 [presets.review]
 default_mode = "plan"
 allow = ["Bash(git log *)"]
 
-[projects."/home/alex/work/api"]
+[projects."/workspace/work/api"]
 trust = "all"
 allow = ["WebFetch(domain:docs.rs)", "mcp__github__*"]
 ```
 
-Common `Tool(pattern)` matchers:
+</div>
 
-- **Shell commands:** `Bash(git status)` (exact), `Bash(cargo check *)` (prefix glob), or `Bash(re:^git (status|diff)$)` (regex). Prefix allow rules auto-approve only plain literal simple commands and chains of them (`&&`, `||`, `;`, `|`, newline) without expansions, substitutions, redirections, assignments, comments, or control flow, and each part of a chain must match an allow rule. Any other command needs an exact or regex allow rule for the whole command, or interactive approval. Text that the `job` tool types into a terminal job is read by an interactive shell, so prefix allow rules never approve it.
-- **Shell deny and ask rules:** These rules check every command Hya extracts from the Bash syntax tree, including pipelines, compound commands, function bodies, command and process substitutions, and here-documents with an unquoted delimiter. Extraction covers a practical subset of Bash, parsed with extglob off as `bash -c` starts. When Hya cannot analyze a command due to a syntax error, an analysis limit, or an unsupported construct (such as `shopt`, `coproc`, or the legacy `$[...]`), any active Bash deny rule blocks it. In `bypass` mode (`--yolo`), `bypass_ignores_deny = true` skips those rules. Without an active Bash deny rule, the unanalyzable command runs without prompting in `bypass`, requires approval in `default`, `accept_edits`, and `plan`, and is denied in `dont_ask`. Bash allow rules cannot approve unanalyzable commands. In bypass mode without a sandbox, Bash deny rules guard against accidental commands; they are not an isolation boundary against obfuscated syntax, differences between Bash versions, or commands built at run time (`$cmd`, `eval`, scripts).
-- **Shell rule limits:** Static `Bash(...)` rules are an approval guardrail in the application, not a sandbox against an adversarial agent. They cannot see commands built at runtime, such as `$cmd`, `eval`, or the contents of a script the command runs.
-- **Files & external folders:** `Read(.env)`, `Edit(src/*)`, `Write(CHANGELOG.md)`, `ExternalDir(/tmp/artifacts)`.
-- **Web, Skills & MCP:** `WebFetch(domain:docs.rs)`, `WebSearch`, `Skill(deploy)`, `mcp__github__*` (all tools on a server) or `Mcp(github:list_issues)` (one tool).
+</div>
 
-You can also add or revoke rules from the CLI with `hya permissions add allow 'Bash(git status)' --project .`, `hya permissions list`, and `hya permissions revoke`. See the [Configuration Reference](../reference/configuration.md) and [CLI Reference](../reference/cli.md) for full details.
+**Shell rules cannot isolate a process.** Hya cannot reliably check commands built at runtime with `$cmd` or `eval`, the contents of scripts, or every Bash syntax variation. Use a sandbox when you need isolation.
+
+**File denies also cover paths that a shell command names.** `Read(.env)` in `deny` blocks `cat .env`, `head < .env` and `cp .env copy`, in `bypass` too. `Edit(...)` and `Write(...)` block redirections such as `> .env`. Only literal paths count, resolved from the working directory of the session: `cat $file`, `cat *.env` and a script that opens the file still run. `Read`, `Read(*)` and other rules on every file limit the file tools only.
+
+<details>
+<summary>Shell patterns and approval limits</summary>
+
+| Match | Example |
+| --- | --- |
+| Exact command | `Bash(git status)` |
+| Prefix glob | `Bash(cargo check *)` |
+| Regular expression | `Bash(re:^git (status\|diff)$)` |
+
+Prefix allow rules cover plain literal commands and chains separated by `&&`, `||`, `;`, `|`, or a newline. Each command must match an allow rule. Expansions, substitutions, redirections, assignments, comments, and control flow require an exact or regex allow rule for the full command or approval. Prefix rules never approve text the `job` tool types into an interactive shell.
+
+**Deny and ask** rules inspect commands extracted from the Bash syntax tree, including pipelines, compound commands, function bodies, command and process substitutions, and here-documents with unquoted delimiters. Hya parses a subset of Bash with extglob off, as `bash -c` starts.
+
+Syntax errors, analysis limits, and unsupported constructs such as `shopt`, `coproc`, and `$[...]` can prevent analysis. Bash allow rules cannot approve these commands. An active Bash deny blocks them unless `bypass` explicitly ignores denies with `bypass_ignores_deny = true`.
+
+Without an active Bash deny, Hya prompts in `default`, `accept_edits`, and `plan`, declines in `dont_ask`, and runs the command in `bypass`.
+
+</details>
+
+<details>
+<summary>File, web, skill, and MCP patterns</summary>
+
+| Target | Examples |
+| --- | --- |
+| Files | `Read(.env)`, `Edit(src/*)`, `Write(CHANGELOG.md)` |
+| External folders | `ExternalDir(/tmp/artifacts)` |
+| Web | `WebFetch(domain:docs.rs)`, `WebSearch` |
+| Skills | `Skill(deploy)` |
+| Subagents | `Task` for all of them, `Task(hya-scout)` for one agent |
+| MCP | `mcp__github__*` for a server or `Mcp(github:list_issues)` for one tool |
+
+</details>
+
+See the [Configuration Reference](../reference/configuration.md) and [CLI Reference](../reference/cli.md) for more options.

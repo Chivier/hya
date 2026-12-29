@@ -27,7 +27,6 @@ pub const IDS: &[&str] = &[
     "hya/multi-agent",
     "hya/network",
     "hya/plan",
-    "hya/workflow",
 ];
 
 pub fn catalog(identity: &str) -> &'static PreparedCatalog {
@@ -96,15 +95,6 @@ pub fn catalog(identity: &str) -> &'static PreparedCatalog {
                 "bundle.yaml",
                 "native/Cargo.toml",
                 "tools/plan_exit.json"
-            ),
-            fixture!(
-                "workflow",
-                "bundle.yaml",
-                "native/Cargo.toml",
-                "prompts/implementer.md",
-                "prompts/planner.md",
-                "prompts/reviewer.md",
-                "tools/workflow.json"
             ),
         ])
     })[identity]

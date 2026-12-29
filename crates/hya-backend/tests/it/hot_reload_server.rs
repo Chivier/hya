@@ -2022,6 +2022,84 @@ fn bundle(scratch: &Scratch, args: &[&str]) -> TestResult {
     Ok(())
 }
 
+/// Startup registers the REPL or the stateless script tool. A reload that selects the other one
+/// must not lift `only`, which hides all other tools behind the registered name.
+#[test]
+fn reload_keeps_the_registered_script_tool_until_a_restart() -> TestResult {
+    let scratch = Scratch::new("hya-hr-repl")?;
+    let mut daemons = Daemons(Vec::new());
+    let db = scratch.db();
+    let offered = Arc::new(Mutex::new(Vec::<(String, Vec<String>)>::new()));
+    let seen = Arc::clone(&offered);
+    let lis = TcpListener::bind("127.0.0.1:0")?;
+    let addr = lis.local_addr()?;
+    serve_mock_llm(lis, move |body| {
+        let request: Value = serde_json::from_str(&body).unwrap_or_default();
+        let tools = request["tools"].as_array().into_iter().flatten();
+        let names = tools
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+            .collect();
+        seen.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((request["messages"].to_string(), names));
+        concat!(
+            "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ack\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+    });
+    let config = configure_mock(&scratch, &format!("http://{addr}/v1"))?.join("config.toml");
+    let write = |repl: bool| {
+        std::fs::write(
+            &config,
+            format!("{MOCK_CONFIG}\n[tools.code]\nmode = \"only\"\nrepl = {repl}\n"),
+        )
+    };
+    let mut start = || -> Result<String, Box<dyn std::error::Error>> {
+        let started = run(&scratch, &db, &["start", "--json"])?;
+        assert_success("server start", &started);
+        let info = json_out(&started)?;
+        daemons.0.push(pid_of(&info)?);
+        Ok(info["url"].as_str().ok_or("no url")?.to_owned())
+    };
+    // The script tools and `bash` in the request of a new session.
+    let tools = |url: &str, prompt: &str| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let workdir = json!({ "workdir": scratch.0.to_string_lossy() });
+        let (_, session) = http_json(url, "POST", "/v2/sessions", Some(&workdir))?;
+        let id = session["session"]["id"].as_str().ok_or("no session")?;
+        let body = json!({ "prompt": { "text": prompt } });
+        let path = format!("/v2/sessions/{id}/turns");
+        let (status, turn) = http_json(url, "POST", &path, Some(&body))?;
+        assert_eq!(status, 200, "{turn}");
+        let mut found = None;
+        wait_until("the model gets tools", Duration::from_secs(20), || {
+            let offered = offered
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            found = offered
+                .iter()
+                .find(|(m, tools)| m.contains(prompt) && !tools.is_empty())
+                .cloned();
+            found.is_some()
+        })?;
+        let mut tools = found.ok_or("no request")?.1;
+        tools.retain(|t| t.ends_with("-mode__run") || t == "bash");
+        Ok(tools)
+    };
+
+    write(false)?;
+    let url = start()?;
+    assert_eq!(tools(&url, "first-turn")?, ["code-mode__run"]);
+    write(true)?;
+    let (status, reply) = http_json(&url, "POST", "/v2/server:reload", Some(&json!({})))?;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(tools(&url, "reloaded-turn")?, ["code-mode__run"]);
+    assert_success("server stop", &run(&scratch, &db, &["stop"])?);
+    let url = start()?;
+    assert_eq!(tools(&url, "restarted-turn")?, ["repl-mode__run"]);
+    Ok(())
+}
+
 #[test]
 fn tool_priority_file_is_maintained_and_edited_live() -> TestResult {
     let scratch = Scratch::new("hya-hr-priority")?;

@@ -2130,6 +2130,49 @@ mod stream_tests {
         }
     }
 
+    #[test]
+    fn chat_thinking_switch_requires_opt_in_and_explicit_off() {
+        use serde_json::json;
+
+        for (flag, effort, disabled, label) in [
+            (None, Some(ReasoningEffort::Off), false, None),
+            (Some(false), Some(ReasoningEffort::Off), false, None),
+            (Some(true), None, false, None),
+            (Some(true), Some(ReasoningEffort::High), false, Some("high")),
+            (Some(true), Some(ReasoningEffort::Off), true, None),
+        ] {
+            let metadata = ModelMetadata {
+                compat: ModelCompat {
+                    disable_thinking_on_off: flag,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut req = retry_request();
+            req.reasoning = effort;
+            let model = req.model.as_str().to_owned();
+            let route = HttpProvider::new_openai_chat(
+                "chat",
+                "https://example.test",
+                None,
+                [model.clone()],
+            )
+            .unwrap()
+            .with_model_metadata([(model, metadata)]);
+            let body = route.encoded_body(req.clone()).unwrap();
+            let wire = route.prepare_bytes(&mut req, None).unwrap();
+            assert_eq!(wire.body.as_ref(), serde_json::to_vec(&body).unwrap());
+            assert_eq!(
+                body.get("thinking").cloned(),
+                disabled.then(|| json!({"type": "disabled"}))
+            );
+            assert_eq!(
+                body.get("reasoning_effort").cloned(),
+                label.map(|l| json!(l))
+            );
+        }
+    }
+
     async fn read_reply(provider: &HttpProvider) {
         use futures::StreamExt as _;
 

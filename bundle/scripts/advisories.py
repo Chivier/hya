@@ -17,9 +17,8 @@ def validate(rows):
             raise ValueError('invalid advisory digest')
 
 
-def render(root, check, now):
-    path = root / 'advisories.json'
-    entries = json.loads((root / 'advisory-entries.json').read_bytes())
+def render(entries, path, check, now):
+    entries = json.loads(entries.read_bytes())
     validate(entries)
     if check:
         doc = json.loads(path.read_bytes())
@@ -37,5 +36,8 @@ def render(root, check, now):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('feed', type=Path)
     parser.add_argument('--check', action='store_true')
-    render(Path(__file__).resolve().parents[1], parser.parse_args().check, datetime.now(timezone.utc))
+    args = parser.parse_args()
+    entries = Path(__file__).resolve().parents[1] / 'advisory-entries.json'
+    render(entries, args.feed, args.check, datetime.now(timezone.utc))

@@ -663,7 +663,7 @@ pub(crate) async fn cmd_permissions(cmd: PermissionsCommand, db: &str) -> Result
                 &roots,
                 None,
             )?;
-            let mut vals = jobj! { "default_mode": spec.default_mode.as_str(), "bypass_ignores_deny": spec.bypass_ignores_deny, "allow": spec.allow, "ask": spec.ask, "deny": spec.deny, "additional_directories": spec.additional_directories, "trust": eff_trust };
+            let mut vals = jobj! { "default_mode": spec.default_bundle_mode.as_deref().unwrap_or(spec.default_mode.as_str()), "bypass_ignores_deny": spec.bypass_ignores_deny, "allow": spec.allow, "ask": spec.ask, "deny": spec.deny, "additional_directories": spec.additional_directories, "trust": eff_trust };
             if let Some(s) = session {
                 let grants = match exp {
                     Some(g) => g,

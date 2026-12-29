@@ -573,6 +573,21 @@ async fn bundle_live_daemon_activation_enable_disable_and_unreadable_isolation()
             && fail_err.contains("installed but not activated")
             && fail_err.contains("acme/dead-process")
     );
+    // The registry holds it, but the server does not run it: the list says so and why.
+    let listed = daemon.cmd(&["list", "--json"])?;
+    assert_success("list with a failed bundle", &listed);
+    let list: serde_json::Value = serde_json::from_slice(&listed.stdout)?;
+    let row = list
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["name"] == "acme/dead-process"))
+        .ok_or("dead-process row")?;
+    assert_eq!(row["state"], "failed", "{row}");
+    assert!(
+        row["error"].as_str().is_some_and(|e| !e.is_empty()),
+        "{row}"
+    );
+    let text = String::from_utf8(daemon.cmd(&["list"])?.stdout)?;
+    assert!(text.contains("acme/dead-process 1.0.0  failed ("), "{text}");
 
     let healthy = checked_pkg(root, "healthy-live", "[true]")?;
     let installed = daemon.cmd(&["install", "-y", healthy.to_str().ok_or("healthy")?])?;

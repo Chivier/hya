@@ -66,6 +66,9 @@ pub(crate) enum Target {
 #[serde(default, deny_unknown_fields)]
 pub struct PermissionRuleSpec {
     pub default_mode: PermissionModel,
+    /// The bundle mode, as `<bundle-id>/<mode-id>`, in which new sessions start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_bundle_mode: Option<String>,
     pub bypass_ignores_deny: bool,
     pub deny: Vec<String>,
     pub ask: Vec<String>,
@@ -95,6 +98,9 @@ pub(crate) struct ShellCommand {
     pub(crate) full: String,
     pub(crate) units: Vec<String>,
     inner_units: Vec<String>,
+    /// Literal arguments and redirection targets, for `Read`, `Edit` and `Write` denies.
+    files: Vec<shell_ast::FileWord>,
+    workdir: Option<PathBuf>,
     requires_explicit_allow: bool,
     unanalyzable: bool,
 }
@@ -197,7 +203,16 @@ impl ParsedRule {
             "mcp" => Action::Mcp,
             "skill" => Action::Skill,
             "externaldir" => Action::ExternalDirectory,
+            // Older rules and saved grants name the tool.
+            "tool" if sel == Some(TASK_TOOL) => {
+                return Ok(Self {
+                    selector: Arc::from(rule),
+                    action: Action::Task,
+                    pattern: Pattern::Any,
+                });
+            }
             "tool" => Action::Tool,
+            "task" => Action::Task,
             _ => {
                 let mcp = name.starts_with("mcp__");
                 if sel.is_some() {
@@ -284,7 +299,11 @@ impl ParsedRule {
             (Pattern::Glob(g), Target::Paths { spellings, .. }) => spellings
                 .iter()
                 .any(|(abs, p)| *abs == g.absolute && g.matches(p)),
-            (Pattern::Glob(g), Target::Text(t)) => g.matches(t),
+            (Pattern::Glob(g), Target::Text(t)) => {
+                g.matches(t)
+                    || self.action == Action::Tool
+                        && former_tool_name(t).is_some_and(|old| g.matches(old))
+            }
             (Pattern::Glob(g), Target::Url { raw, .. }) => g.matches(raw),
             (Pattern::Domain(dom), Target::Url { host: Some(h), .. }) => {
                 dom.strip_prefix("*.").map_or_else(
@@ -348,7 +367,7 @@ impl Subject {
         resolve: &mut PathResolver<'_>,
     ) -> Self {
         let target = match (&action, resource) {
-            (Action::Bash, Resource::Command(c)) => Target::Shell(ShellCommand::new(c)),
+            (Action::Bash, Resource::Command(c)) => Target::Shell(ShellCommand::new(c, wd)),
             (_, Resource::Path(p)) if is_file_action(&action) => {
                 path_candidates(Path::new(p), wd, resolve)
             }
@@ -370,6 +389,12 @@ impl Subject {
         };
         Self { action, target }
     }
+}
+
+/// Actions every mode allows unless a rule says otherwise. Starting a subagent changes nothing
+/// itself: what the subagent does is checked call by call.
+pub(crate) fn runs_unasked(a: &Action) -> bool {
+    matches!(a, Action::Read | Action::Grep | Action::Glob | Action::Task)
 }
 
 pub(crate) fn is_file_action(a: &Action) -> bool {
@@ -460,7 +485,7 @@ fn path_candidates(path: &Path, wd: Option<&Path>, resolve: &mut PathResolver<'_
 }
 
 impl ShellCommand {
-    fn new(cmd: &str) -> Self {
+    fn new(cmd: &str, wd: Option<&Path>) -> Self {
         // Bash reads `\r` and a blank after a here-document delimiter, so
         // the analysis sees the command untrimmed.
         let full = cmd.trim();
@@ -469,6 +494,8 @@ impl ShellCommand {
             full: full.into(),
             units: a.units,
             inner_units: a.inner,
+            files: a.files,
+            workdir: wd.map(Path::to_path_buf),
             requires_explicit_allow: !a.literal,
             unanalyzable: a.unanalyzable,
         }
@@ -477,6 +504,54 @@ impl ShellCommand {
         std::iter::once(self.full.as_str())
             .chain(self.units.iter().map(String::as_str))
             .chain(self.inner_units.iter().map(String::as_str))
+    }
+    /// The rule on files that a literal word of this command names. A `Read` rule covers every
+    /// argument, since most programs read what they are given; the rules on changes cover what
+    /// the shell itself writes. This stops plain `cat .env`; a path that is built at run time,
+    /// or opened by a script, passes.
+    fn named_file<'a>(&self, tier: &'a RuleTier) -> Option<&'a ParsedRule> {
+        let [read, edit, write] = [Action::Read, Action::Edit, Action::custom("write")].map(|a| {
+            let rules = tier.for_action(&a).iter();
+            // A rule on every file is about the file tools, not about every command.
+            rules
+                .filter(|r| {
+                    matches!(&r.pattern, Pattern::Glob(g)
+                        if g.pattern.contains(|c| !matches!(c, '*' | '/')))
+                })
+                .collect::<Vec<_>>()
+        });
+        if read.is_empty() && edit.is_empty() && write.is_empty() {
+            return None;
+        }
+        self.files.iter().find_map(|word| {
+            let mut rules = if word.written {
+                edit.iter().chain(&write)
+            } else {
+                read.iter().chain(&[])
+            }
+            .peekable();
+            rules.peek()?;
+            // `--file=.env` names `.env`, `of=.env` too.
+            let texts = [
+                Some(word.text.as_str()),
+                word.text.split_once('=').map(|x| x.1),
+            ];
+            let targets: Vec<_> = texts
+                .into_iter()
+                .flatten()
+                .filter(|t| !t.is_empty())
+                .map(|t| {
+                    let path = match (t.strip_prefix("~/"), std::env::var_os("HOME")) {
+                        (Some(rest), Some(home)) => Path::new(&home).join(rest),
+                        _ => PathBuf::from(t),
+                    };
+                    path_candidates(&path, self.workdir.as_deref(), &mut resolve_path)
+                })
+                .collect();
+            rules
+                .find(|r| targets.iter().any(|t| r.matches_target(t)))
+                .copied()
+        })
     }
     fn is_compound(&self) -> bool {
         self.requires_explicit_allow || self.units.len() > 1 || !self.inner_units.is_empty()
@@ -560,10 +635,19 @@ pub fn format_rule_for_grant(action: Action, pattern: &str) -> String {
         Action::Mcp => "Mcp",
         Action::ExternalDirectory => return format!("ExternalDir({})", grant_directory(pattern)),
         Action::Tool => "Tool",
+        Action::Task => "Task",
         _ if action.as_str() == "write" => "Write",
         _ => return format!("Tool({})", action.as_str()),
     };
     format!("{name}({pattern})")
+}
+
+/// The tool that starts subagents.
+const TASK_TOOL: &str = "task";
+
+/// The name that rules written before a tool was renamed use for it.
+fn former_tool_name(name: &str) -> Option<&'static str> {
+    (name == "repl-mode__run").then_some("code-mode__run")
 }
 
 #[derive(Clone, Debug, Default)]
@@ -589,6 +673,10 @@ impl RuleTier {
             let aliased = match &s.action {
                 Action::Grep | Action::Glob => self.for_action(&Action::Read),
                 a if a.as_str() == "write" => self.for_action(&Action::Edit),
+                // A rule on every subagent also covers the call of the tool that starts them.
+                Action::Tool if matches!(&s.target, Target::Text(t) if t == TASK_TOOL) => {
+                    self.for_action(&Action::Task)
+                }
                 _ => &[],
             };
             self.for_action(&s.action).iter().chain(aliased).find(|r| {
@@ -656,6 +744,14 @@ impl PermissionPolicy {
             .matching(subs, false)
             .map(|rule| (rule, false))
             .or_else(|| self.deny.matching(subs, true).map(|rule| (rule, true)))
+            .or_else(|| self.denied_file(subs).map(|rule| (rule, false)))
+    }
+    /// The deny rule on a file that a shell command among `subs` names.
+    pub(crate) fn denied_file(&self, subs: &[Subject]) -> Option<&ParsedRule> {
+        subs.iter().find_map(|s| match &s.target {
+            Target::Shell(sh) => sh.named_file(&self.deny),
+            _ => None,
+        })
     }
     pub(super) fn deny_reason(&self, m: PermissionModel, subs: &[Subject]) -> Option<String> {
         let (rule, analysis_failed) = self.deny_rule(m, subs)?;
@@ -780,10 +876,7 @@ impl PermissionPolicy {
         {
             return Mode::Allow;
         }
-        m.fallback(
-            matches!(a, Action::Read | Action::Grep | Action::Glob),
-            *a == Action::Edit || a.as_str() == "write",
-        )
+        m.fallback(runs_unasked(a), *a == Action::Edit || a.as_str() == "write")
     }
     pub fn evaluate_resource(&self, a: &Action, r: &Resource, wd: Option<&Path>) -> Mode {
         let m = self.default_mode();
@@ -878,7 +971,25 @@ pub(crate) fn resolved_invocation_subjects(
 
 #[cfg(test)]
 mod tests {
-    use super::ShellCommand;
+    use super::{Action, ParsedRule, ShellCommand};
+    use hya_domain::domain::Resource;
+
+    #[test]
+    fn rules_with_the_former_name_of_a_tool_still_match() {
+        let matches = |rule: &str, tool: &str| {
+            ParsedRule::parse(rule)
+                .is_ok_and(|r| r.matches(&Action::Tool, &Resource::Tool(tool.into()), None))
+        };
+        for rule in [
+            "code-mode__run",
+            "Tool(code-mode__*)",
+            "Tool(repl-mode__run)",
+        ] {
+            assert!(matches(rule, "repl-mode__run"), "{rule}");
+        }
+        assert!(!matches("Tool(repl-mode__run)", "code-mode__run"));
+        assert!(!matches("Tool(code-mode__run)", "other__run"));
+    }
 
     #[test]
     fn literal_command_keeps_the_shell_command_contract() {
@@ -887,7 +998,7 @@ mod tests {
             "git diff --stat\n",
             "  git diff --stat  ",
         ] {
-            let sh = ShellCommand::new(cmd);
+            let sh = ShellCommand::new(cmd, None);
             assert_eq!(sh.full, "git diff --stat", "{cmd:?}");
             assert_eq!(sh.units, ["git diff --stat"], "{cmd:?}");
             assert!(sh.inner_units.is_empty(), "{cmd:?}");
@@ -895,12 +1006,12 @@ mod tests {
             assert_eq!(sh.group_prefix().as_deref(), Some("git diff *"), "{cmd:?}");
         }
 
-        let chain = ShellCommand::new("git diff a && git status");
+        let chain = ShellCommand::new("git diff a && git status", None);
         assert_eq!(chain.units, ["git diff a", "git status"]);
         assert!(chain.is_compound() && !chain.requires_explicit_allow);
         assert_eq!(chain.group_prefix(), None);
 
-        let dynamic = ShellCommand::new("git diff $(git rev-parse HEAD)");
+        let dynamic = ShellCommand::new("git diff $(git rev-parse HEAD)", None);
         assert!(dynamic.requires_explicit_allow && !dynamic.unanalyzable);
         assert!(
             dynamic

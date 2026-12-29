@@ -64,16 +64,13 @@ impl Route {
     pub(crate) fn flag_caps(&self) -> FlagCaps {
         match self {
             Self::Api {
-                bundle,
-                database: Some(db),
-                ..
+                database: Some(db), ..
             } => {
-                let base = if db.read {
+                if db.read {
                     FlagCaps::BUNDLES_AND_DB
                 } else {
                     FlagCaps::FULL_RUNTIME
-                };
-                base.with_trust(bundle == "hya/workflow")
+                }
             }
             _ => FlagCaps::DRIVER_RUNTIME,
         }

@@ -172,7 +172,12 @@ impl Fixture {
             registry,
             Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()),
         ));
-        let permission = PermissionPlane::new(PermissionPolicy::default()).0;
+        // Starting a subagent prompts only by rule; the hook tests need that prompt.
+        let policy = PermissionPolicy::compile(crate::tool::PermissionRuleSpec {
+            ask: vec!["Task".into()],
+            ..Default::default()
+        });
+        let permission = PermissionPlane::new(policy.unwrap()).0;
         let mut engine = SessionEngine::new(
             store.clone(),
             router,

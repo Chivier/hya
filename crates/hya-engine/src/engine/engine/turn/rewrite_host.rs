@@ -25,8 +25,6 @@ use crate::tool::rewrite::{
     Transcript, effective_compact_window,
 };
 
-const SUMMARIZE_TIMEOUT: Duration = Duration::from_secs(120);
-
 pub(in crate::engine::engine) fn model_window(
     r: &dyn ModelRouting,
     m: &ModelRef,
@@ -185,19 +183,13 @@ impl ModelHost for TurnModels<'_> {
         user: &'a str,
     ) -> BoxFuture<'a, Result<Summary, ToolError>> {
         Box::pin(async move {
-            if self.cancel.is_some_and(CancellationToken::is_cancelled) {
+            // The provider enforces stream timeouts. Only a run deadline limits
+            // the total time a live summary may take.
+            let budget = crate::tool::deadline::current().map(|d| d.remaining() / 4);
+            let cancel = self.cancel.cloned().unwrap_or_default();
+            if cancel.is_cancelled() || budget.is_some_and(|b| b < Duration::from_secs(5)) {
                 return Ok((None, None));
             }
-            let budget = match crate::tool::deadline::current() {
-                Some(d) => {
-                    let s = d.remaining() / 4;
-                    if s < Duration::from_secs(5) {
-                        return Ok((None, None));
-                    }
-                    SUMMARIZE_TIMEOUT.min(s)
-                }
-                None => SUMMARIZE_TIMEOUT,
-            };
             let req = CompletionRequest {
                 model: model.clone(),
                 system: Some(system.to_string()),
@@ -216,13 +208,11 @@ impl ModelHost for TurnModels<'_> {
                 account_selector: None,
                 skip_transient_retry: false,
             };
-            let fb = CancellationToken::new();
-            let cancel = self.cancel.unwrap_or(&fb);
             let mut tokens = None;
             let run = async {
                 let _permit = self
                     .engine
-                    .admit_model_stream(self.depth, cancel)
+                    .admit_model_stream(self.depth, &cancel)
                     .await
                     .ok()?;
                 let (sid, mid) = (SessionId::new(), MessageId::new());
@@ -267,13 +257,16 @@ impl ModelHost for TurnModels<'_> {
                     (!t.is_empty()).then(|| t.to_string())
                 })?
             };
-            let text = match self.cancel {
-                Some(c) => tokio::select! {
-                    biased;
-                    () = c.cancelled() => None,
-                    s = tokio::time::timeout(budget, run) => s.ok().flatten(),
-                },
-                None => tokio::time::timeout(budget, run).await.ok().flatten(),
+            let summary = async {
+                match budget {
+                    Some(limit) => tokio::time::timeout(limit, run).await.ok().flatten(),
+                    None => run.await,
+                }
+            };
+            let text = tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                text = summary => text,
             };
             Ok((text, tokens))
         })

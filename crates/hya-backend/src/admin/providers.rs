@@ -1,5 +1,6 @@
 //! Provider selection, discovery and updates shared by model, auth and provider commands.
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, IsTerminal as _};
 
 use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
@@ -107,7 +108,36 @@ fn check_provider_id(id: &str) -> Result<(), String> {
     }
 }
 
-pub(super) fn normalize_base_url(mut url: String) -> Result<String, String> {
+pub(super) fn ask_base_url(prompt: &str, cancelled: &str) -> Result<String> {
+    use rustyline::error::ReadlineError;
+
+    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+    #[cfg(unix)]
+    let _guard = interactive
+        .then(crate::cli_io::TerminalGuard::restore_on_signal)
+        .transpose()?;
+    let mut editor = interactive
+        .then(rustyline::DefaultEditor::new)
+        .transpose()?;
+    loop {
+        let url = match &mut editor {
+            Some(editor) => match editor.readline(prompt) {
+                Ok(line) => line.trim().to_owned(),
+                Err(ReadlineError::Interrupted | ReadlineError::Eof) => {
+                    anyhow::bail!("{cancelled}")
+                }
+                Err(error) => return Err(error.into()),
+            },
+            None => ask(prompt, false)?.with_context(|| cancelled.to_owned())?,
+        };
+        match normalize_base_url(url) {
+            Ok(url) => return Ok(url),
+            Err(e) => eprintln!("{e}"),
+        }
+    }
+}
+
+fn normalize_base_url(mut url: String) -> Result<String, String> {
     config::validate_base_url(&url)?;
     url.truncate(url.trim_end_matches('/').len());
     Ok(url)
@@ -187,10 +217,9 @@ pub(crate) async fn cmd_provider(
             let base_url = match args.base_url {
                 Some(u) => normalize_base_url(u).map_err(anyhow::Error::msg)?,
                 None if given.is_some_and(|k| kinds.endpoint_optional(k)) => String::new(),
-                None => ask_until(
+                None => ask_base_url(
                     "Base URL (e.g. https://api.openai.com/v1): ",
-                    "--base-url",
-                    normalize_base_url,
+                    "no answer on stdin; pass --base-url",
                 )?,
             };
             let protocol = match given {

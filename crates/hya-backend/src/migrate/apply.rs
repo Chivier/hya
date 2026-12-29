@@ -772,6 +772,13 @@ fn write_mcp_table(tbl: &mut Table, cfg: &MigratedMcpServer) {
         }
         tbl.insert("env", Item::Value(Value::InlineTable(inline)));
     }
+    if !cfg.headers.is_empty() {
+        let mut inline = InlineTable::new();
+        for (k, v) in &cfg.headers {
+            inline.insert(k.as_str(), Value::from(v.as_str()));
+        }
+        tbl.insert("headers", Item::Value(Value::InlineTable(inline)));
+    }
     if let Some(enabled) = cfg.enabled {
         tbl.insert("enabled", value(enabled));
     }

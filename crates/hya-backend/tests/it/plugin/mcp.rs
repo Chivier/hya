@@ -216,6 +216,58 @@ async fn classic_http_sse_connects_calls_tool_and_surfaces_error_paths() {
     assert!(err.to_string().contains("deliberate failure"));
 }
 
+async fn configured_headers_authorize_every_request_on_both_transports() {
+    for (script, path, transport) in [
+        (STREAMABLE_FIXTURE, "mcp", "http"),
+        (SSE_FIXTURE, "sse", "sse"),
+    ] {
+        let (port, _server) = spawn_fixture(script, &["--authorization", "Bearer s3cret"]);
+        let config = |token: Option<&str>| McpServerConfig {
+            url: Some(format!("http://127.0.0.1:{port}/{path}")),
+            transport: Some(transport.into()),
+            headers: token.map(|t| [("Authorization".into(), format!("Bearer {t}"))].into()),
+            timeout_ms: Some(5000),
+            ..McpServerConfig::default()
+        };
+        for token in [None, Some("wr0ng")] {
+            let error = hya_backend::plugin::mcp::prepare("auth".into(), config(token))
+                .await
+                .err()
+                .expect("the server refuses the request")
+                .to_string();
+            assert!(
+                error.contains("401") && !error.contains("wr0ng"),
+                "{transport}: {error}"
+            );
+        }
+        let prepared = hya_backend::plugin::mcp::prepare("auth".into(), config(Some("s3cret")))
+            .await
+            .expect("the configured header authorizes the connection");
+        assert_eq!(
+            call_tool(&prepared, "__ping", json!({ "msg": "auth" })).await["output"],
+            "pong:auth",
+            "{transport}"
+        );
+    }
+}
+
+async fn header_names_that_differ_only_in_case_are_refused() {
+    let headers = ["Authorization", "authorization"].map(|name| (name.into(), "s3cret".into()));
+    let config = McpServerConfig {
+        headers: Some(headers.into()),
+        ..url_config(1)
+    };
+    let error = hya_backend::plugin::mcp::prepare("twice".into(), config)
+        .await
+        .err()
+        .expect("one of the values would be lost")
+        .to_string();
+    assert!(
+        error.contains("more than once") && !error.contains("s3cret"),
+        "{error}"
+    );
+}
+
 async fn http_transports_connection_refused_fail_with_io_error() {
     // Privileged and below the ephemeral range, so no test listener can take it.
     let port = 1;
@@ -724,6 +776,12 @@ async fn mcp_classic_sse_and_origin_security() {
     classic_sse_rejects_endpoint_at_another_origin().await;
     streamable_http_rejects_redirect_at_another_origin().await;
     http_transports_connection_refused_fail_with_io_error().await;
+}
+
+#[tokio::test]
+async fn mcp_http_configured_headers() {
+    configured_headers_authorize_every_request_on_both_transports().await;
+    header_names_that_differ_only_in_case_are_refused().await;
 }
 
 #[tokio::test]

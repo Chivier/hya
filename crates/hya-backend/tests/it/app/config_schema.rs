@@ -143,6 +143,9 @@ model = "@fast"
 [mcp.memory]
 command = ["memory"]
 env = { API_TOKEN = "{env:MEMORY_TOKEN}" }
+[mcp.remote]
+url = "https://mcp.example.test/mcp"
+headers = { Authorization = "Bearer {env:REMOTE_TOKEN}" }
 [plugins.analyzer]
 kind = "rust"
 config = { filters = [ "rs" ] }
@@ -153,6 +156,7 @@ streams = [1000, 200, 100]
 queue_capacity = 0
 [tools.code]
 mode = "only"
+repl = false
 [tools.code.judge]
 api_key = "{env:JEV_API_KEY}"
 timeout_ms = 20000
@@ -169,7 +173,9 @@ timeout_ms = 20000
                 "schema_version = 3\n[admission]\nunknown = 3",
                 "schema_version = 3\n[providers.openai]",
                 "schema_version = 3\n[permission]\nmodel = 'default'",
+                "schema_version = 3\n[mcp.remote]\nheaders = { X-Team = 1 }",
                 "schema_version = 3\n[tools.code]\nmode = 'typo'",
+                "schema_version = 3\n[tools.code]\nrepl = 'yes'",
                 "schema_version = 3\n[tools.code.judge]",
                 "schema_version = 3\n[tools.code.judge]\napi_key = 'key'\napi_key_file = '/key'",
                 "schema_version = 3\n[tools.code.judge]\napi_key = 'key'\ntimeout_ms = 0",
@@ -200,6 +206,7 @@ base_url = "https://us.llm.example.test/v1"
 api_key = "{env:CORP_US_KEY}"
 headers = { X-Region = "us-east" }
 [providers.corp.models.internal]
+compat = { disable_thinking_on_off = true }
 limit = { context = 131072, output = 16384 }
 reasoning = { default = "high", variants = ["low", "high"] }
 modalities = { input = ["text"] }
@@ -210,6 +217,7 @@ cost = { input = 0.55, output = 2.19 }
                 "schema_version = 1\n[providers.openai]\nmodels = [{ reasoning = false }]",
                 "schema_version = 1\n[providers.openai.models.sample]\nlimit = { unknown = 10 }",
                 "schema_version = 1\n[providers.openai]\ncompat = { max_tokens_field = 'typo' }",
+                "schema_version = 1\n[providers.openai]\ncompat = { disable_thinking_on_off = 'true' }",
                 "schema_version = 1\n[providers.openai.accounts.backup]\nunknown = true",
                 "schema_version = 1\n[providers.openai.accounts.backup]\nheaders = { X-Test = 123 }",
             ][..],
@@ -251,6 +259,10 @@ deny = ["Read(.env)"]
 additional_directories = ["/tmp/reference"]
 [presets.review]
 default_mode = "plan"
+[presets.auto]
+default_mode = "Auto"
+[presets.own]
+default_mode = "acme/policy/strict"
 deny = ["Edit"]
 [projects."/repo"]
 trust = "all"
@@ -388,6 +400,7 @@ fn models_schema_covers_provider_wire_fields() -> anyhow::Result<()> {
     let compat = hya_backend::provider::ModelCompat {
         reasoning_field: Some(ReasoningField::ReasoningContent),
         require_reasoning_replay: Some(true),
+        disable_thinking_on_off: Some(true),
         max_tokens_field: Some(MaxTokensField::MaxTokens),
         supports_stream_options: Some(true),
         supports_developer_role: Some(false),

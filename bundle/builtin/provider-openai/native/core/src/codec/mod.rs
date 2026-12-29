@@ -254,8 +254,15 @@ pub trait Protocol: Send + Sync {
         &self,
         _body: &mut serde_json::Value,
         _headers: &mut BTreeMap<String, String>,
+        _session: Option<&str>,
         _prompt_caching: bool,
     ) {
+    }
+
+    /// Whether the top-level system prompt belongs in the ordered input
+    /// history instead of the Responses `instructions` field.
+    fn system_in_input(&self) -> bool {
+        false
     }
 
     /// Whether the protocol can attach tool-result images on image-capable models.
@@ -314,6 +321,14 @@ pub trait Protocol: Send + Sync {
     ) -> Result<serde_json::Value, ProviderError> {
         let mut rows = Vec::new();
         let mut replayed_thinking = false;
+        if self.system_in_input()
+            && let Some(system) = req.system.as_deref().filter(|text| !text.is_empty())
+        {
+            rows.push(serde_json::json!({
+                "role": "developer",
+                "content": system,
+            }));
+        }
         let images = wire::ToolImages::new(&req.messages, images);
         let turn_start = current_turn_start(&req.messages);
         for (index, message) in req.messages.iter().enumerate() {

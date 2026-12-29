@@ -102,11 +102,12 @@ async fn connect_server(
         .timeout_ms
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_CALL_TIMEOUT);
+    let headers: Vec<_> = config.headers.into_iter().flatten().collect();
     let (client, guard) = match config.url {
         Some(url) => match config.transport.as_deref() {
-            Some("sse") => (McpClient::connect_classic_sse(&url, &[]).await?, None),
+            Some("sse") => (McpClient::connect_classic_sse(&url, &headers).await?, None),
             Some("http" | "streamable_http") | None => {
-                (McpClient::connect_streamable_http(url, &[])?, None)
+                (McpClient::connect_streamable_http(url, &headers)?, None)
             }
             Some(o) => {
                 return Err(McpError::Io(format!(

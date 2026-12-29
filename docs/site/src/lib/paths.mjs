@@ -63,6 +63,7 @@ export function rewriteLink(url, sourcePath, base = '/') {
   }
   if (relative === 'protocol/openapi.json') return sitePath(relative, base) + suffix;
   const repositoryPath = path.relative(repoRoot, target).split(path.sep).join('/');
+  if (repositoryPath === 'public/install.md') return sitePath('install.md', base) + suffix;
   const kind = existsSync(target) && statSync(target).isDirectory() ? 'tree' : 'blob';
   return `${repository}/${kind}/main/${repositoryPath}${suffix}`;
 }
