@@ -90,6 +90,20 @@ fn builtin_exposes_all_seven_standard_primitives_with_expected_policies() {
     );
 }
 
+#[test]
+fn provider_preserves_the_bare_edit_schema() {
+    use hya_backend::provider::{OpenAiChatProtocol, Protocol};
+    let mut request = crate::provider_test_support::request("fake");
+    let schema = builtin("edit").schema();
+    request.tools.push(schema.clone());
+    let encoded = OpenAiChatProtocol.encode(&request).unwrap();
+    let tool = &encoded["tools"][0]["function"];
+    assert_eq!(tool["name"], "edit");
+    assert_eq!(tool["parameters"], schema.input_schema);
+    assert_eq!(tool["parameters"]["required"], json!(["path"]));
+    assert_eq!(tool["parameters"]["properties"]["edits"]["minItems"], 1);
+}
+
 // ---------------------------------------------------------------------------
 // 2. Standard pure-Rust grep: regex, literal, .gitignore, glob, context, caps
 // ---------------------------------------------------------------------------
@@ -1603,6 +1617,27 @@ async fn handle_router_supports_internal_handles_and_custom_uri_schema_handlers(
         json!({"path": "local://notes/scratch.txt?lines=2-2"})
     );
     assert_eq!(local_res["output"], "LINE TWO\n");
+
+    let handle = "local://notes/scratch.txt";
+    let batch = tool_ok!(
+        edit,
+        &ctx,
+        json!({"path":handle, "edits":[
+            {"old":"line 3\n", "new":""}, {"old":"line 1", "new":"LINE TWO"}
+        ]})
+    );
+    assert_eq!(batch["title"], handle);
+    assert_eq!(batch["replaced"], 2);
+    let read_back = tool_ok!(read, &ctx, json!({"path":handle}));
+    assert_eq!(read_back["output"], "LINE TWO\nLINE TWO\n");
+    let err = tool_err!(
+        edit,
+        &ctx,
+        json!({"path":"kv://greeting", "edits":[
+            {"old":"hello", "new":"bye"}
+        ]})
+    );
+    assert!(matches!(err, ToolError::Input(_)));
 
     // 4. Custom `DynamicUriHandler` read and write delegation via `HandleRouter`.
     let kv_read = tool_ok!(read, &ctx, json!({"path": "kv://greeting"}));

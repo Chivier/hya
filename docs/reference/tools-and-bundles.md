@@ -16,7 +16,7 @@ These tools live in the core runtime and are available even under `hya --bare` (
 | --- | --- | --- |
 | `read` | Allow *(inside Project)* | Paged UTF-8 file and directory reader (`path`, optional `offset` >= `1`, `limit`, 50 KiB page cap), image reader (`png`, `jpeg`, `gif`, `webp`), and URI scheme reader (`artifact://`, `skill://`, `local://`, `channel://`). |
 | `write` | Ask | Create or overwrite a file on disk, `local://<name>`, or a writable custom URI scheme. |
-| `edit` | Ask | Exact text replacement on an existing file using `old` and `new`. |
+| `edit` | Ask | Replace one or more exact matches in an existing UTF-8 file or `local://` handle. |
 | `grep` | Allow | Bounded regex or literal search across permitted files (`pattern`, optional `path`, `glob`, `literal`, `ignoreCase`, `context` `0..=5`, `limit` `1..=200`). |
 
 </div>
@@ -42,6 +42,30 @@ These tools live in the core runtime and are available even under `hya --bare` (
 </div>
 
 </div>
+
+### Editing a file with the built-in `edit` tool
+
+Use one of these two forms per call. Both examples target a single file.
+
+```json
+{"path":"config.txt","old":"color=red","new":"color=blue"}
+```
+
+```json
+{"path":"config.txt","edits":[{"old":"color=red","new":"color=blue"},{"old":"draft=true\n","new":""}]}
+```
+
+Supply either the top-level `old` and `new` strings or a non-empty `edits` array.
+Each item requires exactly those two strings. Use `""` for `new` to delete text.
+Each `old` must be non-empty, differ from `new` and occur exactly once in the
+original text, including exact line endings. Matches may touch but cannot overlap.
+Order does not matter. To match text created by another replacement, use a later call.
+
+Hya validates the entire request before opening the file for writing. Invalid calls
+and batches that would reproduce the original bytes leave the file untouched.
+A valid call writes once and reports the replacement count and a line diff.
+The existing in-place write can still be interrupted by an I/O error or crash.
+The separate `hya/hashline` bundle uses its own line-based edit format.
 
 ### REPL Mode scripts
 

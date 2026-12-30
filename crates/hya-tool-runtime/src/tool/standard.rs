@@ -72,9 +72,18 @@ impl StandardTool {
             ),
             Self::Edit => closed(
                 "edit",
-                "Replace the one exact occurrence of `old` in a file (or `local://` handle) with `new`.",
-                json!({"path": {"type": "string", "description": "File path (relative to the working directory or absolute) or `local://<name>` handle"}, "old": {"type": "string", "description": "Exact text to replace; must occur exactly once"}, "new": {"type": "string", "description": "Replacement text"}}),
-                &["path", "old", "new"],
+                "Edit one file or `local://` handle. Supply either `old` and `new` or a non-empty `edits` array of such pairs. Each `old` must match exactly once in the original text. Matches may touch but cannot overlap. Use an empty `new` to delete. Each pair and the whole call must change the text.",
+                json!({
+                    "path": {"type": "string", "description": "File path (relative to the working directory or absolute) or `local://<name>` handle"},
+                    "old": {"type": "string", "minLength": 1},
+                    "new": {"type": "string"},
+                    "edits": {"type": "array", "minItems": 1, "items": {
+                        "type": "object", "additionalProperties": false,
+                        "properties": {"old": {"type": "string", "minLength": 1}, "new": {"type": "string"}},
+                        "required": ["old", "new"]
+                    }}
+                }),
+                &["path"],
             ),
             Self::Bash => closed(
                 BASH,
@@ -197,6 +206,33 @@ pub fn check_rewrite_input(input: &Value) -> Result<(), ToolError> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    #[test]
+    fn edit_exposes_a_flat_provider_schema_for_both_input_forms() {
+        let schema = StandardTool::Edit.schema().input_schema;
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["required"], json!(["path"]));
+        assert_eq!(schema["additionalProperties"], false);
+        for key in ["oneOf", "anyOf", "not"] {
+            assert!(schema.get(key).is_none());
+        }
+        let fields = &schema["properties"];
+        assert_eq!(fields.as_object().unwrap().len(), 4);
+        for key in ["path", "old", "new"] {
+            assert_eq!(fields[key]["type"], "string");
+        }
+        let edits = &fields["edits"];
+        assert_eq!(edits["type"], "array");
+        assert_eq!(edits["minItems"], 1);
+        let item = &edits["items"];
+        assert_eq!(item["type"], "object");
+        assert_eq!(item["required"], json!(["old", "new"]));
+        assert_eq!(item["additionalProperties"], false);
+        assert_eq!(
+            item["properties"],
+            json!({"old": fields["old"], "new": fields["new"]})
+        );
+    }
+
     #[test]
     fn actions_preserve_visibility_and_only_project_standard_tools() {
         let mut changed = StandardTool::Write.schema();

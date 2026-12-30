@@ -4324,9 +4324,8 @@ impl Updates {
             ("todo", ..) => "Update plan".into(),
             _ => t.tool.clone(),
         };
-        let (locs, diff) = file_details(&t.tool, inp.as_ref(), path);
+        let (locs, mut content) = file_details(&t.tool, inp.as_ref(), path);
         let title = js(out.as_ref(), "title").and_then(ne).unwrap_or(dtitle);
-        let mut content: Vec<_> = diff.into_iter().collect();
         let txt = match st {
             TES::Ok if content.is_empty() => js(out.as_ref(), "output"),
             TES::Error | TES::Denied => Some(t.error_message.as_str()),
@@ -4365,7 +4364,7 @@ fn ask_fields(
     } else {
         tool
     });
-    let (kind, locs, diff) = if action == Some("external_directory") {
+    let (kind, locs, content) = if action == Some("external_directory") {
         let mut locs = Vec::new();
         if let Some(p) = resource
             .map(|p| match p.strip_suffix("/*") {
@@ -4378,7 +4377,7 @@ fn ask_fields(
         {
             locs.push(ToolCallLocation::new(norm_path(p, true)));
         }
-        (ToolKind::Other, locs, None)
+        (ToolKind::Other, locs, Vec::new())
     } else {
         let ok_p = js(input, "path").is_none_or(|p| !p.contains("://"));
         let path = resource
@@ -4386,18 +4385,18 @@ fn ask_fields(
             .map(Path::new)
             .filter(|p| p.is_absolute())
             .map(|p| norm_path(p, true));
-        let (locs, diff) = file_details(name, input, path);
+        let (locs, content) = file_details(name, input, path);
         let kind_name = if matches!(tool, "apply_patch" | "patch") {
             tool
         } else {
             name
         };
-        (tool_kind(kind_name, input), locs, diff)
+        (tool_kind(kind_name, input), locs, content)
     };
     ToolCallUpdateFields::new()
         .kind(kind)
         .locations(locs)
-        .content(diff.into_iter().collect::<Vec<_>>())
+        .content(content)
         .raw_input(input.cloned())
 }
 fn norm_path(path: &Path, resolve: bool) -> PathBuf {
@@ -4427,23 +4426,36 @@ fn file_details(
     tool: &str,
     input: Option<&Value>,
     path: Option<PathBuf>,
-) -> (Vec<ToolCallLocation>, Option<ToolCallContent>) {
+) -> (Vec<ToolCallLocation>, Vec<ToolCallContent>) {
     let Some(path) = path else {
-        return (Vec::new(), None);
+        return (Vec::new(), Vec::new());
     };
     let line = input
         .and_then(|i| i["offset"].as_u64())
         .and_then(|l| u32::try_from(l).ok());
-    let diff = match tool {
-        "write" => js(input, "content").map(|n| Diff::new(path.clone(), n)),
-        "edit" => js(input, "new")
-            .map(|n| Diff::new(path.clone(), n).old_text(js(input, "old").map(str::to_owned))),
-        _ => None,
-    };
-    (
-        vec![ToolCallLocation::new(path).line(line)],
-        diff.map(ToolCallContent::Diff),
-    )
+    let mut content = Vec::new();
+    match (tool, input) {
+        ("write", _) => {
+            if let Some(text) = js(input, "content") {
+                content.push(ToolCallContent::Diff(Diff::new(path.clone(), text)));
+            }
+        }
+        ("edit", Some(args)) => {
+            // Show each requested pair without reading the file before approval.
+            let edits = args["edits"]
+                .as_array()
+                .map_or(std::slice::from_ref(args), Vec::as_slice);
+            for edit in edits {
+                if let (Some(old), Some(new)) = (edit["old"].as_str(), edit["new"].as_str()) {
+                    content.push(ToolCallContent::Diff(
+                        Diff::new(path.clone(), new).old_text(old.to_owned()),
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    (vec![ToolCallLocation::new(path).line(line)], content)
 }
 fn plan(items: &[pb::TodoItem], session_id: &str, operations: bool) -> SessionUpdate {
     // There is one todo list per session; use its session ID on replay and live updates.
@@ -5062,6 +5074,48 @@ mod tests {
             fields.locations.unwrap(),
             [ToolCallLocation::new(Path::new("/"))]
         );
+    }
+
+    #[test]
+    fn batch_edit_approval_and_updates_show_each_requested_pair() {
+        let input = json!({"path":"a.rs", "edits":[
+            {"old":"two", "new":""}, {"old":"one", "new":"ONE\n1"}
+        ]});
+        let ask = ask_fields(Some("edit"), Some("/w/a.rs"), "edit", Some(&input));
+        assert_eq!(ask.kind, Some(ToolKind::Edit));
+        assert_eq!(ask.locations.unwrap(), [ToolCallLocation::new("/w/a.rs")]);
+        assert_eq!(ask.raw_input, Some(input.clone()));
+        let diffs = serde_json::to_value(ask.content.unwrap()).unwrap();
+        assert_eq!(
+            diffs,
+            json!([
+                {"type":"diff", "path":"/w/a.rs", "oldText":"two", "newText":""},
+                {"type":"diff", "path":"/w/a.rs", "oldText":"one", "newText":"ONE\n1"}
+            ])
+        );
+        let mut updates = Updates("/w".into(), HashMap::new(), HashMap::new());
+        let mut call = pb::ToolCallPart {
+            call_id: "batch".into(),
+            tool: "edit".into(),
+            input_json: input.to_string(),
+            state: TES::Running as i32,
+            ..Default::default()
+        };
+        let running = serde_json::to_value(updates.tool(&call).unwrap()).unwrap();
+        assert_eq!(running["content"], diffs);
+        call.state = TES::Error as i32;
+        call.error_message = "overlap".into();
+        let failed = serde_json::to_value(updates.tool(&call).unwrap()).unwrap();
+        assert_eq!(failed["content"][1], diffs[1]);
+        assert_eq!(failed["content"][2]["content"]["text"], "overlap");
+
+        for other in [
+            json!({"path":"local://a", "edits": input["edits"]}),
+            json!({"path":"a.rs", "edits":[{"op":"replace", "pos":"1#AB", "lines":["x"]}]}),
+        ] {
+            let ask = ask_fields(Some("edit"), Some("/w/a.rs"), "edit", Some(&other));
+            assert!(ask.content.unwrap().is_empty());
+        }
     }
 
     #[test]

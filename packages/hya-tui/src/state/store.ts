@@ -635,7 +635,15 @@ const outputText = (v: unknown) => {
   return extensionManager.format(v, raw)
 }
 const diffLine = (l: string): ToolLine => l.startsWith("@@") ? { text: l, tone: "hunk" } : l.startsWith("+") ? { text: `+ ${l.slice(1)}`, tone: "add" } : l.startsWith("-") ? { text: `- ${l.slice(1)}`, tone: "remove" } : l.startsWith("\\") ? { text: l, tone: "muted" } : { text: `  ${l.startsWith(" ") ? l.slice(1) : l}`, tone: "muted" }
-export const diffLines = (diff: string): ToolLine[] => diff.replace(/\n$/, "").split("\n").filter((l) => !/^(?:\+\+\+|---|diff |index )/.test(l)).map(diffLine)
+export const diffLines = (diff: string): ToolLine[] => {
+  let inHunk = false
+  return splitLines(diff.replace(/\r\n/g, "\n")).filter((line) => {
+    if (line.startsWith("diff ")) inHunk = false
+    if (line.startsWith("@@")) inHunk = true
+    // Inside a hunk even --- and +++ can be literal code changes.
+    return inHunk || !/^(?:\+\+\+|---|diff |index )/.test(line)
+  }).map(diffLine)
+}
 const counted = (lines: ToolLine[]) => `+${lines.filter((l) => l.tone === "add").length} -${lines.filter((l) => l.tone === "remove").length}`
 function patchLines(patch: string) { const files: string[] = [], lines: ToolLine[] = []; for (const l of patch.replace(/\r\n?/g, "\n").split("\n")) { const h = /^\*\*\* (Add|Update|Delete) File: (.+)$/.exec(l.trim()), mv = /^\*\*\* Move to: (.+)$/.exec(l.trim()); if (h) { files.push(h[2]!); lines.push({ text: h[1] === "Update" ? h[2]! : `${h[2]} (${h[1] === "Add" ? "new" : "deleted"})`, tone: "hunk" }) } else if (mv) lines.push({ text: `→ ${mv[1]}`, tone: "hunk" }); else if (l && !l.startsWith("***")) lines.push(diffLine(l)) }; return { files, lines } }
 const argPairs = (input: Record<string, unknown>) => Object.entries(input).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`)
@@ -649,7 +657,17 @@ function describeTool(tool: string, input: Record<string, unknown>, output: unkn
   const getText = () => cachedText ??= outputText(output)
   if (tool === "bash") { const text = getText(), cmd = str(input.command) ?? shellCommand ?? "", exit = num(meta.exit), bg = meta.background === true ? str(meta.jobId) : undefined, flags = [exit !== undefined && exit !== 0 ? `exit ${exit}` : "", meta.timedOut === true ? "timed out" : ""].filter(Boolean), lines = flags.length ? textLines(text) : clippedTextLines(text, toolBodyLines - (cmd ? 1 : 0)), body: ToolLine[] = cmd ? [{ text: `$ ${cmd}`, tone: "fg" }] : []; body.push(...(flags.length ? clipLines(lines, toolBodyLines - body.length) : lines)); return { summary: `${cmd.split("\n")[0] ?? ""}${cmd.includes("\n") ? " …" : ""}${bg ? ` · background ${bg}` : ""}`, body, ...(cmd ? { command: cmd } : {}), ...(flags.length ? { failure: [...flags, failureLine(lines)].filter(Boolean).join(" · ") } : {}) } }
   if (tool === "read") { const d = rec(meta.display), s = num(d.lineStart), e = num(d.lineEnd), t = num(d.totalLines), o = num(input.offset), lim = num(input.limit), range = s !== undefined && e !== undefined ? `lines ${s}-${e}${t !== undefined ? ` of ${t}` : ""}` : o !== undefined && lim !== undefined ? `lines ${o}-${o + lim - 1}` : o !== undefined ? `from line ${o}` : "", c = str(d.text) ?? str(out.content); return { summary: [path, range].filter(Boolean).join(" · "), body: c !== undefined && d.type !== "directory" ? clipLines((() => { const rows = splitLines(c), f = s ?? 1, w = String(f + rows.length - 1).length; return rows.map((r, i): ToolLine => ({ text: `${String(f + i).padStart(w)}  ${r}`, tone: "muted" })) })()) : clippedTextLines(c ?? getText()) } }
-  if (tool === "edit") { const diff = str(meta.diff), ls = diff ? diffLines(diff) : (Array.isArray(input.edits) ? input.edits.map(rec) : [input]).flatMap((e) => Array.isArray(e.lines) ? e.lines.map((l): ToolLine => ({ text: `+ ${String(l)}`, tone: "add" })) : []); return { summary: [path, ls.length ? counted(ls) : ""].filter(Boolean).join(" · "), body: clipLines(ls) } }
+  if (tool === "edit") {
+    const diff = str(meta.diff) ?? str(rec(meta.filediff).patch) ?? str(out.diff)
+    const lines = diff ? diffLines(diff) : (Array.isArray(input.edits) ? input.edits.map(rec) : [input]).flatMap((edit): ToolLine[] => {
+      if (Array.isArray(edit.lines)) return edit.lines.map((line) => ({ text: "+ " + String(line), tone: "add" }))
+      const old = str(edit.old), next = str(edit.new)
+      if (old === undefined || next === undefined) return []
+      const preview = (text: string, sign: string) => text ? splitLines(text.replace(/\r\n/g, "\n")).map((line) => diffLine(sign + line)) : []
+      return [...preview(old, "-"), ...preview(next, "+")]
+    })
+    return { summary: [path, lines.length ? counted(lines) : ""].filter(Boolean).join(" · "), body: clipLines(lines) }
+  }
   if (tool === "write") { const c = str(input.content), ls = c === undefined ? [] : splitLines(c).map((l): ToolLine => ({ text: `+ ${l}`, tone: "add" })); return { summary: [path, c === undefined ? "" : pluralCh(ls.length, "line")].filter(Boolean).join(" · "), body: clipLines(ls) } }
   if (tool === "apply_patch") { const { files, lines } = patchLines(str(input.patchText) ?? str(input.patch) ?? ""); return { summary: [files.join(", "), lines.length ? counted(lines) : ""].filter(Boolean).join(" · "), body: clipLines(lines) } }
   if (tool === "grep") { const ms = Array.isArray(out.matches) ? out.matches.map(rec) : [], count = num(meta.matches) ?? num(out.total) ?? (output === undefined ? undefined : ms.length); return { summary: [scopeText(str(input.pattern), str(input.path), true) + (str(input.glob) ? ` (${str(input.glob)})` : ""), count === undefined ? "" : pluralCh(count, "match")].filter(Boolean).join(" · "), body: ms.length ? clipLines(ms.map((m): ToolLine => ({ text: `${str(m.file) ?? ""}:${num(m.line) ?? ""}: ${str(m.text) ?? ""}`, tone: "muted" }))) : clippedTextLines(getText()) } }

@@ -1152,6 +1152,87 @@ async fn redo_preserves_an_edit_skipped_by_a_second_undo() {
 }
 
 #[tokio::test]
+async fn batch_edit_records_one_change_for_undo_and_none_for_a_net_no_op() {
+    let dir = support::TestDir::new("revert-batch");
+    let file = dir.path().join("a.txt");
+    let original = "ab\nuntouched\nend\n";
+    let updated = "bb!\nextra\nuntouched\nfinal\n";
+    std::fs::write(&file, original).unwrap();
+    let script = [
+        tool_turn(
+            "edit",
+            json!({"path":"a.txt", "edits":[
+                {"old":"a", "new":"ab"}, {"old":"b", "new":""}
+            ]}),
+        ),
+        tool_turn(
+            "edit",
+            json!({"path":"a.txt", "edits":[
+                {"old":"end", "new":"final"}, {"old":"a", "new":"b"}, {"old":"b", "new":"b!\nextra"}
+            ]}),
+        ),
+    ]
+    .concat();
+    let fx = revert_fixture(dir.path(), script).await;
+    fx.prompt("these replacements cancel out").await;
+    assert_eq!(read_opt(&file).as_deref(), Some(original));
+    let initial = fx.engine.replay(fx.session).await.unwrap();
+    assert!(initial.iter().any(|e| matches!(&e.event, Event::ToolError { value: Some(v), .. }
+        if v["error"]["code"] == "INVALID_ARGUMENT" && v["error"]["message"].as_str().unwrap().contains("unchanged"))));
+    assert!(!initial.iter().any(|e| matches!(
+        e.event,
+        Event::FilesObserved {
+            external: false,
+            ..
+        }
+    )));
+
+    fx.prompt("make three changes").await;
+    assert_eq!(read_opt(&file).as_deref(), Some(updated));
+    let events = fx.engine.replay(fx.session).await.unwrap();
+    let results: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::ToolResult { output, .. } => Some(output),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["replaced"], 3);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(
+                e.event,
+                Event::FilesObserved {
+                    external: false,
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+    let undo = fx.revert(RevertTarget::LastUserMessage).await;
+    assert_eq!(undo.files.len(), 1);
+    assert_eq!(read_opt(&file).as_deref(), Some(original));
+    // Independently apply the reported zero-context patch to the original.
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::write(scratch.path().join("a.txt"), original).unwrap();
+    std::fs::write(
+        scratch.path().join("edit.patch"),
+        results[0]["metadata"]["diff"].as_str().unwrap(),
+    )
+    .unwrap();
+    git_cmd(scratch.path(), &["apply", "--unidiff-zero", "edit.patch"]);
+    assert_eq!(
+        read_opt(&scratch.path().join("a.txt")).as_deref(),
+        Some(updated)
+    );
+    assert_eq!(fx.unrevert().await.len(), 1);
+    assert_eq!(read_opt(&file).as_deref(), Some(updated));
+}
+
+#[tokio::test]
 async fn undo_keeps_shell_changes_after_an_identical_write() {
     let dir = support::TestDir::new("same-write");
     let file = dir.path().join("a.txt");

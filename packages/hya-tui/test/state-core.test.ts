@@ -1,8 +1,9 @@
 import { describe, expect, mock, test } from "bun:test"
 import { createRevertController, createTurnRunner } from "../src/app/controller"
 import { HttpError, type HyaClient, type MessageInfo, type ToolCallPart } from "../src/client"
+import type { ToolLine } from "../src/state/view"
 import { defaultSegments } from "../src/config/tuiConfig"
-import { activityText, atBottom, bandRule, borderInfoText, childDockRows, clipLines, compactedMarker, contextBar, contextUsage, createAppStore, diffLines, dividerView, dockRowCount, effortFallbackOf, endsRoundRetry, errorLine, finishNotice, fitStatusLine, formatDuration, formatElapsed, formatTokens, isKnownEffort, lastReplyText, mainTitle, messageView, modelEffortLabel, modelReference, parseSkillBlock, partialField, promptTokens, queuedView, reasoningExpanded, reasoningLabel, reasoningPreview, roundRetryOf, sameRun, relativeTime, ScrollFollow, secretMask, sessionTokens, shownServer, skillBlockLabel, startupLines, statusLine, statusLineShown, statusLineText, statusPart, stripTerminalControls, todoDockRows, toolCard, toolExpanded, toolStatus, TranscriptOverlay, transcriptViews, truncate, truncateStart, turnActive, workingLineText } from "../src/state/store"
+import { activityText, atBottom, bandRule, borderInfoText, childDockRows, clipLines, compactedMarker, contextBar, contextUsage, createAppStore, diffLines, dividerView, dockRowCount, effortFallbackOf, endsRoundRetry, errorLine, finishNotice, fitStatusLine, formatDuration, formatElapsed, formatTokens, isKnownEffort, lastReplyText, mainTitle, messageView, modelEffortLabel, modelReference, parseSkillBlock, partialField, promptTokens, promptView, queuedView, reasoningExpanded, reasoningLabel, reasoningPreview, roundRetryOf, sameRun, relativeTime, ScrollFollow, secretMask, sessionTokens, shownServer, skillBlockLabel, startupLines, statusLine, statusLineShown, statusLineText, statusPart, stripTerminalControls, todoDockRows, toolCard, toolExpanded, toolStatus, TranscriptOverlay, transcriptViews, truncate, truncateStart, turnActive, workingLineText } from "../src/state/store"
 
 describe("TranscriptOverlay and streaming projection merge", () => {
   test("merges live deltas over persisted messages and prunes once projection finishes", () => {
@@ -94,6 +95,40 @@ describe("Tool cards, diffs, skill blocks, and transcript views", () => {
         expect(card.body.slice(extra)).toEqual(clipLines(lines.map((text) => ({ text, tone: "muted" })), 12 - extra))
       }
     }
+  })
+
+  test("bare edit previews survive approval, running and conflict until the actual diff arrives", () => {
+    const input = { path: "a.ts", edits: [{ old: "一\r\n二\r\n", new: "" }, { old: "three", new: "3\nfour" }] }
+    const call = { callId: "edit1", tool: "edit", inputJson: JSON.stringify(input) }
+    const body: ToolLine[] = [
+      { text: "- 一", tone: "remove" }, { text: "- 二", tone: "remove" },
+      { text: "- three", tone: "remove" }, { text: "+ 3", tone: "add" }, { text: "+ four", tone: "add" },
+    ]
+    const approval = promptView({ id: "p", title: "Allow edit?", type: "INTERACTION_TYPE_PERMISSION", payload: { tool: "edit", action: "edit", input } }, { sessions: [], messages: [], selected: undefined }, 0, 1)
+    expect(approval.summary).toBe("a.ts · +2 -3")
+    expect(approval.body).toEqual(body)
+    expect(toolCard({ ...call, state: "TOOL_EXECUTION_STATE_PENDING" }).body).toEqual(body)
+    expect(toolCard({ ...call, state: "TOOL_EXECUTION_STATE_RUNNING" }).body).toEqual(body)
+    const failed = toolCard({ ...call, state: "TOOL_EXECUTION_STATE_ERROR", errorCode: "EDIT_NO_MATCH", errorMessage: "no match" })
+    expect(failed.body).toEqual(body)
+    expect(failed.error).toBe("no match")
+    const diff = "--- a/a.ts\n+++ b/a.ts\n@@ -3,1 +1,1 @@\n-value = three\n+value = 3\n"
+    const done = toolCard({ ...call, state: "TOOL_EXECUTION_STATE_OK", outputJson: JSON.stringify({ metadata: { diff } }) })
+    expect(done.body.map((l) => l.text)).toEqual(["@@ -3,1 +1,1 @@", "- value = three", "+ value = 3"])
+    expect(done.summary).toBe("a.ts · +1 -1")
+  })
+
+  test("edit diff keeps header-like code and counts CRLF lines across hunks", () => {
+    const diff = "--- a/f\n+++ b/f\n@@ -1,1 +1,1 @@\n---old\r\n+++new\r\n@@ -3,1 +3,1 @@\n-from\r\n+to\r\n"
+    const card = toolCard({ tool: "edit", inputJson: '{"path":"f"}', outputJson: JSON.stringify({ metadata: { diff } }) })
+    expect(card.summary).toBe("f · +2 -2")
+    expect(card.body.map((l) => l.text)).toEqual(["@@ -1,1 +1,1 @@", "- --old", "+ ++new", "@@ -3,1 +3,1 @@", "- from", "+ to"])
+  })
+
+  test("single bare edit and hashline lines keep their own previews", () => {
+    const preview = (input: object) => toolCard({ tool: "edit", inputJson: JSON.stringify(input) }).body
+    expect(preview({ path: "f", old: "a", new: "b" })).toEqual([{ text: "- a", tone: "remove" }, { text: "+ b", tone: "add" }])
+    expect(preview({ path: "f", edits: [{ op: "replace", pos: "1#AB", lines: ["a", "b"] }] })).toEqual([{ text: "+ a", tone: "add" }, { text: "+ b", tone: "add" }])
   })
 
   test("toolCard renders edit diff, duration, clipping, and toggle helpers", () => {

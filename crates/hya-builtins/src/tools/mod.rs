@@ -423,64 +423,225 @@ struct EditArgs {
     new: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Replacement {
+    old: String,
+    new: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchEditArgs {
+    path: String,
+    edits: Vec<Replacement>,
+}
+
+fn edit_args(input: Value) -> Result<BatchEditArgs, ToolError> {
+    // Select by presence so null cannot silently switch a call to the other form.
+    ensure!(input.is_object(), "edit requires an object");
+    let batch = if let Some(edits) = input.get("edits") {
+        ensure!(
+            edits
+                .as_array()
+                .is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_object)),
+            "`edits` must be a non-empty array of objects"
+        );
+        args(input)?
+    } else {
+        let EditArgs { path, old, new } = args(input)?;
+        BatchEditArgs {
+            path,
+            edits: vec![Replacement { old, new }],
+        }
+    };
+    ensure!(
+        !batch.path.is_empty(),
+        "edit requires a non-empty `path` string"
+    );
+    for edit in &batch.edits {
+        ensure!(
+            edit.old != edit.new,
+            "`old` and `new` are identical. The file was not changed"
+        );
+        ensure!(!edit.old.is_empty(), "`old` must be non-empty");
+    }
+    Ok(batch)
+}
+
+fn locate_edit(
+    text: &str,
+    path: &str,
+    old: &str,
+    index: Option<usize>,
+) -> Result<usize, ToolError> {
+    let conflict = |code, why: &str, hint: &str, mut details: Value| {
+        let field = if let Some(i) = index {
+            details["editIndex"] = json!(i);
+            format!("`edits[{i}].old`")
+        } else {
+            "`old`".into()
+        };
+        ToolFailure::new(
+            FailureKind::Conflict,
+            code,
+            format!("{field} {why} in {path}; it must occur exactly once"),
+        )
+        .hint(hint)
+        .retryable(false)
+        .details(details)
+    };
+    let first = text.find(old).ok_or_else(|| {
+        conflict(
+            "EDIT_NO_MATCH",
+            "occurs 0 times",
+            "Read the current file and copy the exact text to replace.",
+            json!({"matches": 0}),
+        )
+    })?;
+    // Start one character later, since str::matches skips overlapping occurrences.
+    if text[text.ceil_char_boundary(first + 1)..].contains(old) {
+        let n = text.matches(old).count();
+        let (why, details) = if n == 1 {
+            (
+                "has overlapping matches".into(),
+                json!({"overlapping": true}),
+            )
+        } else {
+            (format!("occurs {n} times"), json!({"matches": n}))
+        };
+        return Err(conflict(
+            "EDIT_MULTIPLE_MATCHES",
+            &why,
+            "Include more surrounding context in `old` and `new` to identify one match.",
+            details,
+        )
+        .into());
+    }
+    Ok(first)
+}
+
+#[derive(Default)]
+struct EditDiff {
+    patch: String,
+    unchanged: usize,
+    additions: usize,
+    deletions: usize,
+}
+
+impl EditDiff {
+    // Each chunk starts on a common line boundary. Trim shared whole lines,
+    // retaining terminators so that CRLF and changes at EOF round-trip.
+    fn push(&mut self, before: &str, after: &str) {
+        let mut old = before.split_inclusive('\n').peekable();
+        let mut new = after.split_inclusive('\n').peekable();
+        while old.peek().is_some() && old.peek() == new.peek() {
+            old.next();
+            new.next();
+            self.unchanged += 1;
+        }
+        let mut removed: Vec<_> = old.collect();
+        let mut added: Vec<_> = new.collect();
+        let old_start = self.unchanged + self.deletions;
+        let new_start = self.unchanged + self.additions;
+        while !removed.is_empty() && removed.last() == added.last() {
+            removed.pop();
+            added.pop();
+            self.unchanged += 1;
+        }
+        if removed.is_empty() && added.is_empty() {
+            return;
+        }
+        let (del, add) = (removed.len(), added.len());
+        self.deletions += del;
+        self.additions += add;
+        // An empty range points to the line just before it.
+        self.patch.push_str(&format!(
+            "@@ -{},{del} +{},{add} @@\n",
+            old_start + usize::from(del != 0),
+            new_start + usize::from(add != 0)
+        ));
+        for (prefix, lines) in [('-', removed), ('+', added)] {
+            for line in lines {
+                self.patch.push(prefix);
+                self.patch.push_str(line);
+                if !line.ends_with('\n') {
+                    self.patch.push_str("\n\\ No newline at end of file\n");
+                }
+            }
+        }
+    }
+}
+
+fn apply_edits(
+    text: &str,
+    path: &str,
+    edits: &[Replacement],
+) -> Result<(String, EditDiff), ToolError> {
+    let mut matches = Vec::with_capacity(edits.len());
+    for (i, edit) in edits.iter().enumerate() {
+        let start = locate_edit(text, path, &edit.old, (edits.len() > 1).then_some(i))?;
+        matches.push((start..start + edit.old.len(), i, &edit.new));
+    }
+    matches.sort_by_key(|(range, ..)| range.start);
+    for pair in matches.windows(2) {
+        let (prev, i, _) = &pair[0];
+        let (next, j, _) = &pair[1];
+        if prev.end > next.start {
+            return Err(ToolFailure::new(
+                FailureKind::Conflict,
+                "EDIT_OVERLAP",
+                format!("edits[{i}] and edits[{j}] overlap in {path}"),
+            )
+            .hint("Combine the overlapping replacements into one edit of the original text.")
+            .retryable(false)
+            .details(json!({"editIndices": [i, j]}))
+            .into());
+        }
+    }
+
+    let mut updated = String::with_capacity(text.len());
+    let mut diff = EditDiff::default();
+    let (mut cursor, mut old_base, mut new_base) = (0, 0, 0);
+    for (range, _, new) in matches {
+        let gap = &text[cursor..range.start];
+        updated.push_str(gap);
+        // Only split at a copied newline. Replacements on the same line (or
+        // joined by deleting a newline) must share a single pair of full lines.
+        if let Some(lf) = gap.find('\n') {
+            let old_end = cursor + lf + 1;
+            let new_end = updated.len() - (range.start - old_end);
+            diff.push(&text[old_base..old_end], &updated[new_base..new_end]);
+            (old_base, new_base) = (old_end, new_end);
+        }
+        updated.push_str(new);
+        cursor = range.end;
+    }
+    updated.push_str(&text[cursor..]);
+    // WriteTracking::Changed promises the scheduler and undo that an open
+    // implies a change, even when adjacent replacements cancel each other.
+    ensure!(updated != text, "The edits leave the file unchanged");
+    diff.push(&text[old_base..], &updated[new_base..]);
+    Ok((updated, diff))
+}
+
 async fn exec_edit(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
     check_cancel(ctx)?;
-    let EditArgs { path, old, new } = args(input)?;
-    ensure!(!path.is_empty(), "edit requires a non-empty `path` string");
-    ensure!(
-        old != new,
-        "`old` and `new` are identical. The file was not changed"
-    );
-    ensure!(!old.is_empty(), "`old` must be non-empty");
+    let BatchEditArgs { path, edits } = edit_args(input)?;
     let (file, is_handle) = resolve_mut_target(ctx, &path).await?;
     let (ef, ep, cancel) = (file.clone(), path.clone(), ctx.cancel.clone());
     let record_write = write_recorder();
-    let (mut bytes, start, old, new) = blocking_mutation::spawn(move || {
-        let mut text = fs::read_to_string(&ef)?;
-        let ch = old
-            .chars()
-            .next()
-            .ok_or_else(|| ToolError::Input("`old` must be non-empty".into()))?;
-        let first = text.find(&old).ok_or_else(|| {
-            ToolFailure::new(
-                FailureKind::Conflict,
-                "EDIT_NO_MATCH",
-                format!("`old` occurs 0 times in {ep}; it must occur exactly once"),
-            )
-            .hint("Read the current file and copy the exact text to replace.")
-            .retryable(false)
-            .details(json!({"matches": 0}))
-        })?;
-        if text[first + ch.len_utf8()..].contains(&old) {
-            // str::matches excludes overlapping occurrences.
-            let n = text.matches(old.as_str()).count();
-            let (why, details) = if n == 1 {
-                (
-                    "has overlapping matches".into(),
-                    json!({"overlapping": true}),
-                )
-            } else {
-                (format!("occurs {n} times"), json!({"matches": n}))
-            };
-            return Err(ToolFailure::new(
-                FailureKind::Conflict,
-                "EDIT_MULTIPLE_MATCHES",
-                format!("`old` {why} in {ep}; it must occur exactly once"),
-            )
-            .hint("Include more surrounding context in `old` and `new` to identify one match.")
-            .retryable(false)
-            .details(details)
-            .into());
-        }
-        let start = text[..first].bytes().filter(|&b| b == b'\n').count() + 1;
-        text.replace_range(first..first + old.len(), &new);
+    let replaced = edits.len();
+    let (mut bytes, diff) = blocking_mutation::spawn(move || {
+        let text = fs::read_to_string(&ef)?;
+        let (updated, diff) = apply_edits(&text, &ep, &edits)?;
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
         let mut f = fs::File::create(&ef)?;
         record_write(ef, FileWrite::Opened);
-        f.write_all(text.as_bytes())?;
-        Ok((text.len(), start, old, new))
+        f.write_all(updated.as_bytes())?;
+        Ok((updated.len(), diff))
     })
     .await
     .map_err(io::Error::other)??;
@@ -489,20 +650,15 @@ async fn exec_edit(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
     } else {
         relative_title(&file, &ctx.workdir)
     };
-    let (ol, nl): (Vec<_>, Vec<_>) = (old.lines().collect(), new.lines().collect());
-    let (del, add) = (
-        ol.len().max(usize::from(!old.is_empty())),
-        nl.len().max(usize::from(!new.is_empty())),
-    );
-    let mut patch = format!("--- a/{title}\n+++ b/{title}\n@@ -{start},{del} +{start},{add} @@\n");
-    for (p, ls) in [('-', &ol), ('+', &nl)] {
-        for l in ls {
-            patch.push_str(&format!("{p}{l}\n"));
-        }
-    }
-    let mut out = format!("Replaced 1 occurrence in {title}.");
+    let patch = format!("--- a/{title}\n+++ b/{title}\n{}", diff.patch);
+    let noun = if replaced == 1 {
+        "occurrence"
+    } else {
+        "occurrences"
+    };
+    let mut out = format!("Replaced {replaced} {noun} in {title}.");
     let disp = display_path(&file);
-    let mut meta = json!({"path": disp, "bytes": bytes, "diff": patch, "filediff": {"file": disp, "patch": patch, "additions": add, "deletions": del}});
+    let mut meta = json!({"path": disp, "bytes": bytes, "diff": patch, "filediff": {"file": disp, "patch": patch, "additions": diff.additions, "deletions": diff.deletions}});
     if is_handle {
         meta["handle"] = json!(title);
     }
@@ -511,7 +667,7 @@ async fn exec_edit(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
         meta["bytes"] = json!(bytes);
     }
     Ok(cap_tool_output_with_policy(
-        json!({"title": title, "output": out, "replaced": 1, "created": false, "metadata": meta}),
+        json!({"title": title, "output": out, "replaced": replaced, "created": false, "metadata": meta}),
         ToolResultPolicy::CodingWithDiff,
     ))
 }
@@ -798,6 +954,116 @@ mod tests {
         assert_eq!(text.matches("payment timeout").count(), 2);
         for id in ids {
             assert!(text.contains(&id));
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_edit_uses_original_offsets_and_reports_complete_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
+        let ctx = ToolCtx::new(dir.path().to_owned(), plane, CancellationToken::new());
+        let file = dir.path().join("a.txt");
+        fs::write(
+            &file,
+            "top\r\n  🦀abc = y;\r\nunchanged\r\nobsolete\r\ngap\r\nπ end",
+        )
+        .unwrap();
+        let result = exec_edit(
+            &ctx,
+            json!({"path":"a.txt", "edits":[
+                {"old":"π", "new":"Ω"}, {"old":"obsolete\r\n", "new":""},
+                {"old":"abc", "new":"λ"}, {"old":"🦀", "new":"🦀\r\n  rust"},
+                {"old":"y;", "new":"yes;"}
+            ]}),
+        )
+        .await
+        .unwrap();
+        let expected = "top\r\n  🦀\r\n  rustλ = yes;\r\nunchanged\r\ngap\r\nΩ end";
+        assert_eq!(fs::read(&file).unwrap(), expected.as_bytes());
+        assert_eq!(result["replaced"], 5);
+        assert_eq!(result["output"], "Replaced 5 occurrences in a.txt.");
+        assert_eq!(result["metadata"]["bytes"], expected.len());
+        let patch = concat!(
+            "--- a/a.txt\n+++ b/a.txt\n",
+            "@@ -2,1 +2,2 @@\n-  🦀abc = y;\r\n+  🦀\r\n+  rustλ = yes;\r\n",
+            "@@ -4,1 +4,0 @@\n-obsolete\r\n",
+            "@@ -6,1 +6,1 @@\n-π end\n\\ No newline at end of file\n+Ω end\n\\ No newline at end of file\n"
+        );
+        let metadata = &result["metadata"];
+        assert_eq!(metadata["diff"], patch);
+        assert_eq!(metadata["filediff"]["patch"], patch);
+        assert_eq!(metadata["filediff"]["additions"], 3);
+        assert_eq!(metadata["filediff"]["deletions"], 3);
+    }
+
+    #[tokio::test]
+    async fn edit_checks_every_pair_before_opening_for_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let plane = PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0;
+        let ctx = ToolCtx::new(dir.path().to_owned(), plane, CancellationToken::new());
+        let file = dir.path().join("f");
+        let original = "abc xx 猫猫猫";
+        fs::write(&file, original).unwrap();
+        // Rewriting identical bytes would still reset this timestamp.
+        OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        let pair = json!({"old":"a", "new":"q"});
+        for input in [
+            json!({"path":"f"}),
+            json!({"path":"f", "old":"a"}),
+            json!({"path":"f", "new":"b"}),
+            json!({"path":"f", "old":null,"new":"n"}),
+            json!({"path":"f", "old":"a", "new":null}),
+            json!({"path":"f", "old":"a", "new":"b", "edits":null}),
+            json!({"path":"f", "old":null, "edits":[pair]}),
+            json!({"path":"f", "new":null, "edits":[pair]}),
+            json!({"path":"f", "old":"b", "new":"r", "edits":[pair]}),
+            json!({"path":"f", "edits":[]}),
+            json!({"path":"f", "edits":[null]}),
+            json!({"path":"f", "edits":[["a","b"]]}),
+            json!({"path":"f", "edits":[pair, {"new":"r"}]}),
+            json!({"path":"f", "edits":[pair, {"old":"b"}]}),
+            json!({"path":"f", "edits":[pair, {"old":null, "new":""}]}),
+            json!({"path":"f", "edits":[pair, {"old":"b", "new":null}]}),
+            json!({"path":"f", "edits":[pair, {"old":"b", "new":"r", "path":"g"}]}),
+            json!({"path":"f", "edits":[pair, {"old":"", "new":"b"}]}),
+            json!({"path":"f", "edits":[pair, {"old":"b", "new":"b"}]}),
+            json!({"path":"f", "edits":[{"old":"a", "new":"ab"}, {"old":"b", "new":""}]}),
+        ] {
+            let err = exec_edit(&ctx, input.clone()).await.unwrap_err();
+            assert_eq!(err.failure().code(), "INVALID_ARGUMENT", "{input}: {err}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), original);
+            assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), modified);
+        }
+        for (old, code, details) in [
+            ("q", "EDIT_NO_MATCH", json!({"matches":0, "editIndex":1})),
+            (
+                "x",
+                "EDIT_MULTIPLE_MATCHES",
+                json!({"matches":2, "editIndex":1}),
+            ),
+            (
+                "猫猫",
+                "EDIT_MULTIPLE_MATCHES",
+                json!({"overlapping":true, "editIndex":1}),
+            ),
+            ("ab", "EDIT_OVERLAP", json!({"editIndices":[0,1]})),
+        ] {
+            let input = json!({"path":"f", "edits":[pair, {"old":old, "new":"z"}]});
+            let failure = exec_edit(&ctx, input).await.unwrap_err().failure();
+            let error = &failure.value("edit")["error"];
+            assert_eq!(error["type"], "conflict");
+            assert_eq!(error["code"], code);
+            assert_eq!(error["details"], details);
+            assert_eq!(error["retryable"], false);
+            assert!(error["hint"].is_string());
+            assert_eq!(fs::read_to_string(&file).unwrap(), original);
+            assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), modified);
         }
     }
 
